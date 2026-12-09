@@ -347,11 +347,22 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                                          eps, stream_, err)) {
                 return false;
             }
-            if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], d_gdn_qkv_, d_gdn_gate_, d_gdn_beta_,
-                                               d_gdn_out_, 1u, S::kGdnQkvDim, S::kGdnKeyDim,
-                                               S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
-                                               d_gdn_z_, lw.gdn_norm, eps, /*write_state=*/true, d_b_hc_gate_)) {
-                return false;
+            if (gdn_state_fp16_) {
+                if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                       d_gdn_qkv_, d_gdn_gate_, d_gdn_beta_,
+                                                       d_gdn_out_, 1u, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                       S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
+                                                       d_gdn_z_, lw.gdn_norm, eps, /*write_state=*/true, d_b_hc_gate_)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::gdn_recurrent_window(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                   d_gdn_qkv_, d_gdn_gate_, d_gdn_beta_,
+                                                   d_gdn_out_, 1u, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                   S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
+                                                   d_gdn_z_, lw.gdn_norm, eps, /*write_state=*/true, d_b_hc_gate_)) {
+                    return false;
+                }
             }
             if (!ops::gemv_q6(lw.gdn_out, d_gdn_out_, d_block_out_, stream_, err)) return false;
             prof_end(stats_.prof_gdn_ms);
@@ -1391,15 +1402,27 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                 eps, stream_, err)) {
                 return false;
             }
-            // ReplaySSM immutable FP32 verify: read d_gdn_state_[g] without writing back during verify_mode
-            // (zero GDDR7 write traffic + eliminates 60 MiB snapshot; exact commit happens once after accept!).
-            // Stage 3B: 4-CTA/head (128 CTAs) eliminates 26-SM wave tail using free d_b_hc_gate_ as raw output scratch.
-            if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], qkv_base, gate_base, beta_base, d_b_tmp4096_,
-                                               batch, S::kGdnQkvDim, S::kGdnKeyDim,
-                                               S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
-                                               d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode,
-                                               d_b_hc_gate_, branch_split)) {
-                return false;
+            // ReplaySSM immutable verify: read d_gdn_state_[g] without writing back during verify_mode
+            // (zero GDDR7 write traffic; exact commit happens once after accept!).
+            // Phase 9B: zero-barrier FP16 transposed state by default (EXTENSA_GDN_STATE_FP32=1 selects FP32 fallback).
+            if (gdn_state_fp16_) {
+                if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                       qkv_base, gate_base, beta_base, d_b_tmp4096_,
+                                                       batch, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                       S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
+                                                       d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode,
+                                                       d_b_hc_gate_, branch_split)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::gdn_recurrent_window(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                   qkv_base, gate_base, beta_base, d_b_tmp4096_,
+                                                   batch, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                   S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
+                                                   d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode,
+                                                   d_b_hc_gate_, branch_split)) {
+                    return false;
+                }
             }
             if (!q6_proj(lw.gdn_out, d_b_tmp4096_, d_b_block_out_)) return false;
             prof_end(stats_.prof_gdn_ms);
@@ -2669,13 +2692,24 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         auto launch_deferred_commit = [&]() -> bool {
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return false;
             if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return false;
-            if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_),
-                                                gdn_state_layer_stride_floats_,
-                                                d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                                                S::kNumGdnLayers, kMaxVerifyWindow, accepted,
-                                                S::kGdnQkvDim, S::kGdnKeyDim,
-                                                S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, branch_b_commit)) {
-                return false;
+            if (gdn_state_fp16_) {
+                if (!kernels::gdn_commit_all_layers_f16(reinterpret_cast<uint16_t*>(d_state_base_),
+                                                        gdn_state_layer_stride_elems_,
+                                                        d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                                                        S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                        S::kGdnQkvDim, S::kGdnKeyDim,
+                                                        S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, branch_b_commit)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_),
+                                                    gdn_state_layer_stride_elems_,
+                                                    d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                                                    S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                    S::kGdnQkvDim, S::kGdnKeyDim,
+                                                    S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, branch_b_commit)) {
+                    return false;
+                }
             }
             if (!kernels::gdn_commit_conv_hist_all_layers(d_gdn_conv_hist_[0],
                                                           gdn_conv_layer_stride_floats_,

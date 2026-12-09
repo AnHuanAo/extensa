@@ -261,9 +261,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
     cpu_pool_.init(cpu_threads);
 
-    // Compute exact runtime VRAM requirement (Stage 4 R2+R3+R4+R5: ~93.8 MiB @ 128K vs 151.0 MiB!).
+    // Compute exact runtime VRAM requirement (Phase 9B FP16 transposed GDN state halves 60 -> 30 MiB!).
+    gdn_state_fp16_ = true;
+    if (const char* env_f32 = std::getenv("EXTENSA_GDN_STATE_FP32"); env_f32 && env_f32[0] == '1' && env_f32[1] == '\0') {
+        gdn_state_fp16_ = false;
+    }
+    const uint64_t gdn_state_elem_bytes = gdn_state_fp16_ ? sizeof(uint16_t) : sizeof(float);
     const uint64_t gdn_state_per_layer =
-        static_cast<uint64_t>(S::kGdnValHeads) * S::kGdnHeadDim * S::kGdnHeadDim * sizeof(float);
+        static_cast<uint64_t>(S::kGdnValHeads) * S::kGdnHeadDim * S::kGdnHeadDim * gdn_state_elem_bytes;
     const uint64_t gdn_hist_per_layer = static_cast<uint64_t>(S::kGdnQkvDim) * 3u * sizeof(float);
     const uint64_t ple_hist_bytes = static_cast<uint64_t>(S::kHcStreamDim) * 9u * sizeof(float);
     const uint64_t idx_tail_per_layer = 3ull * S::kIdxHeadDim * sizeof(float);
@@ -314,11 +319,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // 1. Recurrent states: contiguous GDN states, then contiguous small states (conv_hist[0..29], ple_hist, idx_tail[0..9]).
     d_state_base_ = runtime_vram_.base();
     for (uint32_t i = 0; i < S::kNumGdnLayers; ++i) {
-        d_gdn_state_[i] = static_cast<float*>(runtime_vram_.alloc(gdn_state_per_layer, 256));
+        d_gdn_state_[i] = runtime_vram_.alloc(gdn_state_per_layer, 256);
     }
-    gdn_state_layer_stride_floats_ = (S::kNumGdnLayers > 1u)
-        ? static_cast<uint64_t>(d_gdn_state_[1] - d_gdn_state_[0])
-        : (gdn_state_per_layer / sizeof(float));
+    const uint64_t gdn_layer_stride_bytes = (S::kNumGdnLayers > 1u)
+        ? static_cast<uint64_t>(static_cast<uint8_t*>(d_gdn_state_[1]) - static_cast<uint8_t*>(d_gdn_state_[0]))
+        : gdn_state_per_layer;
+    gdn_state_layer_stride_elems_ = gdn_layer_stride_bytes / gdn_state_elem_bytes;
     gdn_state_total_bytes_ = align_up(runtime_vram_.used(), 256);
     d_small_state_base_ = d_state_base_ + gdn_state_total_bytes_;
     for (uint32_t i = 0; i < S::kNumGdnLayers; ++i) {

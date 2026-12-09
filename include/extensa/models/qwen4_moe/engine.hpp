@@ -322,6 +322,7 @@ public:
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
     bool q4_kv() const { return q4_kv_; }
+    bool gdn_state_fp16() const { return gdn_state_fp16_; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
     uint32_t ple_cache_entries() const { return ple_cache_layout_.entries; }
     uint32_t ple_cache_mb() const { return ple_cache_layout_.cache_mb; }
@@ -512,7 +513,8 @@ private:
     uint8_t* d_state_base_{nullptr};
     uint8_t* d_small_state_base_{nullptr};
     uint8_t* d_idx_tail_base_{nullptr};
-    std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state_{};
+    bool gdn_state_fp16_{true};
+    std::array<void*, Qwen4A3BShape::kNumGdnLayers> d_gdn_state_{};
     std::array<float*, Qwen4A3BShape::kNumGdnLayers> d_gdn_conv_hist_{};
     float* d_ple_hist_{nullptr};
     std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
@@ -601,7 +603,7 @@ private:
     static constexpr uint32_t kMaxVerifyWindow = 16;
     static constexpr uint32_t kMaxLogitsRows = 8;  // SAM V=9..16 uses fused argmax (never touches d_logits_!)
     static constexpr uint32_t kMaxDraftRows = 16;  // >= DFlash2 block_size-1 upper bound (dflash2.cpp:69)
-    uint64_t gdn_state_layer_stride_floats_{0};
+    uint64_t gdn_state_layer_stride_elems_{0};
     std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_idx_tail_snaps_{};
     float* d_verify_gdn_conv_in_{nullptr};  // [30, 8, 8192] raw pre-conv QKV inputs (7.5 MiB)
     float* d_verify_ple_norm_{nullptr};     // [8, 8192] raw pre-conv PLE norm inputs (0.25 MiB)

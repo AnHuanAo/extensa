@@ -1609,10 +1609,20 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                         d_t_small_a, d_t_small_b, tc, S::kGdnQkvDim, S::kGdnKeyDim,
                                                         S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err))
                         return fail();
-                    if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
-                                                       tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                       stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
-                        return fail();
+                    if (gdn_state_fp16_) {
+                        if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                               d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
+                                                               tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                                                               stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
+                                                               /*raw_out_scratch_dev=*/d_t_tmp8192))
+                            return fail();
+                    } else {
+                        if (!kernels::gdn_recurrent_window(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                           d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
+                                                           tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                                                           stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
+                            return fail();
+                    }
                     if (!blas_.gemm_f32_raw(w_out_f32, d_t_tmp4096, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
                                             tc, S::kHiddenSize, S::kGdnValDim, stream_, err))
                         return fail();
@@ -1639,6 +1649,16 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 auto* d_z_super_bf16 = reinterpret_cast<uint16_t*>(ex + (7ull << 20));            //  4 MiB (512 x 4096 BF16)
                 auto* d_qkv_super_bf16 = reinterpret_cast<uint16_t*>(ex + (11ull << 20));         //  8 MiB (512 x 8192 BF16) -> 19 MiB << 32 MiB L2!
 
+                const bool wy_legacy = kernels::gdn_wy_use_legacy();
+                uint8_t* d_wy_scratch_super = ex + (19ull << 20);                                 //  5 MiB (v2 needs 4.38 MiB @ 512!)
+                auto* d_gdn_raw_super = reinterpret_cast<float*>(ex + (24ull << 20));             //  8 MiB (512 x 4096 FP32) -> exact 32 MiB!
+                auto* d_qkv_conv_super = reinterpret_cast<float*>(d_m_moe_inter);                 // 16 MiB (512 x 8192 FP32, idle during GDN!)
+                if (!wy_legacy) {
+                    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(kGdnSuper, S::kGdnValHeads, 0) <= (5ull << 20));
+                    EXTENSA_ASSERT(static_cast<uint64_t>(kGdnSuper) * S::kGdnQkvDim * sizeof(float) <=
+                                   static_cast<uint64_t>(kMaxWavePairs) * S::kMoeInter * sizeof(uint16_t));
+                }
+
                 for (uint32_t off = 0u; off < batch; off += kGdnSuper) {
                     const uint32_t sc = std::min<uint32_t>(kGdnSuper, batch - off);
                     if (!blas_.quantize_f32_to_fp8_and_bf16(d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
@@ -1655,38 +1675,84 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     if (!blas_.gemm_bf16_raw(lw.gdn_in_b, d_mx_bf16, d_in_b, sc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
                         return fail();
 
-                    for (uint32_t sub = 0u; sub < sc; sub += T) {
-                        const uint32_t tc = std::min<uint32_t>(T, sc - sub);
-                        const uint16_t* qkv_sub = d_qkv_super_bf16 + static_cast<size_t>(sub) * S::kGdnQkvDim;
-                        const uint16_t* z_sub = d_z_super_bf16 + static_cast<size_t>(sub) * S::kGdnValDim;
-                        float* a_sub = d_in_a + static_cast<size_t>(sub) * S::kGdnValHeads;
-                        float* b_sub = d_in_b + static_cast<size_t>(sub) * S::kGdnValHeads;
-                        if (!kernels::gdn_conv_silu_prefill_par_bf16in(d_gdn_conv_hist_[gdn_idx], qkv_sub, lw.gdn_conv1d, d_t_xn,
-                                                                       tc, S::kGdnQkvDim, stream_, err))
+                    if (!wy_legacy && sc >= 16u) {
+                        // Phase 8B: Full 512-token super-tile in 1 conv + 1 wy_prep + 1 wy_scan + 1 norm_gate_to_fp8!
+                        // Halves GDN state R/W & kernel launches vs 2x256 sub-tiles at 0 extra VRAM!
+                        if (!kernels::gdn_conv_silu_prefill_par_bf16in(d_gdn_conv_hist_[gdn_idx], d_qkv_super_bf16, lw.gdn_conv1d,
+                                                                       d_qkv_conv_super, sc, S::kGdnQkvDim, stream_, err))
                             return fail();
-                        if (tc >= 16u) {
-                            if (!kernels::gdn_wy_prep(d_t_xn, a_sub, b_sub, lw.gdn_dt_bias, lw.gdn_a_negexp,
-                                                      d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                      S::kGdnKeyHeads, S::kGdnValHeads, eps, stream_, err))
-                                return fail();
-                            if (!kernels::gdn_wy_state_and_out(d_gdn_state_[gdn_idx], d_m_moe_inter, d_t_tmp8192,
-                                                               tc, S::kGdnValHeads, stream_, err, /*write_state=*/true))
+                        if (!kernels::gdn_wy_prep(d_qkv_conv_super, d_in_a, d_in_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
+                                                  d_wy_scratch_super, sc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                  S::kGdnKeyHeads, S::kGdnValHeads, eps, stream_, err, /*force_legacy=*/0))
+                            return fail();
+                        if (gdn_state_fp16_) {
+                            if (!kernels::gdn_wy_state_and_out_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                                   d_wy_scratch_super, d_gdn_raw_super,
+                                                                   sc, S::kGdnValHeads, stream_, err, /*write_state=*/true,
+                                                                   /*force_legacy=*/0))
                                 return fail();
                         } else {
-                            if (!kernels::gdn_preprocess_window(d_t_xn, a_sub, b_sub, lw.gdn_dt_bias, lw.gdn_a_negexp,
-                                                                a_sub, b_sub, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                                S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err))
-                                return fail();
-                            if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], d_t_xn, a_sub, b_sub, d_t_tmp8192,
-                                                               tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                               stream_, err, /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps, /*write_state=*/true))
+                            if (!kernels::gdn_wy_state_and_out(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                               d_wy_scratch_super, d_gdn_raw_super,
+                                                               sc, S::kGdnValHeads, stream_, err, /*write_state=*/true,
+                                                               /*force_legacy=*/0))
                                 return fail();
                         }
-                        if (!kernels::gdn_out_norm_gate_bf16z_to_fp8(d_t_tmp8192, z_sub, lw.gdn_norm,
-                                                                     d_out_in_fp8 + static_cast<size_t>(sub) * S::kGdnValDim,
-                                                                     d_out_in_sc + sub, S::kGdnValHeads, S::kGdnHeadDim,
-                                                                     eps, stream_, err, tc))
+                        if (!kernels::gdn_out_norm_gate_bf16z_to_fp8(d_gdn_raw_super, d_z_super_bf16, lw.gdn_norm,
+                                                                     d_out_in_fp8, d_out_in_sc,
+                                                                     S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err, sc))
                             return fail();
+                    } else {
+                        for (uint32_t sub = 0u; sub < sc; sub += T) {
+                            const uint32_t tc = std::min<uint32_t>(T, sc - sub);
+                            const uint16_t* qkv_sub = d_qkv_super_bf16 + static_cast<size_t>(sub) * S::kGdnQkvDim;
+                            const uint16_t* z_sub = d_z_super_bf16 + static_cast<size_t>(sub) * S::kGdnValDim;
+                            float* a_sub = d_in_a + static_cast<size_t>(sub) * S::kGdnValHeads;
+                            float* b_sub = d_in_b + static_cast<size_t>(sub) * S::kGdnValHeads;
+                            if (!kernels::gdn_conv_silu_prefill_par_bf16in(d_gdn_conv_hist_[gdn_idx], qkv_sub, lw.gdn_conv1d, d_t_xn,
+                                                                           tc, S::kGdnQkvDim, stream_, err))
+                                return fail();
+                            if (tc >= 16u) {
+                                if (!kernels::gdn_wy_prep(d_t_xn, a_sub, b_sub, lw.gdn_dt_bias, lw.gdn_a_negexp,
+                                                          d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                          S::kGdnKeyHeads, S::kGdnValHeads, eps, stream_, err))
+                                    return fail();
+                                if (gdn_state_fp16_) {
+                                    if (!kernels::gdn_wy_state_and_out_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                                           d_m_moe_inter, d_t_tmp8192,
+                                                                           tc, S::kGdnValHeads, stream_, err, /*write_state=*/true))
+                                        return fail();
+                                } else {
+                                    if (!kernels::gdn_wy_state_and_out(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                                       d_m_moe_inter, d_t_tmp8192,
+                                                                       tc, S::kGdnValHeads, stream_, err, /*write_state=*/true))
+                                        return fail();
+                                }
+                            } else {
+                                if (!kernels::gdn_preprocess_window(d_t_xn, a_sub, b_sub, lw.gdn_dt_bias, lw.gdn_a_negexp,
+                                                                    a_sub, b_sub, tc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                                    S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err))
+                                    return fail();
+                                if (gdn_state_fp16_) {
+                                    if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                                           d_t_xn, a_sub, b_sub, d_t_tmp8192,
+                                                                           tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                                                                           stream_, err, /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps, /*write_state=*/true))
+                                        return fail();
+                                } else {
+                                    if (!kernels::gdn_recurrent_window(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                                       d_t_xn, a_sub, b_sub, d_t_tmp8192,
+                                                                       tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                                                                       stream_, err, /*z_dev=*/nullptr, /*gamma_dev=*/nullptr, eps, /*write_state=*/true))
+                                        return fail();
+                                }
+                            }
+                            if (!kernels::gdn_out_norm_gate_bf16z_to_fp8(d_t_tmp8192, z_sub, lw.gdn_norm,
+                                                                         d_out_in_fp8 + static_cast<size_t>(sub) * S::kGdnValDim,
+                                                                         d_out_in_sc + sub, S::kGdnValHeads, S::kGdnHeadDim,
+                                                                         eps, stream_, err, tc))
+                                return fail();
+                        }
                     }
                     if (!blas_.gemm_fp8_raw(w_out, lw.gdn_out.row_scales, d_out_in_fp8, d_out_in_sc,
                                             d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
@@ -1714,22 +1780,44 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                             tc, S::kGdnQkvDim, stream_, err))
                         return fail();
                     if (tc >= 16u) {
-                        if (!kernels::gdn_wy_prefill(d_gdn_state_[gdn_idx], d_t_xn, d_t_small_a, d_t_small_b,
-                                                     lw.gdn_dt_bias, lw.gdn_a_negexp, d_t_tmp4096,
-                                                     d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                     S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
-                                                     d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
-                                                     /*raw_out_scratch_dev=*/d_t_tmp8192))
-                            return fail();
+                        if (gdn_state_fp16_) {
+                            if (!kernels::gdn_wy_prefill_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                             d_t_xn, d_t_small_a, d_t_small_b,
+                                                             lw.gdn_dt_bias, lw.gdn_a_negexp, d_t_tmp4096,
+                                                             d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                             S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
+                                                             d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
+                                                             /*raw_out_scratch_dev=*/d_t_tmp8192))
+                                return fail();
+                        } else {
+                            if (!kernels::gdn_wy_prefill(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                         d_t_xn, d_t_small_a, d_t_small_b,
+                                                         lw.gdn_dt_bias, lw.gdn_a_negexp, d_t_tmp4096,
+                                                         d_m_moe_inter, tc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                         S::kGdnKeyHeads, S::kGdnValHeads, stream_, err,
+                                                         d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
+                                                         /*raw_out_scratch_dev=*/d_t_tmp8192))
+                                return fail();
+                        }
                     } else {
                         if (!kernels::gdn_preprocess_window(d_t_xn, d_t_small_a, d_t_small_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
                                                             d_t_small_a, d_t_small_b, tc, S::kGdnQkvDim, S::kGdnKeyDim,
                                                             S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err))
                             return fail();
-                        if (!kernels::gdn_recurrent_window(d_gdn_state_[gdn_idx], d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
-                                                           tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
-                                                           stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
-                            return fail();
+                        if (gdn_state_fp16_) {
+                            if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gdn_idx]),
+                                                                   d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
+                                                                   tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                                                                   stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true,
+                                                                   /*raw_out_scratch_dev=*/d_t_tmp8192))
+                                return fail();
+                        } else {
+                            if (!kernels::gdn_recurrent_window(static_cast<float*>(d_gdn_state_[gdn_idx]),
+                                                               d_t_xn, d_t_small_a, d_t_small_b, d_t_tmp4096,
+                                                               tc, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads,
+                                                               stream_, err, d_t_tmp4096, lw.gdn_norm, eps, /*write_state=*/true))
+                                return fail();
+                        }
                     }
                     if (!blas_.convert_f32_to_bf16(d_t_tmp4096, d_t_x_bf16, tc * S::kGdnValDim, stream_, err)) return fail();
                     if (!blas_.gemm_bf16_raw(w_out, d_t_x_bf16, d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,

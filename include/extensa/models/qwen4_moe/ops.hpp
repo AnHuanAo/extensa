@@ -354,6 +354,27 @@ bool gdn_recurrent_window(float* state_dev,
                           float* raw_out_scratch_dev = nullptr,
                           uint32_t branch_split = 0u);
 
+// Phase 9B: Zero-barrier FP16 transposed GDN recurrent window (state [h_v, 128(dv), 128(dk)] stored as FP16,
+// 64 B/quarter-warp coalesced uint2 loads/stores, ALL recurrence & branching math in FP32, 0 SMEM, 0 __syncthreads!).
+bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
+                              const float* qkv_dev,
+                              const float* gate_dev,
+                              const float* beta_dev,
+                              float* out_dev,
+                              uint32_t batch,
+                              uint32_t qkv_stride,
+                              uint32_t key_dim,
+                              uint32_t h_k,
+                              uint32_t h_v,
+                              void* stream,
+                              std::string& err,
+                              const float* z_dev = nullptr,
+                              const float* gamma_dev = nullptr,
+                              float eps = 1e-6f,
+                              bool write_state = true,
+                              float* raw_out_scratch_dev = nullptr,
+                              uint32_t branch_split = 0u);
+
 // Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
 // Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
 // zero 26-SM wave tail, replaces 30 separate rollback launches + eliminates the 60 MiB verify GDN snapshot!
@@ -373,6 +394,24 @@ bool gdn_commit_all_layers(float* state_base_dev,
                            void* stream,
                            std::string& err,
                            uint32_t branch_b_start = 0u);
+
+// Phase 9B: Single-launch zero-barrier ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP16
+// transposed GDN states [num_gdn_layers, h_v, 128(dv), 128(dk)] with pure FP32 update math!
+bool gdn_commit_all_layers_f16(uint16_t* state_base_f16_dev,
+                               uint64_t state_layer_stride_halves,
+                               const float* verify_qkv_dev,
+                               const float* verify_gate_dev,
+                               const float* verify_beta_dev,
+                               uint32_t num_gdn_layers,
+                               uint32_t max_window,
+                               uint32_t accepted,
+                               uint32_t qkv_stride,
+                               uint32_t key_dim,
+                               uint32_t h_k,
+                               uint32_t h_v,
+                               void* stream,
+                               std::string& err,
+                               uint32_t branch_b_start = 0u);
 
 // GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,
@@ -413,15 +452,20 @@ bool gdn_out_norm_gate_bf16z_to_fp8(const float* attn_dev,
                                     std::string& err,
                                     uint32_t batch);
 
-// Required scratch buffer size (bytes, 256-byte aligned sub-buffers) for Chunk-64 WY GDN prefill.
-// At batch=256, h_v=32: 9,437,696 bytes (~9.00 MiB), fitting inside forward_prefill_gpu's idle 16 MiB d_m_moe_inter.
-uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v = 32u);
+// Returns true when EXTENSA_GDN_WY_LEGACY=1 selects the legacy Chunk-64 BF16 WY prefill path.
+bool gdn_wy_use_legacy();
 
-// Chunk-64 32x32 Schur-Complement WY GDN prefill stage 1 (prep):
-// Fuses L2-norm of Q/K, gate/beta calculation, intra-chunk causal M_qk, parallel 32x32 Schur-complement
-// inversion T = (I + A)^-1, and WY factors W_chunk / U_tilde into `scratch_dev`.
-// Inputs: post-conv FP32 qkv_dev [batch, qkv_stride], raw alpha_dev / beta_in_dev [batch, h_v],
-//         dt_bias_dev / a_negexp_dev [h_v]. Head dim must be 128.
+// Required scratch buffer size (bytes, 256-byte aligned) for 2-pass WY GDN prefill.
+// Phase 8B default (Chunk-32 Split-FP16): ~2.29 MiB @ batch=256, ~4.59 MiB @ batch=512 (h_v=32).
+// Legacy (EXTENSA_GDN_WY_LEGACY=1, Chunk-64 BF16): ~9.00 MiB @ batch=256 (h_v=32).
+// force_legacy: -1 = obey EXTENSA_GDN_WY_LEGACY, 0 = force Phase 8B v2, 1 = force legacy Chunk-64.
+uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v = 32u, int force_legacy = -1);
+
+// 2-Pass WY GDN prefill stage 1 (prep):
+// Phase 8B default (Chunk-32 Split-FP16): Grid (h_k, n_chunks), computes QK/KK ONCE per key head with
+// split-FP16 + 2x-rate GeForce f16 cross-term MMAs, solves 32x32 T=(I+A)^-1 in FP32, writes compact 8.96 KB
+// per-(vh, chunk) WY records without materializing W/U/Q_scaled/K_scaled to DRAM!
+// Legacy (EXTENSA_GDN_WY_LEGACY=1): Chunk-64 32x32 Schur-Complement BF16 prep.
 bool gdn_wy_prep(const float* qkv_dev,
                  const float* alpha_dev,
                  const float* beta_in_dev,
@@ -435,11 +479,12 @@ bool gdn_wy_prep(const float* qkv_dev,
                  uint32_t h_v,
                  float eps,
                  void* stream,
-                 std::string& err);
+                 std::string& err,
+                 int force_legacy = -1);
 
-// Chunk-64 WY GDN prefill stage 2 (state carry & output):
-// Consumes `scratch_dev` produced by gdn_wy_prep, carries FP32 state_dev [h_v, 128(K), 128(V)] in registers
-// across all chunks (coalesced SMEM transpose on load/store), and writes raw FP32 output [batch, h_v * 128].
+// 2-Pass WY GDN prefill stage 2 (scan) for FP32 state_dev [h_v, 128(K), 128(V)]:
+// Consumes `scratch_dev` produced by gdn_wy_prep, carries FP32 state in MMA accumulators across all chunks,
+// and writes raw FP32 output [batch, h_v * 128].
 // If out_dev == nullptr, skips writing output (state-only update); if write_state == false, leaves state_dev unmodified.
 bool gdn_wy_state_and_out(float* state_dev,
                           const void* scratch_dev,
@@ -448,11 +493,23 @@ bool gdn_wy_state_and_out(float* state_dev,
                           uint32_t h_v,
                           void* stream,
                           std::string& err,
-                          bool write_state = true);
+                          bool write_state = true,
+                          int force_legacy = -1);
 
-// End-to-end Chunk-64 WY GDN prefill: gdn_wy_prep + gdn_wy_state_and_out + optional gdn_out_norm_gate.
-// If z_dev != nullptr && gamma_dev != nullptr && out_dev != nullptr, applies RMSNorm(o) * gamma * sigmoid(z)
-// into out_dev (supports in-place z_dev == out_dev when raw_out_scratch_dev != nullptr).
+// Phase 9B + 8B: 2-Pass WY GDN prefill stage 2 (scan) for FP16 transposed state_f16_dev [h_v, 128(V), 128(K)]:
+// Loads FP16 state into FP32 MMA accumulators, runs full FP32/Split-FP16 chunk scan, rounds once to FP16 on store!
+bool gdn_wy_state_and_out_f16(uint16_t* state_f16_dev,
+                              const void* scratch_dev,
+                              float* out_dev,
+                              uint32_t batch,
+                              uint32_t h_v,
+                              void* stream,
+                              std::string& err,
+                              bool write_state = true,
+                              int force_legacy = -1);
+
+// End-to-end 2-pass WY GDN prefill (FP32 state [h_v, 128(K), 128(V)]):
+// gdn_wy_prep + gdn_wy_state_and_out + optional gdn_out_norm_gate.
 bool gdn_wy_prefill(float* state_dev,
                     const float* qkv_dev,
                     const float* alpha_dev,
@@ -472,7 +529,31 @@ bool gdn_wy_prefill(float* state_dev,
                     const float* gamma_dev = nullptr,
                     float eps = 1e-6f,
                     bool write_state = true,
-                    float* raw_out_scratch_dev = nullptr);
+                    float* raw_out_scratch_dev = nullptr,
+                    int force_legacy = -1);
+
+// Phase 9B + 8B: End-to-end 2-pass WY GDN prefill for FP16 transposed state [h_v, 128(V), 128(K)].
+bool gdn_wy_prefill_f16(uint16_t* state_f16_dev,
+                        const float* qkv_dev,
+                        const float* alpha_dev,
+                        const float* beta_in_dev,
+                        const float* dt_bias_dev,
+                        const float* a_negexp_dev,
+                        float* out_dev,
+                        void* scratch_dev,
+                        uint32_t batch,
+                        uint32_t qkv_stride,
+                        uint32_t key_dim,
+                        uint32_t h_k,
+                        uint32_t h_v,
+                        void* stream,
+                        std::string& err,
+                        const float* z_dev = nullptr,
+                        const float* gamma_dev = nullptr,
+                        float eps = 1e-6f,
+                        bool write_state = true,
+                        float* raw_out_scratch_dev = nullptr,
+                        int force_legacy = -1);
 
 #ifdef __CUDACC__
 #define EXTENSA_QSA_HD __host__ __device__

@@ -1347,11 +1347,15 @@ void test_gdn_wy_prefill_parity_and_bench() {
     constexpr uint32_t kHd = S::kGdnHeadDim;      // 128
     constexpr float kEps = 1e-6f;
 
-    const uint64_t wy_scratch_max = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv);
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv) <= (16ull << 20));  // fits inside 16 MiB d_m_moe_inter
+    const uint64_t wy_scratch_v2 = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv, 0);
+    const uint64_t wy_scratch_leg = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv, 1);
+    const uint64_t wy_scratch_max = std::max(wy_scratch_v2, wy_scratch_leg);
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 0) <= (4ull << 20));
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(512u, kHv, 0) <= (5ull << 20));  // fits inside 5 MiB ex+19M!
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 1) <= (16ull << 20)); // legacy fits in 16 MiB!
 
     VramArena arena;
-    EXTENSA_ASSERT_MSG(arena.init(128ull << 20, err), err.c_str());
+    EXTENSA_ASSERT_MSG(arena.init(144ull << 20, err), err.c_str());
 
     auto* d_qkv_in = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kQkvDim * 4u, 256));
     auto* d_qkv_ref = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kQkvDim * 4u, 256));
@@ -1369,6 +1373,8 @@ void test_gdn_wy_prefill_parity_and_bench() {
     auto* d_gamma = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kHd) * 4u, 256));
     auto* d_st_ref = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kHv) * kHd * kHd * 4u, 256));
     auto* d_st_wy = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kHv) * kHd * kHd * 4u, 256));
+    auto* d_st_f16 = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kHv) * kHd * kHd * 2u, 256));
+    auto* d_st_f16_ref = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kHv) * kHd * kHd * 2u, 256));
     auto* d_out_ref = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kValDim * 4u, 256));
     auto* d_out_wy = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kValDim * 4u, 256));
     auto* d_raw_scratch = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kValDim * 4u, 256));
@@ -1426,7 +1432,8 @@ void test_gdn_wy_prefill_parity_and_bench() {
         rel_l2 = std::sqrt(num / (den + 1e-30));
     };
 
-    const uint32_t test_Ts[] = {1u, 7u, 63u, 64u, 65u, 128u, 256u, 512u};
+    const bool legacy_env = kernels::gdn_wy_use_legacy();
+    const uint32_t test_Ts[] = {1u, 7u, 31u, 32u, 33u, 63u, 64u, 65u, 128u, 256u, 512u};
     for (uint32_t T : test_Ts) {
         // Reset non-zero initial conv halo & recurrent state for both ref and WY paths!
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
@@ -1488,12 +1495,18 @@ void test_gdn_wy_prefill_parity_and_bench() {
         compute_err(h_out_r, h_out_p, y_rel, y_max);
         compute_err(h_st_r, h_st_p, st_rel, st_max);
 
-        std::printf("  [gdn_wy T=%3u] conv_max=0.00e+00 hist_max=%.2e  y_rel_l2=%.2e y_max_abs=%.2e  st_rel_l2=%.2e st_max_abs=%.2e\n",
-                    T, hist_max, y_rel, y_max, st_rel, st_max);
+        std::printf("  [gdn_wy%s T=%3u] conv_max=0.00e+00 hist_max=%.2e  y_rel_l2=%.2e y_max_abs=%.2e  st_rel_l2=%.2e st_max_abs=%.2e\n",
+                    legacy_env ? "_leg" : "_v2 ", T, hist_max, y_rel, y_max, st_rel, st_max);
         EXTENSA_ASSERT(hist_max == 0.0);
-        // BF16 Tensor Core (7-bit mantissa, RMS rounding floor ~2.25e-3) parity bounds:
-        EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
-        EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
+        if (legacy_env) {
+            // Legacy BF16 Tensor Core (7-bit mantissa) parity bounds:
+            EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
+            EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
+        } else {
+            // Phase 8B Split-FP16 + 2x-rate f16 cross-term MMA parity bounds (< 1e-4, typically < 1e-5!):
+            EXTENSA_ASSERT(y_rel < 1e-4 && y_max < 1e-4);
+            EXTENSA_ASSERT(st_rel < 1e-4 && st_max < 1e-4);
+        }
     }
 
     // Verify read-only state (write_state=false) and state-only (out=nullptr) modes on T=65!
@@ -1590,11 +1603,353 @@ void test_gdn_wy_prefill_parity_and_bench() {
         std::printf("  [gdn_wy 2x256] conv_hist_max=%.2e  y_rel_l2=%.2e y_max_abs=%.2e  st_rel_l2=%.2e st_max_abs=%.2e\n",
                     hist_max, y_rel, y_max, st_rel, st_max);
         EXTENSA_ASSERT(hist_max == 0.0);
-        EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
-        EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
+        if (legacy_env) {
+            EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
+            EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
+        } else {
+            EXTENSA_ASSERT(y_rel < 1e-4 && y_max < 1e-4);
+            EXTENSA_ASSERT(st_rel < 1e-4 && st_max < 1e-4);
+        }
     }
 
-    // 30-layer GDN prefill GPU micro-benchmark on T=256 & T=512 (per-stage breakdown!)
+    // Explicit legacy Chunk-64 fallback sanity check (force_legacy=1) so EXTENSA_GDN_WY_LEGACY=1 stays verified!
+    {
+        constexpr uint32_t kLegT = 65u;
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_par, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par(d_hist_par, d_qkv_in, d_conv_w, d_qkv_par,
+                                                              kLegT, kQkvDim, nullptr, err, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_ref, h_st_init.data(), h_st_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_wy, h_st_init.data(), h_st_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_ref, h_z.data(), static_cast<size_t>(kLegT) * kValDim * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_wy, h_z.data(), static_cast<size_t>(kLegT) * kValDim * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill(d_st_ref, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                   d_out_ref, d_wy_scratch, kLegT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                   d_out_ref, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/0),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill(d_st_wy, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                   d_out_wy, d_wy_scratch, kLegT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                   d_out_wy, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/1),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> h_or(static_cast<size_t>(kLegT) * kValDim), h_ol(static_cast<size_t>(kLegT) * kValDim);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, h_or.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_ol.data(), d_out_wy, h_ol.size() * 4u, err), err.c_str());
+        double lrel = 0.0, lmax = 0.0;
+        compute_err(h_or, h_ol, lrel, lmax);
+        EXTENSA_ASSERT(lrel < 5e-3 && lmax < 3e-2);
+    }
+
+    // ========================================================================
+    // Phase 9B: FP16 Transposed GDN State [h_v, dv=128, dk=128] Verification
+    //   (a) WY v2 Prefill on FP16 transposed state + read-only + state-only
+    //   (b) Zero-barrier FP16 transposed decode/verify (batch=1, 8, 16, branch_split=5)
+    //   (c) Single-launch ReplaySSM gdn_commit_all_layers_f16 (NL=6, accepted=1..16 + branch B)
+    //   (d) DiskPrefixCache FP16 tag (kv_mode | 0x100) roundtrip & legacy FP32 rejection
+    // ========================================================================
+    auto f32_to_f16_bits = [](float f) -> uint16_t {
+        uint32_t x = 0u;
+        std::memcpy(&x, &f, 4u);
+        const uint32_t sign = (x >> 16) & 0x8000u;
+        const int exp = static_cast<int>((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = x & 0x007FFFFFu;
+        if (exp <= 0) {
+            if (exp < -10) return static_cast<uint16_t>(sign);
+            mant = (mant | 0x00800000u) >> (1 - exp);
+            return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
+        }
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        const uint32_t r = mant + 0x00001000u;
+        if (r & 0x00800000u) return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(exp + 1)) << 10));
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (r >> 13));
+    };
+    auto f16_bits_to_f32 = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t exp = (h >> 10) & 0x1Fu;
+        const uint32_t mant = h & 0x03FFu;
+        uint32_t out = 0u;
+        if (exp == 0u) {
+            if (mant == 0u) {
+                out = sign;
+            } else {
+                uint32_t m = mant;
+                int e = -14;
+                while ((m & 0x0400u) == 0u) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+            }
+        } else if (exp == 31u) {
+            out = sign | 0x7F800000u | (mant << 13);
+        } else {
+            out = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &out, 4u);
+        return f;
+    };
+    auto transpose_f32_to_f16_state = [&](const std::vector<float>& st_dk_dv) {
+        std::vector<uint16_t> dst(st_dk_dv.size());
+        for (uint32_t h = 0u; h < kHv; ++h) {
+            for (uint32_t dk = 0u; dk < kHd; ++dk) {
+                for (uint32_t dv = 0u; dv < kHd; ++dv) {
+                    const float v = st_dk_dv[(static_cast<size_t>(h) * kHd + dk) * kHd + dv];
+                    dst[(static_cast<size_t>(h) * kHd + dv) * kHd + dk] = f32_to_f16_bits(v);
+                }
+            }
+        }
+        return dst;
+    };
+    auto transpose_f16_to_f32_state = [&](const std::vector<uint16_t>& st_dv_dk) {
+        std::vector<float> dst(st_dv_dk.size());
+        for (uint32_t h = 0u; h < kHv; ++h) {
+            for (uint32_t dv = 0u; dv < kHd; ++dv) {
+                for (uint32_t dk = 0u; dk < kHd; ++dk) {
+                    const uint16_t bits = st_dv_dk[(static_cast<size_t>(h) * kHd + dv) * kHd + dk];
+                    dst[(static_cast<size_t>(h) * kHd + dk) * kHd + dv] = f16_bits_to_f32(bits);
+                }
+            }
+        }
+        return dst;
+    };
+
+    const std::vector<uint16_t> h_st_init_f16 = transpose_f32_to_f16_state(h_st_init);
+
+    // (a) Phase 9B + 8B: gdn_wy_prefill_f16 (T=512 + read-only + state-only) vs FP32 reference!
+    {
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par(d_hist_ref, d_qkv_in, d_conv_w, d_qkv_par,
+                                                              kMaxT, kQkvDim, nullptr, err, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_ref, h_st_init.data(), h_st_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_f16, h_st_init_f16.data(), h_st_init_f16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_ref, h_z.data(), static_cast<size_t>(kMaxT) * kValDim * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_wy, h_z.data(), static_cast<size_t>(kMaxT) * kValDim * 4u, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill(d_st_ref, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                   d_out_ref, d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                   d_out_ref, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/0),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill_f16(d_st_f16, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                       d_out_wy, d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                       d_out_wy, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/0),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_or(static_cast<size_t>(kMaxT) * kValDim), h_of(static_cast<size_t>(kMaxT) * kValDim);
+        std::vector<float> h_sr(h_st_init.size());
+        std::vector<uint16_t> h_sf(h_st_init_f16.size());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, h_or.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_of.data(), d_out_wy, h_of.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sr.data(), d_st_ref, h_sr.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sf.data(), d_st_f16, h_sf.size() * 2u, err), err.c_str());
+        std::vector<float> h_sf_t = transpose_f16_to_f32_state(h_sf);
+        double yr = 0.0, ym = 0.0, sr = 0.0, sm = 0.0;
+        compute_err(h_or, h_of, yr, ym);
+        compute_err(h_sr, h_sf_t, sr, sm);
+        std::printf("  [gdn_wy_f16 T=%3u] y_rel_l2=%.2e y_max_abs=%.2e  st_rel_l2=%.2e st_max_abs=%.2e\n",
+                    kMaxT, yr, ym, sr, sm);
+        // Only initial load + final store round to FP16 (10-bit mantissa ~3e-4); all 16 chunks run in FP32!
+        EXTENSA_ASSERT(yr < 2e-3 && sr < 2e-3);
+
+        // State-only (out=nullptr) must match full state update bit-exact in FP16!
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_f16_ref, h_st_init_f16.data(), h_st_init_f16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill_f16(d_st_f16_ref, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                       nullptr, d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                       nullptr, nullptr, kEps, true, nullptr, /*force_legacy=*/0),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<uint16_t> h_sf_only(h_st_init_f16.size());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sf_only.data(), d_st_f16_ref, h_sf_only.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT(h_sf == h_sf_only);
+    }
+
+    // (b) Phase 9B: Zero-barrier FP16 transposed decode/verify (batch=1, 8, 16 + branch_split=5) vs FP32!
+    {
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par(d_hist_ref, d_qkv_in, d_conv_w, d_qkv_ref,
+                                                              16u, kQkvDim, nullptr, err, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_preprocess_window(d_qkv_ref, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                          d_gate_ref, d_beta_ref, 16u, kQkvDim, kKeyDim,
+                                                          kHk, kHv, kHd, kEps, nullptr, err),
+                           err.c_str());
+        for (uint32_t B : {1u, 8u, 16u}) {
+            const uint32_t br = (B == 8u) ? 5u : 0u;
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_ref, h_st_init.data(), h_st_init.size() * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_f16, h_st_init_f16.data(), h_st_init_f16.size() * 2u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_ref, h_z.data(), static_cast<size_t>(B) * kValDim * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_wy, h_z.data(), static_cast<size_t>(B) * kValDim * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::gdn_recurrent_window(d_st_ref, d_qkv_ref, d_gate_ref, d_beta_ref, d_out_ref,
+                                                             B, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                             d_out_ref, d_gamma, kEps, /*write_state=*/(br == 0u),
+                                                             d_raw_scratch, br),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::gdn_recurrent_window_f16(d_st_f16, d_qkv_ref, d_gate_ref, d_beta_ref, d_out_wy,
+                                                                 B, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                                 d_out_wy, d_gamma, kEps, /*write_state=*/(br == 0u),
+                                                                 d_raw_scratch, br),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            std::vector<float> h_or(static_cast<size_t>(B) * kValDim), h_of(static_cast<size_t>(B) * kValDim);
+            std::vector<float> h_sr(h_st_init.size());
+            std::vector<uint16_t> h_sf(h_st_init_f16.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, h_or.size() * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_of.data(), d_out_wy, h_of.size() * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sr.data(), d_st_ref, h_sr.size() * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sf.data(), d_st_f16, h_sf.size() * 2u, err), err.c_str());
+            if (br > 0u) {
+                EXTENSA_ASSERT(h_sf == h_st_init_f16);  // read-only verify must not modify FP16 state!
+            }
+            std::vector<float> h_sf_t = transpose_f16_to_f32_state(h_sf);
+            double yr = 0.0, ym = 0.0, sr = 0.0, sm = 0.0;
+            compute_err(h_or, h_of, yr, ym);
+            compute_err(h_sr, h_sf_t, sr, sm);
+            std::printf("  [gdn_dec_f16 B=%2u br=%u] y_rel_l2=%.2e y_max=%.2e  st_rel_l2=%.2e\n", B, br, yr, ym, sr);
+            EXTENSA_ASSERT(yr < 2e-3 && sr < 2e-3);
+        }
+    }
+
+    // (c) Phase 9B: Single-launch ReplaySSM gdn_commit_all_layers_f16 (NL=4, V=16, linear + branch B) bit-exact!
+    {
+        constexpr uint32_t kNL = 4u;
+        constexpr uint32_t kW = 16u;
+        const uint64_t layer_halves = static_cast<uint64_t>(kHv) * kHd * kHd;
+        VramArena c_arena;
+        EXTENSA_ASSERT_MSG(c_arena.init(32ull << 20, err), err.c_str());
+        auto* d_st_a = static_cast<uint16_t*>(c_arena.alloc(kNL * layer_halves * 2u, 256));
+        auto* d_st_b = static_cast<uint16_t*>(c_arena.alloc(kNL * layer_halves * 2u, 256));
+        auto* d_vqkv = static_cast<float*>(c_arena.alloc(static_cast<uint64_t>(kNL) * kW * kQkvDim * 4u, 256));
+        auto* d_vg = static_cast<float*>(c_arena.alloc(static_cast<uint64_t>(kNL) * kW * kHv * 4u, 256));
+        auto* d_vb = static_cast<float*>(c_arena.alloc(static_cast<uint64_t>(kNL) * kW * kHv * 4u, 256));
+        std::vector<uint16_t> h_init_nl(kNL * layer_halves);
+        for (uint32_t l = 0u; l < kNL; ++l) {
+            std::memcpy(h_init_nl.data() + l * layer_halves, h_st_init_f16.data(), layer_halves * 2u);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2d_async(d_vqkv + static_cast<size_t>(l) * kW * kQkvDim, d_qkv_ref,
+                                                   static_cast<size_t>(kW) * kQkvDim * 4u, nullptr, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2d_async(d_vg + static_cast<size_t>(l) * kW * kHv, d_gate_ref,
+                                                   static_cast<size_t>(kW) * kHv * 4u, nullptr, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2d_async(d_vb + static_cast<size_t>(l) * kW * kHv, d_beta_ref,
+                                                   static_cast<size_t>(kW) * kHv * 4u, nullptr, err),
+                               err.c_str());
+        }
+        for (uint32_t acc : {1u, 7u, 16u}) {
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_a, h_init_nl.data(), h_init_nl.size() * 2u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_b, h_init_nl.data(), h_init_nl.size() * 2u, err), err.c_str());
+            for (uint32_t l = 0u; l < kNL; ++l) {
+                EXTENSA_ASSERT_MSG(kernels::gdn_recurrent_window_f16(
+                                       d_st_a + l * layer_halves,
+                                       d_vqkv + static_cast<size_t>(l) * kW * kQkvDim,
+                                       d_vg + static_cast<size_t>(l) * kW * kHv,
+                                       d_vb + static_cast<size_t>(l) * kW * kHv,
+                                       nullptr, acc, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                       nullptr, nullptr, kEps, /*write_state=*/true),
+                                   err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(kernels::gdn_commit_all_layers_f16(
+                                   d_st_b, layer_halves, d_vqkv, d_vg, d_vb,
+                                   kNL, kW, acc, kQkvDim, kKeyDim, kHk, kHv, nullptr, err, 0u),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            std::vector<uint16_t> ha(h_init_nl.size()), hb(h_init_nl.size());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ha.data(), d_st_a, ha.size() * 2u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(hb.data(), d_st_b, hb.size() * 2u, err), err.c_str());
+            EXTENSA_ASSERT(ha == hb);
+        }
+        // Branch B commit (branch_b_start = 5, accepted = 4 -> commits rows [0, 5, 6, 7])
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_a, h_init_nl.data(), h_init_nl.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_b, h_init_nl.data(), h_init_nl.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_commit_all_layers_f16(
+                               d_st_b, layer_halves, d_vqkv, d_vg, d_vb,
+                               kNL, kW, 4u, kQkvDim, kKeyDim, kHk, kHv, nullptr, err, /*branch_b_start=*/5u),
+                           err.c_str());
+        // Reference: commit row 0, then rows 5..7 on layer 0 via single-step recurrent_window_f16?
+        // Wait: running all 4 steps in FP32 without intermediate FP16 rounding matches commit!
+        // Build contiguous [0, 5, 6, 7] rows on GPU to verify exact bit equality!
+        std::vector<float> h_qkv_all(kW * kQkvDim), h_g_all(kW * kHv), h_b_all(kW * kHv);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_qkv_all.data(), d_qkv_ref, h_qkv_all.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_g_all.data(), d_gate_ref, h_g_all.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_b_all.data(), d_beta_ref, h_b_all.size() * 4u, err), err.c_str());
+        std::vector<float> h_qkv_br(4u * kQkvDim), h_g_br(4u * kHv), h_b_br(4u * kHv);
+        const uint32_t rows_br[4] = {0u, 5u, 6u, 7u};
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            std::memcpy(h_qkv_br.data() + i * kQkvDim, h_qkv_all.data() + rows_br[i] * kQkvDim, kQkvDim * 4u);
+            std::memcpy(h_g_br.data() + i * kHv, h_g_all.data() + rows_br[i] * kHv, kHv * 4u);
+            std::memcpy(h_b_br.data() + i * kHv, h_b_all.data() + rows_br[i] * kHv, kHv * 4u);
+        }
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qkv_par, h_qkv_br.data(), h_qkv_br.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_alpha_in, h_g_br.data(), h_g_br.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_beta_in, h_b_br.data(), h_b_br.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_recurrent_window_f16(
+                               d_st_a, d_qkv_par, d_alpha_in, d_beta_in, nullptr,
+                               4u, kQkvDim, kKeyDim, kHk, kHv, nullptr, err, nullptr, nullptr, kEps, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<uint16_t> ha0(layer_halves), hb0(layer_halves);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(ha0.data(), d_st_a, layer_halves * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hb0.data(), d_st_b, layer_halves * 2u, err), err.c_str());
+        EXTENSA_ASSERT(ha0 == hb0);
+        std::printf("  [gdn_commit_all_layers_f16] NL=%u acc={1,7,16}+branchB 0.00e+00 bit-exact\n", kNL);
+    }
+
+    // (d) Phase 9B: Radix/Disk Prefix Cache FP16 state format tag isolation (kv_mode | 0x100 vs legacy FP32)
+    {
+        const std::string tmp_dir = (std::filesystem::temp_directory_path() /
+            ("extensa_test_p9b_fp16_cache_" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+        DiskPrefixCacheOptions opts;
+        opts.dir = tmp_dir;
+        opts.disk_budget_bytes = 64ull << 20;
+        opts.min_free_disk_bytes = 0ull;
+        opts.min_persist_tokens = 16u;
+
+        DiskPrefixCacheContext ctx_fp16;
+        ctx_fp16.model_fingerprint = 0x123456789ABCDEF0ull;
+        ctx_fp16.kv_mode = 0x100u;  // INT8 KV + FP16 transposed GDN state
+        ctx_fp16.state_bytes = h_st_init_f16.size() * 2u;
+        ctx_fp16.kv_page_bytes = 1024u;
+        ctx_fp16.check_dflash_bytes = false;
+
+        DiskPrefixCache dc_fp16;
+        EXTENSA_ASSERT_MSG(dc_fp16.open(opts, ctx_fp16, err), err.c_str());
+        PrefixCheckpoint cp;
+        cp.tokens.resize(32u);
+        for (uint32_t i = 0u; i < 32u; ++i) cp.tokens[i] = static_cast<int32_t>(100u + i);
+        cp.pos = 32;
+        cp.state_bytes.resize(h_st_init_f16.size() * 2u);
+        std::memcpy(cp.state_bytes.data(), h_st_init_f16.data(), cp.state_bytes.size());
+        cp.kv_pages = 1u;
+        cp.kv_page_data.push_back(std::make_shared<std::vector<uint8_t>>(1024u, 0x5Au));
+        bool saved = false;
+        EXTENSA_ASSERT_MSG(dc_fp16.save(cp, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved);
+        dc_fp16.close();
+
+        // Reloading with matching FP16 context succeeds byte-exact!
+        std::vector<int32_t> query = cp.tokens;
+        query.push_back(999);
+        DiskPrefixCache dc_reload;
+        EXTENSA_ASSERT_MSG(dc_reload.open(opts, ctx_fp16, err), err.c_str());
+        std::unique_ptr<PrefixCheckpoint> loaded;
+        EXTENSA_ASSERT_MSG(dc_reload.load_longest_prefix(query, /*allow_exact=*/false, loaded, err), err.c_str());
+        EXTENSA_ASSERT(loaded && loaded->state_bytes == cp.state_bytes);
+        dc_reload.close();
+
+        // Opening the same dir with legacy FP32 context (kv_mode = 0u) MUST NOT match the FP16 entry!
+        DiskPrefixCacheContext ctx_fp32 = ctx_fp16;
+        ctx_fp32.kv_mode = 0u;
+        ctx_fp32.state_bytes = h_st_init.size() * 4u;
+        DiskPrefixCache dc_fp32;
+        EXTENSA_ASSERT_MSG(dc_fp32.open(opts, ctx_fp32, err), err.c_str());
+        EXTENSA_ASSERT(dc_fp32.find_longest_prefix_len(query, true) == 0u);
+        dc_fp32.close();
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::printf("  [gdn_f16_disk_cache] FP16 roundtrip byte-exact & legacy FP32 tag rejected cleanly\n");
+    }
+
+    // 30-layer GDN prefill GPU micro-benchmark on T=256 & T=512 (Legacy Chunk-64 vs Phase 8B v2 + Phase 9B FP16!)
     for (uint32_t bench_T : {256u, 512u}) {
         constexpr int kWarmup = 10;
         constexpr int kLayers = 30;
@@ -1611,53 +1966,72 @@ void test_gdn_wy_prefill_parity_and_bench() {
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count() / kIters;
         };
 
-        const double old_conv_ms = bench_fn([&]() {
-            EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_window(d_hist_ref, d_qkv_in, d_conv_w, d_qkv_ref,
-                                                             bench_T, kQkvDim, nullptr, 0, 0, nullptr, err, true, 0u),
-                               err.c_str());
-        });
-        const double old_prep_ms = bench_fn([&]() {
-            EXTENSA_ASSERT_MSG(kernels::gdn_preprocess_window(d_qkv_ref, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
-                                                              d_gate_ref, d_beta_ref, bench_T, kQkvDim, kKeyDim,
-                                                              kHk, kHv, kHd, kEps, nullptr, err),
-                               err.c_str());
-        });
-        const double old_rec_ms = bench_fn([&]() {
-            EXTENSA_ASSERT_MSG(kernels::gdn_recurrent_window(d_st_ref, d_qkv_ref, d_gate_ref, d_beta_ref, d_out_ref,
-                                                             bench_T, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
-                                                             d_z, d_gamma, kEps, true),
-                               err.c_str());
-        });
-        const double new_conv_ms = bench_fn([&]() {
-            EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par(d_hist_par, d_qkv_in, d_conv_w, d_qkv_par,
-                                                                  bench_T, kQkvDim, nullptr, err, true),
-                               err.c_str());
-        });
-        const double new_wy_prep_ms = bench_fn([&]() {
+        const double leg_prep_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep(d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
-                                                    d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err),
+                                                    d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err, 1),
                                err.c_str());
         });
-        const double new_wy_so_ms = bench_fn([&]() {
+        const double leg_so_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out(d_st_wy, d_wy_scratch, d_raw_scratch,
-                                                             bench_T, kHv, nullptr, err, true),
+                                                             bench_T, kHv, nullptr, err, true, 1),
                                err.c_str());
         });
-        const double new_norm_ms = bench_fn([&]() {
-            EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate(d_raw_scratch, d_z, d_gamma, d_out_wy,
-                                                          kHv, kHd, kEps, nullptr, err, bench_T),
+        const double v2_prep_ms = bench_fn([&]() {
+            EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep(d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                    d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err, 0),
+                               err.c_str());
+        });
+        const double v2_so_f32_ms = bench_fn([&]() {
+            EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out(d_st_wy, d_wy_scratch, d_raw_scratch,
+                                                             bench_T, kHv, nullptr, err, true, 0),
+                               err.c_str());
+        });
+        const double v2_so_f16_ms = bench_fn([&]() {
+            EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out_f16(d_st_f16, d_wy_scratch, d_raw_scratch,
+                                                                 bench_T, kHv, nullptr, err, true, 0),
                                err.c_str());
         });
 
-        const double old_total = old_conv_ms + old_prep_ms + old_rec_ms;
-        const double new_total = new_conv_ms + new_wy_prep_ms + new_wy_so_ms + new_norm_ms;
-        std::printf("  [bench T=%3u, 30L] OLD: conv=%.2f + prep=%.2f + rec=%.2f = %.2f ms\n",
-                    bench_T, old_conv_ms, old_prep_ms, old_rec_ms, old_total);
-        std::printf("  [bench T=%3u, 30L] NEW: conv=%.2f + wy_prep=%.2f + wy_so=%.2f + norm=%.2f = %.2f ms (%.2fx total, %.2fx conv, %.2fx gdn)\n",
-                    bench_T, new_conv_ms, new_wy_prep_ms, new_wy_so_ms, new_norm_ms, new_total,
-                    old_total / std::max(new_total, 1e-6),
-                    old_conv_ms / std::max(new_conv_ms, 1e-6),
-                    (old_prep_ms + old_rec_ms) / std::max(new_wy_prep_ms + new_wy_so_ms + new_norm_ms, 1e-6));
+        const double leg_tot = leg_prep_ms + leg_so_ms;
+        const double v2_f32_tot = v2_prep_ms + v2_so_f32_ms;
+        const double v2_f16_tot = v2_prep_ms + v2_so_f16_ms;
+        std::printf("  [bench T=%3u, 30L] LEGACY(C64 BF16): prep=%.2f + scan=%.2f = %.2f ms\n",
+                    bench_T, leg_prep_ms, leg_so_ms, leg_tot);
+        std::printf("  [bench T=%3u, 30L] P8B-V2(C32 F32S): prep=%.2f + scan=%.2f = %.2f ms (%.2fx vs legacy)\n",
+                    bench_T, v2_prep_ms, v2_so_f32_ms, v2_f32_tot, leg_tot / std::max(v2_f32_tot, 1e-6));
+        std::printf("  [bench T=%3u, 30L] P8B+9B(C32 F16S): prep=%.2f + scan=%.2f = %.2f ms (%.2fx vs legacy)\n",
+                    bench_T, v2_prep_ms, v2_so_f16_ms, v2_f16_tot, leg_tot / std::max(v2_f16_tot, 1e-6));
+    }
+
+    // 30-layer GDN decode micro-benchmark (M=1 & M=8: FP32 4-CTA vs Phase 9B FP16 zero-barrier!)
+    for (uint32_t dec_B : {1u, 8u}) {
+        constexpr int kWarmup = 20;
+        constexpr int kLayers = 30;
+        constexpr int kIters = 20;
+        auto bench_fn = [&](auto fn) -> double {
+            for (int i = 0; i < kWarmup; ++i) fn();
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            auto ts = std::chrono::steady_clock::now();
+            for (int it = 0; it < kIters; ++it) {
+                for (int l = 0; l < kLayers; ++l) fn();
+            }
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count() / kIters;
+        };
+        const double f32_ms = bench_fn([&]() {
+            EXTENSA_ASSERT_MSG(kernels::gdn_recurrent_window(d_st_ref, d_qkv_ref, d_gate_ref, d_beta_ref, d_out_ref,
+                                                             dec_B, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                             d_z, d_gamma, kEps, true, d_raw_scratch, 0u),
+                               err.c_str());
+        });
+        const double f16_ms = bench_fn([&]() {
+            EXTENSA_ASSERT_MSG(kernels::gdn_recurrent_window_f16(d_st_f16, d_qkv_ref, d_gate_ref, d_beta_ref, d_out_wy,
+                                                                 dec_B, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
+                                                                 d_z, d_gamma, kEps, true, d_raw_scratch, 0u),
+                               err.c_str());
+        });
+        std::printf("  [bench dec M=%u, 30L] FP32=%.3f ms vs FP16_transposed=%.3f ms (%.2fx)\n",
+                    dec_B, f32_ms, f16_ms, f32_ms / std::max(f16_ms, 1e-6));
     }
 
     std::printf("[PASS] gdn_wy_prefill_parity_and_bench\n");
