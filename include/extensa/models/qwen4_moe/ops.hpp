@@ -268,6 +268,17 @@ bool gdn_conv_silu_prefill_par_bf16in(float* hist_dev,
                                       std::string& err,
                                       bool write_hist = true);
 
+// Phase 8B: 2D-parallel 4-tap causal conv1d + SiLU reading BF16 and emitting FP16 (halves post-conv QKV DRAM traffic!).
+bool gdn_conv_silu_prefill_par_bf16in_f16out(float* hist_dev,
+                                             const uint16_t* qkv_in_bf16_dev,
+                                             const float* conv_w_dev,
+                                             uint16_t* qkv_out_f16_dev,
+                                             uint32_t batch,
+                                             uint32_t channels,
+                                             void* stream,
+                                             std::string& err,
+                                             bool write_hist = true);
+
 // Stage 4 R4: Commit `accepted` pre-conv QKV rows into ALL 30 immutable GDN 3-slot conv histories in 1 launch (~3 us).
 // When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
 bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
@@ -452,6 +463,19 @@ bool gdn_out_norm_gate_bf16z_to_fp8(const float* attn_dev,
                                     std::string& err,
                                     uint32_t batch);
 
+// Phase 8B: Fused GDN output RMSNorm * sigmoid(z) -> FP8-E4M3 reading compact FP16 attn & BF16 z!
+bool gdn_out_norm_gate_f16in_bf16z_to_fp8(const uint16_t* attn_f16_dev,
+                                          const uint16_t* z_bf16_dev,
+                                          const float* gamma_dev,
+                                          uint8_t* dst_fp8_dev,
+                                          float* dst_scales_dev,
+                                          uint32_t h_v,
+                                          uint32_t head_dim,
+                                          float eps,
+                                          void* stream,
+                                          std::string& err,
+                                          uint32_t batch);
+
 // Returns true when EXTENSA_GDN_WY_LEGACY=1 selects the legacy Chunk-64 BF16 WY prefill path.
 bool gdn_wy_use_legacy();
 
@@ -507,6 +531,33 @@ bool gdn_wy_state_and_out_f16(uint16_t* state_f16_dev,
                               std::string& err,
                               bool write_state = true,
                               int force_legacy = -1);
+
+// Phase 8B: FP16-QKV 2-Pass WY prep (reads FP16 post-conv qkv directly, halves QKV read traffic!).
+bool gdn_wy_prep_f16in(const uint16_t* qkv_f16_dev,
+                       const float* alpha_dev,
+                       const float* beta_in_dev,
+                       const float* dt_bias_dev,
+                       const float* a_negexp_dev,
+                       void* scratch_dev,
+                       uint32_t batch,
+                       uint32_t qkv_stride,
+                       uint32_t key_dim,
+                       uint32_t h_k,
+                       uint32_t h_v,
+                       float eps,
+                       void* stream,
+                       std::string& err);
+
+// Phase 8B: FP16-QKV / FP16-out 2-Pass WY scan (supports both FP16 transposed state & FP32 fallback state!).
+bool gdn_wy_state_and_out_f16io(void* state_dev,
+                                bool state_is_fp16,
+                                const void* scratch_dev,
+                                uint16_t* out_f16_dev,
+                                uint32_t batch,
+                                uint32_t h_v,
+                                void* stream,
+                                std::string& err,
+                                bool write_state = true);
 
 // End-to-end 2-pass WY GDN prefill (FP32 state [h_v, 128(K), 128(V)]):
 // gdn_wy_prep + gdn_wy_state_and_out + optional gdn_out_norm_gate.

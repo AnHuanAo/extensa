@@ -1350,12 +1350,13 @@ void test_gdn_wy_prefill_parity_and_bench() {
     const uint64_t wy_scratch_v2 = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv, 0);
     const uint64_t wy_scratch_leg = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv, 1);
     const uint64_t wy_scratch_max = std::max(wy_scratch_v2, wy_scratch_leg);
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 0) <= (4ull << 20));
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(512u, kHv, 0) <= (5ull << 20));  // fits inside 5 MiB ex+19M!
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 1) <= (16ull << 20)); // legacy fits in 16 MiB!
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 0) <= (2ull << 20));
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(512u, kHv, 0) <= (3ull << 20));
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(1024u, kHv, 0) <= (5ull << 20));  // fits inside 5 MiB d_m_moe_inter!
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 1) <= (16ull << 20));  // legacy fits in 16 MiB!
 
     VramArena arena;
-    EXTENSA_ASSERT_MSG(arena.init(144ull << 20, err), err.c_str());
+    EXTENSA_ASSERT_MSG(arena.init(160ull << 20, err), err.c_str());
 
     auto* d_qkv_in = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kQkvDim * 4u, 256));
     auto* d_qkv_ref = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kQkvDim * 4u, 256));
@@ -1496,16 +1497,16 @@ void test_gdn_wy_prefill_parity_and_bench() {
         compute_err(h_st_r, h_st_p, st_rel, st_max);
 
         std::printf("  [gdn_wy%s T=%3u] conv_max=0.00e+00 hist_max=%.2e  y_rel_l2=%.2e y_max_abs=%.2e  st_rel_l2=%.2e st_max_abs=%.2e\n",
-                    legacy_env ? "_leg" : "_v2 ", T, hist_max, y_rel, y_max, st_rel, st_max);
+                    legacy_env ? "_leg" : "_v3 ", T, hist_max, y_rel, y_max, st_rel, st_max);
         EXTENSA_ASSERT(hist_max == 0.0);
         if (legacy_env) {
             // Legacy BF16 Tensor Core (7-bit mantissa) parity bounds:
             EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
             EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
         } else {
-            // Phase 8B Split-FP16 + 2x-rate f16 cross-term MMA parity bounds (< 1e-4, typically < 1e-5!):
-            EXTENSA_ASSERT(y_rel < 1e-4 && y_max < 1e-4);
-            EXTENSA_ASSERT(st_rel < 1e-4 && st_max < 1e-4);
+            // Phase 8B V3 Single-FP16 MMA (10-bit mantissa = 8x tighter than legacy BF16, ~3e-4 RMS):
+            EXTENSA_ASSERT(y_rel < 1.5e-3 && y_max < 1e-2);
+            EXTENSA_ASSERT(st_rel < 1.5e-3 && st_max < 2e-3);
         }
     }
 
@@ -1607,8 +1608,8 @@ void test_gdn_wy_prefill_parity_and_bench() {
             EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
             EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
         } else {
-            EXTENSA_ASSERT(y_rel < 1e-4 && y_max < 1e-4);
-            EXTENSA_ASSERT(st_rel < 1e-4 && st_max < 1e-4);
+            EXTENSA_ASSERT(y_rel < 1.5e-3 && y_max < 1e-2);
+            EXTENSA_ASSERT(st_rel < 1.5e-3 && st_max < 2e-3);
         }
     }
 
@@ -1949,7 +1950,92 @@ void test_gdn_wy_prefill_parity_and_bench() {
         std::printf("  [gdn_f16_disk_cache] FP16 roundtrip byte-exact & legacy FP32 tag rejected cleanly\n");
     }
 
-    // 30-layer GDN prefill GPU micro-benchmark on T=256 & T=512 (Legacy Chunk-64 vs Phase 8B v2 + Phase 9B FP16!)
+    // (e) Phase 8B: Compact FP16-I/O super-tile pipeline parity (BF16->FP16 conv -> WY prep_f16in -> scan_f16io -> norm_gate_f16in_bf16z_to_fp8)
+    auto* d_qkv_bf16_io = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kQkvDim * 2u, 256));
+    auto* d_qkv_f16_io = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kQkvDim * 2u, 256));
+    auto* d_raw_f16_io = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kValDim * 2u, 256));
+    auto* d_z_bf16_io = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kValDim * 2u, 256));
+    auto* d_fp8_ref_io = static_cast<uint8_t*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kValDim, 256));
+    auto* d_fp8_got_io = static_cast<uint8_t*>(arena.alloc(static_cast<uint64_t>(kMaxT) * kValDim, 256));
+    auto* d_sc_ref_io = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * 4u, 256));
+    auto* d_sc_got_io = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kMaxT) * 4u, 256));
+    {
+        std::vector<uint16_t> h_qkv_b16(h_qkv_in.size()), h_z_b16(h_z.size());
+        for (size_t i = 0; i < h_qkv_in.size(); ++i) h_qkv_b16[i] = f32_to_bf16(h_qkv_in[i]);
+        for (size_t i = 0; i < h_z.size(); ++i) h_z_b16[i] = f32_to_bf16(h_z[i]);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_qkv_bf16_io, h_qkv_b16.data(), h_qkv_b16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_z_bf16_io, h_z_b16.data(), h_z_b16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_par, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_ref, h_st_init.data(), h_st_init.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_f16, h_st_init_f16.data(), h_st_init_f16.size() * 2u, err), err.c_str());
+
+        // Reference: BF16->FP32 conv -> FP32 WY prep/scan -> FP32 norm_gate_bf16z_to_fp8
+        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par_bf16in(d_hist_ref, d_qkv_bf16_io, d_conv_w, d_qkv_par,
+                                                                     kMaxT, kQkvDim, nullptr, err, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep(d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err, 0),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out(d_st_ref, d_wy_scratch, d_raw_scratch,
+                                                         kMaxT, kHv, nullptr, err, true, 0),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate_bf16z_to_fp8(d_raw_scratch, d_z_bf16_io, d_gamma,
+                                                                   d_fp8_ref_io, d_sc_ref_io, kHv, kHd, kEps, nullptr, err, kMaxT),
+                           err.c_str());
+
+        // Compact FP16-I/O chain + FP16 transposed state
+        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par_bf16in_f16out(d_hist_par, d_qkv_bf16_io, d_conv_w, d_qkv_f16_io,
+                                                                            kMaxT, kQkvDim, nullptr, err, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep_f16in(d_qkv_f16_io, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                      d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out_f16io(d_st_f16, /*state_is_fp16=*/true, d_wy_scratch, d_raw_f16_io,
+                                                               kMaxT, kHv, nullptr, err, true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate_f16in_bf16z_to_fp8(d_raw_f16_io, d_z_bf16_io, d_gamma,
+                                                                         d_fp8_got_io, d_sc_got_io, kHv, kHd, kEps, nullptr, err, kMaxT),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> h_hr(h_hist_init.size()), h_hp(h_hist_init.size());
+        std::vector<float> h_sr(h_st_init.size());
+        std::vector<uint16_t> h_sf(h_st_init_f16.size());
+        std::vector<uint8_t> h_fr(static_cast<size_t>(kMaxT) * kValDim), h_fg(static_cast<size_t>(kMaxT) * kValDim);
+        std::vector<float> h_scr(kMaxT), h_scg(kMaxT);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_hr.data(), d_hist_ref, h_hr.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_hp.data(), d_hist_par, h_hp.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sr.data(), d_st_ref, h_sr.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sf.data(), d_st_f16, h_sf.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fr.data(), d_fp8_ref_io, h_fr.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fg.data(), d_fp8_got_io, h_fg.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_scr.data(), d_sc_ref_io, h_scr.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_scg.data(), d_sc_got_io, h_scg.size() * 4u, err), err.c_str());
+        auto fp8_deq = [](uint8_t b) -> float {
+            const float s = (b & 0x80u) ? -1.0f : 1.0f;
+            const int e = (b >> 3) & 0xFu;
+            const int m = b & 0x7u;
+            if (e == 0) return s * std::ldexp(static_cast<float>(m), -9);
+            if (e == 15 && m == 7) return 0.0f;
+            return s * std::ldexp(static_cast<float>(8 + m), e - 10);
+        };
+        std::vector<float> f_ref(h_fr.size()), f_got(h_fg.size());
+        for (size_t i = 0; i < h_fr.size(); ++i) {
+            const uint32_t t = static_cast<uint32_t>(i / kValDim);
+            f_ref[i] = fp8_deq(h_fr[i]) * h_scr[t];
+            f_got[i] = fp8_deq(h_fg[i]) * h_scg[t];
+        }
+        double hrel = 0.0, hmax = 0.0, srel = 0.0, smax = 0.0, yrel = 0.0, ymax = 0.0;
+        compute_err(h_hr, h_hp, hrel, hmax);
+        compute_err(h_sr, transpose_f16_to_f32_state(h_sf), srel, smax);
+        compute_err(f_ref, f_got, yrel, ymax);
+        std::printf("  [gdn_f16io_chain T=%3u] hist_max=%.2e  st_rel=%.2e  fp8_out_rel=%.2e\n", kMaxT, hmax, srel, yrel);
+        EXTENSA_ASSERT(hmax == 0.0);
+        EXTENSA_ASSERT(srel < 2e-3 && yrel < 5e-3);
+    }
+
+    // 30-layer GDN prefill GPU micro-benchmark on T=256 & T=512 (Legacy Chunk-64 vs Phase 8B V3 + FP16 I/O + Phase 9B FP16!)
     for (uint32_t bench_T : {256u, 512u}) {
         constexpr int kWarmup = 10;
         constexpr int kLayers = 30;
@@ -1976,31 +2062,36 @@ void test_gdn_wy_prefill_parity_and_bench() {
                                                              bench_T, kHv, nullptr, err, true, 1),
                                err.c_str());
         });
-        const double v2_prep_ms = bench_fn([&]() {
+        const double v3_prep_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep(d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
                                                     d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err, 0),
                                err.c_str());
         });
-        const double v2_so_f32_ms = bench_fn([&]() {
+        const double v3_so_f32_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out(d_st_wy, d_wy_scratch, d_raw_scratch,
                                                              bench_T, kHv, nullptr, err, true, 0),
                                err.c_str());
         });
-        const double v2_so_f16_ms = bench_fn([&]() {
-            EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out_f16(d_st_f16, d_wy_scratch, d_raw_scratch,
-                                                                 bench_T, kHv, nullptr, err, true, 0),
+        const double v3_prep_f16_ms = bench_fn([&]() {
+            EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep_f16in(d_qkv_f16_io, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
+                                                          d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err),
+                               err.c_str());
+        });
+        const double v3_so_f16io_ms = bench_fn([&]() {
+            EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out_f16io(d_st_f16, true, d_wy_scratch, d_raw_f16_io,
+                                                                   bench_T, kHv, nullptr, err, true),
                                err.c_str());
         });
 
         const double leg_tot = leg_prep_ms + leg_so_ms;
-        const double v2_f32_tot = v2_prep_ms + v2_so_f32_ms;
-        const double v2_f16_tot = v2_prep_ms + v2_so_f16_ms;
+        const double v3_f32_tot = v3_prep_ms + v3_so_f32_ms;
+        const double v3_f16_tot = v3_prep_f16_ms + v3_so_f16io_ms;
         std::printf("  [bench T=%3u, 30L] LEGACY(C64 BF16): prep=%.2f + scan=%.2f = %.2f ms\n",
                     bench_T, leg_prep_ms, leg_so_ms, leg_tot);
-        std::printf("  [bench T=%3u, 30L] P8B-V2(C32 F32S): prep=%.2f + scan=%.2f = %.2f ms (%.2fx vs legacy)\n",
-                    bench_T, v2_prep_ms, v2_so_f32_ms, v2_f32_tot, leg_tot / std::max(v2_f32_tot, 1e-6));
-        std::printf("  [bench T=%3u, 30L] P8B+9B(C32 F16S): prep=%.2f + scan=%.2f = %.2f ms (%.2fx vs legacy)\n",
-                    bench_T, v2_prep_ms, v2_so_f16_ms, v2_f16_tot, leg_tot / std::max(v2_f16_tot, 1e-6));
+        std::printf("  [bench T=%3u, 30L] P8B-V3(C32 F32S): prep=%.2f + scan=%.2f = %.2f ms (%.2fx vs legacy)\n",
+                    bench_T, v3_prep_ms, v3_so_f32_ms, v3_f32_tot, leg_tot / std::max(v3_f32_tot, 1e-6));
+        std::printf("  [bench T=%3u, 30L] P8B+9B(C32 F16IO): prep=%.2f + scan=%.2f = %.2f ms (%.2fx vs legacy)\n",
+                    bench_T, v3_prep_f16_ms, v3_so_f16io_ms, v3_f16_tot, leg_tot / std::max(v3_f16_tot, 1e-6));
     }
 
     // 30-layer GDN decode micro-benchmark (M=1 & M=8: FP32 4-CTA vs Phase 9B FP16 zero-barrier!)
