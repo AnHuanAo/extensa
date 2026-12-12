@@ -68,7 +68,8 @@ inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
 }
 
 constexpr char kDiskMagic[8] = {'E', 'X', 'P', 'C', '0', '0', '0', '1'};
-constexpr uint32_t kDiskFormatVersion = 1u;
+// Format v2 (Phase 9B): kv_mode bit 0x100 tags FP16 transposed GDN state; cleanly ignores legacy v1 FP32 entries.
+constexpr uint32_t kDiskFormatVersion = 2u;
 
 struct DiskCheckpointHeader {
     char magic[8];

@@ -1835,7 +1835,7 @@ void test_gdn_wy_prefill_parity_and_bench() {
                                                    static_cast<size_t>(kW) * kHv * 4u, nullptr, err),
                                err.c_str());
         }
-        for (uint32_t acc : {1u, 7u, 16u}) {
+        for (uint32_t acc = 1u; acc <= 16u; ++acc) {
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_a, h_init_nl.data(), h_init_nl.size() * 2u, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_b, h_init_nl.data(), h_init_nl.size() * 2u, err), err.c_str());
             for (uint32_t l = 0u; l < kNL; ++l) {
@@ -1891,7 +1891,7 @@ void test_gdn_wy_prefill_parity_and_bench() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(ha0.data(), d_st_a, layer_halves * 2u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(hb0.data(), d_st_b, layer_halves * 2u, err), err.c_str());
         EXTENSA_ASSERT(ha0 == hb0);
-        std::printf("  [gdn_commit_all_layers_f16] NL=%u acc={1,7,16}+branchB 0.00e+00 bit-exact\n", kNL);
+        std::printf("  [gdn_commit_all_layers_f16] NL=%u acc=1..16+branchB 0.00e+00 bit-exact\n", kNL);
     }
 
     // (d) Phase 9B: Radix/Disk Prefix Cache FP16 state format tag isolation (kv_mode | 0x100 vs legacy FP32)
@@ -1912,8 +1912,6 @@ void test_gdn_wy_prefill_parity_and_bench() {
         ctx_fp16.kv_page_bytes = 1024u;
         ctx_fp16.check_dflash_bytes = false;
 
-        DiskPrefixCache dc_fp16;
-        EXTENSA_ASSERT_MSG(dc_fp16.open(opts, ctx_fp16, err), err.c_str());
         PrefixCheckpoint cp;
         cp.tokens.resize(32u);
         for (uint32_t i = 0u; i < 32u; ++i) cp.tokens[i] = static_cast<int32_t>(100u + i);
@@ -1922,6 +1920,22 @@ void test_gdn_wy_prefill_parity_and_bench() {
         std::memcpy(cp.state_bytes.data(), h_st_init_f16.data(), cp.state_bytes.size());
         cp.kv_pages = 1u;
         cp.kv_page_data.push_back(std::make_shared<std::vector<uint8_t>>(1024u, 0x5Au));
+        EXTENSA_ASSERT(cp.state_bytes.size() * 2u == h_st_init.size() * 4u);  // exact 2x state capacity!
+
+        // (d.1) RAM RadixPrefixCache roundtrip with FP16 transposed state bytes!
+        {
+            RadixPrefixCache ram_cache;
+            auto ram_cp = std::make_unique<PrefixCheckpoint>(cp);
+            EXTENSA_ASSERT(ram_cache.insert(std::move(ram_cp)) != nullptr);
+            std::vector<int32_t> q_ram = cp.tokens;
+            q_ram.push_back(999);
+            const PrefixCheckpoint* hit = ram_cache.find_longest_prefix(q_ram, /*allow_exact=*/false);
+            EXTENSA_ASSERT(hit != nullptr && hit->state_bytes == cp.state_bytes && hit->pos == 32);
+        }
+
+        // (d.2) NVMe DiskPrefixCache v2 roundtrip & legacy FP32 tag rejection!
+        DiskPrefixCache dc_fp16;
+        EXTENSA_ASSERT_MSG(dc_fp16.open(opts, ctx_fp16, err), err.c_str());
         bool saved = false;
         EXTENSA_ASSERT_MSG(dc_fp16.save(cp, err, &saved), err.c_str());
         EXTENSA_ASSERT(saved);
@@ -1947,7 +1961,7 @@ void test_gdn_wy_prefill_parity_and_bench() {
         dc_fp32.close();
         std::error_code ec;
         std::filesystem::remove_all(tmp_dir, ec);
-        std::printf("  [gdn_f16_disk_cache] FP16 roundtrip byte-exact & legacy FP32 tag rejected cleanly\n");
+        std::printf("  [gdn_f16_ram_disk_cache] RAM+NVMe v2 FP16 roundtrip byte-exact & legacy FP32 tag rejected cleanly\n");
     }
 
     // (e) Phase 8B: Compact FP16-I/O super-tile pipeline parity (BF16->FP16 conv -> WY prep_f16in -> scan_f16io -> norm_gate_f16in_bf16z_to_fp8)
@@ -2002,16 +2016,22 @@ void test_gdn_wy_prefill_parity_and_bench() {
         std::vector<float> h_hr(h_hist_init.size()), h_hp(h_hist_init.size());
         std::vector<float> h_sr(h_st_init.size());
         std::vector<uint16_t> h_sf(h_st_init_f16.size());
+        std::vector<float> h_raw_r(static_cast<size_t>(kMaxT) * kValDim);
+        std::vector<uint16_t> h_raw_f16(static_cast<size_t>(kMaxT) * kValDim);
         std::vector<uint8_t> h_fr(static_cast<size_t>(kMaxT) * kValDim), h_fg(static_cast<size_t>(kMaxT) * kValDim);
         std::vector<float> h_scr(kMaxT), h_scg(kMaxT);
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_hr.data(), d_hist_ref, h_hr.size() * 4u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_hp.data(), d_hist_par, h_hp.size() * 4u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sr.data(), d_st_ref, h_sr.size() * 4u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_sf.data(), d_st_f16, h_sf.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_raw_r.data(), d_raw_scratch, h_raw_r.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_raw_f16.data(), d_raw_f16_io, h_raw_f16.size() * 2u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fr.data(), d_fp8_ref_io, h_fr.size(), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fg.data(), d_fp8_got_io, h_fg.size(), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_scr.data(), d_sc_ref_io, h_scr.size() * 4u, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_scg.data(), d_sc_got_io, h_scg.size() * 4u, err), err.c_str());
+        std::vector<float> h_raw_g(h_raw_f16.size());
+        for (size_t i = 0; i < h_raw_f16.size(); ++i) h_raw_g[i] = f16_bits_to_f32(h_raw_f16[i]);
         auto fp8_deq = [](uint8_t b) -> float {
             const float s = (b & 0x80u) ? -1.0f : 1.0f;
             const int e = (b >> 3) & 0xFu;
@@ -2026,13 +2046,16 @@ void test_gdn_wy_prefill_parity_and_bench() {
             f_ref[i] = fp8_deq(h_fr[i]) * h_scr[t];
             f_got[i] = fp8_deq(h_fg[i]) * h_scg[t];
         }
-        double hrel = 0.0, hmax = 0.0, srel = 0.0, smax = 0.0, yrel = 0.0, ymax = 0.0;
+        double hrel = 0.0, hmax = 0.0, srel = 0.0, smax = 0.0, rrel = 0.0, rmax = 0.0, yrel = 0.0, ymax = 0.0;
         compute_err(h_hr, h_hp, hrel, hmax);
         compute_err(h_sr, transpose_f16_to_f32_state(h_sf), srel, smax);
+        compute_err(h_raw_r, h_raw_g, rrel, rmax);
         compute_err(f_ref, f_got, yrel, ymax);
-        std::printf("  [gdn_f16io_chain T=%3u] hist_max=%.2e  st_rel=%.2e  fp8_out_rel=%.2e\n", kMaxT, hmax, srel, yrel);
+        std::printf("  [gdn_f16io_chain T=%3u] hist_max=%.2e  raw_rel=%.2e  st_rel=%.2e  fp8_out_rel=%.2e\n",
+                    kMaxT, hmax, rrel, srel, yrel);
         EXTENSA_ASSERT(hmax == 0.0);
-        EXTENSA_ASSERT(srel < 2e-3 && yrel < 5e-3);
+        // Pre-FP8 raw output & state stay < 2e-3; FP8-E4M3 (3-bit mantissa) rounding boundary flips add ~7e-3 L2.
+        EXTENSA_ASSERT(rrel < 1.5e-3 && srel < 2e-3 && yrel < 1.2e-2);
     }
 
     // 30-layer GDN prefill GPU micro-benchmark on T=256 & T=512 (Legacy Chunk-64 vs Phase 8B V3 + FP16 I/O + Phase 9B FP16!)

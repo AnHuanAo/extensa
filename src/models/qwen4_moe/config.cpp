@@ -3,6 +3,7 @@
 #include "extensa/core/json.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace extensa::models::qwen4_moe {
 
@@ -114,8 +115,13 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t small_bf16_and_scales = fp8_dense ? (82ull << 20) : (128ull << 20);
     p.dense_vram_bytes = gdn_mat + qsa_mat + hc_mat + shared_mat + lm_head_mat + small_bf16_and_scales;
 
-    // GDN recurrent state: FP32 (60 MiB across 30 layers) + conv ring (3 MiB)
-    p.gdn_state_vram_bytes = static_cast<uint64_t>(S::kNumGdnLayers) * S::kGdnValHeads * S::kGdnHeadDim * S::kGdnHeadDim * 4 +
+    // Phase 9B GDN recurrent state: FP16 transposed (30 MiB across 30 layers) or FP32 fallback (60 MiB) + conv ring (4 MiB)
+    p.gdn_state_fp16 = true;
+    if (const char* env_f32 = std::getenv("EXTENSA_GDN_STATE_FP32"); env_f32 && env_f32[0] == '1' && env_f32[1] == '\0') {
+        p.gdn_state_fp16 = false;
+    }
+    const uint64_t gdn_elem_bytes = p.gdn_state_fp16 ? 2ull : 4ull;
+    p.gdn_state_vram_bytes = static_cast<uint64_t>(S::kNumGdnLayers) * S::kGdnValHeads * S::kGdnHeadDim * S::kGdnHeadDim * gdn_elem_bytes +
                              (4ull << 20);
 
     // Phase 8 Elastic Demand-Paged QSA KV + Compressed FP8 Indexer: 0 MiB static reservation!
@@ -156,7 +162,8 @@ void print_memory_plan(const MemoryPlan& p, const DeviceInfo& dev) {
                 gib(dev.vram_total_bytes), gib(dev.vram_free_bytes),
                 mib(dev.l2_cache_bytes), mib(dev.max_persisting_l2_bytes));
     std::printf("  [VRAM] Dense weights (%s): %6.2f GiB\n", p.fp8_dense ? "Q6/MXFP8" : "BF16", gib(p.dense_vram_bytes));
-    std::printf("  [VRAM] GDN state (FP32, L2-fit):  %6.1f MiB (constant at any ctx)\n", mib(p.gdn_state_vram_bytes));
+    std::printf("  [VRAM] GDN state (%s, L2-fit):  %6.1f MiB (constant at any ctx)\n",
+                p.gdn_state_fp16 ? "FP16" : "FP32", mib(p.gdn_state_vram_bytes));
     std::printf("  [VRAM] QSA KV @ %uK (%s):    %6.1f MiB static (%u slots/1K page + 0.32 MiB/1K FP8 idx)\n",
                 p.ctx_tokens / 1024, p.q4_kv ? "INT4 elastic" : "INT8 elastic", mib(p.qsa_kv_vram_bytes),
                 p.q4_kv ? 4u : 7u);
