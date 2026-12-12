@@ -815,6 +815,33 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  int32_t rope_delta = 0,
                                  const int32_t* mrope_pos_3d_all_dev = nullptr);
 
+// Phase 8A: Prefill QSA prep reading compact BF16 q_full [batch, h_q, 2, head_dim], emitting pre-quantized
+// FP8-E4M3 Q [batch, h_q, head_dim] + per-head FP32 scales [batch, h_q] and writing INT4/INT8 K/V cache!
+bool qsa_prep_qkv_rope_bf16q_fp8_window(const uint16_t* q_full_bf16_dev,
+                                        const float* k_in_dev,
+                                        const float* v_in_dev,
+                                        const float* q_norm_dev,
+                                        const float* k_norm_dev,
+                                        uint8_t* q_fp8_out_dev,
+                                        float* q_sc_out_dev,
+                                        int8_t* k_cache_i8_dev,
+                                        uint16_t* k_scales_f16_dev,
+                                        int8_t* v_cache_i8_dev,
+                                        uint16_t* v_scales_f16_dev,
+                                        int32_t base_pos,
+                                        uint32_t batch,
+                                        uint32_t h_q,
+                                        uint32_t h_kv,
+                                        uint32_t head_dim,
+                                        uint32_t n_rot,
+                                        float eps,
+                                        double rope_theta,
+                                        void* stream,
+                                        std::string& err,
+                                        QsaKvView kv = {},
+                                        int32_t rope_delta = 0,
+                                        const int32_t* mrope_pos_3d_all_dev = nullptr);
+
 // Batched QSA MQA Indexer key append across `batch` tokens in ONE launch (+ inline verify idx_tail snapshot!).
 // When branch_split > 0, only tokens [0..branch_split-1] write into pooled_k/tail during verify, while
 // optional `save_k_raw_dev [batch, idx_dim]` stores raw keys so a winning Branch B commits cleanly!
@@ -880,7 +907,39 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                uint32_t branch_split = 0u,
                                int32_t rope_delta = 0,
                                const int32_t* mrope_pos_3d_all_dev = nullptr,
-                               bool scores_full_batch = false);
+                               bool scores_full_batch = false,
+                               bool compact_blocks = false);
+
+// Phase 8A: Split FP8-TC 16x64 batched indexer scorer & fast warp-aggregated radix top-k for prefill subprofiling
+// and compact block-base output (budget >> 2 int32s/token instead of expanded budget cell indices).
+bool qsa_indexer_score_fp8_prefill(const float* idx_qk_batch_dev,
+                                   uint32_t idx_qk_stride,
+                                   const float* idx_q_ln_dev,
+                                   float* block_scores_batch_dev,
+                                   uint32_t scores_stride,
+                                   int32_t base_pos,
+                                   uint32_t batch,
+                                   int32_t budget,
+                                   uint32_t idx_heads,
+                                   uint32_t idx_dim,
+                                   uint32_t n_rot,
+                                   float eps,
+                                   double rope_theta,
+                                   void* stream,
+                                   std::string& err,
+                                   QsaKvView kv,
+                                   int32_t rope_delta = 0,
+                                   const int32_t* mrope_pos_3d_all_dev = nullptr);
+
+bool qsa_indexer_topk_prefill(const float* block_scores_batch_dev,
+                              uint32_t scores_stride,
+                              int32_t* out_batch_dev,
+                              int32_t base_pos,
+                              uint32_t batch,
+                              int32_t budget,
+                              bool compact_blocks,
+                              void* stream,
+                              std::string& err);
 
 // Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens.
 // Supports both dense (selected_cells_batch == nullptr or seq_len <= budget) and sparse (seq_len > budget)!
@@ -904,6 +963,28 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     float* split_scratch_dev = nullptr,
                                     uint32_t branch_split = 0u,
                                     uint32_t split_scratch_floats = 0u);
+
+// Phase 8A: Prefill INT4-KV FP8-TC attention reading pre-quantized FP8 Q + compact BF16 gate + optional compact
+// block list (stride budget >> 2), writing BF16 gated output directly (4Q/CTA dense, pipelined 2Q/CTA sparse).
+bool qsa_prefill_i4_tc_fp8q_bf16_window(const uint8_t* q_fp8_dev,
+                                        const float* q_sc_dev,
+                                        const int8_t* k_cache_i8_dev,
+                                        const uint16_t* k_scales_f16_dev,
+                                        const int8_t* v_cache_i8_dev,
+                                        const uint16_t* v_scales_f16_dev,
+                                        const uint16_t* q_full_bf16_dev,
+                                        uint16_t* out_bf16_dev,
+                                        int32_t base_pos,
+                                        uint32_t batch,
+                                        uint32_t h_q,
+                                        uint32_t h_kv,
+                                        uint32_t head_dim,
+                                        void* stream,
+                                        std::string& err,
+                                        const int32_t* selected_blocks_batch,
+                                        int32_t budget,
+                                        QsaKvView kv,
+                                        bool compact_blocks = true);
 
 // MoE router (batched across `batch` tokens): softmax over 256 logits, top-8, renormalized to sum to 1.
 bool moe_router_top8(const float* logits_dev,

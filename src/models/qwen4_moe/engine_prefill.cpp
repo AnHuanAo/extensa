@@ -1207,12 +1207,33 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     double pf_setup_ms = 0.0, pf_pref_ms = 0.0;
     double pf_ple_ms = 0.0, pf_hc_ms = 0.0, pf_gdn_ms = 0.0, pf_qsa_ms = 0.0, pf_moe_ms = 0.0, pf_rest_ms = 0.0;
+
     double sub_ple_wait_ms = 0.0, sub_ple_gpu_ms = 0.0, sub_moe_group_ms = 0.0, sub_moe_waves_ms = 0.0;
     uint32_t sub_unpinned_bounce_layers = 0u;
     uint32_t sub_cross_layer_bufs = 0u;
+
+    const bool qsa_subprofile = []() -> bool {
+        if (const char* e = std::getenv("EXTENSA_QSA_SUBPROFILE"); e && e[0] == '1' && e[1] == '\0') return true;
+        return false;
+    }();
+    const bool qsa_legacy = []() -> bool {
+        if (const char* e = std::getenv("EXTENSA_QSA_LEGACY"); e && e[0] == '1' && e[1] == '\0') return true;
+        return false;
+    }();
+    double qsa_sub_deq_ms = 0.0, qsa_sub_proj_ms = 0.0, qsa_sub_kv_ms = 0.0;
+    double qsa_sub_idx_score_ms = 0.0, qsa_sub_idx_topk_ms = 0.0;
+    double qsa_sub_attn_dense_ms = 0.0, qsa_sub_attn_sparse_ms = 0.0, qsa_sub_out_ms = 0.0;
+
     auto pf_t0 = [&]() { return std::chrono::steady_clock::now(); };
     auto pf_add = [&](std::chrono::steady_clock::time_point t0, double& acc) {
         if (profile_) {
+            std::string te;
+            (void) cuda_stream_sync(stream_, te);
+            acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+    };
+    auto qsa_sub_add = [&](std::chrono::steady_clock::time_point t0, double& acc) {
+        if (qsa_subprofile) {
             std::string te;
             (void) cuda_stream_sync(stream_, te);
             acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1963,97 +1984,249 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 uint8_t* w_k = wp + (24ull << 20);                                                //  1 MiB ( 512 x 2048)
                 uint8_t* w_v = wp + (25ull << 20);                                                //  1 MiB ( 512 x 2048)
                 uint8_t* w_idx = wp + (26ull << 20);                                              // 1.25 MiB (640 x 2048)
+                const auto ts_deq = pf_t0();
                 if (!blas_.dequant_q6_to_fp8(lw.qsa_q, w_q, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_fp8(lw.qsa_o, w_o, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_fp8(lw.qsa_k, w_k, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_fp8(lw.qsa_v, w_v, stream_, err)) return fail();
                 if (!blas_.dequant_q6_to_fp8(lw.idx_qk, w_idx, stream_, err)) return fail();
+                qsa_sub_add(ts_deq, qsa_sub_deq_ms);
 
                 constexpr uint32_t kQsaSuper = 512u;
                 auto* ex = reinterpret_cast<uint8_t*>(d_w_bf16_extra);
-                uint8_t* d_mx_fp8 = ex;                                                           //  1 MiB (512 x 2048)
-                auto* d_mx_sc = reinterpret_cast<float*>(ex + (1ull << 20));                      //  2 KiB
-                auto* d_q_super = reinterpret_cast<float*>(ex + (2ull << 20));                    // 16 MiB (512 x 8192)
-                auto* d_k_super = reinterpret_cast<float*>(ex + (18ull << 20));                   //  1 MiB (512 x 512)
-                auto* d_v_super = reinterpret_cast<float*>(ex + (19ull << 20));                   //  1 MiB (512 x 512)
-                auto* d_idx_super = reinterpret_cast<float*>(ex + (20ull << 20));                 // 1.25 MiB (512 x 640)
-                uint8_t* d_o_in_fp8 = ex + (22ull << 20);                                         //  2 MiB (512 x 4096)
-                auto* d_o_in_sc = reinterpret_cast<float*>(ex + (24ull << 20));                   //  2 KiB -> 24.01 MiB <= 32 MiB
-
                 const auto kv = kv_view(qsa_idx);
-                const uint32_t pf_split_floats = T * S::kHcStreamDim;
-                for (uint32_t off = 0u; off < batch; off += kQsaSuper) {
-                    const uint32_t sc = std::min<uint32_t>(kQsaSuper, batch - off);
-                    if (!blas_.quantize_f32_to_fp8_rowwise(d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
-                                                           d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, stream_, err))
-                        return fail();
-                    if (!blas_.gemm_fp8_raw(w_q, lw.qsa_q.row_scales, d_mx_fp8, d_mx_sc, d_q_super,
-                                            sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
-                        return fail();
-                    if (!blas_.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, d_mx_fp8, d_mx_sc, d_k_super,
-                                            sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
-                        return fail();
-                    if (!blas_.gemm_fp8_raw(w_v, lw.qsa_v.row_scales, d_mx_fp8, d_mx_sc, d_v_super,
-                                            sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
-                        return fail();
-                    if (!blas_.gemm_fp8_raw(w_idx, lw.idx_qk.row_scales, d_mx_fp8, d_mx_sc, d_idx_super,
-                                            sc, S::kIdxProjOut, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
-                        return fail();
+                if (kv.q4_kv && !qsa_legacy) {
+                    // Phase 8A: L2-compact BF16 Q/gate + pre-quantized FP8 Q + BF16 attn out + 512-tok batched 16x64 indexer!
+                    // Total active layout: 21.00 MiB <= 32 MiB, leaving 11.00 MiB for 512-tok indexer scores (0 extra n_borrow!).
+                    uint8_t* d_mx_fp8 = ex;                                                       //  1.00 MiB (512 x 2048)
+                    auto* d_mx_sc = reinterpret_cast<float*>(ex + (1ull << 20));                  //  2 KiB
+                    auto* d_q_super_bf16 = reinterpret_cast<uint16_t*>(ex + (1ull << 20) + (256ull << 10));  // 8.00 MiB
+                    auto* d_k_super = reinterpret_cast<float*>(ex + (9ull << 20) + (256ull << 10));          // 1.00 MiB
+                    auto* d_v_super = reinterpret_cast<float*>(ex + (10ull << 20) + (256ull << 10));         // 1.00 MiB
+                    auto* d_idx_super = reinterpret_cast<float*>(ex + (11ull << 20) + (256ull << 10));       // 1.25 MiB
+                    uint8_t* d_q_fp8_super = ex + (12ull << 20) + (512ull << 10);                            // 2.00 MiB
+                    auto* d_q_sc_super = reinterpret_cast<float*>(ex + (14ull << 20) + (512ull << 10));      // 32 KiB
+                    auto* d_o_bf16_super = reinterpret_cast<uint16_t*>(ex + (14ull << 20) + (768ull << 10)); // 4.00 MiB
+                    uint8_t* d_o_in_fp8 = ex + (18ull << 20) + (768ull << 10);                               // 2.00 MiB
+                    auto* d_o_in_sc = reinterpret_cast<float*>(ex + (20ull << 20) + (768ull << 10));         // 2 KiB
+                    auto* d_idx_scores_extra = reinterpret_cast<float*>(ex + (21ull << 20));                 // 11.00 MiB
+                    constexpr uint64_t kIdxScoresExtraBytes = 11ull << 20;
 
-                    for (uint32_t sub = 0u; sub < sc; sub += T) {
-                        const uint32_t tc = std::min<uint32_t>(T, sc - sub);
-                        const int32_t cur_base = base_pos + static_cast<int32_t>(off + sub);
-                        float* q_sub = d_q_super + static_cast<size_t>(sub) * lw.qsa_q.rows;
-                        float* k_sub = d_k_super + static_cast<size_t>(sub) * S::kQsaKvDim;
-                        float* v_sub = d_v_super + static_cast<size_t>(sub) * S::kQsaKvDim;
-                        float* idx_sub = d_idx_super + static_cast<size_t>(sub) * S::kIdxProjOut;
-                        if (!kernels::qsa_prep_qkv_rope_i8_window(q_sub, k_sub, v_sub,
-                                                                  lw.qsa_q_norm, lw.qsa_k_norm, d_t_hc_gate,
-                                                                  nullptr, nullptr, nullptr, nullptr,
-                                                                  cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                                  S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                                                  stream_, err, kv, 0u, rope_delta_, d_mrope_pos3d_all))
+                    for (uint32_t off = 0u; off < batch; off += kQsaSuper) {
+                        const uint32_t sc = std::min<uint32_t>(kQsaSuper, batch - off);
+                        const int32_t cur_base = base_pos + static_cast<int32_t>(off);
+
+                        const auto ts_proj = pf_t0();
+                        if (!blas_.quantize_f32_to_fp8_rowwise(d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
+                                                               d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, stream_, err))
                             return fail();
-                        if (!kernels::qsa_indexer_append_k_window(idx_sub, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
-                                                                  lw.idx_k_ln, d_idx_tail_[qsa_idx], nullptr,
-                                                                  cur_base, tc, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                                  eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err, kv,
-                                                                  0u, nullptr, rope_delta_, d_mrope_pos3d_all))
+                        if (!blas_.gemm_fp8_raw_to_bf16(w_q, lw.qsa_q.row_scales, d_mx_fp8, d_mx_sc, d_q_super_bf16,
+                                                        sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha,
+                                                        stream_, err))
                             return fail();
-                        if (cur_base + static_cast<int32_t>(tc) <= budget) {
-                            if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
-                                                                         q_sub, d_t_tmp4096,
-                                                                         cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                                         S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
-                                                                         d_t_xn, 0u, pf_split_floats))
+                        if (!blas_.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, d_mx_fp8, d_mx_sc, d_k_super,
+                                                sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                            return fail();
+                        if (!blas_.gemm_fp8_raw(w_v, lw.qsa_v.row_scales, d_mx_fp8, d_mx_sc, d_v_super,
+                                                sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                            return fail();
+                        if (!blas_.gemm_fp8_raw(w_idx, lw.idx_qk.row_scales, d_mx_fp8, d_mx_sc, d_idx_super,
+                                                sc, S::kIdxProjOut, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                            return fail();
+                        qsa_sub_add(ts_proj, qsa_sub_proj_ms);
+
+                        const auto ts_kv = pf_t0();
+                        if (!kernels::qsa_prep_qkv_rope_bf16q_fp8_window(
+                                d_q_super_bf16, d_k_super, d_v_super, lw.qsa_q_norm, lw.qsa_k_norm,
+                                d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
+                                cur_base, sc, S::kQsaQHeads, S::kQsaKvHeads,
+                                S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
+                                stream_, err, kv, rope_delta_, d_mrope_pos3d_all))
+                            return fail();
+                        if (!kernels::qsa_indexer_append_k_window(
+                                d_idx_super, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
+                                lw.idx_k_ln, d_idx_tail_[qsa_idx], nullptr,
+                                cur_base, sc, S::kIdxHeadDim, S::kQsaRopeDim,
+                                eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err, kv,
+                                0u, nullptr, rope_delta_, d_mrope_pos3d_all))
+                            return fail();
+                        qsa_sub_add(ts_kv, qsa_sub_kv_ms);
+
+                        if (cur_base + static_cast<int32_t>(sc) <= budget) {
+                            const auto ts_att = pf_t0();
+                            if (!kernels::qsa_prefill_i4_tc_fp8q_bf16_window(
+                                    d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
+                                    d_q_super_bf16, d_o_bf16_super, cur_base, sc,
+                                    S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
+                                    stream_, err, nullptr, 0, kv, true))
                                 return fail();
+                            qsa_sub_add(ts_att, qsa_sub_attn_dense_ms);
                         } else {
-                            if (!kernels::qsa_indexer_select_window(idx_sub, S::kIdxProjOut, lw.idx_q_ln, nullptr,
-                                                                    d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
-                                                                    cur_base, tc, budget,
-                                                                    S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                                    eps, w_->config.rope_theta, stream_, err, kv,
-                                                                    0u, rope_delta_, d_mrope_pos3d_all,
-                                                                    /*scores_full_batch=*/true))
+                            EXTENSA_ASSERT(need_sparse_qsa && d_t_idx_cells != nullptr && sparse_scores_stride > 0u);
+                            const uint32_t blk_stride = static_cast<uint32_t>(budget) >> 2;
+                            EXTENSA_ASSERT(static_cast<uint64_t>(sc) * blk_stride <=
+                                           static_cast<uint64_t>(T) * static_cast<uint32_t>(budget));
+                            const uint32_t extra_rows =
+                                static_cast<uint32_t>(kIdxScoresExtraBytes / (static_cast<uint64_t>(sparse_scores_stride) * sizeof(float)));
+                            float* idx_scores_buf = (extra_rows >= T) ? d_idx_scores_extra : d_t_idx_scores;
+                            const uint32_t idx_chunk_cap = (extra_rows >= sc) ? sc
+                                                         : ((extra_rows >= T) ? (extra_rows & ~15u) : T);
+                            for (uint32_t isub = 0u; isub < sc; isub += idx_chunk_cap) {
+                                const uint32_t ic = std::min<uint32_t>(idx_chunk_cap, sc - isub);
+                                const int32_t ibase = cur_base + static_cast<int32_t>(isub);
+                                const auto ts_is = pf_t0();
+                                if (!kernels::qsa_indexer_score_fp8_prefill(
+                                        d_idx_super + static_cast<size_t>(isub) * S::kIdxProjOut, S::kIdxProjOut,
+                                        lw.idx_q_ln, idx_scores_buf, sparse_scores_stride, ibase, ic, budget,
+                                        S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                        eps, w_->config.rope_theta, stream_, err, kv, rope_delta_, d_mrope_pos3d_all))
+                                    return fail();
+                                qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
+
+                                const auto ts_it = pf_t0();
+                                if (!kernels::qsa_indexer_topk_prefill(
+                                        idx_scores_buf, sparse_scores_stride,
+                                        d_t_idx_cells + static_cast<size_t>(isub) * blk_stride,
+                                        ibase, ic, budget, /*compact_blocks=*/true, stream_, err))
+                                    return fail();
+                                qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
+                            }
+
+                            const auto ts_att = pf_t0();
+                            if (!kernels::qsa_prefill_i4_tc_fp8q_bf16_window(
+                                    d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
+                                    d_q_super_bf16, d_o_bf16_super, cur_base, sc,
+                                    S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
+                                    stream_, err, d_t_idx_cells, budget, kv, /*compact_blocks=*/true))
                                 return fail();
-                            if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
-                                                                         q_sub, d_t_tmp4096,
-                                                                         cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                                         S::kQsaHeadDim, stream_, err,
-                                                                         d_t_idx_cells, budget, kv,
-                                                                         d_t_xn, 0u, pf_split_floats))
-                                return fail();
+                            qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
                         }
-                        if (!blas_.quantize_f32_to_fp8_rowwise(d_t_tmp4096,
-                                                               d_o_in_fp8 + static_cast<size_t>(sub) * (S::kQsaQHeads * S::kQsaHeadDim),
-                                                               d_o_in_sc + sub, tc, S::kQsaQHeads * S::kQsaHeadDim, stream_, err))
+
+                        const auto ts_out = pf_t0();
+                        if (!blas_.quantize_bf16_to_fp8_rowwise(d_o_bf16_super, d_o_in_fp8, d_o_in_sc,
+                                                                sc, S::kQsaQHeads * S::kQsaHeadDim, stream_, err))
                             return fail();
+                        if (!blas_.gemm_fp8_raw(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
+                                                d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                                sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
+                                                stream_, err))
+                            return fail();
+                        qsa_sub_add(ts_out, qsa_sub_out_ms);
                     }
-                    if (!blas_.gemm_fp8_raw(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
-                                            d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                            sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
-                                            stream_, err))
-                        return fail();
+                } else {
+                    uint8_t* d_mx_fp8 = ex;                                                           //  1 MiB (512 x 2048)
+                    auto* d_mx_sc = reinterpret_cast<float*>(ex + (1ull << 20));                      //  2 KiB
+                    auto* d_q_super = reinterpret_cast<float*>(ex + (2ull << 20));                    // 16 MiB (512 x 8192)
+                    auto* d_k_super = reinterpret_cast<float*>(ex + (18ull << 20));                   //  1 MiB (512 x 512)
+                    auto* d_v_super = reinterpret_cast<float*>(ex + (19ull << 20));                   //  1 MiB (512 x 512)
+                    auto* d_idx_super = reinterpret_cast<float*>(ex + (20ull << 20));                 // 1.25 MiB (512 x 640)
+                    uint8_t* d_o_in_fp8 = ex + (22ull << 20);                                         //  2 MiB (512 x 4096)
+                    auto* d_o_in_sc = reinterpret_cast<float*>(ex + (24ull << 20));                   //  2 KiB -> 24.01 MiB <= 32 MiB
+
+                    const uint32_t pf_split_floats = T * S::kHcStreamDim;
+                    for (uint32_t off = 0u; off < batch; off += kQsaSuper) {
+                        const uint32_t sc = std::min<uint32_t>(kQsaSuper, batch - off);
+                        const auto ts_proj = pf_t0();
+                        if (!blas_.quantize_f32_to_fp8_rowwise(d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
+                                                               d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, stream_, err))
+                            return fail();
+                        if (!blas_.gemm_fp8_raw(w_q, lw.qsa_q.row_scales, d_mx_fp8, d_mx_sc, d_q_super,
+                                                sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                            return fail();
+                        if (!blas_.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, d_mx_fp8, d_mx_sc, d_k_super,
+                                                sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                            return fail();
+                        if (!blas_.gemm_fp8_raw(w_v, lw.qsa_v.row_scales, d_mx_fp8, d_mx_sc, d_v_super,
+                                                sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                            return fail();
+                        if (!blas_.gemm_fp8_raw(w_idx, lw.idx_qk.row_scales, d_mx_fp8, d_mx_sc, d_idx_super,
+                                                sc, S::kIdxProjOut, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                            return fail();
+                        qsa_sub_add(ts_proj, qsa_sub_proj_ms);
+
+                        for (uint32_t sub = 0u; sub < sc; sub += T) {
+                            const uint32_t tc = std::min<uint32_t>(T, sc - sub);
+                            const int32_t cur_base = base_pos + static_cast<int32_t>(off + sub);
+                            float* q_sub = d_q_super + static_cast<size_t>(sub) * lw.qsa_q.rows;
+                            float* k_sub = d_k_super + static_cast<size_t>(sub) * S::kQsaKvDim;
+                            float* v_sub = d_v_super + static_cast<size_t>(sub) * S::kQsaKvDim;
+                            float* idx_sub = d_idx_super + static_cast<size_t>(sub) * S::kIdxProjOut;
+                            const auto ts_kv = pf_t0();
+                            if (!kernels::qsa_prep_qkv_rope_i8_window(q_sub, k_sub, v_sub,
+                                                                      lw.qsa_q_norm, lw.qsa_k_norm, d_t_hc_gate,
+                                                                      nullptr, nullptr, nullptr, nullptr,
+                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
+                                                                      S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
+                                                                      stream_, err, kv, 0u, rope_delta_, d_mrope_pos3d_all))
+                                return fail();
+                            if (!kernels::qsa_indexer_append_k_window(idx_sub, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
+                                                                      lw.idx_k_ln, d_idx_tail_[qsa_idx], nullptr,
+                                                                      cur_base, tc, S::kIdxHeadDim, S::kQsaRopeDim,
+                                                                      eps, w_->config.rope_theta, nullptr, 0, 0, stream_, err, kv,
+                                                                      0u, nullptr, rope_delta_, d_mrope_pos3d_all))
+                                return fail();
+                            qsa_sub_add(ts_kv, qsa_sub_kv_ms);
+                            if (cur_base + static_cast<int32_t>(tc) <= budget) {
+                                const auto ts_att = pf_t0();
+                                if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                                                                             q_sub, d_t_tmp4096,
+                                                                             cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
+                                                                             S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
+                                                                             d_t_xn, 0u, pf_split_floats))
+                                    return fail();
+                                qsa_sub_add(ts_att, qsa_sub_attn_dense_ms);
+                            } else {
+                                if (qsa_subprofile && kv.idx_fp8 && tc > 8u) {
+                                    const auto ts_is = pf_t0();
+                                    if (!kernels::qsa_indexer_score_fp8_prefill(
+                                            idx_sub, S::kIdxProjOut, lw.idx_q_ln, d_t_idx_scores, sparse_scores_stride,
+                                            cur_base, tc, budget, S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                            eps, w_->config.rope_theta, stream_, err, kv, rope_delta_, d_mrope_pos3d_all))
+                                        return fail();
+                                    qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
+                                    const auto ts_it = pf_t0();
+                                    if (!kernels::qsa_indexer_topk_prefill(
+                                            d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
+                                            cur_base, tc, budget, /*compact_blocks=*/false, stream_, err))
+                                        return fail();
+                                    qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
+                                } else {
+                                    const auto ts_is = pf_t0();
+                                    if (!kernels::qsa_indexer_select_window(idx_sub, S::kIdxProjOut, lw.idx_q_ln, nullptr,
+                                                                            d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
+                                                                            cur_base, tc, budget,
+                                                                            S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                                                            eps, w_->config.rope_theta, stream_, err, kv,
+                                                                            0u, rope_delta_, d_mrope_pos3d_all,
+                                                                            /*scores_full_batch=*/true))
+                                        return fail();
+                                    qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
+                                }
+                                const auto ts_att = pf_t0();
+                                if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                                                                             q_sub, d_t_tmp4096,
+                                                                             cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
+                                                                             S::kQsaHeadDim, stream_, err,
+                                                                             d_t_idx_cells, budget, kv,
+                                                                             d_t_xn, 0u, pf_split_floats))
+                                    return fail();
+                                qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
+                            }
+                            const auto ts_qout = pf_t0();
+                            if (!blas_.quantize_f32_to_fp8_rowwise(d_t_tmp4096,
+                                                                   d_o_in_fp8 + static_cast<size_t>(sub) * (S::kQsaQHeads * S::kQsaHeadDim),
+                                                                   d_o_in_sc + sub, tc, S::kQsaQHeads * S::kQsaHeadDim, stream_, err))
+                                return fail();
+                            qsa_sub_add(ts_qout, qsa_sub_out_ms);
+                        }
+                        const auto ts_out = pf_t0();
+                        if (!blas_.gemm_fp8_raw(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
+                                                d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                                sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
+                                                stream_, err))
+                            return fail();
+                        qsa_sub_add(ts_out, qsa_sub_out_ms);
+                    }
                 }
             } else {
                 uint16_t* w_q = d_w_bf16_primary;  // 32 MiB (8192 x 2048)
@@ -2863,6 +3036,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                          sub_ple_wait_ms, sub_ple_gpu_ms, sub_moe_group_ms, sub_moe_waves_ms,
                          sub_cross_layer_bufs, sub_unpinned_bounce_layers);
         }
+    }
+    if (qsa_subprofile) {
+        std::fprintf(stderr,
+                     "[qsa-sub B=%u%s] deq=%.1fms proj=%.1fms kv_pack=%.1fms idx_score=%.1fms idx_topk=%.1fms attn_dense=%.1fms attn_sparse=%.1fms o_gemm=%.1fms\n",
+                     batch, qsa_legacy ? " legacy" : " p8a",
+                     qsa_sub_deq_ms, qsa_sub_proj_ms, qsa_sub_kv_ms,
+                     qsa_sub_idx_score_ms, qsa_sub_idx_topk_ms,
+                     qsa_sub_attn_dense_ms, qsa_sub_attn_sparse_ms, qsa_sub_out_ms);
     }
 
     pos_ += static_cast<int32_t>(batch);
