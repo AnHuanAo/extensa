@@ -651,8 +651,12 @@ bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset
 }
 
 void PinnedArena::advise_willneed(uint64_t offset, uint64_t bytes) const {
-    if (!file_backed_ || bytes == 0 || offset >= capacity_) return;
-    const uint64_t begin = offset & ~4095ull;
+    if (!file_backed_ || host_base_ == nullptr || bytes == 0 || offset >= capacity_) return;
+    static const uint64_t page_mask = []() -> uint64_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0 && (ps & (ps - 1)) == 0) ? (static_cast<uint64_t>(ps) - 1ull) : 4095ull;
+    }();
+    const uint64_t begin = offset & ~page_mask;
     const uint64_t end = offset + std::min(bytes, capacity_ - offset);
     (void) ::madvise(host_base_ + begin, end - begin, MADV_WILLNEED);
 }

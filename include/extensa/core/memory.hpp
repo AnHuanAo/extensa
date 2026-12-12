@@ -101,7 +101,7 @@ public:
     bool init_file_backed(const std::string& path, uint64_t file_offset, uint64_t capacity_bytes, MapAdvice advice,
                           std::string& err);
     // File-backed only (no-op otherwise): start async readahead of [offset, offset + bytes) with MADV_WILLNEED,
-    // for one-shot bulk reads such as warm-cache hydration.
+    // for bulk reads (warm-cache hydration, prefill waves) and per-layer decode/prefill miss prefetching.
     void advise_willneed(uint64_t offset, uint64_t bytes) const;
     void release();
 

@@ -57,6 +57,9 @@ void test_expert_store_file_backed_arena() {
     std::string err;
     EXTENSA_ASSERT(resolve_expert_store_options("ram", "", opts, err) && opts.mode == ExpertStoreMode::Ram);
     EXTENSA_ASSERT(!resolve_expert_store_options("mmap", "", opts, err) && !err.empty());
+    PinnedArena empty_pa;
+    empty_pa.advise_willneed(0, 4096);
+    empty_pa.advise_willneed(UINT64_MAX, UINT64_MAX);
     std::printf("[PASS] expert_store_file_backed_arena (Windows option guard verified; mmap is Linux-only)\n");
 #else
     using namespace extensa;
@@ -125,13 +128,31 @@ void test_expert_store_file_backed_arena() {
 
     // Mapped view is byte-identical to the in-RAM packing (copy ops + zero tail) and usable as an H2D source.
     {
+        // Uninitialized & RAM-backed arenas: advise_willneed must be a safe no-op for any offset/length.
+        PinnedArena empty_pa;
+        empty_pa.advise_willneed(0, 4096);
+        empty_pa.advise_willneed(UINT64_MAX, UINT64_MAX);
+        PinnedArena ram_pa;
+        EXTENSA_ASSERT_MSG(ram_pa.init(spec.slot_bytes, /*gpu_mapped=*/false, err), err.c_str());
+        EXTENSA_ASSERT(!ram_pa.is_file_backed());
+        ram_pa.advise_willneed(0, spec.slot_bytes);
+        ram_pa.advise_willneed(spec.slot_bytes, UINT64_MAX);
+        ram_pa.release();
+
         PinnedArena pa;
-        EXTENSA_ASSERT_MSG(pa.init_file_backed(store, kExpertStoreHeaderBytes, spec.payload_bytes(), MapAdvice::Normal, err),
+        EXTENSA_ASSERT_MSG(pa.init_file_backed(store, kExpertStoreHeaderBytes, spec.payload_bytes(), MapAdvice::Random, err),
                            err.c_str());
         EXTENSA_ASSERT(pa.is_file_backed() && !pa.is_pinned() && pa.dev_base() == nullptr);
+        // Bounds, alignment, and clamping safety for advise_willneed (including decode-style scattered slot prefetches).
         pa.advise_willneed(0, 0);
         pa.advise_willneed(spec.payload_bytes(), 4096);
-        pa.advise_willneed(0, spec.slot_bytes);
+        pa.advise_willneed(UINT64_MAX, 4096);
+        pa.advise_willneed(137, spec.slot_bytes);
+        pa.advise_willneed(spec.payload_bytes() - 1024, UINT64_MAX);
+        pa.advise_willneed((spec.num_slots - 1) * spec.slot_bytes, spec.slot_bytes * 2);
+        for (uint64_t s = 0; s < spec.num_slots; s += 3) {
+            pa.advise_willneed(s * spec.slot_bytes, spec.slot_bytes);
+        }
         EXTENSA_ASSERT(std::memcmp(pa.host_base(), ref.data(), ref.size()) == 0);
         VramArena va;
         EXTENSA_ASSERT_MSG(va.init(spec.slot_bytes, err), err.c_str());
@@ -142,6 +163,7 @@ void test_expert_store_file_backed_arena() {
         EXTENSA_ASSERT(std::memcmp(back.data(), ref.data() + (spec.num_slots - 1) * spec.slot_bytes, back.size()) == 0);
         pa.release();
         EXTENSA_ASSERT(!pa.is_file_backed() && pa.host_base() == nullptr);
+        pa.advise_willneed(0, spec.slot_bytes);
     }
 
     // Changed model files (mtime) invalidate the store; corrupted content fails the spot-check.

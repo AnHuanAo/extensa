@@ -2196,6 +2196,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     expert_session_hits_[gid] += static_cast<double>(cnt);
                     stats_.expert_cache_misses += cnt;
                     cpu_slots.push_back(host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes);
+                    if (file_backed_experts) {
+                        // --expert-store mmap: queue async readahead for CPU-routed prefill misses before GPU waves run.
+                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
+                                                           S::kExpertSlotBytes);
+                    }
                     cpu_uoff.push_back(cpu_total_pairs);
                     cpu_ucnt.push_back(cnt);
                     cpu_ptok.insert(cpu_ptok.end(), exp_toks[e].begin(), exp_toks[e].end());

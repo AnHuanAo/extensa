@@ -126,6 +126,15 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
         }
     }
 
+    // --expert-store mmap: queue async readahead for every missed slot up front (overlaps with GPU hits)
+    // so the CPU pool faults whole in-flight slots instead of ~430 serial 4 KiB MADV_RANDOM faults each.
+    if (w_->pinned_experts.is_file_backed()) {
+        for (uint32_t i = 0; i < n_miss; ++i) {
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(miss_gids[i]) * S::kExpertSlotBytes,
+                                               S::kExpertSlotBytes);
+        }
+    }
+
     // 4. Launch GPU hits IMMEDIATELY so GPU executes VRAM hits while CPU executes host misses in parallel!
     prof_start();
     if (n_hit > 0) {
@@ -677,6 +686,15 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (verify_mode) {
         round_decode_hits_ += layer_hit_pairs;
         round_decode_misses_ += layer_miss_pairs;
+    }
+    // --expert-store mmap: queue async readahead for each unique missed slot up front (overlaps with GPU hits)
+    // so CPU/PCIe consumers fault whole in-flight slots instead of serial 4 KiB MADV_RANDOM faults.
+    if (w_->pinned_experts.is_file_backed()) {
+        for (uint32_t u = 0; u < num_unique_misses; ++u) {
+            w_->pinned_experts.advise_willneed(
+                static_cast<uint64_t>(layer_idx * S::kNumExperts + active_miss_exps[u]) * S::kExpertSlotBytes,
+                S::kExpertSlotBytes);
+        }
     }
 
     // Launch grouped GPU hits IMMEDIATELY (skipped when Stage 5B device moe_plan already launched them!)
