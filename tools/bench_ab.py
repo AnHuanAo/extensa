@@ -158,6 +158,20 @@ def parse_extensa_output(stderr_text: str, label: str = "A", run_idx: int = 0) -
     return m
 
 
+def parse_gpu_query_line(line: str) -> Tuple[int, int]:
+    """Parse one `nvidia-smi --query-gpu=temperature.gpu,memory.used` CSV line.
+
+    Newer NVIDIA drivers (e.g. 620.x) may report `temperature.gpu` as a float
+    such as `47.78` rather than an integer.
+    """
+    parts = line.split(",")
+    if len(parts) < 2:
+        raise ValueError(f"unexpected nvidia-smi line: {line!r}")
+    temp_c = int(round(float(parts[0].strip())))
+    mem_mib = int(round(float(parts[1].strip())))
+    return temp_c, mem_mib
+
+
 def query_gpu_state() -> Tuple[Optional[int], Optional[int], List[str]]:
     """Return (temp_c, mem_used_mib, compute_pids) via nvidia-smi."""
     try:
@@ -171,9 +185,7 @@ def query_gpu_state() -> Tuple[Optional[int], Optional[int], List[str]]:
             text=True,
             timeout=5,
         ).strip()
-        first = out.splitlines()[0].split(",")
-        temp_c = int(first[0].strip())
-        mem_mib = int(first[1].strip())
+        temp_c, mem_mib = parse_gpu_query_line(out.splitlines()[0])
     except Exception:
         return None, None, []
 
@@ -558,7 +570,11 @@ def run_self_test() -> int:
     ok_kill, _ = evaluate_kill_lines(summaries, "prefill_total_ms", 250.0, None, 2.0, False)
     assert not ok_kill
 
-    print("[PASS] bench_ab.py self-test (parser, ABBA linear-drift cancellation, kill-line verdicts)")
+    assert parse_gpu_query_line("47.78, 2") == (48, 2)
+    assert parse_gpu_query_line("52, 512") == (52, 512)
+    assert parse_gpu_query_line("44.34, 12.6") == (44, 13)
+
+    print("[PASS] bench_ab.py self-test (parser, float GPU temp, ABBA linear-drift cancellation, kill-line verdicts)")
     return 0
 
 
