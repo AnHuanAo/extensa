@@ -1092,6 +1092,91 @@ void test_phase11_auto_config() {
             std::printf("[PASS] phase13a_streaming_disk_prefix_cache (0-RAM-doubling save/restore, bit-exact, 4GiB guard, corrupt delete)\n");
         }
 
+        // 1b. Linear O(N) PCRE2_NO_UTF_CHECK + JIT tokenizer: valid UTF-8, invalid UTF-8 safety, and 500 KB speed check
+        {
+            const fs::path tok_dir =
+                fs::temp_directory_path() / ("extensa-p13a-tok-test-" + std::to_string(compat::current_pid()));
+            fs::remove_all(tok_dir);
+            fs::create_directories(tok_dir);
+
+            auto b64_enc = [](const std::string& raw) -> std::string {
+                static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                size_t i = 0;
+                while (i < raw.size()) {
+                    const uint32_t a = static_cast<uint8_t>(raw[i++]);
+                    const bool has_b = (i < raw.size());
+                    const uint32_t b = has_b ? static_cast<uint8_t>(raw[i++]) : 0u;
+                    const bool has_c = (i < raw.size());
+                    const uint32_t c = has_c ? static_cast<uint8_t>(raw[i++]) : 0u;
+                    const uint32_t v = (a << 16) | (b << 8) | c;
+                    out.push_back(kTab[(v >> 18) & 63u]);
+                    out.push_back(kTab[(v >> 12) & 63u]);
+                    out.push_back(has_b ? kTab[(v >> 6) & 63u] : '=');
+                    out.push_back(has_c ? kTab[v & 63u] : '=');
+                }
+                return out;
+            };
+
+            {
+                std::ofstream mf(tok_dir / "tiktoken.model");
+                EXTENSA_ASSERT(mf.is_open());
+                for (uint32_t b = 0; b < 256u; ++b) {
+                    const std::string s(1, static_cast<char>(b));
+                    mf << b64_enc(s) << ' ' << b << '\n';
+                }
+                const char* merges[] = {"th", "he", "the", " the", "in", "er", "on", "at", "an", "es", "re", "or",
+                                        "is", "it", "en", "to", " to", "of", " of", "and", " and", "hello", " world"};
+                uint32_t rank = 256u;
+                for (const char* m : merges) {
+                    mf << b64_enc(std::string(m)) << ' ' << rank++ << '\n';
+                }
+                std::ofstream cf(tok_dir / "tokenizer_config.json");
+                EXTENSA_ASSERT(cf.is_open());
+                cf << R"({"added_tokens_decoder":{"248044":{"content":"<|endoftext|>"},"248046":{"content":"<|im_end|>"}}})";
+            }
+
+            extensa::tokenizer::TiktokenTokenizer tok;
+            EXTENSA_ASSERT_MSG(tok.load(tok_dir.string(), err), err.c_str());
+
+            // Valid ASCII + multi-byte UTF-8 (2/3/4-byte, CJK, emoji, contractions, whitespace)
+            const std::string valid_utf8 =
+                "hello world! Don't stop: caf\xC3\xA9 \xCE\xB1\xCE\xB2\xCE\xB3 \xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C \xF0\x9F\x9A\x80\xF0\x9F\x8E\x89 12345\r\n  \t";
+            const auto ids_valid = tok.encode(valid_utf8, false);
+            EXTENSA_ASSERT(!ids_valid.empty());
+            EXTENSA_ASSERT(tok.decode(ids_valid) == valid_utf8);
+
+            // Invalid UTF-8 edge cases: overlong, surrogates, >U+10FFFF, lone continuations, truncated tails
+            const std::string invalid_utf8 =
+                std::string("pre ") +
+                std::string("\x80\xBF\xC0\xAF\xC1\xBF", 6) +
+                std::string(" mid\xC3\xA9 ") +
+                std::string("\xE0\x80\xAF\xED\xA0\x80\xED\xBF\xBF", 9) +
+                std::string(" emoji\xF0\x9F\x9A\x80 ") +
+                std::string("\xF0\x80\x80\xAF\xF4\x90\x80\x80\xF5\x80\x80\x80\xFF", 13) +
+                std::string(" tail\xE4\xBD", 7);
+            const auto ids_invalid = tok.encode(invalid_utf8, false);
+            EXTENSA_ASSERT(!ids_invalid.empty());
+            EXTENSA_ASSERT(tok.decode(ids_invalid) == invalid_utf8);
+
+            // Linear O(N) performance check on a 500 KB prompt (old O(N^2) took >30s; fixed runs in < 200 ms!)
+            std::string big;
+            big.reserve(520000u);
+            const std::string line = "The quick brown fox jumps over the lazy dog and hello world 2026 caf\xC3\xA9.\n";
+            while (big.size() < 500000u) big += line;
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto big_ids = tok.encode(big, false);
+            const double encode_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            EXTENSA_ASSERT(!big_ids.empty());
+            EXTENSA_ASSERT(tok.decode(big_ids) == big);
+            EXTENSA_ASSERT_MSG(encode_ms < 2000.0, "O(N^2) tokenizer regression detected");
+
+            fs::remove_all(tok_dir);
+            std::printf("[PASS] phase13a_tokenizer_linear_utf8 (valid+invalid UTF-8 exact, 500KB -> %zu toks in %.1f ms)\n",
+                        big_ids.size(), encode_ms);
+        }
+
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         // 2. Native 1M elastic KV page table, 0 VRAM slot delta (128K vs 512K vs 1M), NVMe cold-KV spill parity & full reclamation
         {

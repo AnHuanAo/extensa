@@ -92,6 +92,7 @@ private:
     std::unordered_map<std::string, int32_t> special_to_id_;
     std::vector<std::pair<std::string, int32_t>> specials_sorted_;  // longest-first
     void* pcre2_code_{nullptr};  // pcre2_code* (kept opaque in header)
+    bool pcre2_jit_ok_{false};
 };
 
 // Source-compatible alias for Qwen4 callers.
