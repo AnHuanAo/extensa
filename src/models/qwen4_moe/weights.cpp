@@ -1,3 +1,4 @@
+#include "extensa/ops/gemv.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 
 #include "extensa/core/assert.hpp"
@@ -296,6 +297,11 @@ bool build_expert_store_spec(const SafeTensorsArchive& ar, ExpertStoreSpec& spec
     return collect_expert_copy_ops(ar, spec.ops, err);
 }
 
+Qwen4Weights::~Qwen4Weights() {
+    // Remove layout metadata before dense_vram frees the allocation.
+    ops::q6_unregister_bitplane(lm_head.blocks);
+}
+
 bool Qwen4Weights::load(const std::string& model_dir,
                         const DeviceInfo& dev,
                         uint32_t ctx_tokens,
@@ -492,6 +498,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
     // 3. Allocate dense VRAM arena + temporary BF16 staging buffer (~972 MiB, freed right after dense load)
     const auto t_dense0 = Clock::now();
+    // Drop layout metadata before releasing or replacing its backing allocation.
+    ops::q6_unregister_bitplane(lm_head.blocks);
+    lm_head = {};
     if (!dense_vram.init(plan.dense_vram_bytes, err)) return false;
     {
         VramArena staging;

@@ -1,6 +1,7 @@
 #include "test_common.hpp"
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/weights.hpp"
 void test_qwen4_vision_and_multimodal() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
@@ -2737,6 +2738,93 @@ void test_phase5_kernel_floor_and_pdl() {
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_q6_bitplane_registry_lifecycle() {
+    using namespace extensa;
+    using namespace extensa::ops;
+    using namespace extensa::models::qwen4_moe;
+    constexpr uint32_t R = 64u;
+    constexpr uint32_t C = 1024u;
+
+    std::string err;
+    DeviceInfo dev{};
+    EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
+    if (dev.cc_major == 6 && dev.cc_minor == 1) {
+        std::printf("[SKIP] q6_bitplane_registry_lifecycle (SM61)\n");
+        return;
+    }
+    void* stream = nullptr;
+
+    EXTENSA_ASSERT_MSG(
+        cuda_stream_create(stream, err), err.c_str());
+
+    Q6Matrix released_view{};
+
+    {
+        Qwen4Weights weights;
+        auto& q6 = weights.lm_head;
+
+        q6.rows = R;
+        q6.cols = C;
+
+        const uint64_t arena_bytes =
+            static_cast<uint64_t>(R) * C * sizeof(uint16_t)
+            + q6.data_bytes()
+            + q6.row_scale_bytes()
+            + 4096u;
+
+        EXTENSA_ASSERT_MSG(
+            weights.dense_vram.init(arena_bytes, err),
+            err.c_str());
+
+        auto* d_bf16 = static_cast<uint16_t*>(
+            weights.dense_vram.alloc(
+                R * C * sizeof(uint16_t), 256));
+
+        q6.blocks = static_cast<uint8_t*>(
+            weights.dense_vram.alloc(q6.data_bytes(), 256));
+
+        q6.row_scales = static_cast<float*>(
+            weights.dense_vram.alloc(q6.row_scale_bytes(), 256));
+
+        std::vector<uint16_t> h_bf16(R * C, 0x3F80u);
+
+        EXTENSA_ASSERT_MSG(
+            cuda_copy_h2d(
+                d_bf16, h_bf16.data(),
+                h_bf16.size() * sizeof(uint16_t), err),
+            err.c_str());
+
+        EXTENSA_ASSERT_MSG(
+            quantize_bf16_to_q6_32(
+                d_bf16, q6.blocks, q6.row_scales,
+                R, C, err),
+            err.c_str());
+
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        EXTENSA_ASSERT(!q6_is_bitplane(q6));
+
+        EXTENSA_ASSERT_MSG(
+            q6_repack_bitplane_inplace(q6, stream, err),
+            err.c_str());
+
+        EXTENSA_ASSERT_MSG(
+            cuda_stream_sync(stream, err), err.c_str());
+
+        EXTENSA_ASSERT(q6_is_bitplane(q6));
+
+        released_view = q6;
+    }
+
+    // The owner has been destroyed. Inspect metadata only;
+    // never dereference the released GPU allocation.
+    EXTENSA_ASSERT(!q6_is_bitplane(released_view));
+
+    cuda_stream_destroy(stream);
+
+    std::printf(
+        "[PASS] q6_bitplane_registry_lifecycle\n");
+}
 static void test_phase9a_screened_lmhead_exact_and_bench() {
     using namespace extensa;
     using namespace extensa::ops;
@@ -3516,6 +3604,7 @@ void test_phase3_decode_spec_promo_and_partial_pin() {
     }
 
     // 5. Phase 9A bit-exact screened lm_head + Phase 10A/10B online cost model & Markov Branch-B re-anchoring
+    test_q6_bitplane_registry_lifecycle();
     test_phase9a_screened_lmhead_exact_and_bench();
     test_phase10_cost_model_and_reanchor();
 }
