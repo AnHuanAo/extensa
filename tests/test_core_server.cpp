@@ -2183,7 +2183,125 @@ void test_p1_cpu_topology_physical_cores() {
         restore_spin();
     }
 
-    std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, spin modes, waitpkg=%d)\n",
+    // 9. Phase 12C V2 vs V1 exact parity (Qwen4 H=2048/I=512 ng==32, cnt in {1,2,3,4,7},
+    //    unused batch tokens, subnormal/NaN UE4M3 scales, non-multiple-of-8 tail H=384/I=160, softcap, 1T/4T/default)
+    {
+        struct MetaPod {
+            float gate_in, gate_w2, up_in, up_w2, down_in, down_w2;
+        };
+        const char* prev_v2 = std::getenv("EXTENSA_CPU_MOE_V2");
+        const std::string saved_v2 = prev_v2 ? std::string(prev_v2) : std::string();
+        const bool had_v2 = (prev_v2 != nullptr);
+        auto restore_v2 = [&]() {
+            if (had_v2) extensa::compat::set_env("EXTENSA_CPU_MOE_V2", saved_v2.c_str());
+            else extensa::compat::unset_env("EXTENSA_CPU_MOE_V2");
+        };
+
+        auto run_parity_case = [&](uint32_t H, uint32_t I, uint32_t B, const std::vector<uint32_t>& cnts,
+                                   float g_cap, float u_cap, uint32_t threads) {
+            const uint32_t num_u = static_cast<uint32_t>(cnts.size());
+            const uint64_t g_data_b = static_cast<uint64_t>(I) * (H / 2u);
+            const uint64_t g_sc_b = static_cast<uint64_t>(I) * (H / 16u);
+            const uint64_t d_data_b = static_cast<uint64_t>(H) * (I / 2u);
+            const uint64_t d_sc_b = static_cast<uint64_t>(H) * (I / 16u);
+            const uint64_t g_data_off = 0u;
+            const uint64_t g_sc_off = g_data_off + g_data_b;
+            const uint64_t u_data_off = g_sc_off + g_sc_b;
+            const uint64_t u_sc_off = u_data_off + g_data_b;
+            const uint64_t d_data_off = u_sc_off + g_sc_b;
+            const uint64_t d_sc_off = d_data_off + d_data_b;
+            const uint64_t meta_off = d_sc_off + d_sc_b;
+            const uint64_t slot_b = meta_off + 256u;
+
+            std::vector<uint8_t> arena(static_cast<size_t>(num_u) * slot_b);
+            uint64_t rng = 0x9E3779B97F4A7C15ull ^ (H * 31u + I * 17u + B);
+            auto next_u32 = [&]() -> uint32_t {
+                rng ^= rng >> 12;
+                rng ^= rng << 25;
+                rng ^= rng >> 27;
+                return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1Dull) >> 32);
+            };
+            for (size_t i = 0; i < arena.size(); ++i) arena[i] = static_cast<uint8_t>(next_u32());
+            std::vector<const uint8_t*> slots(num_u);
+            for (uint32_t u = 0; u < num_u; ++u) {
+                uint8_t* s = arena.data() + static_cast<size_t>(u) * slot_b;
+                slots[u] = s;
+                // Exercise normal, subnormal (0..7), NaN (0x7F), and sign-bit-set (0x80..0xFF) UE4M3 codes!
+                for (uint64_t off : {g_sc_off, u_sc_off, d_sc_off}) {
+                    const uint64_t len = (off == d_sc_off) ? d_sc_b : g_sc_b;
+                    for (uint64_t i = 0; i < len; ++i) {
+                        const uint32_t r = next_u32();
+                        if ((r & 31u) == 0u) s[off + i] = static_cast<uint8_t>(r & 7u);         // subnormal
+                        else if ((r & 63u) == 1u) s[off + i] = 0x7Fu;                            // NaN -> 0
+                        else if ((r & 63u) == 2u) s[off + i] = static_cast<uint8_t>(0x80u | ((r >> 8) & 0x5Fu));
+                        else s[off + i] = static_cast<uint8_t>(0x18u + ((r >> 8) & 0x3Fu));     // normal
+                    }
+                }
+                auto* m = reinterpret_cast<MetaPod*>(s + meta_off);
+                m->gate_in = 1.0f; m->gate_w2 = 0.015f;
+                m->up_in = 1.0f; m->up_w2 = 0.012f;
+                m->down_in = 1.0f; m->down_w2 = 0.02f;
+            }
+
+            std::vector<uint32_t> uoff(num_u), ptok;
+            std::vector<float> pw;
+            for (uint32_t u = 0; u < num_u; ++u) {
+                uoff[u] = static_cast<uint32_t>(ptok.size());
+                for (uint32_t k = 0; k < cnts[u]; ++k) {
+                    // Deliberately leave last token unused when B==8 and cnt<8 to test active-token x_quant + zeroing!
+                    const uint32_t max_tok = (B > 1u && cnts[u] < B) ? (B - 1u) : B;
+                    ptok.push_back((u * 2u + k) % max_tok);
+                    pw.push_back(0.15f + 0.07f * static_cast<float>((u + k) % 5u));
+                }
+            }
+
+            std::vector<float> x(static_cast<size_t>(B) * H);
+            for (size_t i = 0; i < x.size(); ++i) {
+                x[i] = (static_cast<float>(static_cast<int>(next_u32() % 2001u) - 1000)) * 0.002f;
+            }
+            std::vector<float> out_v1(static_cast<size_t>(B) * H, 123.0f);
+            std::vector<float> out_v2(static_cast<size_t>(B) * H, -456.0f);
+
+            CpuNvfp4Pool p1, p2;
+            extensa::compat::set_env("EXTENSA_CPU_MOE_V2", "0");
+            p1.init(threads);
+            EXTENSA_ASSERT(!p1.moe_v2_enabled());
+            p1.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
+                                  x.data(), out_v1.data(), B, H, I,
+                                  g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                                  nullptr, g_cap, u_cap);
+            p1.shutdown();
+
+            extensa::compat::set_env("EXTENSA_CPU_MOE_V2", "1");
+            p2.init(threads);
+            EXTENSA_ASSERT(p2.moe_v2_enabled());
+            p2.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
+                                  x.data(), out_v2.data(), B, H, I,
+                                  g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                                  nullptr, g_cap, u_cap);
+            p2.shutdown();
+
+            float max_diff = 0.0f;
+            float max_mag = 1.0f;
+            for (size_t i = 0; i < out_v1.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(out_v1[i]) && std::isfinite(out_v2[i]));
+                max_mag = std::max(max_mag, std::fabs(out_v1[i]));
+                max_diff = std::max(max_diff, std::fabs(out_v1[i] - out_v2[i]));
+            }
+            const float rel_diff = max_diff / max_mag;
+            EXTENSA_ASSERT_MSG(rel_diff < 1e-5f, "Phase 12C V2 diverged from V1");
+        };
+
+        // Qwen4 exact shape (ng==32 specialized Stage 6) across 1T, 4T, and default hybrid P+E pool!
+        run_parity_case(2048u, 512u, 8u, {1u, 2u, 3u, 4u, 7u}, 0.0f, 0.0f, 0u);
+        run_parity_case(2048u, 512u, 8u, {1u, 2u, 1u}, 0.0f, 0.0f, 1u);
+        run_parity_case(2048u, 512u, 1u, {1u, 1u, 1u, 1u}, 0.0f, 0.0f, 4u);
+        // Non-multiple-of-8 tail groups (num_groups_in=24, num_groups_down=10) + Inkling softcap!
+        run_parity_case(384u, 160u, 4u, {1u, 2u, 3u}, 7.0f, 7.0f, 0u);
+        restore_v2();
+    }
+
+    std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, spin modes, waitpkg=%d, moe_v2 parity)\n",
                 cpu_supports_waitpkg() ? 1 : 0);
 }
 

@@ -192,6 +192,7 @@ public:
 
     uint32_t num_threads() const { return num_threads_; }
     CpuSpinMode spin_mode() const { return spin_mode_; }
+    bool moe_v2_enabled() const { return moe_v2_; }
 
 private:
     struct Job {
@@ -231,8 +232,23 @@ private:
     uint32_t num_pcores_{0};
     CpuSpinMode spin_mode_{CpuSpinMode::Auto};
     bool use_waitpkg_{false};
+    bool moe_v2_{true};
     uint64_t tsc_per_us_{3000};
     std::vector<uint32_t> worker_cpus_;
+    std::vector<uint32_t> s5_start_;
+    std::vector<uint32_t> s5_end_;
+    std::vector<uint32_t> s6_start_;
+    std::vector<uint32_t> s6_end_;
+    uint32_t s5_dyn_start_{0};
+    uint32_t s6_dyn_start_{0};
+    uint32_t active_toks_[64]{};
+    uint32_t n_active_toks_{0};
+    bool use_pipelined_s56_{false};
+    static constexpr uint32_t kMaxPipelinedExperts = 32u;
+    struct alignas(64) PaddedAtomicU32 {
+        std::atomic<uint32_t> val{0};
+    };
+    PaddedAtomicU32 exp_s5_done_[kMaxPipelinedExperts]{};
     std::vector<std::thread> workers_;
 #ifndef _WIN32
     cpu_set_t saved_caller_affinity_{};

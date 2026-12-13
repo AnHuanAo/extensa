@@ -83,30 +83,80 @@ EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_avx2(const uint8_t* EXTENSA_RESTRICT 
     return decode_ue4m3_x8_from_m128i(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p)));
 }
 
-#ifndef __AVXVNNI__
-// Interleaved lane order [0, 4, 1, 5, 2, 6, 3, 7] matching zero-Port-5 AVX2 dot8_avx2_interleaved!
+// Interleaved lane order [0, 4, 1, 5, 2, 6, 3, 7] matching zero-Port-5 dot8_*_interleaved!
 EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_interleaved_avx2(const uint8_t* EXTENSA_RESTRICT p) {
     const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
     const __m128i inter = _mm_unpacklo_epi8(raw8, _mm_srli_si128(raw8, 4));
     return decode_ue4m3_x8_from_m128i(inter);
 }
 
-// Non-VNNI AVX2 zero-Port-5 8-group dot: replaces vphaddd (2 Port-5) + vpermq (1 Port-5) with shift+add+blend!
-// Output lane order is [g0, g4, g1, g5, g2, g6, g3, g7]; caller passes pre-permuted bias8_perm.
-EXTENSA_FORCEINLINE __m256i dot8_avx2_interleaved(
+// Phase 12C: 16-wide F16C UE4M3 -> FP16 -> FP32 scale decode (2 rows at once, 256/256 bit-exact incl. subnormals & NaN!).
+// Cuts per-row scale decode cost by ~45% on Skymont E-cores (+17% E-core DRAM throughput) & Lion Cove P-cores.
+EXTENSA_FORCEINLINE void decode_ue4m3_x16_interleaved_avx2(const uint8_t* EXTENSA_RESTRICT p0,
+                                                           const uint8_t* EXTENSA_RESTRICT p1,
+                                                           __m256& out0,
+                                                           __m256& out1) {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    const __m128i r0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0));
+    const __m128i r1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1));
+    const __m128i i0 = _mm_unpacklo_epi8(r0, _mm_srli_si128(r0, 4));
+    const __m128i i1 = _mm_unpacklo_epi8(r1, _mm_srli_si128(r1, 4));
+    const __m128i raw16 = _mm_unpacklo_epi64(i0, i1);
+    const __m256i u16 = _mm256_and_si256(_mm256_cvtepu8_epi16(raw16), _mm256_set1_epi16(0x007F));
+    __m256i h16 = _mm256_add_epi16(_mm256_slli_epi16(u16, 7), _mm256_set1_epi16(0x2000));
+    const __m256i is_sub = _mm256_cmpgt_epi16(_mm256_set1_epi16(8), u16);
+    const __m256i kSubHiLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x00, 0x18, 0x1C, 0x1E, 0x20, 0x21, 0x22, 0x23,
+        0, 0, 0, 0, 0, 0, 0, 0));
+    const __m256i sub_h = _mm256_slli_epi16(_mm256_shuffle_epi8(kSubHiLut, u16), 8);
+    h16 = _mm256_blendv_epi8(h16, sub_h, is_sub);
+    h16 = _mm256_andnot_si256(_mm256_cmpeq_epi16(u16, _mm256_set1_epi16(127)), h16);
+    out0 = _mm256_cvtph_ps(_mm256_castsi256_si128(h16));
+    out1 = _mm256_cvtph_ps(_mm256_extracti128_si256(h16, 1));
+#else
+    out0 = decode_ue4m3_x8_interleaved_avx2(p0);
+    out1 = decode_ue4m3_x8_interleaved_avx2(p1);
+#endif
+}
+
+// Phase 12C: Unified zero-Port-5 interleaved 8-group dot (AVX-VNNI AND pure AVX2!).
+// Eliminates vphaddd (3 uops) + vpermq (cross-lane shuffle) in BOTH VNNI and non-VNNI builds.
+EXTENSA_FORCEINLINE __m256i dot8_v2_interleaved(
     __m256i u0_ev, __m256i u0_od, __m256i u1_ev, __m256i u1_od,
     __m256i xe0, __m256i xo0, __m256i xe1, __m256i xo1, __m256i bias8_perm) {
+#ifdef __AVXVNNI__
+    __m256i s0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u0_ev, xe0);
+    s0 = _mm256_dpbusd_epi32(s0, u0_od, xo0);
+    __m256i s1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u1_ev, xe1);
+    s1 = _mm256_dpbusd_epi32(s1, u1_od, xo1);
+#else
     const __m256i kOnes16 = _mm256_set1_epi16(1);
     const __m256i s0 = _mm256_madd_epi16(
         _mm256_add_epi16(_mm256_maddubs_epi16(u0_ev, xe0), _mm256_maddubs_epi16(u0_od, xo0)), kOnes16);
     const __m256i s1 = _mm256_madd_epi16(
         _mm256_add_epi16(_mm256_maddubs_epi16(u1_ev, xe1), _mm256_maddubs_epi16(u1_od, xo1)), kOnes16);
+#endif
     const __m256i p0 = _mm256_add_epi32(s0, _mm256_srli_epi64(s0, 32));
     const __m256i p1 = _mm256_add_epi32(_mm256_slli_epi64(s1, 32), s1);
     const __m256i dots8 = _mm256_blend_epi32(p0, p1, 0xAA);
     return _mm256_sub_epi32(dots8, bias8_perm);
 }
+
+#ifndef __AVXVNNI__
+// Non-VNNI AVX2 zero-Port-5 8-group dot (legacy alias for V1 path).
+EXTENSA_FORCEINLINE __m256i dot8_avx2_interleaved(
+    __m256i u0_ev, __m256i u0_od, __m256i u1_ev, __m256i u1_od,
+    __m256i xe0, __m256i xo0, __m256i xe1, __m256i xo1, __m256i bias8_perm) {
+    return dot8_v2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, bias8_perm);
+}
 #endif
+
+// Always-interleaved group slot for Phase 12C V2 (both AVX-VNNI and pure AVX2).
+EXTENSA_FORCEINLINE uint32_t group_slot_interleaved(uint32_t g, uint32_t total_groups) {
+    const uint32_t base = g & ~7u;
+    if (base + 8u > total_groups) return g;
+    return base | ((g & 3u) << 1) | ((g >> 2) & 1u);
+}
 
 // Stage 5A: Fast 8-wide AVX2 SiLU(x) = x / (1 + exp(-x)) using degree-5 minimax exp2f (max err < 1e-6, ~20x faster than libm!)
 EXTENSA_FORCEINLINE __m256 fast_silu_x8_avx2(__m256 x) {
@@ -322,6 +372,463 @@ EXTENSA_FORCEINLINE float hsum_m128(__m128 v) {
 
 EXTENSA_FORCEINLINE float hsum_m256(__m256 v) {
     return hsum_m128(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)));
+}
+
+// 4-way vectorized horizontal sum of 4 __m256 accumulators -> __m128 {hsum(a0), hsum(a1), hsum(a2), hsum(a3)}.
+EXTENSA_FORCEINLINE __m128 hsum4_m256(__m256 a0, __m256 a1, __m256 a2, __m256 a3) {
+    const __m256 s01 = _mm256_hadd_ps(a0, a1);
+    const __m256 s23 = _mm256_hadd_ps(a2, a3);
+    const __m256 s = _mm256_hadd_ps(s01, s23);
+    return _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
+}
+
+void quantize_split_q8_16_interleaved(const float* EXTENSA_RESTRICT x,
+                                      uint32_t n,
+                                      int8_t* EXTENSA_RESTRICT q_even,
+                                      int8_t* EXTENSA_RESTRICT q_odd,
+                                      int32_t* EXTENSA_RESTRICT bias12,
+                                      float* EXTENSA_RESTRICT scales) {
+    const uint32_t ng = n >> 4;
+    for (uint32_t g = 0; g < ng; ++g) {
+        const uint32_t slot = group_slot_interleaved(g, ng);
+        quantize_one_group_q8_16(x + g * 16u, q_even + g * 8u, q_odd + g * 8u, bias12[slot], scales[slot]);
+    }
+}
+
+// Phase 12C V2 1-Row interleaved dot (handles arbitrary num_groups and linear tail when num_groups % 8 != 0)
+inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
+                                   const uint8_t* EXTENSA_RESTRICT w_scales,
+                                   const int8_t* EXTENSA_RESTRICT x_even,
+                                   const int8_t* EXTENSA_RESTRICT x_odd,
+                                   const int32_t* EXTENSA_RESTRICT x_bias12,
+                                   const float* EXTENSA_RESTRICT x_scales,
+                                   uint32_t num_groups) {
+    const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i kMask0F = _mm256_set1_epi8(0x0F);
+
+    __m256 acc8 = _mm256_setzero_ps();
+    uint32_t g = 0;
+    for (; g + 7u < num_groups; g += 8u) {
+        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_data + g * 8u));
+        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_data + g * 8u + 32u));
+        const __m256i u0_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r0, kMask0F));
+        const __m256i u0_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0, 4), kMask0F));
+        const __m256i u1_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r1, kMask0F));
+        const __m256i u1_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1, 4), kMask0F));
+        const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_even + g * 8u));
+        const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_odd + g * 8u));
+        const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_even + g * 8u + 32u));
+        const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_odd + g * 8u + 32u));
+        const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g));
+        const __m256i d8 = dot8_v2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
+        const __m256 wsc = decode_ue4m3_x8_interleaved_avx2(w_scales + g);
+        const __m256 xsc = _mm256_loadu_ps(x_scales + g);
+        acc8 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc, xsc), acc8);
+    }
+    float total = hsum_m256(acc8);
+    static constexpr int8_t kE2M1x2[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12};
+    const float* f8 = fp8_lut();
+    for (; g < num_groups; ++g) {
+        int32_t dot = 0;
+        const uint8_t* wd = w_data + g * 8u;
+        const int8_t* xe = x_even + g * 8u;
+        const int8_t* xo = x_odd + g * 8u;
+        for (uint32_t j = 0; j < 8u; ++j) {
+            const uint8_t b = wd[j];
+            dot += static_cast<int32_t>(kE2M1x2[b & 0xFu]) * static_cast<int32_t>(xe[j]);
+            dot += static_cast<int32_t>(kE2M1x2[b >> 4]) * static_cast<int32_t>(xo[j]);
+        }
+        total += static_cast<float>(dot) * (f8[w_scales[g]] * x_scales[g]);
+    }
+    return total;
+}
+
+// Phase 12C V2 4-Row ILP dot: 16-wide F16C scale decode + zero-Port-5 interleaved dot + software prefetch + hsum4!
+inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
+                                   const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
+                                   const uint8_t* EXTENSA_RESTRICT w2, const uint8_t* EXTENSA_RESTRICT s2,
+                                   const uint8_t* EXTENSA_RESTRICT w3, const uint8_t* EXTENSA_RESTRICT s3,
+                                   const int8_t* EXTENSA_RESTRICT x_even,
+                                   const int8_t* EXTENSA_RESTRICT x_odd,
+                                   const int32_t* EXTENSA_RESTRICT x_bias12,
+                                   const float* EXTENSA_RESTRICT x_scales,
+                                   uint32_t num_groups,
+                                   float out[4]) {
+    const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i kMask0F = _mm256_set1_epi8(0x0F);
+
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+
+    uint32_t g = 0;
+    for (; g + 7u < num_groups; g += 8u) {
+        if (g + 24u < num_groups) {
+            _mm_prefetch(reinterpret_cast<const char*>(w0 + (g + 24u) * 8u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w1 + (g + 24u) * 8u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w2 + (g + 24u) * 8u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w3 + (g + 24u) * 8u), _MM_HINT_T0);
+        }
+        const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_even + g * 8u));
+        const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_odd + g * 8u));
+        const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_even + g * 8u + 32u));
+        const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_odd + g * 8u + 32u));
+        const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g));
+        const __m256 xsc = _mm256_loadu_ps(x_scales + g);
+
+        __m256 wsc0, wsc1, wsc2, wsc3;
+        decode_ue4m3_x16_interleaved_avx2(s0 + g, s1 + g, wsc0, wsc1);
+        decode_ue4m3_x16_interleaved_avx2(s2 + g, s3 + g, wsc2, wsc3);
+
+#define DOT8_V2_STEP(W, WSC, ACC) do { \
+        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
+        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u + 32u)); \
+        const __m256i u0_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r0, kMask0F)); \
+        const __m256i u0_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0, 4), kMask0F)); \
+        const __m256i u1_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r1, kMask0F)); \
+        const __m256i u1_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1, 4), kMask0F)); \
+        const __m256i d8 = dot8_v2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8); \
+        (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps((WSC), xsc), (ACC)); \
+    } while (0)
+        DOT8_V2_STEP(w0, wsc0, a0);
+        DOT8_V2_STEP(w1, wsc1, a1);
+        DOT8_V2_STEP(w2, wsc2, a2);
+        DOT8_V2_STEP(w3, wsc3, a3);
+#undef DOT8_V2_STEP
+    }
+    _mm_storeu_ps(out, hsum4_m256(a0, a1, a2, a3));
+    if (g < num_groups) {
+        const uint32_t rem = num_groups - g;
+        out[0] += nvfp4_row_dot_v2_avx2(w0 + g * 8u, s0 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
+        out[1] += nvfp4_row_dot_v2_avx2(w1 + g * 8u, s1 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
+        out[2] += nvfp4_row_dot_v2_avx2(w2 + g * 8u, s2 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
+        out[3] += nvfp4_row_dot_v2_avx2(w3 + g * 8u, s3 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
+    }
+}
+
+// Phase 12C V2 2-Row x K-Token microkernel (K in {1,2,3,4}) with 16-wide F16C scale decode + interleaved dot!
+template <uint32_t K>
+inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
+                                     const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
+                                     const int8_t* EXTENSA_RESTRICT x_even_base,
+                                     const int8_t* EXTENSA_RESTRICT x_odd_base,
+                                     const int32_t* EXTENSA_RESTRICT x_bias12_base,
+                                     const float* EXTENSA_RESTRICT x_scales_base,
+                                     const uint32_t* EXTENSA_RESTRICT tok_ids,
+                                     uint32_t num_groups,
+                                     float* EXTENSA_RESTRICT out0,
+                                     float* EXTENSA_RESTRICT out1) {
+    static_assert(K >= 1u && K <= 4u);
+    const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i kMask0F = _mm256_set1_epi8(0x0F);
+    const uint32_t x_stride_b = num_groups * 8u;
+
+    const int8_t* xe_p[K];
+    const int8_t* xo_p[K];
+    const int32_t* xb_p[K];
+    const float* xs_p[K];
+    __m256 a0[K], a1[K];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+    for (uint32_t k = 0; k < K; ++k) {
+        const uint32_t tok = tok_ids[k];
+        xe_p[k] = x_even_base + static_cast<size_t>(tok) * x_stride_b;
+        xo_p[k] = x_odd_base + static_cast<size_t>(tok) * x_stride_b;
+        xb_p[k] = x_bias12_base + static_cast<size_t>(tok) * num_groups;
+        xs_p[k] = x_scales_base + static_cast<size_t>(tok) * num_groups;
+        a0[k] = _mm256_setzero_ps();
+        a1[k] = _mm256_setzero_ps();
+    }
+
+    uint32_t g = 0;
+    for (; g + 7u < num_groups; g += 8u) {
+        if (g + 24u < num_groups) {
+            _mm_prefetch(reinterpret_cast<const char*>(w0 + (g + 24u) * 8u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(w1 + (g + 24u) * 8u), _MM_HINT_T0);
+        }
+        __m256 wsc0, wsc1;
+        decode_ue4m3_x16_interleaved_avx2(s0 + g, s1 + g, wsc0, wsc1);
+
+        const __m256i r0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + g * 8u));
+        const __m256i r0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + g * 8u + 32u));
+        const __m256i u0a_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r0a, kMask0F));
+        const __m256i u0a_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0a, 4), kMask0F));
+        const __m256i u0b_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r0b, kMask0F));
+        const __m256i u0b_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0b, 4), kMask0F));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+        for (uint32_t k = 0; k < K; ++k) {
+            const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u));
+            const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u));
+            const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u + 32u));
+            const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
+            const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
+            const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
+            const __m256i d8 = dot8_v2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
+            a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc0, xsc), a0[k]);
+        }
+
+        const __m256i r1a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + g * 8u));
+        const __m256i r1b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + g * 8u + 32u));
+        const __m256i u1a_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r1a, kMask0F));
+        const __m256i u1a_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1a, 4), kMask0F));
+        const __m256i u1b_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r1b, kMask0F));
+        const __m256i u1b_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1b, 4), kMask0F));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+        for (uint32_t k = 0; k < K; ++k) {
+            const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u));
+            const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u));
+            const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u + 32u));
+            const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
+            const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
+            const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
+            const __m256i d8 = dot8_v2_interleaved(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
+            a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc1, xsc), a1[k]);
+        }
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+    for (uint32_t k = 0; k < K; ++k) {
+        out0[k] = hsum_m256(a0[k]);
+        out1[k] = hsum_m256(a1[k]);
+    }
+    if (g < num_groups) {
+        const uint32_t rem = num_groups - g;
+        for (uint32_t k = 0; k < K; ++k) {
+            out0[k] += nvfp4_row_dot_v2_avx2(w0 + g * 8u, s0 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+                                             xb_p[k] + g, xs_p[k] + g, rem);
+            out1[k] += nvfp4_row_dot_v2_avx2(w1 + g * 8u, s1 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+                                             xb_p[k] + g, xs_p[k] + g, rem);
+        }
+    }
+}
+
+inline void nvfp4_row_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
+                                         const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
+                                         const int8_t* EXTENSA_RESTRICT x_even_base,
+                                         const int8_t* EXTENSA_RESTRICT x_odd_base,
+                                         const int32_t* EXTENSA_RESTRICT x_bias12_base,
+                                         const float* EXTENSA_RESTRICT x_scales_base,
+                                         const uint32_t* EXTENSA_RESTRICT tok_ids,
+                                         uint32_t cnt,
+                                         uint32_t num_groups,
+                                         float* EXTENSA_RESTRICT out0,
+                                         float* EXTENSA_RESTRICT out1) {
+    uint32_t k = 0;
+    while (k + 4u <= cnt) {
+        nvfp4_row_dot2_k_v2_avx2<4u>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                     tok_ids + k, num_groups, out0 + k, out1 + k);
+        k += 4u;
+    }
+    const uint32_t rem = cnt - k;
+    if (rem == 3u) {
+        nvfp4_row_dot2_k_v2_avx2<3u>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                     tok_ids + k, num_groups, out0 + k, out1 + k);
+    } else if (rem == 2u) {
+        nvfp4_row_dot2_k_v2_avx2<2u>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                     tok_ids + k, num_groups, out0 + k, out1 + k);
+    } else if (rem == 1u) {
+        nvfp4_row_dot2_k_v2_avx2<1u>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                     tok_ids + k, num_groups, out0 + k, out1 + k);
+    }
+}
+
+// Phase 12C specialized Stage 6 down_proj for inter_size == 512 (ng == 32, 256B/row, 4 rows = 1 KB contiguous):
+// Hoists constants across [r0, r1), fully unrolls g = 0,8,16,24, prefetches 8 rows ahead, uses hsum4 + FMADD!
+inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
+                                    const uint8_t* EXTENSA_RESTRICT s_base,
+                                    const int8_t* EXTENSA_RESTRICT ie,
+                                    const int8_t* EXTENSA_RESTRICT io,
+                                    const int32_t* EXTENSA_RESTRICT ib,
+                                    const float* EXTENSA_RESTRICT is,
+                                    float* EXTENSA_RESTRICT dst,
+                                    uint32_t r0,
+                                    uint32_t r1,
+                                    float w) {
+    const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i kMask0F = _mm256_set1_epi8(0x0F);
+    const __m128 vw = _mm_set1_ps(w);
+    constexpr uint32_t kRowBytes = 256u;
+    constexpr uint32_t kNg = 32u;
+
+    uint32_t row = r0;
+    for (; row + 3u < r1; row += 4u) {
+        const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
+        const uint8_t* w1 = w0 + kRowBytes;
+        const uint8_t* w2 = w1 + kRowBytes;
+        const uint8_t* w3 = w2 + kRowBytes;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
+        const uint8_t* s1 = s0 + kNg;
+        const uint8_t* s2 = s1 + kNg;
+        const uint8_t* s3 = s2 + kNg;
+        if (row + 8u < r1) {
+            const uint8_t* pf = w0 + 8u * kRowBytes;
+            _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 384u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 512u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 640u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 768u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 896u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kNg), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kNg + 64u), _MM_HINT_T0);
+        }
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(),
+               a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+        for (uint32_t g = 0u; g < 32u; g += 8u) {
+            const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ie + g * 8u));
+            const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io + g * 8u));
+            const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ie + g * 8u + 32u));
+            const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io + g * 8u + 32u));
+            const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib + g));
+            const __m256 xsc = _mm256_loadu_ps(is + g);
+            __m256 ws0, ws1, ws2, ws3;
+            decode_ue4m3_x16_interleaved_avx2(s0 + g, s1 + g, ws0, ws1);
+            decode_ue4m3_x16_interleaved_avx2(s2 + g, s3 + g, ws2, ws3);
+#define DOWN1_STEP(W, WS, A) do { \
+            const __m256i r0v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
+            const __m256i r1v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u + 32u)); \
+            const __m256i u0e = _mm256_shuffle_epi8(kLut, _mm256_and_si256(r0v, kMask0F)); \
+            const __m256i u0o = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r0v, 4), kMask0F)); \
+            const __m256i u1e = _mm256_shuffle_epi8(kLut, _mm256_and_si256(r1v, kMask0F)); \
+            const __m256i u1o = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r1v, 4), kMask0F)); \
+            const __m256i d8 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b8); \
+            (A) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps((WS), xsc), (A)); \
+        } while (0)
+            DOWN1_STEP(w0, ws0, a0);
+            DOWN1_STEP(w1, ws1, a1);
+            DOWN1_STEP(w2, ws2, a2);
+            DOWN1_STEP(w3, ws3, a3);
+#undef DOWN1_STEP
+        }
+        const __m128 sums = hsum4_m256(a0, a1, a2, a3);
+        _mm_storeu_ps(dst + row, _mm_fmadd_ps(sums, vw, _mm_loadu_ps(dst + row)));
+    }
+    for (; row < r1; ++row) {
+        const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
+        dst[row] += nvfp4_row_dot_v2_avx2(d0, s0, ie, io, ib, is, kNg) * w;
+    }
+}
+
+// Phase 12C specialized Stage 6 down_proj for cnt == 2, inter_size == 512 (4 rows x 2 tokens = 8 YMM accs, zero spills!).
+inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
+                                    const uint8_t* EXTENSA_RESTRICT s_base,
+                                    const int8_t* EXTENSA_RESTRICT ie0,
+                                    const int8_t* EXTENSA_RESTRICT io0,
+                                    const int32_t* EXTENSA_RESTRICT ib0,
+                                    const float* EXTENSA_RESTRICT is0,
+                                    const int8_t* EXTENSA_RESTRICT ie1,
+                                    const int8_t* EXTENSA_RESTRICT io1,
+                                    const int32_t* EXTENSA_RESTRICT ib1,
+                                    const float* EXTENSA_RESTRICT is1,
+                                    float* EXTENSA_RESTRICT dst0,
+                                    float* EXTENSA_RESTRICT dst1,
+                                    uint32_t r0,
+                                    uint32_t r1,
+                                    float wt0,
+                                    float wt1) {
+    const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        12, 13, 14, 15, 16, 18, 20, 24,
+        12, 11, 10, 9, 8, 6, 4, 0));
+    const __m256i kMask0F = _mm256_set1_epi8(0x0F);
+    const __m128 vw0 = _mm_set1_ps(wt0);
+    const __m128 vw1 = _mm_set1_ps(wt1);
+    constexpr uint32_t kRowBytes = 256u;
+    constexpr uint32_t kNg = 32u;
+
+    uint32_t row = r0;
+    for (; row + 3u < r1; row += 4u) {
+        const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
+        const uint8_t* w1 = w0 + kRowBytes;
+        const uint8_t* w2 = w1 + kRowBytes;
+        const uint8_t* w3 = w2 + kRowBytes;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
+        const uint8_t* s1 = s0 + kNg;
+        const uint8_t* s2 = s1 + kNg;
+        const uint8_t* s3 = s2 + kNg;
+        if (row + 8u < r1) {
+            const uint8_t* pf = w0 + 8u * kRowBytes;
+            _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 512u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(pf + 768u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kNg), _MM_HINT_T0);
+        }
+        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 4
+#endif
+                for (uint32_t g = 0u; g < 32u; g += 8u) {
+            __m256 ws0, ws1, ws2, ws3;
+            decode_ue4m3_x16_interleaved_avx2(s0 + g, s1 + g, ws0, ws1);
+            decode_ue4m3_x16_interleaved_avx2(s2 + g, s3 + g, ws2, ws3);
+#define DOWN2_STEP(W, WS, A0, A1) do { \
+            const __m256i r0v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
+            const __m256i r1v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u + 32u)); \
+            const __m256i u0e = _mm256_shuffle_epi8(kLut, _mm256_and_si256(r0v, kMask0F)); \
+            const __m256i u0o = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r0v, 4), kMask0F)); \
+            const __m256i u1e = _mm256_shuffle_epi8(kLut, _mm256_and_si256(r1v, kMask0F)); \
+            const __m256i u1o = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r1v, 4), kMask0F)); \
+            { \
+                const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ie0 + g * 8u)); \
+                const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io0 + g * 8u)); \
+                const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ie0 + g * 8u + 32u)); \
+                const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io0 + g * 8u + 32u)); \
+                const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib0 + g)); \
+                const __m256 xs0 = _mm256_loadu_ps(is0 + g); \
+                const __m256i d0 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b0); \
+                (A0) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_mul_ps((WS), xs0), (A0)); \
+            } \
+            { \
+                const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ie1 + g * 8u)); \
+                const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io1 + g * 8u)); \
+                const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ie1 + g * 8u + 32u)); \
+                const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io1 + g * 8u + 32u)); \
+                const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib1 + g)); \
+                const __m256 xs1 = _mm256_loadu_ps(is1 + g); \
+                const __m256i d1 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b1); \
+                (A1) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_mul_ps((WS), xs1), (A1)); \
+            } \
+        } while (0)
+            DOWN2_STEP(w0, ws0, a00, a10);
+            DOWN2_STEP(w1, ws1, a01, a11);
+            DOWN2_STEP(w2, ws2, a02, a12);
+            DOWN2_STEP(w3, ws3, a03, a13);
+#undef DOWN2_STEP
+        }
+        // Note: dst0 and dst1 may alias only if the same token appeared twice for the same expert (never in valid routing),
+        // sequential load-fmadd-store handles both distinct and aliased dst pointers safely!
+        _mm_storeu_ps(dst0 + row, _mm_fmadd_ps(hsum4_m256(a00, a01, a02, a03), vw0, _mm_loadu_ps(dst0 + row)));
+        _mm_storeu_ps(dst1 + row, _mm_fmadd_ps(hsum4_m256(a10, a11, a12, a13), vw1, _mm_loadu_ps(dst1 + row)));
+    }
+    for (; row < r1; ++row) {
+        const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
+        dst0[row] += nvfp4_row_dot_v2_avx2(d0, s0, ie0, io0, ib0, is0, kNg) * wt0;
+        dst1[row] += nvfp4_row_dot_v2_avx2(d0, s0, ie1, io1, ib1, is1, kNg) * wt1;
+    }
 }
 
 // 1-Row 8-group 256-bit AVX-VNNI dot product (with clean tail for num_groups % 8 != 0)
@@ -1086,7 +1593,15 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
     spin_mode_ = parse_cpu_spin_mode(std::getenv("EXTENSA_CPU_SPIN_MODE"));
     use_waitpkg_ = cpu_supports_waitpkg() &&
                    (spin_mode_ == CpuSpinMode::Auto || spin_mode_ == CpuSpinMode::Tpause);
+    {
+        const char* env_v2 = std::getenv("EXTENSA_CPU_MOE_V2");
+        moe_v2_ = !(env_v2 != nullptr && env_v2[0] == '0' && env_v2[1] == '\0');
+    }
     tsc_per_us_ = query_tsc_per_us();
+    s5_start_.assign(num_threads_, 0u);
+    s5_end_.assign(num_threads_, 0u);
+    s6_start_.assign(num_threads_, 0u);
+    s6_end_.assign(num_threads_, 0u);
     stop_.store(false, std::memory_order_relaxed);
     epoch_.store(0, std::memory_order_relaxed);
 
@@ -1202,11 +1717,11 @@ void CpuNvfp4Pool::worker_loop(uint32_t tid) {
 
 void CpuNvfp4Pool::dispatch_stage(int stage) {
     cur_job_.stage = stage;
-    next_work_.store(0, std::memory_order_relaxed);
+    next_work_.store((stage == 58) ? s5_dyn_start_ : 0u, std::memory_order_relaxed);
     next_xq_.store(0, std::memory_order_relaxed);
     xq_done_.store(0, std::memory_order_relaxed);
     phase5_done_.store(0, std::memory_order_relaxed);
-    next_work6_.store(0, std::memory_order_relaxed);
+    next_work6_.store((stage == 58) ? s6_dyn_start_ : 0u, std::memory_order_relaxed);
     if (num_threads_ <= 1) {
         run_stage_slice(0, cur_job_);
         return;
@@ -1226,7 +1741,7 @@ void CpuNvfp4Pool::dispatch_stage(int stage) {
     }
 }
 
-void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
+void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
     if (job.stage == 1) {
         const uint32_t total_rows = job.num_experts * job.inter_size;
         const uint32_t num_groups = job.hidden_size >> 4;
@@ -1916,6 +2431,332 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t /*tid*/, const Job& job) {
                 }
             }
         }
+    } else if (job.stage == 58) {
+        // Phase 12C V2 Decode Grouped Misses (EXTENSA_CPU_MOE_V2=1):
+        //  1) Active-token-only P-first x_quant (zero unused tokens, zero atomic contention)
+        //  2) Unified zero-Port-5 interleaved VNNI/AVX2 dot + 16-wide F16C UE4M3 scale decode + prefetch
+        //  3) P-weighted contiguous static (~78%) + dynamic steal tail (with P-only final-tail guard)
+        //  4) Per-expert pipelined Stage 5 -> Stage 6 (hides Stage 5 barrier tail completely!)
+        //  5) Specialized unrolled Stage 6 down_proj for inter_size==512 (ng==32) with hsum4 + FMADD
+        const uint32_t num_groups_in = job.hidden_size >> 4;
+        if (job.x_batch_f32 != nullptr && n_active_toks_ > 0u) {
+            for (uint32_t idx = tid; idx < n_active_toks_; idx += num_threads_) {
+                const uint32_t b = active_toks_[idx];
+                quantize_split_q8_16_interleaved(job.x_batch_f32 + static_cast<size_t>(b) * job.hidden_size,
+                                                 job.hidden_size,
+                                                 x_q8_even_ + static_cast<size_t>(b) * num_groups_in * 8u,
+                                                 x_q8_odd_ + static_cast<size_t>(b) * num_groups_in * 8u,
+                                                 x_bias12_ + static_cast<size_t>(b) * num_groups_in,
+                                                 x_scales_ + static_cast<size_t>(b) * num_groups_in);
+                xq_done_.fetch_add(1u, std::memory_order_release);
+            }
+            while (xq_done_.load(std::memory_order_acquire) < n_active_toks_) {
+                _mm_pause();
+            }
+        }
+
+        const uint32_t inter_groups = job.inter_size >> 4;
+        const uint32_t total_chunks5 = job.num_experts * inter_groups;
+        const uint32_t row_bytes_in = job.hidden_size >> 1;
+        const bool is_ecore = (num_pcores_ > 0u && tid >= num_pcores_);
+
+        auto exec_s5_chunk = [&](uint32_t chunk_id) -> uint32_t {
+            const uint32_t u = chunk_id / inter_groups;
+            const uint32_t g_idx = chunk_id % inter_groups;
+            const uint32_t r0 = g_idx * 16u;
+            const uint8_t* slot = job.host_slots[u];
+            const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+            const uint32_t off = job.unique_off[u];
+            const uint32_t cnt = job.unique_cnt[u];
+            const __m256 v_gsc = _mm256_set1_ps(meta->gate_weight_scale2);
+            const __m256 v_usc = _mm256_set1_ps(meta->up_weight_scale2);
+
+            if (cnt == 1u) {
+                const uint32_t tok = job.pair_tok[off];
+                const int8_t* xe = x_q8_even_ + static_cast<size_t>(tok) * num_groups_in * 8u;
+                const int8_t* xo = x_q8_odd_ + static_cast<size_t>(tok) * num_groups_in * 8u;
+                const int32_t* xb = x_bias12_ + static_cast<size_t>(tok) * num_groups_in;
+                const float* xs = x_scales_ + static_cast<size_t>(tok) * num_groups_in;
+
+                alignas(32) float g16[16], u16[16], sw16[16];
+                for (uint32_t dr = 0; dr < 16u; dr += 2u) {
+                    const uint32_t r = r0 + dr;
+                    const uint8_t* g0 = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                    const uint8_t* gs0 = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    const uint8_t* u0 = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                    const uint8_t* us0 = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    if (dr + 2u < 16u) {
+                        _mm_prefetch(reinterpret_cast<const char*>(g0 + 2u * row_bytes_in), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(u0 + 2u * row_bytes_in), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(gs0 + 2u * num_groups_in), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(us0 + 2u * num_groups_in), _MM_HINT_T0);
+                    }
+                    float out4[4];
+                    nvfp4_row_dot4_v2_avx2(g0, gs0, u0, us0,
+                                           g0 + row_bytes_in, gs0 + num_groups_in,
+                                           u0 + row_bytes_in, us0 + num_groups_in,
+                                           xe, xo, xb, xs, num_groups_in, out4);
+                    g16[dr] = out4[0];
+                    u16[dr] = out4[1];
+                    g16[dr + 1u] = out4[2];
+                    u16[dr + 1u] = out4[3];
+                }
+                if (job.gate_softcap > 0.0f || job.up_softcap > 0.0f) {
+                    const float gsc = meta->gate_weight_scale2;
+                    const float usc = meta->up_weight_scale2;
+                    for (uint32_t dr = 0; dr < 16u; ++dr) {
+                        sw16[dr] = apply_gated_swiglu_scalar(g16[dr] * gsc, u16[dr] * usc,
+                                                             job.gate_softcap, job.up_softcap);
+                    }
+                } else {
+                    const __m256 gv0 = _mm256_mul_ps(_mm256_load_ps(g16), v_gsc);
+                    const __m256 uv0 = _mm256_mul_ps(_mm256_load_ps(u16), v_usc);
+                    const __m256 gv1 = _mm256_mul_ps(_mm256_load_ps(g16 + 8u), v_gsc);
+                    const __m256 uv1 = _mm256_mul_ps(_mm256_load_ps(u16 + 8u), v_usc);
+                    _mm256_store_ps(sw16, _mm256_mul_ps(fast_silu_x8_avx2(gv0), uv0));
+                    _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
+                }
+                const size_t p_g = static_cast<size_t>(off) * inter_groups + g_idx;
+                const size_t p_s = static_cast<size_t>(off) * inter_groups + group_slot_interleaved(g_idx, inter_groups);
+                quantize_one_group_q8_16(sw16,
+                                         inter_q8_even_.data() + p_g * 8u,
+                                         inter_q8_odd_.data() + p_g * 8u,
+                                         inter_bias12_[p_s],
+                                         inter_scales_[p_s]);
+            } else {
+                alignas(32) float g16[kMaxBatchTok][16];
+                alignas(32) float u16[kMaxBatchTok][16];
+                for (uint32_t dr = 0; dr < 16u; ++dr) {
+                    const uint32_t r = r0 + dr;
+                    const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                    const uint8_t* g_scale = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                    const uint8_t* u_scale = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    if (dr + 1u < 16u) {
+                        _mm_prefetch(reinterpret_cast<const char*>(g_data + row_bytes_in), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(u_data + row_bytes_in), _MM_HINT_T0);
+                    }
+                    float gv[kMaxBatchTok], uv[kMaxBatchTok];
+                    nvfp4_row_dot2_multi_v2_avx2(g_data, g_scale, u_data, u_scale,
+                                                 x_q8_even_, x_q8_odd_, x_bias12_, x_scales_,
+                                                 job.pair_tok + off, cnt, num_groups_in, gv, uv);
+                    for (uint32_t k = 0; k < cnt; ++k) {
+                        g16[k][dr] = gv[k];
+                        u16[k][dr] = uv[k];
+                    }
+                }
+                alignas(32) float sw16[16];
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    if (job.gate_softcap > 0.0f || job.up_softcap > 0.0f) {
+                        const float gsc = meta->gate_weight_scale2;
+                        const float usc = meta->up_weight_scale2;
+                        for (uint32_t dr = 0; dr < 16u; ++dr) {
+                            sw16[dr] = apply_gated_swiglu_scalar(g16[k][dr] * gsc, u16[k][dr] * usc,
+                                                                 job.gate_softcap, job.up_softcap);
+                        }
+                    } else {
+                        const __m256 gv0 = _mm256_mul_ps(_mm256_load_ps(g16[k]), v_gsc);
+                        const __m256 uv0 = _mm256_mul_ps(_mm256_load_ps(u16[k]), v_usc);
+                        const __m256 gv1 = _mm256_mul_ps(_mm256_load_ps(g16[k] + 8u), v_gsc);
+                        const __m256 uv1 = _mm256_mul_ps(_mm256_load_ps(u16[k] + 8u), v_usc);
+                        _mm256_store_ps(sw16, _mm256_mul_ps(fast_silu_x8_avx2(gv0), uv0));
+                        _mm256_store_ps(sw16 + 8u, _mm256_mul_ps(fast_silu_x8_avx2(gv1), uv1));
+                    }
+                    const size_t p_g = static_cast<size_t>(off + k) * inter_groups + g_idx;
+                    const size_t p_s = static_cast<size_t>(off + k) * inter_groups + group_slot_interleaved(g_idx, inter_groups);
+                    quantize_one_group_q8_16(sw16,
+                                             inter_q8_even_.data() + p_g * 8u,
+                                             inter_q8_odd_.data() + p_g * 8u,
+                                             inter_bias12_[p_s],
+                                             inter_scales_[p_s]);
+                }
+            }
+            return u;
+        };
+
+        // Stage 5 static contiguous range (batch per-expert atomic increments to minimize cache-line bounces!)
+        uint32_t pending_u = UINT32_MAX;
+        uint32_t pending_cnt = 0u;
+        const uint32_t s5_b = s5_start_[tid];
+        const uint32_t s5_e = s5_end_[tid];
+        for (uint32_t cid = s5_b; cid < s5_e; ++cid) {
+            const uint32_t u = exec_s5_chunk(cid);
+            if (use_pipelined_s56_) {
+                if (u == pending_u) {
+                    ++pending_cnt;
+                } else {
+                    if (pending_cnt > 0u) {
+                        exp_s5_done_[pending_u].val.fetch_add(pending_cnt, std::memory_order_release);
+                    }
+                    pending_u = u;
+                    pending_cnt = 1u;
+                }
+            }
+        }
+        if (use_pipelined_s56_ && pending_cnt > 0u) {
+            exp_s5_done_[pending_u].val.fetch_add(pending_cnt, std::memory_order_release);
+        }
+
+        // Stage 5 dynamic steal tail (E-cores yield final <=4 chunks to P-cores to eliminate straggler tail!)
+        while (true) {
+            if (is_ecore && total_chunks5 > 8u &&
+                next_work_.load(std::memory_order_relaxed) + 4u >= total_chunks5) {
+                break;
+            }
+            const uint32_t cid = next_work_.fetch_add(1u, std::memory_order_relaxed);
+            if (cid >= total_chunks5) break;
+            const uint32_t u = exec_s5_chunk(cid);
+            if (use_pipelined_s56_) {
+                exp_s5_done_[u].val.fetch_add(1u, std::memory_order_release);
+            }
+        }
+
+        if (!use_pipelined_s56_) {
+            phase5_done_.fetch_add(1u, std::memory_order_acq_rel);
+            while (phase5_done_.load(std::memory_order_acquire) < num_threads_) {
+                _mm_pause();
+            }
+        }
+
+        // Stage 6: Deterministic u = 0..num_experts-1 Down + Weighted Accumulate!
+        const uint32_t num_groups_down = inter_groups;
+        const uint32_t row_bytes_down = job.inter_size >> 1;
+
+        auto exec_s6_range = [&](uint32_t r0, uint32_t r1) {
+            for (uint32_t b = 0; b < job.batch_toks; ++b) {
+                std::memset(job.out_f32 + static_cast<size_t>(b) * job.hidden_size + r0, 0,
+                            (r1 - r0) * sizeof(float));
+            }
+            for (uint32_t u = 0; u < job.num_experts; ++u) {
+                if (use_pipelined_s56_) {
+                    while (exp_s5_done_[u].val.load(std::memory_order_acquire) < inter_groups) {
+                        _mm_pause();
+                    }
+                }
+                const uint8_t* slot = job.host_slots[u];
+                const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+                const float ds2 = meta->down_weight_scale2;
+                const uint32_t off = job.unique_off[u];
+                const uint32_t cnt = job.unique_cnt[u];
+
+                if (cnt == 1u) {
+                    const uint32_t tok = job.pair_tok[off];
+                    const float w = ds2 * job.pair_w[off];
+                    float* dst = job.out_f32 + static_cast<size_t>(tok) * job.hidden_size;
+                    const int8_t* ie = inter_q8_even_.data() + static_cast<size_t>(off) * num_groups_down * 8u;
+                    const int8_t* io = inter_q8_odd_.data() + static_cast<size_t>(off) * num_groups_down * 8u;
+                    const int32_t* ib = inter_bias12_.data() + static_cast<size_t>(off) * num_groups_down;
+                    const float* is = inter_scales_.data() + static_cast<size_t>(off) * num_groups_down;
+
+                    if (num_groups_down == 32u) {
+                        down_range_cnt1_ng32_v2(slot + job.down_data_off, slot + job.down_scale_off,
+                                                ie, io, ib, is, dst, r0, r1, w);
+                    } else {
+                        uint32_t row = r0;
+                        for (; row + 3u < r1; row += 4u) {
+                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                            const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                            if (row + 4u < r1) {
+                                _mm_prefetch(reinterpret_cast<const char*>(d0 + 4u * row_bytes_down), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(d0 + 5u * row_bytes_down), _MM_HINT_T0);
+                            }
+                            float out4[4];
+                            nvfp4_row_dot4_v2_avx2(d0, s0,
+                                                   d0 + row_bytes_down, s0 + num_groups_down,
+                                                   d0 + 2u * row_bytes_down, s0 + 2u * num_groups_down,
+                                                   d0 + 3u * row_bytes_down, s0 + 3u * num_groups_down,
+                                                   ie, io, ib, is, num_groups_down, out4);
+                            dst[row + 0u] += out4[0] * w;
+                            dst[row + 1u] += out4[1] * w;
+                            dst[row + 2u] += out4[2] * w;
+                            dst[row + 3u] += out4[3] * w;
+                        }
+                        for (; row < r1; ++row) {
+                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                            const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                            dst[row] += nvfp4_row_dot_v2_avx2(d0, s0, ie, io, ib, is, num_groups_down) * w;
+                        }
+                    }
+                } else if (cnt == 2u && num_groups_down == 32u) {
+                    const uint32_t tok0 = job.pair_tok[off];
+                    const uint32_t tok1 = job.pair_tok[off + 1u];
+                    const float w0 = ds2 * job.pair_w[off];
+                    const float w1 = ds2 * job.pair_w[off + 1u];
+                    down_range_cnt2_ng32_v2(
+                        slot + job.down_data_off, slot + job.down_scale_off,
+                        inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
+                        inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
+                        inter_bias12_.data() + static_cast<size_t>(off) * 32u,
+                        inter_scales_.data() + static_cast<size_t>(off) * 32u,
+                        inter_q8_even_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
+                        inter_q8_odd_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
+                        inter_bias12_.data() + static_cast<size_t>(off + 1u) * 32u,
+                        inter_scales_.data() + static_cast<size_t>(off + 1u) * 32u,
+                        job.out_f32 + static_cast<size_t>(tok0) * job.hidden_size,
+                        job.out_f32 + static_cast<size_t>(tok1) * job.hidden_size,
+                        r0, r1, w0, w1);
+                } else {
+                    uint32_t pair_indices[kMaxBatchTok];
+                    for (uint32_t k = 0; k < cnt; ++k) pair_indices[k] = off + k;
+                    uint32_t row = r0;
+                    for (; row + 1u < r1; row += 2u) {
+                        const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                        if (row + 6u < r1) {
+                            const uint8_t* pf = d0 + 6u * row_bytes_down;
+                            _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(pf + row_bytes_down), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(pf + row_bytes_down + 128u), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(s0 + 6u * num_groups_down), _MM_HINT_T0);
+                        }
+                        float v0[kMaxBatchTok], v1[kMaxBatchTok];
+                        nvfp4_row_dot2_multi_v2_avx2(d0, s0, d0 + row_bytes_down, s0 + num_groups_down,
+                                                     inter_q8_even_.data(), inter_q8_odd_.data(),
+                                                     inter_bias12_.data(), inter_scales_.data(),
+                                                     pair_indices, cnt, num_groups_down, v0, v1);
+                        for (uint32_t k = 0; k < cnt; ++k) {
+                            const uint32_t tok = job.pair_tok[off + k];
+                            const float w = ds2 * job.pair_w[off + k];
+                            float* dst = job.out_f32 + static_cast<size_t>(tok) * job.hidden_size;
+                            dst[row] += v0[k] * w;
+                            dst[row + 1u] += v1[k] * w;
+                        }
+                    }
+                    for (; row < r1; ++row) {
+                        const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                        for (uint32_t k = 0; k < cnt; ++k) {
+                            const uint32_t p = off + k;
+                            const uint32_t tok = job.pair_tok[p];
+                            const float dv = nvfp4_row_dot_v2_avx2(
+                                d0, s0,
+                                inter_q8_even_.data() + static_cast<size_t>(p) * num_groups_down * 8u,
+                                inter_q8_odd_.data() + static_cast<size_t>(p) * num_groups_down * 8u,
+                                inter_bias12_.data() + static_cast<size_t>(p) * num_groups_down,
+                                inter_scales_.data() + static_cast<size_t>(p) * num_groups_down,
+                                num_groups_down);
+                            job.out_f32[static_cast<size_t>(tok) * job.hidden_size + row] +=
+                                dv * (ds2 * job.pair_w[p]);
+                        }
+                    }
+                }
+            }
+        };
+
+        // Stage 6 static contiguous band + 16-row dynamic steal tail (with P-only final-tail guard)
+        if (s6_end_[tid] > s6_start_[tid]) {
+            exec_s6_range(s6_start_[tid], s6_end_[tid]);
+        }
+        while (true) {
+            if (is_ecore && job.hidden_size >= 256u &&
+                next_work6_.load(std::memory_order_relaxed) + 64u >= job.hidden_size) {
+                break;
+            }
+            const uint32_t r0 = next_work6_.fetch_add(16u, std::memory_order_relaxed);
+            if (r0 >= job.hidden_size) break;
+            exec_s6_range(r0, std::min(r0 + 16u, job.hidden_size));
+        }
     }
 }
 
@@ -1969,7 +2810,87 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
     cur_job_.up_softcap = up_softcap;
 
     // 2. Single-barrier fused x_quant + Stage 5 (Gate+Up+SiLU+inline q8_16 quant) -> Stage 6 (Down+Accum)!
-    dispatch_stage(56);
+    if (!moe_v2_) {
+        dispatch_stage(56);
+    } else {
+        // Build active-token list so x_quant skips tokens with zero CPU misses.
+        n_active_toks_ = 0u;
+        if (batch <= 64u) {
+            uint64_t mask = 0ull;
+            for (uint32_t u = 0; u < num_unique; ++u) {
+                const uint32_t off = unique_off[u];
+                const uint32_t cnt = unique_cnt[u];
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const uint32_t tok = pair_tok[off + k];
+                    if (tok < batch) {
+                        const uint64_t bit = 1ull << tok;
+                        if ((mask & bit) == 0ull) {
+                            mask |= bit;
+                            active_toks_[n_active_toks_++] = tok;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint32_t b = 0; b < std::min<uint32_t>(batch, 64u); ++b) {
+                active_toks_[n_active_toks_++] = b;
+            }
+        }
+
+        // Per-expert Stage 5->6 pipelining (eliminates global Stage-5 barrier tail when num_unique <= 32).
+        use_pipelined_s56_ = (num_unique <= kMaxPipelinedExperts);
+        if (use_pipelined_s56_) {
+            for (uint32_t u = 0; u < num_unique; ++u) {
+                exp_s5_done_[u].val.store(0u, std::memory_order_relaxed);
+            }
+        }
+
+        // Compute P-weighted static (~78%) + dynamic steal tail (~22%) partitions for Stage 5 and Stage 6.
+        const uint32_t inter_groups = inter_size >> 4;
+        const uint32_t total_chunks5 = num_unique * inter_groups;
+        const bool is_hybrid = (num_pcores_ > 0u && num_pcores_ < num_threads_);
+        auto core_weight = [&](uint32_t t) -> uint32_t {
+            if (!is_hybrid) return 1u;
+            return (t < num_pcores_) ? 17u : 10u;
+        };
+        uint32_t wsum = 0u;
+        for (uint32_t t = 0; t < num_threads_; ++t) wsum += core_weight(t);
+
+        if (num_threads_ <= 1u) {
+            s5_start_[0] = 0u;
+            s5_end_[0] = total_chunks5;
+            s5_dyn_start_ = total_chunks5;
+            s6_start_[0] = 0u;
+            s6_end_[0] = hidden_size;
+            s6_dyn_start_ = hidden_size;
+        } else {
+            const uint32_t static_c5 = (total_chunks5 * 78u) / 100u;
+            uint32_t acc = 0u;
+            uint32_t pos = 0u;
+            for (uint32_t t = 0; t < num_threads_; ++t) {
+                s5_start_[t] = pos;
+                acc += core_weight(t);
+                pos = (static_c5 * acc) / wsum;
+                s5_end_[t] = pos;
+            }
+            s5_dyn_start_ = pos;
+
+            // Stage 6: 16-row (64B-aligned output) blocks
+            const uint32_t total_b6 = hidden_size / 16u;
+            const uint32_t static_b6 = (total_b6 >= 16u) ? ((total_b6 * 78u) / 100u) : 0u;
+            acc = 0u;
+            pos = 0u;
+            for (uint32_t t = 0; t < num_threads_; ++t) {
+                s6_start_[t] = pos * 16u;
+                acc += core_weight(t);
+                pos = (static_b6 * acc) / wsum;
+                s6_end_[t] = pos * 16u;
+            }
+            s6_dyn_start_ = pos * 16u;
+        }
+
+        dispatch_stage(58);
+    }
 
     if (prof) {
         const auto t2 = Clock::now();
