@@ -766,7 +766,8 @@ bool qsa_indexer_select(const float* idx_q_raw_dev,
                         std::string& err,
                         QsaKvView kv = {},
                         int32_t rope_delta = 0,
-                        const int32_t* mrope_pos_3d_all_dev = nullptr);
+                        const int32_t* mrope_pos_3d_all_dev = nullptr,
+                        void* par_radix_scratch_dev = nullptr);
 
 // Exact causal GQA decode over INT8 KV cache + fused sigmoid output gate from q_full[h, 1, d].
 // If selected_cells_dev == nullptr, attends to all cells [0, seq_len).
@@ -908,7 +909,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                int32_t rope_delta = 0,
                                const int32_t* mrope_pos_3d_all_dev = nullptr,
                                bool scores_full_batch = false,
-                               bool compact_blocks = false);
+                               bool compact_blocks = false,
+                               void* par_radix_scratch_dev = nullptr);
 
 // Phase 8A: Split FP8-TC 16x64 batched indexer scorer & fast warp-aggregated radix top-k for prefill subprofiling
 // and compact block-base output (budget >> 2 int32s/token instead of expanded budget cell indices).
@@ -931,6 +933,11 @@ bool qsa_indexer_score_fp8_prefill(const float* idx_qk_batch_dev,
                                    int32_t rope_delta = 0,
                                    const int32_t* mrope_pos_3d_all_dev = nullptr);
 
+// Phase 13B: Scratch bytes needed by multi-CTA parallel radix top-k for up to `max_rows` (<= 8) rows (~70 KiB for 8 rows).
+inline constexpr size_t qsa_radix_par_scratch_bytes(uint32_t max_rows) {
+    return static_cast<size_t>(max_rows) * 8960ull;
+}
+
 bool qsa_indexer_topk_prefill(const float* block_scores_batch_dev,
                               uint32_t scores_stride,
                               int32_t* out_batch_dev,
@@ -939,7 +946,23 @@ bool qsa_indexer_topk_prefill(const float* block_scores_batch_dev,
                               int32_t budget,
                               bool compact_blocks,
                               void* stream,
-                              std::string& err);
+                              std::string& err,
+                              void* par_radix_scratch_dev = nullptr);
+
+// Phase 13B: Direct radix top-k entry point for bit-exact parity & standalone speedup verification.
+bool qsa_indexer_radix_topk_window(const float* block_scores_batch_dev,
+                                   uint32_t scores_stride,
+                                   int32_t* out_batch_dev,
+                                   int32_t orig_base_pos,
+                                   uint32_t step_off,
+                                   uint32_t batch,
+                                   int32_t budget,
+                                   uint32_t branch_split,
+                                   bool compact_blocks,
+                                   bool force_parallel,
+                                   void* par_radix_scratch_dev,
+                                   void* stream,
+                                   std::string& err);
 
 // Batched exact causal GQA decode over INT8 KV cache + fused sigmoid output gate across `batch` tokens.
 // Supports both dense (selected_cells_batch == nullptr or seq_len <= budget) and sparse (seq_len > budget)!

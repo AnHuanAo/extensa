@@ -271,6 +271,27 @@ __constant__ float kDflashRopeInvFreq128[64] = {
     2.738419634e-07f, 2.128751662e-07f, 1.654817100e-07f, 1.286396945e-07f,
 };
 
+// Phase 13B: Exact FP64 RoPE inv_freq for DFlash2 (theta = 1e7, head_dim = 128), used ONLY when |pos| >= 262144
+// so < 256K stays 100% bit-identical to the fast FP32 path with 0.00% overhead while 512K-1M hits ~1e-7!
+__constant__ double kDflashRopeInvFreq128F64[64] = {
+    1.00000000000000000e+00, 7.77365030238775789e-01, 6.04296390238132863e-01, 4.69758881670649164e-01,
+    3.65174127254837722e-01, 2.83873596475875456e-01, 2.20673406908458991e-01, 1.71543789634287902e-01,
+    1.33352143216332403e-01, 1.03663292843769794e-01, 8.05842187761481865e-02, 6.26433536656885587e-02,
+    4.86967525165863113e-02, 3.78551524925863012e-02, 2.94272717620928173e-02, 2.28757320031839559e-02,
+    1.77827941003892293e-02, 1.38237222735789964e-02, 1.07460782832131743e-02, 8.35362546957826163e-03,
+    6.49381631576211298e-03, 5.04806571666747105e-03, 3.92418975848453627e-03, 3.05052789026702539e-03,
+    2.37137370566165538e-03, 1.84342299240911056e-03, 1.43301257023696268e-03, 1.11397385999480246e-03,
+    8.65964323360065387e-04, 6.73170382414498242e-04, 5.23299114681494734e-04, 4.06794432108304740e-04,
+    3.16227766016837939e-04, 2.45824406892019762e-04, 1.91095297497044048e-04, 1.48550801717277505e-04,
+    1.15478198468945822e-04, 8.97687132447314224e-05, 6.97830584859866353e-05, 5.42469093701132573e-05,
+    4.21696503428582224e-05, 3.27812115139345850e-05, 2.54829674797934641e-05, 1.98095677855033870e-05,
+    1.53992652605949185e-05, 1.19708503049572999e-05, 9.30572040929699043e-06, 7.23394162736674728e-06,
+    5.62341325190349121e-06, 4.37144481261108992e-06, 3.39820832894255927e-06, 2.64164832038609264e-06,
+    2.05352502645714607e-06, 1.59633854428794220e-06, 1.24093776075171953e-06, 9.64661619911199141e-07,
+    7.49894209332455848e-07, 5.82941534713607427e-07, 4.53158363760081793e-07, 3.52269465147310129e-07,
+    2.73841963426436139e-07, 2.12875166179637264e-07, 1.65481709994318135e-07, 1.28639694493697462e-07,
+};
+
 // Grid: (n_q + n_kv, T), Block: 128 (head_dim == 128).
 // Handles full head_dim NeoX half-split RoPE (pairs d and d + 64) + RMSNorm (no +1) + ring store.
 __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
@@ -332,8 +353,18 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
     const uint32_t p = (d < half) ? d : (d - half);
     float c, s;
     if (head_dim == 128u && rope_theta == 1e7) {
-        const float angle = static_cast<float>(pos) * kDflashRopeInvFreq128[p];
-        sincosf(angle, &s, &c);
+        if (pos >= 262144 || pos <= -262144) {
+            constexpr double kInvTwoPi = 1.59154943091895346e-01;
+            constexpr double kTwoPiHi = 6.28318530717958623e+00;
+            constexpr double kTwoPiLo = 2.44929359829470641e-16;
+            const double raw = static_cast<double>(pos) * kDflashRopeInvFreq128F64[p];
+            const double q = rint(raw * kInvTwoPi);
+            const double red = fma(-q, kTwoPiLo, fma(-q, kTwoPiHi, raw));
+            sincosf(static_cast<float>(red), &s, &c);
+        } else {
+            const float angle = static_cast<float>(pos) * kDflashRopeInvFreq128[p];
+            sincosf(angle, &s, &c);
+        }
     } else {
         const double inv_freq = pow(rope_theta, -2.0 * static_cast<double>(p) / static_cast<double>(head_dim));
         const double angle = static_cast<double>(pos) * inv_freq;

@@ -1,11 +1,47 @@
 #include "ops_common.cuh"
 
 #include <cstdlib>
+#include <mutex>
 
 namespace extensa::models::qwen4_moe::kernels {
 using namespace detail;
 
 namespace {
+
+// Phase 13B: Exact FP64 RoPE inv_freq for Qwen4 QSA (theta=1e7, n_rot=64), used ONLY when |pos| >= 262144
+// so < 256K stays 100% bit-identical to the fast FP32 path with 0.00% overhead while 512K-1M hits ~1e-7!
+__constant__ double kQsaRopeInvFreq64F64[32] = {
+    1.00000000000000000e+00, 6.04296390238132863e-01, 3.65174127254837722e-01, 2.20673406908458991e-01,
+    1.33352143216332403e-01, 8.05842187761481865e-02, 4.86967525165863113e-02, 2.94272717620928173e-02,
+    1.77827941003892293e-02, 1.07460782832131743e-02, 6.49381631576211298e-03, 3.92418975848453627e-03,
+    2.37137370566165538e-03, 1.43301257023696268e-03, 8.65964323360065387e-04, 5.23299114681494734e-04,
+    3.16227766016837939e-04, 1.91095297497044048e-04, 1.15478198468945822e-04, 6.97830584859866353e-05,
+    4.21696503428582224e-05, 2.54829674797934641e-05, 1.53992652605949185e-05, 9.30572040929699043e-06,
+    5.62341325190349121e-06, 3.39820832894255927e-06, 2.05352502645714607e-06, 1.24093776075171953e-06,
+    7.49894209332455848e-07, 4.53158363760081793e-07, 2.73841963426436139e-07, 1.65481709994318135e-07,
+};
+
+__device__ __forceinline__ void qsa_rope_sincos(int32_t pos,
+                                                uint32_t pair,
+                                                float theta_scale,
+                                                float& s_ang,
+                                                float& c_ang) {
+    if (pos >= 262144 || pos <= -262144) {
+        constexpr double kInvTwoPi = 1.59154943091895346e-01;
+        constexpr double kTwoPiHi = 6.28318530717958623e+00;
+        constexpr double kTwoPiLo = 2.44929359829470641e-16;
+        const double inv_f = (theta_scale < 0.0f && pair < 32u)
+                                 ? kQsaRopeInvFreq64F64[pair]
+                                 : pow(static_cast<double>(theta_scale), static_cast<double>(pair));
+        const double raw = static_cast<double>(pos) * inv_f;
+        const double q = rint(raw * kInvTwoPi);
+        const double red = fma(-q, kTwoPiLo, fma(-q, kTwoPiHi, raw));
+        sincosf(static_cast<float>(red), &s_ang, &c_ang);
+    } else {
+        const float angle = static_cast<float>(pos) * qsa_rope_inv_freq(pair, theta_scale);
+        sincosf(angle, &s_ang, &c_ang);
+    }
+}
 
 // Quantize 256 floats in shared memory into int8_t[256] + 4 FP16 scales (1 scale per 64 dims).
 __device__ __forceinline__ void quantize_256_i8_group64(const float val,
@@ -147,9 +183,8 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
         const uint32_t half_rot = n_rot >> 1;
         if (tid < n_rot) {
             const uint32_t pair = (tid < half_rot) ? tid : (tid - half_rot);
-            const float angle = static_cast<float>(pos + rope_delta) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
-            sincosf(angle, &s_ang, &c_ang);
+            qsa_rope_sincos(pos + rope_delta, pair, theta_scale, s_ang, c_ang);
             const float a = buf[pair];
             const float b = buf[pair + half_rot];
             val = (tid < half_rot) ? (a * c_ang - b * s_ang) : (a * s_ang + b * c_ang);
@@ -273,9 +308,8 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
             const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                        ? mrope_pos_3d_all[static_cast<size_t>(rope_pos) * 3u + (pair % 3u)]
                                        : (rope_pos + rope_delta);
-            const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
-            sincosf(angle, &s_ang, &c_ang);
+            qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
             const float a = buf[pair];
             const float b = buf[pair + half_rot];
             val = (tid < half_rot) ? (a * c_ang - b * s_ang) : (a * s_ang + b * c_ang);
@@ -406,9 +440,8 @@ __global__ void qsa_prep_qkv_rope_bf16q_fp8_window_kernel(const uint16_t* __rest
             const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                        ? mrope_pos_3d_all[static_cast<size_t>(pos) * 3u + (pair % 3u)]
                                        : (pos + rope_delta);
-            const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
             float s_ang, c_ang;
-            sincosf(angle, &s_ang, &c_ang);
+            qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
             const float a = buf[pair];
             const float b = buf[pair + half_rot];
             val = (tid < half_rot) ? (a * c_ang - b * s_ang) : (a * s_ang + b * c_ang);
@@ -542,9 +575,8 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                 const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                            ? mrope_pos_3d_all[static_cast<size_t>(grp_start) * 3u + (pair % 3u)]
                                            : (static_cast<int32_t>(grp_start) + rope_delta);
-                const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                 float s_ang, c_ang;
-                sincosf(angle, &s_ang, &c_ang);
+                qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
                 const float a = normed[pair];
                 const float z = normed[pair + half_rot];
                 y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
@@ -633,9 +665,8 @@ __global__ void qsa_indexer_append_k_prefill_par_kernel(const float* __restrict_
         const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                    ? mrope_pos_3d_all[static_cast<size_t>(grp_start) * 3u + (pair % 3u)]
                                    : (static_cast<int32_t>(grp_start) + rope_delta);
-        const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
         float s_ang, c_ang;
-        sincosf(angle, &s_ang, &c_ang);
+        qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
         const float a = normed[pair];
         const float z = normed[pair + half_rot];
         y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
@@ -791,9 +822,8 @@ __global__ void qsa_indexer_append_k_kernel(const float* __restrict__ k_raw,
     const uint32_t half_rot = n_rot >> 1;
     if (d < n_rot) {
         const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-        const float angle = static_cast<float>(rope_pos) * qsa_rope_inv_freq(pair, theta_scale);
         float s_ang, c_ang;
-        sincosf(angle, &s_ang, &c_ang);
+        qsa_rope_sincos(rope_pos, pair, theta_scale, s_ang, c_ang);
         const float a = normed[pair];
         const float z = normed[pair + half_rot];
         y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
@@ -892,9 +922,8 @@ __global__ void qsa_indexer_prep_q_kernel(const float* __restrict__ q_raw,
         const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                    ? mrope_pos_3d_all[static_cast<size_t>(pos) * 3u + (pair % 3u)]
                                    : (pos + rope_delta);
-        const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
         float s_ang, c_ang;
-        sincosf(angle, &s_ang, &c_ang);
+        qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
         const float a = normed[pair];
         const float z = normed[pair + half_rot];
         y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
@@ -1313,9 +1342,8 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
                     const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                                ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
                                                : (cur_pos + rope_delta);
-                    const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                     float s_ang, c_ang;
-                    sincosf(angle, &s_ang, &c_ang);
+                    qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
                     const float a = s_norm[half_blk][pair];
                     const float z = s_norm[half_blk][pair + half_rot];
                     y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
@@ -1476,9 +1504,8 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
             const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                        ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (lane % 3u)]
                                        : (cur_pos + rope_delta);
-            const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(lane, theta_scale);
             float s_ang, c_ang;
-            sincosf(angle, &s_ang, &c_ang);
+            qsa_rope_sincos(p_axis, lane, theta_scale, s_ang, c_ang);
             const float r0 = y0 * c_ang - y1 * s_ang;
             const float r1 = y0 * s_ang + y1 * c_ang;
             y0 = r0;
@@ -1503,9 +1530,8 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
                     const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                                ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
                                                : (cur_pos + rope_delta);
-                    const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                     float s_ang, c_ang;
-                    sincosf(angle, &s_ang, &c_ang);
+                    qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
                     const float rv = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
                     if (seg == 0u) ny0 = rv;
                     else if (seg == 1u) ny1 = rv;
@@ -1749,9 +1775,8 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
             const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                        ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (lane % 3u)]
                                        : (cur_pos + rope_delta);
-            const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(lane, theta_scale);
             float s_ang, c_ang;
-            sincosf(angle, &s_ang, &c_ang);
+            qsa_rope_sincos(p_axis, lane, theta_scale, s_ang, c_ang);
             const float r0 = y0 * c_ang - y1 * s_ang;
             const float r1 = y0 * s_ang + y1 * c_ang;
             y0 = r0;
@@ -1775,9 +1800,8 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
                     const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                                ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
                                                : (cur_pos + rope_delta);
-                    const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                     float s_ang, c_ang;
-                    sincosf(angle, &s_ang, &c_ang);
+                    qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
                     const float rv = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
                     if (seg == 0u) ny0 = rv;
                     else if (seg == 1u) ny1 = rv;
@@ -2022,6 +2046,673 @@ __global__ void qsa_indexer_radix_compact_blocks_kernel(const float* __restrict_
     radix_select_and_compact_256<true>(block_scores, n_blocks, need_blocks, seq_len, out_blocks, tid, wid, lane, s_hist, s_meta);
 }
 
+// =================================================================================================
+// Phase 13B: 100% Bit-Exact Multi-CTA Parallel 11+11+10-Bit Radix Top-K (activated ONLY > 128K!)
+// Saturates all 26 SMs on decode (b=1..8) and cuts prefill passes from 4-5 down to 3 with float4!
+// =================================================================================================
+static constexpr uint32_t kRadixParMaxP = 32u;
+static constexpr uint32_t kRadixParBins = 2048u;
+static constexpr uint32_t kRadixParMinBlocks = 32768u;  // seq_len > 128K only (0.00% tax <= 128K!)
+
+struct alignas(256) QsaRadixParRowState {
+    uint32_t hist[kRadixParBins];          // 8,192 B (cleared on reduce via atomicExch)
+    uint32_t part_gt[kRadixParMaxP];       //   128 B
+    uint32_t part_eq[kRadixParMaxP];       //   128 B
+    uint32_t part_out_off[kRadixParMaxP];  //   128 B
+    uint32_t part_eq_take[kRadixParMaxP];  //   128 B
+    uint32_t prefix;
+    uint32_t rem_need;
+    uint32_t exact_done;
+    uint32_t done_cnt;
+    uint32_t _pad[60];
+};
+static_assert(sizeof(QsaRadixParRowState) == 8960u, "QsaRadixParRowState must match qsa_radix_par_scratch_bytes");
+
+struct RadixRowGeom {
+    bool active;
+    bool is_b;
+    uint32_t n_blocks;
+    uint32_t need_blocks;
+    uint32_t comm_tail_len;
+    uint32_t b_tail_len;
+};
+
+__device__ __forceinline__ RadixRowGeom compute_radix_row_geom(int32_t orig_base_pos,
+                                                               uint32_t gstep,
+                                                               int32_t budget,
+                                                               uint32_t branch_split) {
+    RadixRowGeom g{};
+    g.is_b = (branch_split > 0u && gstep >= branch_split);
+    const uint32_t seq_len = g.is_b
+        ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
+        : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gstep) + 1);
+    if (static_cast<int32_t>(seq_len) <= budget) {
+        g.active = false;
+        return g;
+    }
+    g.active = true;
+    if (!g.is_b) {
+        g.n_blocks = seq_len >> 2;
+        g.comm_tail_len = seq_len & 3u;
+        g.b_tail_len = 0u;
+        g.need_blocks = (static_cast<uint32_t>(budget) - g.comm_tail_len) >> 2;
+    } else {
+        const uint32_t comm_seq = static_cast<uint32_t>(orig_base_pos + 1);
+        g.n_blocks = comm_seq >> 2;
+        g.comm_tail_len = comm_seq & 3u;
+        g.b_tail_len = gstep - branch_split + 1u;
+        const uint32_t total_tail = g.comm_tail_len + g.b_tail_len;
+        g.need_blocks = (static_cast<uint32_t>(budget) - total_tail) >> 2;
+    }
+    return g;
+}
+
+__device__ __forceinline__ void hist_add_bin_warp(uint32_t* s_hist, bool active, uint32_t bin, uint32_t lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const uint32_t active_mask = __ballot_sync(0xffffffffu, active);
+    if (active) {
+        const uint32_t peers = __match_any_sync(active_mask, bin);
+        if ((__ffs(peers) - 1) == static_cast<int>(lane)) {
+            atomicAdd(&s_hist[bin], static_cast<uint32_t>(__popc(peers)));
+        }
+    }
+#else
+    (void) lane;
+    if (active) {
+        atomicAdd(&s_hist[bin], 1u);
+    }
+#endif
+}
+
+__device__ __forceinline__ void compute_aligned_f4_bounds(const float* base_ptr,
+                                                          uint32_t start_p,
+                                                          uint32_t end_p,
+                                                          uint32_t& a_start,
+                                                          uint32_t& a_end) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(base_ptr);
+    const uint32_t mis = static_cast<uint32_t>((addr >> 2) & 3u);
+    const uint32_t lead_rem = (4u - ((mis + start_p) & 3u)) & 3u;
+    a_start = min(end_p, start_p + lead_rem);
+    const uint32_t tail_rem = (mis + end_p) & 3u;
+    a_end = (end_p >= a_start + tail_rem) ? (end_p - tail_rem) : a_start;
+}
+
+__global__ void qsa_radix_par_init_kernel(QsaRadixParRowState* __restrict__ states) {
+    QsaRadixParRowState* st = states + blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    pdl_wait();
+    auto* h4 = reinterpret_cast<uint4*>(st->hist);
+    h4[tid] = make_uint4(0u, 0u, 0u, 0u);
+    h4[tid + 256u] = make_uint4(0u, 0u, 0u, 0u);
+    if (tid == 0u) {
+        st->prefix = 0u;
+        st->rem_need = 0u;
+        st->exact_done = 0u;
+        st->done_cnt = 0u;
+    }
+    pdl_trigger();
+}
+
+template <int Pass>
+__global__ void __launch_bounds__(256, 2)
+qsa_radix_par_hist_kernel(const float* __restrict__ block_scores_batch,
+                          uint32_t scores_stride,
+                          QsaRadixParRowState* __restrict__ states,
+                          int32_t orig_base_pos,
+                          uint32_t step_off,
+                          int32_t budget,
+                          uint32_t branch_split) {
+    constexpr uint32_t kShift = (Pass == 0) ? 21u : ((Pass == 1) ? 10u : 0u);
+    constexpr uint32_t kBins = (Pass == 2) ? 1024u : 2048u;
+    constexpr uint32_t kMask = (Pass == 0) ? 0u : ((Pass == 1) ? 0xFFE00000u : 0xFFFFFC00u);
+    constexpr uint32_t kBinMask = kBins - 1u;
+
+    const uint32_t p = blockIdx.x;
+    const uint32_t P = gridDim.x;
+    const uint32_t step = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split);
+    if (!g.active || g.need_blocks == 0u) return;
+
+    QsaRadixParRowState* st = states + step;
+    pdl_wait();
+
+    uint32_t prefix = 0u;
+    uint32_t rem_need = g.need_blocks;
+    if constexpr (Pass > 0) {
+        if (st->exact_done != 0u) {
+            pdl_trigger();
+            return;
+        }
+        prefix = st->prefix;
+        rem_need = st->rem_need;
+    }
+
+    __shared__ uint32_t s_hist[kBins];
+    __shared__ uint32_t s_meta[11];
+    __shared__ uint32_t s_is_last;
+
+    for (uint32_t i = tid; i < kBins; i += 256u) {
+        s_hist[i] = 0u;
+    }
+    __syncthreads();
+
+    const float* block_scores = block_scores_batch + static_cast<size_t>(step) * scores_stride;
+    const uint32_t part_size = (g.n_blocks + P - 1u) / P;
+    const uint32_t start_p = p * part_size;
+    const uint32_t end_p = (start_p < g.n_blocks) ? min(g.n_blocks, start_p + part_size) : start_p;
+
+    if (start_p < end_p) {
+        uint32_t a_start = 0u, a_end = 0u;
+        compute_aligned_f4_bounds(block_scores, start_p, end_p, a_start, a_end);
+
+        if (start_p + tid < a_start) {
+            const uint32_t k = f32_to_order_key(block_scores[start_p + tid]);
+            if (Pass == 0 || ((k & kMask) == prefix)) {
+                atomicAdd(&s_hist[(k >> kShift) & kBinMask], 1u);
+            }
+        }
+        if (a_end + tid < end_p) {
+            const uint32_t k = f32_to_order_key(block_scores[a_end + tid]);
+            if (Pass == 0 || ((k & kMask) == prefix)) {
+                atomicAdd(&s_hist[(k >> kShift) & kBinMask], 1u);
+            }
+        }
+
+        const uint32_t n_vec = (a_end - a_start) >> 2;
+        const uint32_t n_iters = (n_vec + 255u) >> 8;
+        const float4* ptr4 = reinterpret_cast<const float4*>(block_scores + a_start);
+        for (uint32_t ci = 0u; ci < n_iters; ++ci) {
+            const uint32_t vi = ci * 256u + tid;
+            const bool valid = (vi < n_vec);
+            const float4 v4 = valid ? ptr4[vi] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t k = valid ? f32_to_order_key(vals[j]) : 0u;
+                const bool active = valid && (Pass == 0 || ((k & kMask) == prefix));
+                hist_add_bin_warp(s_hist, active, (k >> kShift) & kBinMask, lane);
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t i = tid; i < kBins; i += 256u) {
+        const uint32_t c = s_hist[i];
+        if (c != 0u) atomicAdd(&st->hist[i], c);
+    }
+    __syncthreads();
+    __threadfence();
+
+    if (tid == 0u) {
+        const uint32_t done = atomicAdd(&st->done_cnt, 1u) + 1u;
+        s_is_last = (done == P) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_is_last == 0u) {
+        pdl_trigger();
+        return;
+    }
+
+    // Last CTA: reverse suffix scan across kBins (reading + zeroing st->hist via atomicExch for L2 coherence!).
+    if (tid == 0u) {
+        s_meta[8] = 0u;
+        s_meta[9] = 0u;
+        s_meta[10] = 0u;
+    }
+    __syncthreads();
+
+    uint32_t running = 0u;
+    constexpr uint32_t kChunks = kBins >> 8;
+    for (uint32_t c = 0u; c < kChunks; ++c) {
+        const uint32_t b_rev = (kBins - 1u) - (c * 256u + tid);
+        const uint32_t cnt = atomicExch(&st->hist[b_rev], 0u);
+        uint32_t scan = cnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, scan, off);
+            if (lane >= static_cast<uint32_t>(off)) scan += up;
+        }
+        if (lane == 31u) s_meta[wid] = scan;
+        __syncthreads();
+        uint32_t warp_off = 0u;
+        uint32_t chunk_tot = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < wid) warp_off += s_meta[w];
+            chunk_tot += s_meta[w];
+        }
+        const uint32_t incl = running + warp_off + scan;
+        const uint32_t excl = incl - cnt;
+        if (excl < rem_need && incl >= rem_need) {
+            s_meta[8] = b_rev;
+            s_meta[9] = rem_need - excl;
+            s_meta[10] = (incl == rem_need) ? 1u : 0u;
+        }
+        running += chunk_tot;
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        st->prefix = prefix | (s_meta[8] << kShift);
+        st->rem_need = s_meta[9];
+        st->exact_done = s_meta[10];
+        atomicExch(&st->done_cnt, 0u);
+    }
+    pdl_trigger();
+}
+
+__global__ void __launch_bounds__(256, 2)
+qsa_radix_par_count_kernel(const float* __restrict__ block_scores_batch,
+                           uint32_t scores_stride,
+                           QsaRadixParRowState* __restrict__ states,
+                           int32_t orig_base_pos,
+                           uint32_t step_off,
+                           int32_t budget,
+                           uint32_t branch_split) {
+    const uint32_t p = blockIdx.x;
+    const uint32_t P = gridDim.x;
+    const uint32_t step = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split);
+    if (!g.active || g.need_blocks == 0u) return;
+
+    QsaRadixParRowState* st = states + step;
+    pdl_wait();
+
+    const uint32_t thresh = st->prefix;
+    const uint32_t eq_quota = st->rem_need;
+    const uint32_t exact_done = st->exact_done;
+
+    const float* block_scores = block_scores_batch + static_cast<size_t>(step) * scores_stride;
+    const uint32_t part_size = (g.n_blocks + P - 1u) / P;
+    const uint32_t start_p = p * part_size;
+    const uint32_t end_p = (start_p < g.n_blocks) ? min(g.n_blocks, start_p + part_size) : start_p;
+
+    uint32_t loc_gt = 0u;
+    uint32_t loc_eq = 0u;
+    if (start_p < end_p) {
+        uint32_t a_start = 0u, a_end = 0u;
+        compute_aligned_f4_bounds(block_scores, start_p, end_p, a_start, a_end);
+
+        auto tally = [&](float v) {
+            const uint32_t k = f32_to_order_key(v);
+            if (exact_done != 0u) {
+                if (k >= thresh) ++loc_gt;
+            } else {
+                if (k > thresh) ++loc_gt;
+                else if (k == thresh) ++loc_eq;
+            }
+        };
+        if (start_p + tid < a_start) tally(block_scores[start_p + tid]);
+        if (a_end + tid < end_p) tally(block_scores[a_end + tid]);
+
+        const uint32_t n_vec = (a_end - a_start) >> 2;
+        const float4* ptr4 = reinterpret_cast<const float4*>(block_scores + a_start);
+        for (uint32_t vi = tid; vi < n_vec; vi += 256u) {
+            const float4 v4 = ptr4[vi];
+            tally(v4.x);
+            tally(v4.y);
+            tally(v4.z);
+            tally(v4.w);
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        loc_gt += __shfl_xor_sync(0xffffffffu, loc_gt, off);
+        loc_eq += __shfl_xor_sync(0xffffffffu, loc_eq, off);
+    }
+    __shared__ uint32_t s_gt[8];
+    __shared__ uint32_t s_eq[8];
+    __shared__ uint32_t s_is_last;
+    if (lane == 0u) {
+        s_gt[wid] = loc_gt;
+        s_eq[wid] = loc_eq;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t b_gt = 0u, b_eq = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            b_gt += s_gt[w];
+            b_eq += s_eq[w];
+        }
+        st->part_gt[p] = b_gt;
+        st->part_eq[p] = b_eq;
+        __threadfence();
+        const uint32_t done = atomicAdd(&st->done_cnt, 1u) + 1u;
+        s_is_last = (done == P) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (s_is_last != 0u && tid < 32u) {
+        const uint32_t gt_c = (tid < P) ? __ldcg(&st->part_gt[tid]) : 0u;
+        const uint32_t eq_c = (tid < P) ? __ldcg(&st->part_eq[tid]) : 0u;
+        uint32_t eq_scan = eq_c;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, eq_scan, off);
+            if (tid >= static_cast<uint32_t>(off)) eq_scan += up;
+        }
+        const uint32_t eq_off = eq_scan - eq_c;
+        uint32_t eq_take = 0u;
+        if (exact_done == 0u && tid < P && eq_off < eq_quota) {
+            const uint32_t rem = eq_quota - eq_off;
+            eq_take = (eq_c < rem) ? eq_c : rem;
+        }
+        const uint32_t tot_c = gt_c + eq_take;
+        uint32_t out_scan = tot_c;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, out_scan, off);
+            if (tid >= static_cast<uint32_t>(off)) out_scan += up;
+        }
+        const uint32_t out_off = out_scan - tot_c;
+        if (tid < P) {
+            st->part_out_off[tid] = out_off;
+            st->part_eq_take[tid] = eq_take;
+        }
+        if (tid == 0u) {
+            atomicExch(&st->done_cnt, 0u);
+        }
+    }
+    pdl_trigger();
+}
+
+template <bool CompactBlocks>
+__global__ void __launch_bounds__(256, 2)
+qsa_radix_par_compact_kernel(const float* __restrict__ block_scores_batch,
+                             uint32_t scores_stride,
+                             const QsaRadixParRowState* __restrict__ states,
+                             int32_t* __restrict__ out_batch,
+                             int32_t orig_base_pos,
+                             uint32_t step_off,
+                             int32_t budget,
+                             uint32_t branch_split) {
+    const uint32_t p = blockIdx.x;
+    const uint32_t P = gridDim.x;
+    const uint32_t step = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+
+    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split);
+    if (!g.active) return;
+
+    const uint32_t out_stride = CompactBlocks ? (static_cast<uint32_t>(budget) >> 2)
+                                              : static_cast<uint32_t>(budget);
+    int32_t* out_cells = out_batch + static_cast<size_t>(step) * out_stride;
+
+    pdl_wait();
+    if constexpr (!CompactBlocks) {
+        if (p == 0u) {
+            if (tid < g.comm_tail_len) {
+                out_cells[(g.need_blocks << 2) + tid] = static_cast<int32_t>((g.n_blocks << 2) + tid);
+            }
+            if (g.is_b && tid < g.b_tail_len) {
+                out_cells[(g.need_blocks << 2) + g.comm_tail_len + tid] =
+                    orig_base_pos + static_cast<int32_t>(branch_split + tid);
+            }
+        }
+    }
+    if (g.need_blocks == 0u) {
+        pdl_trigger();
+        return;
+    }
+
+    const QsaRadixParRowState* st = states + step;
+    const uint32_t gt_cnt = st->part_gt[p];
+    const uint32_t eq_cnt = st->part_eq[p];
+    const uint32_t eq_take = st->part_eq_take[p];
+    const uint32_t total_take = gt_cnt + eq_take;
+    if (total_take == 0u) {
+        pdl_trigger();
+        return;
+    }
+
+    const uint32_t thresh = st->prefix;
+    const uint32_t exact_done = st->exact_done;
+    const uint32_t mode = (exact_done != 0u || eq_take == eq_cnt) ? 0u : ((eq_take == 0u) ? 1u : 2u);
+
+    const float* block_scores = block_scores_batch + static_cast<size_t>(step) * scores_stride;
+    const uint32_t part_size = (g.n_blocks + P - 1u) / P;
+    const uint32_t start_p = p * part_size;
+    const uint32_t end_p = (start_p < g.n_blocks) ? min(g.n_blocks, start_p + part_size) : start_p;
+
+    __shared__ uint32_t s_meta[24];  // [0..7] & [8..15]: ping-pong take counts; [16..23]: eq scan
+    uint32_t out_blocks = st->part_out_off[p];
+    uint32_t written = 0u;
+    uint32_t eq_so_far = 0u;
+    uint32_t chunk_idx = 0u;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+
+    for (uint32_t base = start_p; base < end_p && written < total_take; base += 256u, ++chunk_idx) {
+        const uint32_t b = base + tid;
+        const bool valid = (b < end_p);
+        const uint32_t k = valid ? f32_to_order_key(block_scores[b]) : 0u;
+        bool take = false;
+        if (mode == 0u) {
+            take = valid && (k >= thresh);
+        } else if (mode == 1u) {
+            take = valid && (k > thresh);
+        } else {
+            const bool is_gt = valid && (k > thresh);
+            const bool is_eq = valid && (k == thresh);
+            uint32_t chunk_eq = 0u;
+            const uint32_t eq_rank = block_exclusive_scan_bool_256(is_eq, wid, lane, &s_meta[16], chunk_eq);
+            take = is_gt || (is_eq && (eq_so_far + eq_rank < eq_take));
+            eq_so_far += chunk_eq;
+        }
+
+        uint32_t* s_w = &s_meta[(chunk_idx & 1u) << 3];
+        const uint32_t take_mask = __ballot_sync(0xffffffffu, take);
+        if (lane == 0u) s_w[wid] = __popc(take_mask);
+        __syncthreads();
+        uint32_t warp_off = 0u;
+        uint32_t chunk_take = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < wid) warp_off += s_w[w];
+            chunk_take += s_w[w];
+        }
+        if (take) {
+            const uint32_t intra = __popc(take_mask & lane_mask);
+            const uint32_t idx = out_blocks + warp_off + intra;
+            const int32_t c0 = static_cast<int32_t>(b << 2);
+            if constexpr (CompactBlocks) {
+                out_cells[idx] = c0;
+            } else {
+                const uint32_t dst = idx << 2;
+                out_cells[dst + 0u] = c0;
+                out_cells[dst + 1u] = c0 + 1;
+                out_cells[dst + 2u] = c0 + 2;
+                out_cells[dst + 3u] = c0 + 3;
+            }
+        }
+        out_blocks += chunk_take;
+        written += chunk_take;
+    }
+    pdl_trigger();
+}
+
+// Phase 13B: 1-CTA-per-row 11+11+10-bit vectorized float4 radix top-k for large-batch prefill (> 128K).
+// Cuts memory passes from 4-5 down to 3 (22-bit early-exit + single-barrier ping-pong compaction).
+template <bool CompactBlocks>
+__global__ void __launch_bounds__(256, 2)
+qsa_indexer_radix11_compact_kernel(const float* __restrict__ block_scores_batch,
+                                   uint32_t scores_stride,
+                                   int32_t* __restrict__ out_batch,
+                                   int32_t orig_base_pos,
+                                   uint32_t step_off,
+                                   int32_t budget,
+                                   uint32_t branch_split) {
+    const uint32_t step = blockIdx.x;
+    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split);
+    if (!g.active) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t out_stride = CompactBlocks ? (static_cast<uint32_t>(budget) >> 2)
+                                              : static_cast<uint32_t>(budget);
+    const float* block_scores = block_scores_batch + static_cast<size_t>(step) * scores_stride;
+    int32_t* out_cells = out_batch + static_cast<size_t>(step) * out_stride;
+
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_meta[24];
+
+    uint32_t a_start = 0u, a_end = 0u;
+    compute_aligned_f4_bounds(block_scores, 0u, g.n_blocks, a_start, a_end);
+    const uint32_t n_vec = (a_end - a_start) >> 2;
+    const uint32_t n_iters = (n_vec + 255u) >> 8;
+    const float4* ptr4 = reinterpret_cast<const float4*>(block_scores + a_start);
+
+    uint32_t prefix = 0u;
+    uint32_t rem_need = g.need_blocks;
+    bool exact_done = false;
+
+    for (int pass = 0; pass < 3 && rem_need > 0u; ++pass) {
+        const uint32_t shift = (pass == 0) ? 21u : ((pass == 1) ? 10u : 0u);
+        const uint32_t nbins = (pass == 2) ? 1024u : 2048u;
+        const uint32_t mask = (pass == 0) ? 0u : ((pass == 1) ? 0xFFE00000u : 0xFFFFFC00u);
+        const uint32_t bin_mask = nbins - 1u;
+
+        for (uint32_t i = tid; i < nbins; i += 256u) s_hist[i] = 0u;
+        __syncthreads();
+
+        if (tid < a_start) {
+            const uint32_t k = f32_to_order_key(block_scores[tid]);
+            if (pass == 0 || ((k & mask) == prefix)) atomicAdd(&s_hist[(k >> shift) & bin_mask], 1u);
+        }
+        if (a_end + tid < g.n_blocks) {
+            const uint32_t k = f32_to_order_key(block_scores[a_end + tid]);
+            if (pass == 0 || ((k & mask) == prefix)) atomicAdd(&s_hist[(k >> shift) & bin_mask], 1u);
+        }
+        for (uint32_t ci = 0u; ci < n_iters; ++ci) {
+            const uint32_t vi = ci * 256u + tid;
+            const bool valid = (vi < n_vec);
+            const float4 v4 = valid ? ptr4[vi] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t k = valid ? f32_to_order_key(vals[j]) : 0u;
+                const bool active = valid && (pass == 0 || ((k & mask) == prefix));
+                hist_add_bin_warp(s_hist, active, (k >> shift) & bin_mask, lane);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0u) { s_meta[8] = 0u; s_meta[9] = 0u; s_meta[10] = 0u; }
+        __syncthreads();
+
+        uint32_t running = 0u;
+        const uint32_t n_chunks = nbins >> 8;
+        for (uint32_t c = 0u; c < n_chunks; ++c) {
+            const uint32_t b_rev = (nbins - 1u) - (c * 256u + tid);
+            const uint32_t cnt = s_hist[b_rev];
+            uint32_t scan = cnt;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const uint32_t up = __shfl_up_sync(0xffffffffu, scan, off);
+                if (lane >= static_cast<uint32_t>(off)) scan += up;
+            }
+            if (lane == 31u) s_meta[wid] = scan;
+            __syncthreads();
+            uint32_t warp_off = 0u;
+            uint32_t chunk_tot = 0u;
+#pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                if (w < wid) warp_off += s_meta[w];
+                chunk_tot += s_meta[w];
+            }
+            const uint32_t incl = running + warp_off + scan;
+            const uint32_t excl = incl - cnt;
+            if (excl < rem_need && incl >= rem_need) {
+                s_meta[8] = b_rev;
+                s_meta[9] = rem_need - excl;
+                s_meta[10] = (incl == rem_need) ? 1u : 0u;
+            }
+            running += chunk_tot;
+            __syncthreads();
+        }
+        prefix |= (s_meta[8] << shift);
+        rem_need = s_meta[9];
+        if (s_meta[10] != 0u) {
+            exact_done = true;
+            break;
+        }
+    }
+
+    const uint32_t thresh = prefix;
+    const uint32_t eq_quota = rem_need;
+    uint32_t out_blocks = 0u;
+    uint32_t eq_so_far = 0u;
+    uint32_t chunk_idx = 0u;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+
+    for (uint32_t base = 0u; base < g.n_blocks && out_blocks < g.need_blocks; base += 256u, ++chunk_idx) {
+        const uint32_t b = base + tid;
+        const bool valid = (b < g.n_blocks);
+        const uint32_t k = valid ? f32_to_order_key(block_scores[b]) : 0u;
+        bool take = false;
+        if (exact_done) {
+            take = valid && (k >= thresh);
+        } else {
+            const bool is_gt = valid && (k > thresh);
+            const bool is_eq = valid && (k == thresh);
+            uint32_t chunk_eq = 0u;
+            const uint32_t eq_rank = block_exclusive_scan_bool_256(is_eq, wid, lane, &s_meta[16], chunk_eq);
+            take = is_gt || (is_eq && (eq_so_far + eq_rank < eq_quota));
+            eq_so_far += chunk_eq;
+        }
+
+        uint32_t* s_w = &s_meta[(chunk_idx & 1u) << 3];
+        const uint32_t take_mask = __ballot_sync(0xffffffffu, take);
+        if (lane == 0u) s_w[wid] = __popc(take_mask);
+        __syncthreads();
+        uint32_t warp_off = 0u;
+        uint32_t chunk_take = 0u;
+#pragma unroll
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            if (w < wid) warp_off += s_w[w];
+            chunk_take += s_w[w];
+        }
+        if (take) {
+            const uint32_t intra = __popc(take_mask & lane_mask);
+            const uint32_t idx = out_blocks + warp_off + intra;
+            const int32_t c0 = static_cast<int32_t>(b << 2);
+            if constexpr (CompactBlocks) {
+                out_cells[idx] = c0;
+            } else {
+                const uint32_t dst = idx << 2;
+                out_cells[dst + 0u] = c0;
+                out_cells[dst + 1u] = c0 + 1;
+                out_cells[dst + 2u] = c0 + 2;
+                out_cells[dst + 3u] = c0 + 3;
+            }
+        }
+        out_blocks += chunk_take;
+    }
+
+    if constexpr (!CompactBlocks) {
+        if (tid < g.comm_tail_len) {
+            out_cells[(g.need_blocks << 2) + tid] = static_cast<int32_t>((g.n_blocks << 2) + tid);
+        }
+        if (g.is_b && tid < g.b_tail_len) {
+            out_cells[(g.need_blocks << 2) + g.comm_tail_len + tid] =
+                orig_base_pos + static_cast<int32_t>(branch_split + tid);
+        }
+    }
+}
+
 // Batched QSA MQA Indexer for large prefill tiles (batch > 8): Grid = batch blocks, Block = 256 threads.
 // Uses the same 4-pass 8-bit radix threshold + 256-thread parallel ascending compaction!
 __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_qk_batch,
@@ -2084,9 +2775,8 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
                 const int32_t p_axis = (mrope_pos_3d_all != nullptr)
                                            ? mrope_pos_3d_all[static_cast<size_t>(cur_pos) * 3u + (pair % 3u)]
                                            : (cur_pos + rope_delta);
-                const float angle = static_cast<float>(p_axis) * qsa_rope_inv_freq(pair, theta_scale);
                 float s_ang, c_ang;
-                sincosf(angle, &s_ang, &c_ang);
+                qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
                 const float a = s_norm[half_blk][pair];
                 const float z = s_norm[half_blk][pair + half_rot];
                 y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
@@ -6365,14 +7055,15 @@ bool qsa_indexer_select(const float* idx_q_raw_dev, const float* idx_q_ln_dev,
                         int32_t* out_cells_dev, int32_t pos, int32_t budget,
                         uint32_t idx_heads, uint32_t idx_dim, uint32_t n_rot,
                         float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv,
-                        int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
+                        int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev,
+                        void* par_radix_scratch_dev) {
     // Stage 6B / Upgrade #5: Route single-token sparse decode through fast FP8-TC or tiled + radix-compact path!
     if (idx_heads <= 4u && idx_dim == 128u && pos + 1 > budget) {
         const uint32_t n_blocks = static_cast<uint32_t>(pos + 1) >> 2;
         return qsa_indexer_select_window(idx_q_raw_dev, idx_heads * idx_dim, idx_q_ln_dev, idx_pooled_k_dev,
                                          block_scores_dev, n_blocks + 16u, out_cells_dev, pos, 1u, budget,
                                          idx_heads, idx_dim, n_rot, eps, rope_theta, stream, err, kv, 0u,
-                                         rope_delta, mrope_pos_3d_all_dev);
+                                         rope_delta, mrope_pos_3d_all_dev, false, false, par_radix_scratch_dev);
     }
     EXTENSA_ASSERT(!kv.idx_fp8);
     const uint32_t seq_len = static_cast<uint32_t>(pos + 1);
@@ -6424,6 +7115,119 @@ static bool use_legacy_qsa_prefill() {
         return false;
     }();
     return cached;
+}
+
+static bool use_par_qsa_radix() {
+    static const bool cached = []() -> bool {
+        if (const char* env = std::getenv("EXTENSA_QSA_RADIX_PAR"); env && env[0] != '\0') {
+            return std::atoi(env) != 0;
+        }
+        return true;
+    }();
+    return cached;
+}
+
+static uint32_t choose_radix_par_p(uint32_t b, uint32_t max_blocks) {
+    uint32_t p = 13u;
+    if (b <= 2u) p = 26u;
+    else if (b == 3u) p = 18u;
+    else p = 13u;
+    const uint32_t max_useful = std::max<uint32_t>(1u, max_blocks >> 10);
+    return std::max<uint32_t>(1u, std::min<uint32_t>(std::min<uint32_t>(p, kRadixParMaxP), max_useful));
+}
+
+// Fallback device scratch (~70 KiB) allocated ONLY if caller passed par_radix_scratch_dev == nullptr
+// AND max_blocks > 32768 (seq_len > 128K). Zero bytes allocated on <= 128K or when engine passes qsa_split_buf!
+static QsaRadixParRowState* get_lazy_radix_par_scratch(uint32_t rows) {
+    if (rows > 8u) return nullptr;
+    static std::mutex mu;
+    static int cached_dev = -1;
+    static QsaRadixParRowState* cached_ptr = nullptr;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    if (cached_ptr != nullptr && cached_dev == dev) return cached_ptr;
+    QsaRadixParRowState* ptr = nullptr;
+    if (cudaMalloc(&ptr, 8u * sizeof(QsaRadixParRowState)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (cached_ptr == nullptr) {
+        cached_ptr = ptr;
+        cached_dev = dev;
+        return cached_ptr;
+    }
+    // Multi-GPU rare fallback: keep old pointer intact, return fresh only on same dev (shouldn't happen on single GPU).
+    (void) cudaFree(ptr);
+    return nullptr;
+}
+
+static bool launch_radix_par_window_chunk(const float* block_scores_batch_dev,
+                                          uint32_t scores_stride,
+                                          int32_t* out_batch_dev,
+                                          int32_t orig_base_pos,
+                                          uint32_t step_off,
+                                          uint32_t b,
+                                          int32_t budget,
+                                          uint32_t branch_split,
+                                          bool compact_blocks,
+                                          void* par_radix_scratch_dev,
+                                          cudaStream_t cs,
+                                          std::string& err) {
+    EXTENSA_ASSERT(b >= 1u && b <= 8u);
+    auto* states = static_cast<QsaRadixParRowState*>(par_radix_scratch_dev);
+    if (states == nullptr) {
+        states = get_lazy_radix_par_scratch(b);
+    }
+    if (states == nullptr) {
+        if (compact_blocks) {
+            qsa_indexer_radix_compact_blocks_kernel<<<b, 256u, 0, cs>>>(
+                block_scores_batch_dev, scores_stride, out_batch_dev, orig_base_pos + static_cast<int32_t>(step_off), budget);
+            return check_launch("qsa_indexer_radix_compact_blocks_fb", err);
+        }
+        return pdl_launch("qsa_indexer_radix_compact_window_fb", err, qsa_indexer_radix_compact_window_kernel,
+                          dim3(b), dim3(256u), 0, cs,
+                          block_scores_batch_dev, scores_stride, out_batch_dev,
+                          orig_base_pos, step_off, budget, branch_split);
+    }
+
+    const uint32_t max_blocks = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step_off + b)) >> 2;
+    const uint32_t P = choose_radix_par_p(b, max_blocks);
+
+    if (!pdl_launch("qsa_radix_par_init", err, qsa_radix_par_init_kernel,
+                    dim3(b), dim3(256u), 0, cs, states)) {
+        return false;
+    }
+    if (!pdl_launch("qsa_radix_par_hist0", err, qsa_radix_par_hist_kernel<0>,
+                    dim3(P, b), dim3(256u), 0, cs,
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+        return false;
+    }
+    if (!pdl_launch("qsa_radix_par_hist1", err, qsa_radix_par_hist_kernel<1>,
+                    dim3(P, b), dim3(256u), 0, cs,
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+        return false;
+    }
+    if (!pdl_launch("qsa_radix_par_hist2", err, qsa_radix_par_hist_kernel<2>,
+                    dim3(P, b), dim3(256u), 0, cs,
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+        return false;
+    }
+    if (!pdl_launch("qsa_radix_par_count", err, qsa_radix_par_count_kernel,
+                    dim3(P, b), dim3(256u), 0, cs,
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+        return false;
+    }
+    if (compact_blocks) {
+        return pdl_launch("qsa_radix_par_compact_blk", err, qsa_radix_par_compact_kernel<true>,
+                          dim3(P, b), dim3(256u), 0, cs,
+                          block_scores_batch_dev, scores_stride, states, out_batch_dev,
+                          orig_base_pos, step_off, budget, branch_split);
+    }
+    return pdl_launch("qsa_radix_par_compact", err, qsa_radix_par_compact_kernel<false>,
+                      dim3(P, b), dim3(256u), 0, cs,
+                      block_scores_batch_dev, scores_stride, states, out_batch_dev,
+                      orig_base_pos, step_off, budget, branch_split);
 }
 
 static void ensure_qsa_tc_smem_carveout(bool q4_kv) {
@@ -6659,6 +7463,62 @@ bool qsa_indexer_score_fp8_prefill(const float* idx_qk_batch_dev,
     return check_launch("qsa_indexer_score_fp8tc_window_2d", err);
 }
 
+bool qsa_indexer_radix_topk_window(const float* block_scores_batch_dev,
+                                   uint32_t scores_stride,
+                                   int32_t* out_batch_dev,
+                                   int32_t orig_base_pos,
+                                   uint32_t step_off,
+                                   uint32_t batch,
+                                   int32_t budget,
+                                   uint32_t branch_split,
+                                   bool compact_blocks,
+                                   bool force_parallel,
+                                   void* par_radix_scratch_dev,
+                                   void* stream,
+                                   std::string& err) {
+    if (batch == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (!force_parallel) {
+        if (compact_blocks) {
+            EXTENSA_ASSERT(branch_split == 0u);
+            qsa_indexer_radix_compact_blocks_kernel<<<batch, 256u, 0, cs>>>(
+                block_scores_batch_dev, scores_stride, out_batch_dev,
+                orig_base_pos + static_cast<int32_t>(step_off), budget);
+            return check_launch("qsa_indexer_radix_compact_blocks", err);
+        }
+        return pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
+                          dim3(batch), dim3(256u), 0, cs,
+                          block_scores_batch_dev, scores_stride, out_batch_dev,
+                          orig_base_pos, step_off, budget, branch_split);
+    }
+    if (batch >= 16u) {
+        if (compact_blocks) {
+            qsa_indexer_radix11_compact_kernel<true><<<batch, 256u, 0, cs>>>(
+                block_scores_batch_dev, scores_stride, out_batch_dev,
+                orig_base_pos, step_off, budget, branch_split);
+            return check_launch("qsa_indexer_radix11_compact_blocks", err);
+        }
+        qsa_indexer_radix11_compact_kernel<false><<<batch, 256u, 0, cs>>>(
+            block_scores_batch_dev, scores_stride, out_batch_dev,
+            orig_base_pos, step_off, budget, branch_split);
+        return check_launch("qsa_indexer_radix11_compact_window", err);
+    }
+    const uint32_t out_stride = compact_blocks ? (static_cast<uint32_t>(budget) >> 2)
+                                               : static_cast<uint32_t>(budget);
+    for (uint32_t off = 0u; off < batch; off += 8u) {
+        const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+        if (!launch_radix_par_window_chunk(
+                block_scores_batch_dev + static_cast<size_t>(off) * scores_stride,
+                scores_stride,
+                out_batch_dev + static_cast<size_t>(off) * out_stride,
+                orig_base_pos, step_off + off, b, budget, branch_split,
+                compact_blocks, par_radix_scratch_dev, cs, err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool qsa_indexer_topk_prefill(const float* block_scores_batch_dev,
                               uint32_t scores_stride,
                               int32_t* out_batch_dev,
@@ -6667,8 +7527,15 @@ bool qsa_indexer_topk_prefill(const float* block_scores_batch_dev,
                               int32_t budget,
                               bool compact_blocks,
                               void* stream,
-                              std::string& err) {
+                              std::string& err,
+                              void* par_radix_scratch_dev) {
     if (batch == 0u || base_pos + static_cast<int32_t>(batch) <= budget) return true;
+    const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch)) >> 2;
+    if (max_blocks > kRadixParMinBlocks && use_par_qsa_radix()) {
+        return qsa_indexer_radix_topk_window(block_scores_batch_dev, scores_stride, out_batch_dev,
+                                             base_pos, 0u, batch, budget, 0u, compact_blocks,
+                                             /*force_parallel=*/true, par_radix_scratch_dev, stream, err);
+    }
     auto cs = static_cast<cudaStream_t>(stream);
     if (compact_blocks) {
         qsa_indexer_radix_compact_blocks_kernel<<<batch, 256u, 0, cs>>>(
@@ -6702,7 +7569,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                int32_t rope_delta,
                                const int32_t* mrope_pos_3d_all_dev,
                                bool scores_full_batch,
-                               bool compact_blocks) {
+                               bool compact_blocks,
+                               void* par_radix_scratch_dev) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
@@ -6716,7 +7584,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                 return false;
             }
             return qsa_indexer_topk_prefill(block_scores_batch_dev, scores_stride, out_cells_batch_dev,
-                                            base_pos, batch, budget, compact_blocks, stream, err);
+                                            base_pos, batch, budget, compact_blocks, stream, err,
+                                            par_radix_scratch_dev);
         }
         if (scores_full_batch && batch > 8u) {
             const uint32_t n_groups = (batch + 7u) >> 3;
@@ -6730,6 +7599,11 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                 idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
                 rope_delta, mrope_pos_3d_all_dev);
             if (!check_launch("qsa_indexer_score_fp8tc_window_2d", err)) return false;
+            if (max_blocks > kRadixParMinBlocks && use_par_qsa_radix()) {
+                return qsa_indexer_radix_topk_window(block_scores_batch_dev, scores_stride, out_cells_batch_dev,
+                                                     base_pos, 0u, batch, budget, branch_split, false,
+                                                     /*force_parallel=*/true, par_radix_scratch_dev, stream, err);
+            }
             qsa_indexer_radix_compact_window_kernel<<<batch, 256u, 0, cs>>>(
                 block_scores_batch_dev, scores_stride, out_cells_batch_dev,
                 base_pos, 0u, budget, branch_split);
@@ -6748,12 +7622,22 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                             rope_delta, mrope_pos_3d_all_dev)) {
                 return false;
             }
-            if (!pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
-                            dim3(b), dim3(256u), 0, cs,
-                            block_scores_batch_dev, scores_stride,
-                            out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
-                            base_pos, off, budget, branch_split)) {
-                return false;
+            if (max_blocks > kRadixParMinBlocks && use_par_qsa_radix()) {
+                if (!launch_radix_par_window_chunk(
+                        block_scores_batch_dev, scores_stride,
+                        out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                        base_pos, off, b, budget, branch_split, /*compact_blocks=*/false,
+                        par_radix_scratch_dev, cs, err)) {
+                    return false;
+                }
+            } else {
+                if (!pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
+                                dim3(b), dim3(256u), 0, cs,
+                                block_scores_batch_dev, scores_stride,
+                                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                                base_pos, off, budget, branch_split)) {
+                    return false;
+                }
             }
         }
         return true;
@@ -6769,11 +7653,21 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                 idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
                 rope_delta, mrope_pos_3d_all_dev);
             if (!check_launch("qsa_indexer_score_tiled_window", err)) return false;
-            qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
-                block_scores_batch_dev, scores_stride,
-                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
-                base_pos, off, budget, branch_split);
-            if (!check_launch("qsa_indexer_radix_compact_window", err)) return false;
+            if (max_blocks > kRadixParMinBlocks && use_par_qsa_radix()) {
+                if (!launch_radix_par_window_chunk(
+                        block_scores_batch_dev, scores_stride,
+                        out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                        base_pos, off, b, budget, branch_split, /*compact_blocks=*/false,
+                        par_radix_scratch_dev, cs, err)) {
+                    return false;
+                }
+            } else {
+                qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
+                    block_scores_batch_dev, scores_stride,
+                    out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                    base_pos, off, budget, branch_split);
+                if (!check_launch("qsa_indexer_radix_compact_window", err)) return false;
+            }
         }
         return true;
     }

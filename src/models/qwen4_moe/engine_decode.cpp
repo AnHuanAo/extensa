@@ -19,6 +19,40 @@
 
 namespace extensa::models::qwen4_moe {
 
+namespace {
+
+// C++20 zero-overhead hooks for Phase 13A integration (compiles cleanly standalone on feat/p13b
+// and binds automatically to Qwen4Engine's Phase 13A methods/constants when merged!).
+template <typename EngineT>
+inline bool maybe_stage_nvme_kv_pages(EngineT* self,
+                                      uint32_t qsa_layer,
+                                      const int32_t* d_cells,
+                                      uint32_t count,
+                                      bool compact_blocks,
+                                      uint32_t max_token_pos,
+                                      std::string& err) {
+    if constexpr (requires(EngineT& e) {
+                      { e.has_nvme_spilled_kv() } -> std::convertible_to<bool>;
+                      { e.stage_nvme_kv_pages(qsa_layer, d_cells, count, compact_blocks, max_token_pos, err) } -> std::convertible_to<bool>;
+                  }) {
+        if (self->has_nvme_spilled_kv()) {
+            return self->stage_nvme_kv_pages(qsa_layer, d_cells, count, compact_blocks, max_token_pos, err);
+        }
+    }
+    return true;
+}
+
+template <typename EngineT>
+constexpr size_t gpu_pen_unique_cap() {
+    if constexpr (requires { EngineT::kMaxGpuPenUnique; }) {
+        return EngineT::kMaxGpuPenUnique;
+    } else {
+        return 16384u;
+    }
+}
+
+}  // namespace
+
 bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
@@ -397,13 +431,19 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                 if (!kernels::qsa_indexer_select(d_idx_qk_, lw.idx_q_ln, nullptr,
                                                  d_idx_scores_, d_idx_cells_, pos_, budget,
                                                  S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                 eps, w_->config.rope_theta, stream_, err, kv, rope_delta_)) {
+                                                 eps, w_->config.rope_theta, stream_, err, kv, rope_delta_,
+                                                 nullptr, d_b_tmp8192_)) {
                     return false;
                 }
                 const int32_t tail_len = seq_len & 3;
                 const int32_t need_blocks = (budget - tail_len) >> 2;
                 n_cells = (need_blocks << 2) + tail_len;
                 sel_ptr = d_idx_cells_;
+            }
+            if (!maybe_stage_nvme_kv_pages(this, qsa_idx, sel_ptr,
+                                           sel_ptr ? static_cast<uint32_t>(n_cells) : 0u,
+                                           false, static_cast<uint32_t>(pos_), err)) {
+                return false;
             }
             const uint32_t single_split_floats = static_cast<uint32_t>(
                 std::max<uint64_t>(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim, 262144ull));
@@ -1467,6 +1507,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 : (static_cast<uint32_t>(kMaxPrefillBatch) * S::kHcStreamDim);
             if (base_pos + static_cast<int32_t>(batch) <= budget) {
                 // Fast batched causal GQA across all `batch` tokens (TC Split-KV via free d_logits_!).
+                if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
+                                               static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch) - 1), err)) {
+                    return false;
+                }
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
                                                              d_b_tmp8192_, d_b_tmp4096_,
                                                              base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
@@ -1475,14 +1519,22 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     return false;
                 }
             } else if (batch <= kMaxVerifyWindow) {
-                // Fast batched sparse QSA (> 2048 context): 26-SM FP8-TC indexer + TC Split-KV!
+                // Fast batched sparse QSA (> 2048 context): 26-SM FP8-TC indexer + multi-CTA radix + TC Split-KV!
                 const uint32_t scores_stride = (static_cast<uint32_t>(base_pos) + batch) / S::kIdxCompressRatio + 16u;
+                void* par_scratch = (static_cast<size_t>(chunk_split_floats) * sizeof(float) >=
+                                     kernels::qsa_radix_par_scratch_bytes(8u))
+                                        ? static_cast<void*>(qsa_split_buf)
+                                        : nullptr;
                 if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                         d_idx_scores_, scores_stride, d_idx_cells_,
                                                         base_pos, batch, budget,
                                                         S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
                                                         eps, w_->config.rope_theta, stream_, err, kv, branch_split,
-                                                        rope_delta_, d_mrope_pos3d_all)) {
+                                                        rope_delta_, d_mrope_pos3d_all, false, false, par_scratch)) {
+                    return false;
+                }
+                if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_idx_cells_, batch * static_cast<uint32_t>(budget),
+                                               false, static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch) - 1), err)) {
                     return false;
                 }
                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
@@ -1495,6 +1547,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 }
             } else {
                 // Sparse indexer path (> 2048 context): exact per-token top-K block selection + GQA
+                void* par_scratch = (static_cast<size_t>(chunk_split_floats) * sizeof(float) >=
+                                     kernels::qsa_radix_par_scratch_bytes(1u))
+                                        ? static_cast<void*>(qsa_split_buf)
+                                        : nullptr;
                 for (uint32_t t = 0; t < batch; ++t) {
                     const int32_t cur_pos = base_pos + static_cast<int32_t>(t);
                     const int32_t seq_len = cur_pos + 1;
@@ -1508,13 +1564,17 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                          d_idx_scores_, d_idx_cells_, cur_pos, budget,
                                                          S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
                                                          eps, w_->config.rope_theta, stream_, err, kv,
-                                                         rope_delta_, d_mrope_pos3d_all))
+                                                         rope_delta_, d_mrope_pos3d_all, par_scratch))
                             return false;
                         const int32_t tail_len = seq_len & 3;
                         const int32_t need_blocks = (budget - tail_len) >> 2;
                         n_cells = (need_blocks << 2) + tail_len;
                         sel_ptr = d_idx_cells_;
                     }
+                    if (!maybe_stage_nvme_kv_pages(this, qsa_idx, sel_ptr,
+                                                   sel_ptr ? static_cast<uint32_t>(n_cells) : 0u,
+                                                   false, static_cast<uint32_t>(cur_pos), err))
+                        return false;
                     if (!kernels::qsa_gqa_decode_i8_gated(q_t, nullptr, nullptr, nullptr, nullptr,
                                                           qfull_t, sel_ptr, d_b_tmp4096_ + t * S::kQsaQDim, n_cells,
                                                           S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, stream_, err, kv,
@@ -1819,7 +1879,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     std::vector<int32_t> base_pen_ids;
     std::vector<uint32_t> base_pen_counts;
     bool base_pen_on_gpu = false;
-    constexpr size_t kMaxGpuPenUnique = 16384u;
+    constexpr size_t kMaxGpuPenUnique = gpu_pen_unique_cap<Qwen4Engine>();
     if (has_rep_pen && !recent_tokens.empty()) {
         std::vector<int32_t> sorted_rec;
         sorted_rec.reserve(recent_tokens.size());
@@ -2117,8 +2177,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
         if (pen_ids.size() <= kMaxGpuPenUnique) {
             if (!pen_ids.empty()) {
-                auto* d_pen_ids = reinterpret_cast<int32_t*>(d_b_tmp512_);
-                auto* d_pen_cnt = reinterpret_cast<uint32_t*>(d_b_tmp512_b_);
+                // Phase 13B: Use d_b_tmp8192_ (262K floats = 1 MiB) so up to 65,536 unique tokens fit with 0 extra VRAM!
+                auto* d_pen_ids = reinterpret_cast<int32_t*>(d_b_tmp8192_);
+                auto* d_pen_cnt = reinterpret_cast<uint32_t*>(d_b_tmp8192_ + kMaxGpuPenUnique);
                 auto* d_pen_draft = reinterpret_cast<int32_t*>(d_b_tmp512_c_);
                 if (!cuda_copy_h2d_async(d_pen_ids, pen_ids.data(), pen_ids.size() * sizeof(int32_t), stream_, err))
                     return false;

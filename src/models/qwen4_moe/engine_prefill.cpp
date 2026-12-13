@@ -25,6 +25,27 @@ namespace extensa::models::qwen4_moe {
 
 namespace {
 
+// C++20 zero-overhead hook for Phase 13A NVMe cold-KV staging: compiles cleanly standalone on feat/p13b
+// and binds directly to Qwen4Engine::has_nvme_spilled_kv() / stage_nvme_kv_pages() when merged with feat/p13a.
+template <typename EngineT>
+inline bool maybe_stage_nvme_kv_pages(EngineT* self,
+                                      uint32_t qsa_layer,
+                                      const int32_t* d_cells,
+                                      uint32_t count,
+                                      bool compact_blocks,
+                                      uint32_t max_token_pos,
+                                      std::string& err) {
+    if constexpr (requires(EngineT& e) {
+                      { e.has_nvme_spilled_kv() } -> std::convertible_to<bool>;
+                      { e.stage_nvme_kv_pages(qsa_layer, d_cells, count, compact_blocks, max_token_pos, err) } -> std::convertible_to<bool>;
+                  }) {
+        if (self->has_nvme_spilled_kv()) {
+            return self->stage_nvme_kv_pages(qsa_layer, d_cells, count, compact_blocks, max_token_pos, err);
+        }
+    }
+    return true;
+}
+
 struct PrefillVramLayout {
     uint32_t T{0u};
     uint32_t n_stage_bufs{2u};
@@ -32,6 +53,7 @@ struct PrefillVramLayout {
     uint32_t total_pairs_cap{0u};
     bool need_sparse_qsa{false};
     uint32_t sparse_scores_stride{0u};
+    uint32_t idx_score_rows{0u};
 
     uint64_t off_stage[PrefillMegaBatchPlan::kMaxStageBufs]{};
     uint64_t off_R{0u};
@@ -154,8 +176,13 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
     L.sparse_scores_stride = L.need_sparse_qsa
         ? ((cur_pos + batch) / S::kIdxCompressRatio + 16u)
         : 0u;
+    // Phase 13B: Sub-tile d_t_idx_scores to 64 rows past 128K (256 -> 64 MiB at 1M, saving 114 slots!)
+    // while keeping T=256 completely untouched at <= 128K (0.00% small-job tax).
+    L.idx_score_rows = L.need_sparse_qsa
+        ? (((cur_pos + batch) > 131072u) ? std::min<uint32_t>(T, 64u) : T)
+        : 0u;
     L.off_t_idx_scores = L.need_sparse_qsa
-        ? bump(static_cast<uint64_t>(T) * L.sparse_scores_stride * sizeof(float))
+        ? bump(static_cast<uint64_t>(L.idx_score_rows) * L.sparse_scores_stride * sizeof(float))
         : 0u;
     L.off_t_idx_cells = L.need_sparse_qsa
         ? bump(static_cast<uint64_t>(T) * indexer_budget * sizeof(int32_t))
@@ -563,6 +590,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint32_t n_borrow = L.n_borrow_slots;
     const bool need_sparse_qsa = L.need_sparse_qsa;
     const uint32_t sparse_scores_stride = L.sparse_scores_stride;
+    const uint32_t idx_score_rows = L.idx_score_rows;
     const uint64_t meta_slots_off = L.meta_slots_off;
     const uint64_t meta_uoff_off = L.meta_uoff_off;
     const uint64_t meta_ucnt_off = L.meta_ucnt_off;
@@ -1951,6 +1979,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         return fail();
                     const uint32_t pf_split_floats = T * S::kHcStreamDim;
                     if (cur_base + static_cast<int32_t>(tc) <= budget) {
+                        if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
+                                                       static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
+                            return fail();
                         if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
@@ -1958,13 +1989,22 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                      d_t_xn, 0u, pf_split_floats))
                             return fail();
                     } else {
-                        if (!kernels::qsa_indexer_select_window(d_t_tmp512, S::kIdxProjOut, lw.idx_q_ln, nullptr,
-                                                                d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
-                                                                cur_base, tc, budget,
-                                                                S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                                eps, w_->config.rope_theta, stream_, err, kv,
-                                                                0u, rope_delta_, d_mrope_pos3d_all,
-                                                                /*scores_full_batch=*/true))
+                        const uint32_t isub_cap = std::max<uint32_t>(1u, idx_score_rows);
+                        for (uint32_t isub = 0u; isub < tc; isub += isub_cap) {
+                            const uint32_t ic = std::min<uint32_t>(isub_cap, tc - isub);
+                            if (!kernels::qsa_indexer_select_window(
+                                    d_t_tmp512 + static_cast<size_t>(isub) * S::kIdxProjOut, S::kIdxProjOut,
+                                    lw.idx_q_ln, nullptr, d_t_idx_scores, sparse_scores_stride,
+                                    d_t_idx_cells + static_cast<size_t>(isub) * static_cast<uint32_t>(budget),
+                                    cur_base + static_cast<int32_t>(isub), ic, budget,
+                                    S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                    eps, w_->config.rope_theta, stream_, err, kv,
+                                    0u, rope_delta_, d_mrope_pos3d_all,
+                                    /*scores_full_batch=*/true, /*compact_blocks=*/false, d_t_xn))
+                                return fail();
+                        }
+                        if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
+                                                       false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
                         if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
@@ -2057,6 +2097,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
                         if (cur_base + static_cast<int32_t>(sc) <= budget) {
                             const auto ts_att = pf_t0();
+                            if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
+                                                           static_cast<uint32_t>(cur_base + static_cast<int32_t>(sc) - 1), err))
+                                return fail();
                             if (!kernels::qsa_prefill_i4_tc_fp8q_bf16_window(
                                     d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
                                     d_q_super_bf16, d_o_bf16_super, cur_base, sc,
@@ -2071,9 +2114,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                            static_cast<uint64_t>(T) * static_cast<uint32_t>(budget));
                             const uint32_t extra_rows =
                                 static_cast<uint32_t>(kIdxScoresExtraBytes / (static_cast<uint64_t>(sparse_scores_stride) * sizeof(float)));
-                            float* idx_scores_buf = (extra_rows >= T) ? d_idx_scores_extra : d_t_idx_scores;
-                            const uint32_t idx_chunk_cap = (extra_rows >= sc) ? sc
-                                                         : ((extra_rows >= T) ? (extra_rows & ~15u) : T);
+                            const bool use_extra = (extra_rows >= sc) ||
+                                                   (extra_rows >= idx_score_rows && (extra_rows & ~15u) >= idx_score_rows);
+                            float* idx_scores_buf = use_extra ? d_idx_scores_extra : d_t_idx_scores;
+                            const uint32_t idx_chunk_cap = std::max<uint32_t>(
+                                1u, (extra_rows >= sc) ? sc : (use_extra ? (extra_rows & ~15u) : idx_score_rows));
                             for (uint32_t isub = 0u; isub < sc; isub += idx_chunk_cap) {
                                 const uint32_t ic = std::min<uint32_t>(idx_chunk_cap, sc - isub);
                                 const int32_t ibase = cur_base + static_cast<int32_t>(isub);
@@ -2090,12 +2135,16 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                 if (!kernels::qsa_indexer_topk_prefill(
                                         idx_scores_buf, sparse_scores_stride,
                                         d_t_idx_cells + static_cast<size_t>(isub) * blk_stride,
-                                        ibase, ic, budget, /*compact_blocks=*/true, stream_, err))
+                                        ibase, ic, budget, /*compact_blocks=*/true, stream_, err, d_t_xn))
                                     return fail();
                                 qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
                             }
 
                             const auto ts_att = pf_t0();
+                            if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, sc * blk_stride,
+                                                           /*compact_blocks=*/true,
+                                                           static_cast<uint32_t>(cur_base + static_cast<int32_t>(sc) - 1), err))
+                                return fail();
                             if (!kernels::qsa_prefill_i4_tc_fp8q_bf16_window(
                                     d_q_fp8_super, d_q_sc_super, nullptr, nullptr, nullptr, nullptr,
                                     d_q_super_bf16, d_o_bf16_super, cur_base, sc,
@@ -2171,6 +2220,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                             qsa_sub_add(ts_kv, qsa_sub_kv_ms);
                             if (cur_base + static_cast<int32_t>(tc) <= budget) {
                                 const auto ts_att = pf_t0();
+                                if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
+                                                               static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
+                                    return fail();
                                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                              q_sub, d_t_tmp4096,
                                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
@@ -2179,33 +2231,43 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                     return fail();
                                 qsa_sub_add(ts_att, qsa_sub_attn_dense_ms);
                             } else {
-                                if (qsa_subprofile && kv.idx_fp8 && tc > 8u) {
-                                    const auto ts_is = pf_t0();
-                                    if (!kernels::qsa_indexer_score_fp8_prefill(
-                                            idx_sub, S::kIdxProjOut, lw.idx_q_ln, d_t_idx_scores, sparse_scores_stride,
-                                            cur_base, tc, budget, S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                            eps, w_->config.rope_theta, stream_, err, kv, rope_delta_, d_mrope_pos3d_all))
-                                        return fail();
-                                    qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
-                                    const auto ts_it = pf_t0();
-                                    if (!kernels::qsa_indexer_topk_prefill(
-                                            d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
-                                            cur_base, tc, budget, /*compact_blocks=*/false, stream_, err))
-                                        return fail();
-                                    qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
-                                } else {
-                                    const auto ts_is = pf_t0();
-                                    if (!kernels::qsa_indexer_select_window(idx_sub, S::kIdxProjOut, lw.idx_q_ln, nullptr,
-                                                                            d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
-                                                                            cur_base, tc, budget,
-                                                                            S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                                            eps, w_->config.rope_theta, stream_, err, kv,
-                                                                            0u, rope_delta_, d_mrope_pos3d_all,
-                                                                            /*scores_full_batch=*/true))
-                                        return fail();
-                                    qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
+                                const uint32_t isub_cap = std::max<uint32_t>(1u, idx_score_rows);
+                                for (uint32_t isub = 0u; isub < tc; isub += isub_cap) {
+                                    const uint32_t ic = std::min<uint32_t>(isub_cap, tc - isub);
+                                    const int32_t ibase = cur_base + static_cast<int32_t>(isub);
+                                    const float* idx_isub = idx_sub + static_cast<size_t>(isub) * S::kIdxProjOut;
+                                    int32_t* cells_isub = d_t_idx_cells + static_cast<size_t>(isub) * static_cast<uint32_t>(budget);
+                                    if (qsa_subprofile && kv.idx_fp8 && ic > 8u) {
+                                        const auto ts_is = pf_t0();
+                                        if (!kernels::qsa_indexer_score_fp8_prefill(
+                                                idx_isub, S::kIdxProjOut, lw.idx_q_ln, d_t_idx_scores, sparse_scores_stride,
+                                                ibase, ic, budget, S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                                eps, w_->config.rope_theta, stream_, err, kv, rope_delta_, d_mrope_pos3d_all))
+                                            return fail();
+                                        qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
+                                        const auto ts_it = pf_t0();
+                                        if (!kernels::qsa_indexer_topk_prefill(
+                                                d_t_idx_scores, sparse_scores_stride, cells_isub,
+                                                ibase, ic, budget, /*compact_blocks=*/false, stream_, err, d_t_xn))
+                                            return fail();
+                                        qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
+                                    } else {
+                                        const auto ts_is = pf_t0();
+                                        if (!kernels::qsa_indexer_select_window(idx_isub, S::kIdxProjOut, lw.idx_q_ln, nullptr,
+                                                                                d_t_idx_scores, sparse_scores_stride, cells_isub,
+                                                                                ibase, ic, budget,
+                                                                                S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                                                                eps, w_->config.rope_theta, stream_, err, kv,
+                                                                                0u, rope_delta_, d_mrope_pos3d_all,
+                                                                                /*scores_full_batch=*/true, /*compact_blocks=*/false, d_t_xn))
+                                            return fail();
+                                        qsa_sub_add(ts_is, qsa_sub_idx_score_ms);
+                                    }
                                 }
                                 const auto ts_att = pf_t0();
+                                if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
+                                                               false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
+                                    return fail();
                                 if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                              q_sub, d_t_tmp4096,
                                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
@@ -2267,6 +2329,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         return fail();
                     const uint32_t pf_split_floats = T * S::kHcStreamDim;
                     if (cur_base + static_cast<int32_t>(tc) <= budget) {
+                        if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
+                                                       static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
+                            return fail();
                         if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
@@ -2274,13 +2339,22 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                      d_t_xn, 0u, pf_split_floats))
                             return fail();
                     } else {
-                        if (!kernels::qsa_indexer_select_window(d_t_tmp512, S::kIdxProjOut, lw.idx_q_ln, nullptr,
-                                                                d_t_idx_scores, sparse_scores_stride, d_t_idx_cells,
-                                                                cur_base, tc, budget,
-                                                                S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                                eps, w_->config.rope_theta, stream_, err, kv,
-                                                                0u, rope_delta_, d_mrope_pos3d_all,
-                                                                /*scores_full_batch=*/true))
+                        const uint32_t isub_cap = std::max<uint32_t>(1u, idx_score_rows);
+                        for (uint32_t isub = 0u; isub < tc; isub += isub_cap) {
+                            const uint32_t ic = std::min<uint32_t>(isub_cap, tc - isub);
+                            if (!kernels::qsa_indexer_select_window(
+                                    d_t_tmp512 + static_cast<size_t>(isub) * S::kIdxProjOut, S::kIdxProjOut,
+                                    lw.idx_q_ln, nullptr, d_t_idx_scores, sparse_scores_stride,
+                                    d_t_idx_cells + static_cast<size_t>(isub) * static_cast<uint32_t>(budget),
+                                    cur_base + static_cast<int32_t>(isub), ic, budget,
+                                    S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                    eps, w_->config.rope_theta, stream_, err, kv,
+                                    0u, rope_delta_, d_mrope_pos3d_all,
+                                    /*scores_full_batch=*/true, /*compact_blocks=*/false, d_t_xn))
+                                return fail();
+                        }
+                        if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
+                                                       false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
                         if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
