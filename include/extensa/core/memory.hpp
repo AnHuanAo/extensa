@@ -95,6 +95,16 @@ public:
               uint64_t ram_headroom_bytes = (2560ull << 20),
               uint64_t max_pin_bytes = UINT64_MAX,
               uint64_t slab_bytes = (512ull << 20));
+    // Two-phase THP host allocation for overlapped cold startup:
+    // 1. reserve_thp_host(): pure CPU/OS 2 MiB THP virtual allocation (0 CUDA calls, can run while GPU wakes from D3cold).
+    // 2. finalize_thp_pin(): pins the populated THP arena via cudaHostRegister once CUDA is ready (skips redundant zero-fault).
+    bool reserve_thp_host(uint64_t capacity_bytes, std::string& err);
+    bool finalize_thp_pin(bool gpu_mapped,
+                          std::string& err,
+                          uint64_t ram_headroom_bytes = (2560ull << 20),
+                          uint64_t max_pin_bytes = UINT64_MAX,
+                          uint64_t slab_bytes = (512ull << 20),
+                          bool already_populated = true);
     // Opt-in `--expert-store mmap`: read-only MAP_SHARED view of `capacity_bytes` at page-aligned `file_offset`
     // in a prebuilt expert store file. Never pinned or GPU-mapped: the page cache backs it instead of RAM + swap.
     // `advice` applies to the whole mapping. POSIX only: returns false with `err` set on Windows.
@@ -148,6 +158,7 @@ private:
     uint64_t capacity_{0};
     uint64_t pinned_bytes_{0};
     uint64_t slab_bytes_{0};
+    uint64_t pre_fault_mem_avail_{0};
     std::vector<RegisteredSlab> registered_slabs_;
     bool pinned_{false};
     bool registered_{false};

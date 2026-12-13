@@ -3744,6 +3744,31 @@ void test_phase3_decode_spec_promo_and_partial_pin() {
         std::printf("[PASS] phase3_partial_thp_pin_arena (16/32 MiB in 2 slabs, cross-slab & pinned|tail DMA verified)\n");
     }
 
+    // 4b. Two-phase reserve_thp_host + populate + finalize_thp_pin round-trip parity
+    {
+        PinnedArena pa;
+        std::string err;
+        constexpr uint64_t kCap = 16ull << 20;
+        EXTENSA_ASSERT_MSG(pa.reserve_thp_host(kCap, err), err.c_str());
+        EXTENSA_ASSERT(pa.host_base() != nullptr && pa.capacity() == kCap);
+        EXTENSA_ASSERT(!pa.is_pinned() && !pa.is_thp_registered());
+        for (uint64_t i = 0; i < kCap; i += 4096) {
+            pa.host_base()[i] = static_cast<uint8_t>(((i >> 12) * 19u + 7u) & 0xFFu);
+        }
+        EXTENSA_ASSERT_MSG(pa.finalize_thp_pin(/*gpu_mapped=*/true, err, /*ram_headroom_bytes=*/0ull,
+                                               kCap, /*slab_bytes=*/8ull << 20, /*already_populated=*/true),
+                           err.c_str());
+        EXTENSA_ASSERT(pa.is_pinned() && pa.is_thp_registered() && pa.pinned_bytes() == kCap);
+        VramArena dv;
+        EXTENSA_ASSERT_MSG(dv.init(kCap, err), err.c_str());
+        EXTENSA_ASSERT_MSG(pa.copy_h2d(dv.base(), 0ull, kCap, err), err.c_str());
+        std::vector<uint8_t> rb(kCap);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(rb.data(), dv.base(), kCap, err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(rb.data(), pa.host_base(), kCap) == 0);
+        pa.release();
+        std::printf("[PASS] two_phase_thp_pin_arena (16 MiB reserve->populate->pin H2D/D2H exact)\n");
+    }
+
     // 5. Phase 9A bit-exact screened lm_head + Phase 10A/10B online cost model & Markov Branch-B re-anchoring
     test_q6_bitplane_registry_lifecycle();
     test_q6_bitplane_lifecycle_reload_and_parity();

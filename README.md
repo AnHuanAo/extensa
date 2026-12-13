@@ -213,6 +213,7 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 - `EXTENSA_IGPU` / `EXTENSA_IGPU_FRAC` / `EXTENSA_IGPU_MIN_U` — Opt-in zero-copy Vulkan integrated GPU MoE co-processor (`EXTENSA_IGPU=1`, default fraction `0.45` or `1.0` for low-CPU-load mode, minimum unique misses `8`)
 - `EXTENSA_DENSE_BF16` — Set to `1` to keep dense weights in raw BF16 for reference KLD measurement
 - `EXTENSA_DISABLE_THP_PIN` — Set to `1` to disable 2 MiB THP pinned host arena registration
+- `EXTENSA_FAST_LOAD` / `EXTENSA_LOAD_PROFILE` — Toggle overlapped GPU-wake + multi-threaded `O_DIRECT` single-pass shard loading (default: `1`; set `0` for legacy sequential loader) and optional per-phase load timing diagnostics (`1`/`0`, default: `0`)
 - `EXTENSA_EXPERT_STORE` / `EXTENSA_EXPERT_STORE_PATH` — Same as `--expert-store` / `--expert-store-path` (the flags win)
 - `EXTENSA_EXPERT_STORE_MADV` — `madvise` hint for the mapped expert store: `random` (default), `normal` or `sequential`
 - `EXTENSA_PREFIX_CACHE_DISK_MIB` / `EXTENSA_PREFIX_CACHE_DIR` — Same as `--prefix-cache-disk-mib` / `--prefix-cache-dir` (CLI flags win)

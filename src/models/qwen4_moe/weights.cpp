@@ -2,6 +2,7 @@
 #include "extensa/models/qwen4_moe/weights.hpp"
 
 #include "extensa/core/assert.hpp"
+#include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/lora.hpp"
 
 #include <algorithm>
@@ -14,6 +15,11 @@
 #include <cstring>
 #include <thread>
 #include <unordered_map>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace extensa::models::qwen4_moe {
 
@@ -47,12 +53,109 @@ inline float bf16_bits_to_f32(uint16_t b) {
 
 enum class F32Transform { Identity, AddOne, NegExp };
 
+bool fast_load_enabled() {
+    if (const char* env = std::getenv("EXTENSA_FAST_LOAD")) {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool load_profile_enabled() {
+    const char* env = std::getenv("EXTENSA_LOAD_PROFILE");
+    return env != nullptr && std::atoi(env) != 0;
+}
+
+struct ExpertCopyOp {
+    uint64_t file_off;
+    uint64_t dst_off;
+    uint32_t nbytes;
+};
+
+// Double-buffered pinned host staging for fast stream-ordered H2D dense weight uploads.
+// Falls back cleanly to synchronous cuda_copy_h2d if pinned allocation is unavailable.
+struct PinnedH2DStager {
+    static constexpr uint64_t kChunkBytes = 16ull << 20;
+    void* h_pin[2]{nullptr, nullptr};
+    void* ev[2]{nullptr, nullptr};
+    bool ev_pending[2]{false, false};
+    int cur{0};
+    bool ready{false};
+
+    ~PinnedH2DStager() { release(); }
+
+    void init() {
+        release();
+        std::string ignore_err;
+        for (int i = 0; i < 2; ++i) {
+            if (!cuda_alloc_pinned_small(h_pin[i], kChunkBytes, ignore_err) ||
+                !cuda_event_create_disable_timing(ev[i], ignore_err)) {
+                release();
+                return;
+            }
+        }
+        ready = true;
+    }
+
+    bool copy_h2d(void* dst_dev, const void* src_host, uint64_t nbytes, std::string& err) {
+        if (nbytes == 0) return true;
+        if (!ready) {
+            return cuda_copy_h2d(dst_dev, src_host, nbytes, err);
+        }
+        const auto* src = static_cast<const uint8_t*>(src_host);
+        auto* dst = static_cast<uint8_t*>(dst_dev);
+        uint64_t off = 0;
+        while (off < nbytes) {
+            const uint64_t chunk = std::min<uint64_t>(kChunkBytes, nbytes - off);
+            const int b = cur;
+            cur ^= 1;
+            if (ev_pending[b]) {
+                if (!cuda_event_sync(ev[b], err)) return false;
+                ev_pending[b] = false;
+            }
+            std::memcpy(h_pin[b], src + off, static_cast<size_t>(chunk));
+            if (!cuda_copy_h2d_async(dst + off, h_pin[b], chunk, /*stream=*/nullptr, err)) {
+                return false;
+            }
+            if (!cuda_event_record(ev[b], /*stream=*/nullptr, err)) return false;
+            ev_pending[b] = true;
+            off += chunk;
+        }
+        return true;
+    }
+
+    void release() {
+        std::string ignore_err;
+        for (int i = 0; i < 2; ++i) {
+            if (ev_pending[i] && ev[i]) {
+                (void) cuda_event_sync(ev[i], ignore_err);
+            }
+            ev_pending[i] = false;
+            if (ev[i]) {
+                cuda_event_destroy(ev[i]);
+                ev[i] = nullptr;
+            }
+            if (h_pin[i]) {
+                cuda_free_pinned_small(h_pin[i]);
+                h_pin[i] = nullptr;
+            }
+        }
+        cur = 0;
+        ready = false;
+    }
+};
+
 struct StagingUploader {
     SafeTensorsArchive& ar;
     VramArena& vram;
     VramArena& staging;
     bool dense_bf16{false};
     LoraAdapter* lora{nullptr};
+    PinnedH2DStager* stager{nullptr};
+
+    bool h2d(void* dst_dev, const void* src_host, uint64_t nbytes, std::string& err) {
+        return stager ? stager->copy_h2d(dst_dev, src_host, nbytes, err)
+                      : cuda_copy_h2d(dst_dev, src_host, nbytes, err);
+    }
 
     bool maybe_merge_lora(uint16_t* d_bf16,
                           const std::string& tensor_name,
@@ -63,17 +166,18 @@ struct StagingUploader {
         return lora->maybe_merge_gpu(d_bf16, tensor_name, rows, cols, staging, /*stream=*/nullptr, err);
     }
 
-    bool load_bf16_raw(const std::string& name, uint16_t*& out_dev, std::string& err) {
+    bool load_bf16_raw(const std::string& name, uint16_t*& out_dev, std::string& err,
+                       const uint8_t* ptr_override = nullptr) {
         const TensorInfo* t = ar.find(name);
         if (!t) { err = "missing tensor: " + name; return false; }
         if (t->dtype != DType::BF16) {
             err = "expected BF16 for " + name + ", got " + dtype_name(t->dtype);
             return false;
         }
-        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
         if (!ptr) return false;
         out_dev = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-        if (!cuda_copy_h2d(out_dev, ptr, t->nbytes, err)) return false;
+        if (!h2d(out_dev, ptr, t->nbytes, err)) return false;
         if (lora != nullptr && lora->is_loaded() && t->shape.size() == 2) {
             staging.reset();
             if (!maybe_merge_lora(out_dev, name, static_cast<uint32_t>(t->shape[0]),
@@ -84,14 +188,15 @@ struct StagingUploader {
         return true;
     }
 
-    bool load_f32_vec(const std::string& name, F32Transform xform, float*& out_dev, std::string& err) {
+    bool load_f32_vec(const std::string& name, F32Transform xform, float*& out_dev, std::string& err,
+                      const uint8_t* ptr_override = nullptr) {
         const TensorInfo* t = ar.find(name);
         if (!t) { err = "missing tensor: " + name; return false; }
         if (t->dtype != DType::BF16 && t->dtype != DType::F32) {
             err = "expected BF16/F32 for " + name + ", got " + dtype_name(t->dtype);
             return false;
         }
-        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
         if (!ptr) return false;
         const size_t n = static_cast<size_t>(t->numel());
         std::vector<float> host(n);
@@ -107,11 +212,11 @@ struct StagingUploader {
             for (size_t i = 0; i < n; ++i) host[i] = static_cast<float>(-std::exp(static_cast<double>(host[i])));
         }
         out_dev = static_cast<float*>(vram.alloc(n * sizeof(float), 256));
-        return cuda_copy_h2d(out_dev, host.data(), n * sizeof(float), err);
+        return h2d(out_dev, host.data(), n * sizeof(float), err);
     }
 
     bool load_fp8_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
-                        ops::Fp8Matrix& out, std::string& err) {
+                        ops::Fp8Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
         const TensorInfo* t = ar.find(name);
         if (!t) { err = "missing tensor: " + name; return false; }
         if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
@@ -120,14 +225,14 @@ struct StagingUploader {
             err = "shape/dtype mismatch for " + name;
             return false;
         }
-        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
         if (!ptr) return false;
 
         out.rows = expected_rows;
         out.cols = expected_cols;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-            if (!cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
+            if (!h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
             if (lora != nullptr && lora->is_loaded()) {
                 staging.reset();
                 if (!maybe_merge_lora(out.bf16_ref, name, expected_rows, expected_cols, err)) return false;
@@ -137,7 +242,7 @@ struct StagingUploader {
 
         staging.reset();
         auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
-        if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!h2d(tmp_dev, ptr, t->nbytes, err)) return false;
         if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
         out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
@@ -146,7 +251,7 @@ struct StagingUploader {
     }
 
     bool load_mxfp8_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
-                          ops::MxFp8Matrix& out, std::string& err) {
+                          ops::MxFp8Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
         const TensorInfo* t = ar.find(name);
         if (!t) { err = "missing tensor: " + name; return false; }
         if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
@@ -155,14 +260,14 @@ struct StagingUploader {
             err = "shape/dtype mismatch for " + name;
             return false;
         }
-        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
         if (!ptr) return false;
 
         out.rows = expected_rows;
         out.cols = expected_cols;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-            if (!cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
+            if (!h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
             if (lora != nullptr && lora->is_loaded()) {
                 staging.reset();
                 if (!maybe_merge_lora(out.bf16_ref, name, expected_rows, expected_cols, err)) return false;
@@ -172,7 +277,7 @@ struct StagingUploader {
 
         staging.reset();
         auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
-        if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!h2d(tmp_dev, ptr, t->nbytes, err)) return false;
         if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
         out.data = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
@@ -181,7 +286,7 @@ struct StagingUploader {
     }
 
     bool load_nvfp4_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
-                          ops::Nvfp4Matrix& out, std::string& err) {
+                          ops::Nvfp4Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
         const TensorInfo* t = ar.find(name);
         if (!t) { err = "missing tensor: " + name; return false; }
         if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
@@ -190,12 +295,12 @@ struct StagingUploader {
             err = "shape/dtype mismatch for " + name;
             return false;
         }
-        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
         if (!ptr) return false;
 
         staging.reset();
         auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
-        if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!h2d(tmp_dev, ptr, t->nbytes, err)) return false;
         if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
         out.rows = expected_rows;
@@ -208,7 +313,7 @@ struct StagingUploader {
     }
 
     bool load_q6_quant(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
-                       ops::Q6Matrix& out, std::string& err) {
+                       ops::Q6Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
         const TensorInfo* t = ar.find(name);
         if (!t) { err = "missing tensor: " + name; return false; }
         if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
@@ -217,14 +322,14 @@ struct StagingUploader {
             err = "shape/dtype mismatch for " + name;
             return false;
         }
-        const uint8_t* ptr = ar.tensor_ptr(*t, err);
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
         if (!ptr) return false;
 
         out.rows = expected_rows;
         out.cols = expected_cols;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
-            if (!cuda_copy_h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
+            if (!h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
             if (lora != nullptr && lora->is_loaded()) {
                 staging.reset();
                 if (!maybe_merge_lora(out.bf16_ref, name, expected_rows, expected_cols, err)) return false;
@@ -234,7 +339,7 @@ struct StagingUploader {
 
         staging.reset();
         auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
-        if (!cuda_copy_h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!h2d(tmp_dev, ptr, t->nbytes, err)) return false;
         if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
 
         out.blocks = static_cast<uint8_t*>(vram.alloc(out.data_bytes(), 256));
@@ -243,6 +348,356 @@ struct StagingUploader {
                                           expected_rows, expected_cols, err);
     }
 };
+
+enum class DenseKind : uint8_t { Q6, FP8, MXFP8, BF16Raw, F32Vec };
+
+struct DenseLoadTask {
+    DenseKind kind{DenseKind::Q6};
+    F32Transform f32_xform{F32Transform::Identity};
+    std::string name;
+    const TensorInfo* info{nullptr};
+    uint32_t rows{0};
+    uint32_t cols{0};
+    ops::Q6Matrix* dst_q6{nullptr};
+    ops::Fp8Matrix* dst_fp8{nullptr};
+    ops::MxFp8Matrix* dst_mxfp8{nullptr};
+    uint16_t** dst_bf16{nullptr};
+    float** dst_f32{nullptr};
+};
+
+void copy_expert_ops_parallel(const uint8_t* shard_base,
+                              uint8_t* exp_base,
+                              const std::vector<ExpertCopyOp>& ops,
+                              uint32_t num_threads) {
+    if (ops.empty()) return;
+    constexpr size_t kChunkOps = 64;
+    std::atomic<size_t> next_op{0};
+    const uint32_t nt = std::min<uint32_t>(num_threads, static_cast<uint32_t>((ops.size() + kChunkOps - 1u) / kChunkOps));
+    if (nt <= 1u) {
+        for (const auto& op : ops) {
+            std::memcpy(exp_base + op.dst_off, shard_base + op.file_off, op.nbytes);
+        }
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(nt);
+    for (uint32_t ti = 0; ti < nt; ++ti) {
+        workers.emplace_back([&]() {
+            while (true) {
+                const size_t begin = next_op.fetch_add(kChunkOps, std::memory_order_relaxed);
+                if (begin >= ops.size()) break;
+                const size_t end = std::min(begin + kChunkOps, ops.size());
+                for (size_t i = begin; i < end; ++i) {
+                    const auto& op = ops[i];
+                    std::memcpy(exp_base + op.dst_off, shard_base + op.file_off, op.nbytes);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+}
+
+struct CopySpan {
+    uint64_t file_off;
+    uint8_t* dst;
+    uint64_t nbytes;
+};
+
+struct RawAlignedBuf {
+    uint8_t* ptr{nullptr};
+    uint64_t cap{0};
+
+    ~RawAlignedBuf() { release(); }
+
+    bool ensure(uint64_t bytes) {
+        if (bytes <= cap) return true;
+        release();
+        if (bytes == 0) return true;
+        constexpr uint64_t kThp = 2ull << 20;
+        const uint64_t align = (bytes >= (4ull << 20)) ? kThp : 4096ull;
+        const uint64_t aligned = align_up(bytes, align);
+#ifdef _WIN32
+        ptr = static_cast<uint8_t*>(_aligned_malloc(static_cast<size_t>(aligned), static_cast<size_t>(align)));
+#else
+        void* p = nullptr;
+        if (::posix_memalign(&p, static_cast<size_t>(align), static_cast<size_t>(aligned)) == 0) {
+            ptr = static_cast<uint8_t*>(p);
+        }
+#endif
+        if (!ptr) return false;
+        if (align == kThp) {
+            compat::advise_hugepage(ptr, aligned);
+        }
+        cap = aligned;
+        return true;
+    }
+
+    void release() {
+        if (ptr) {
+#ifdef _WIN32
+            _aligned_free(ptr);
+#else
+            std::free(ptr);
+#endif
+            ptr = nullptr;
+            cap = 0;
+        }
+    }
+};
+
+// High-throughput multi-threaded O_DIRECT shard reader (with automatic buffered pread / mmap fallback).
+// Saturates PCIe Gen4 NVMe (~5.3 GB/s) with 0 OS page-cache bloat and handles arbitrary unaligned tensor offsets.
+bool read_spans_parallel(SafeTensorsArchive& ar,
+                         uint32_t shard_index,
+                         bool allow_direct,
+                         std::vector<CopySpan>& spans,
+                         uint32_t num_threads,
+                         std::string& err) {
+    if (spans.empty()) return true;
+    std::sort(spans.begin(), spans.end(), [](const CopySpan& a, const CopySpan& b) {
+        return a.file_off < b.file_off;
+    });
+
+#ifdef _WIN32
+    (void) allow_direct;
+    if (!ar.map_shard(shard_index, err, /*willneed=*/true)) return false;
+    const uint8_t* const sbase = ar.shards()[shard_index].mapped;
+    constexpr size_t kChunkOps = 64;
+    std::atomic<size_t> next_i{0};
+    const uint32_t nt = std::min<uint32_t>(num_threads, static_cast<uint32_t>((spans.size() + kChunkOps - 1u) / kChunkOps));
+    if (nt <= 1u) {
+        for (const auto& sp : spans) std::memcpy(sp.dst, sbase + sp.file_off, static_cast<size_t>(sp.nbytes));
+    } else {
+        std::vector<std::thread> ws;
+        ws.reserve(nt);
+        for (uint32_t ti = 0; ti < nt; ++ti) {
+            ws.emplace_back([&]() {
+                while (true) {
+                    const size_t b = next_i.fetch_add(kChunkOps, std::memory_order_relaxed);
+                    if (b >= spans.size()) break;
+                    const size_t e = std::min(b + kChunkOps, spans.size());
+                    for (size_t i = b; i < e; ++i) {
+                        std::memcpy(spans[i].dst, sbase + spans[i].file_off, static_cast<size_t>(spans[i].nbytes));
+                    }
+                }
+            });
+        }
+        for (auto& w : ws) w.join();
+    }
+    ar.unmap_shard(shard_index, /*evict_page_cache=*/false);
+    return true;
+#else
+    const auto& shard = ar.shards()[shard_index];
+    const uint64_t file_size = shard.file_size;
+    int fd_direct = -1;
+    if (allow_direct) {
+        fd_direct = ::open(shard.path.c_str(), O_RDONLY | O_DIRECT);
+    }
+    const bool using_direct = (fd_direct >= 0);
+    const int fd_buf = shard.fd;
+
+    // Coalesce spans into segments (merging gaps <= 4 MiB) and slice into 4 MiB 4096-aligned I/O chunks.
+    constexpr uint64_t kAlign = 4096ull;
+    constexpr uint64_t kChunk = 4ull << 20;
+    constexpr uint64_t kMergeGap = 4ull << 20;
+
+    std::vector<std::pair<uint64_t, uint64_t>> segs;
+    {
+        uint64_t cs = spans[0].file_off;
+        uint64_t ce = spans[0].file_off + spans[0].nbytes;
+        for (size_t i = 1; i < spans.size(); ++i) {
+            const uint64_t ns = spans[i].file_off;
+            const uint64_t ne = ns + spans[i].nbytes;
+            if (ns <= ce + kMergeGap) {
+                if (ne > ce) ce = ne;
+            } else {
+                segs.emplace_back(cs, ce);
+                cs = ns;
+                ce = ne;
+            }
+        }
+        segs.emplace_back(cs, ce);
+    }
+
+    struct ChunkJob {
+        uint64_t off;
+        uint64_t len;
+        size_t first_span;
+    };
+    std::vector<ChunkJob> jobs;
+    size_t si = 0;
+    for (const auto& [ss, se] : segs) {
+        const uint64_t as = ss & ~(kAlign - 1ull);
+        const uint64_t ae = std::min(file_size, align_up(se, kAlign));
+        for (uint64_t off = as; off < ae; off += kChunk) {
+            const uint64_t len = std::min(kChunk, ae - off);
+            while (si < spans.size() && spans[si].file_off + spans[si].nbytes <= off) ++si;
+            jobs.push_back(ChunkJob{off, len, si});
+        }
+    }
+
+    const uint32_t nt = std::min<uint32_t>(std::min<uint32_t>(num_threads, 6u),
+                                           std::max<uint32_t>(1u, static_cast<uint32_t>(jobs.size())));
+    std::atomic<size_t> next_job{0};
+    std::atomic<bool> failed{false};
+    std::string first_err;
+    std::atomic<bool> err_taken{false};
+    auto set_err = [&](const std::string& msg) {
+        if (!err_taken.exchange(true, std::memory_order_acq_rel)) first_err = msg;
+        failed.store(true, std::memory_order_release);
+    };
+
+    auto worker = [&]() {
+        void* raw = nullptr;
+        if (::posix_memalign(&raw, kAlign, kChunk) != 0 || !raw) {
+            set_err("posix_memalign failed for shard reader");
+            return;
+        }
+        auto* buf = static_cast<uint8_t*>(raw);
+        while (!failed.load(std::memory_order_relaxed)) {
+            const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
+            if (ji >= jobs.size()) break;
+            const auto& job = jobs[ji];
+            const uint64_t expect = std::min(job.len, file_size - job.off);
+            uint64_t got = 0;
+            bool ok = true;
+            if (using_direct) {
+                const uint64_t req = align_up(expect, kAlign);
+                while (got < expect) {
+                    const uint64_t rem_req = (req > got) ? (req - got) : kAlign;
+                    const ssize_t n = ::pread(fd_direct, buf + got, static_cast<size_t>(rem_req),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    ok = false;
+                    break;
+                }
+            } else {
+                ok = false;
+            }
+            if (!ok) {
+                // Fallback to buffered pread on fd_buf (e.g. non-O_DIRECT filesystem or EINVAL at EOF).
+                got = 0;
+                while (got < expect) {
+                    const ssize_t n = ::pread(fd_buf, buf + got, static_cast<size_t>(expect - got),
+                                              static_cast<off_t>(job.off + got));
+                    if (n > 0) {
+                        got += static_cast<uint64_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) continue;
+                    set_err("pread failed on " + shard.path + ": " + std::strerror(errno));
+                    std::free(raw);
+                    return;
+                }
+            }
+            const uint64_t got_end = job.off + std::min(got, expect);
+            for (size_t i = job.first_span; i < spans.size(); ++i) {
+                const auto& sp = spans[i];
+                if (sp.file_off >= got_end) break;
+                const uint64_t sp_end = sp.file_off + sp.nbytes;
+                if (sp_end <= job.off) continue;
+                const uint64_t ov_s = std::max(job.off, sp.file_off);
+                const uint64_t ov_e = std::min(got_end, sp_end);
+                std::memcpy(sp.dst + (ov_s - sp.file_off), buf + (ov_s - job.off),
+                            static_cast<size_t>(ov_e - ov_s));
+            }
+        }
+        std::free(raw);
+    };
+
+    if (nt <= 1u) {
+        worker();
+    } else {
+        std::vector<std::thread> ws;
+        ws.reserve(nt);
+        for (uint32_t ti = 0; ti < nt; ++ti) ws.emplace_back(worker);
+        for (auto& w : ws) w.join();
+    }
+
+    if (fd_direct >= 0) ::close(fd_direct);
+    if (!using_direct && fd_buf >= 0) {
+        for (const auto& [ss, se] : segs) {
+            ar.evict_range_dontneed(shard_index, ss, se - ss);
+        }
+    }
+    if (failed.load(std::memory_order_acquire)) {
+        err = first_err;
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool init_ple_store(const SafeTensorsArchive& ar, bool direct_io_ple, PleTableStore& ple, std::string& err) {
+    using S = Qwen4A3BShape;
+    std::vector<std::string> ple_paths;
+    std::unordered_map<uint32_t, uint32_t> shard_to_io_idx;
+    ple.total_rows = 0;
+    ple.total_bytes = 0;
+    for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
+        const std::string name =
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
+        const TensorInfo* t = ar.find(name);
+        if (!t || t->dtype != DType::F8_E4M3 || t->shape.size() != 2 ||
+            static_cast<uint32_t>(t->shape[1]) != S::kPleRowDim) {
+            err = "invalid or missing PLE shard tensor: " + name;
+            return false;
+        }
+        auto it = shard_to_io_idx.find(t->shard_index);
+        uint32_t io_idx = 0;
+        if (it == shard_to_io_idx.end()) {
+            io_idx = static_cast<uint32_t>(ple_paths.size());
+            shard_to_io_idx.emplace(t->shard_index, io_idx);
+            ple_paths.push_back(ar.shards()[t->shard_index].path);
+        } else {
+            io_idx = it->second;
+        }
+        const uint64_t rows = static_cast<uint64_t>(t->shape[0]);
+        if (s == 0) ple.rows_per_shard = rows;
+        ple.shards[s] = {io_idx, t->file_offset, rows};
+        ple.total_rows += rows;
+        ple.total_bytes += t->nbytes;
+    }
+    auto read_meta = [&](const std::string& name, void* dst, uint64_t expected_bytes) -> bool {
+        const TensorInfo* t = ar.find(name);
+        if (!t || t->nbytes != expected_bytes) {
+            err = "missing/size-mismatch PLE metadata tensor: " + name;
+            return false;
+        }
+        return ar.read_tensor(*t, dst, err);
+    };
+    if (!read_meta("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+                   ple.head_offsets.data(), sizeof(ple.head_offsets))) return false;
+    if (!read_meta("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
+                   ple.head_vocab_sizes.data(), sizeof(ple.head_vocab_sizes))) return false;
+    if (!read_meta("model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+                   ple.layer_multipliers.data(), sizeof(ple.layer_multipliers))) return false;
+    {
+        // SPEC-09 C1: Support both F32 (4 B) and BF16 (2 B, Integral-Inference) PLE weight_scale!
+        const std::string ws_name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
+        const TensorInfo* ws_t = ar.find(ws_name);
+        if (!ws_t) {
+            err = "missing PLE metadata tensor: " + ws_name;
+            return false;
+        }
+        if (ws_t->dtype == DType::F32 && ws_t->nbytes == sizeof(float)) {
+            if (!ar.read_tensor(*ws_t, &ple.weight_scale, err)) return false;
+        } else if (ws_t->dtype == DType::BF16 && ws_t->nbytes == sizeof(uint16_t)) {
+            uint16_t bf16_bits = 0;
+            if (!ar.read_tensor(*ws_t, &bf16_bits, err)) return false;
+            const uint32_t f32_bits = static_cast<uint32_t>(bf16_bits) << 16;
+            std::memcpy(&ple.weight_scale, &f32_bits, sizeof(float));
+        } else {
+            err = "unsupported dtype/size for PLE weight_scale: " + ws_name;
+            return false;
+        }
+    }
+    return ple.io.init(ple_paths, /*queue_depth=*/128, direct_io_ple, err);
+}
 
 // Bump when the expert slot layout (shape.hpp offsets / ExpertMeta) changes so old expert store files are rebuilt.
 constexpr uint32_t kExpertStoreLayoutVersion = 1;
@@ -297,9 +752,146 @@ bool build_expert_store_spec(const SafeTensorsArchive& ar, ExpertStoreSpec& spec
     return collect_expert_copy_ops(ar, spec.ops, err);
 }
 
+struct Qwen4Weights::PreloadState {
+    std::string model_dir;
+    bool direct_io_ple{true};
+    bool valid{false};
+    bool embed_loaded{false};
+    bool thp_reserved{false};
+    HostMemInfo pre_host_mem{};
+    SafeTensorsArchive ar;
+    std::vector<std::vector<ExpertCopyOp>> expert_ops_by_shard;
+    std::vector<uint8_t> expert_shard_done;
+    double preload_sec{0.0};
+};
+
+Qwen4Weights::Qwen4Weights() = default;
+
 Qwen4Weights::~Qwen4Weights() {
     // Remove layout metadata before dense_vram frees the allocation.
     ops::q6_unregister_bitplane(lm_head.blocks);
+}
+
+bool Qwen4Weights::preload_host(const std::string& model_dir,
+                                bool direct_io_ple,
+                                const std::atomic<bool>* stop_early,
+                                std::string& err) {
+    using S = Qwen4A3BShape;
+    using Clock = std::chrono::steady_clock;
+
+    preload_.reset();
+    if (!fast_load_enabled()) return true;
+
+    const auto t0 = Clock::now();
+    auto ps = std::make_unique<PreloadState>();
+    ps->model_dir = model_dir;
+    ps->direct_io_ple = direct_io_ple;
+
+    if (!load_config(model_dir, config, err)) return false;
+    std::string mismatch;
+    if (!config.matches_a3b_shape(mismatch)) {
+        err = "config does not match Qwen4-35B-A3B shape: " + mismatch;
+        return false;
+    }
+
+    const auto t_ar0 = Clock::now();
+    if (!ps->ar.open(model_dir, err)) return false;
+    const double ar_open_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ar0).count();
+    const auto t_ple0 = Clock::now();
+    if (!init_ple_store(ps->ar, direct_io_ple, ple, err)) return false;
+    const double ple_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ple0).count();
+
+    ps->pre_host_mem = query_host_mem_info();
+    const bool file_store = (expert_store.mode == ExpertStoreMode::Mmap);
+    const uint64_t embed_bytes = static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * sizeof(uint16_t);
+    const uint64_t experts_bytes = static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes;
+    const uint64_t needed_host = embed_bytes + (file_store ? 0ull : experts_bytes);
+    const bool host_ram_ok =
+        (ps->pre_host_mem.total_bytes == 0) ||
+        (ps->pre_host_mem.total_bytes + ps->pre_host_mem.swap_free_bytes >= needed_host + (1ull << 30));
+
+    const uint32_t num_threads = std::min<uint32_t>(12, std::max<uint32_t>(1, std::thread::hardware_concurrency()));
+    ps->expert_ops_by_shard.resize(ps->ar.shards().size());
+    ps->expert_shard_done.assign(ps->ar.shards().size(), 0u);
+
+    double ops_ms = 0.0;
+    double thp_ms = 0.0;
+    if (!file_store && host_ram_ok) {
+        const auto t_ops0 = Clock::now();
+        std::vector<ExpertStoreCopyOp> all_ops;
+        if (!collect_expert_copy_ops(ps->ar, all_ops, err)) return false;
+        for (auto& v : ps->expert_ops_by_shard) v.reserve(24576);
+        for (const auto& op : all_ops) {
+            ps->expert_ops_by_shard[op.shard].push_back(ExpertCopyOp{op.src_off, op.dst_off, op.nbytes});
+        }
+        for (auto& v : ps->expert_ops_by_shard) {
+            std::sort(v.begin(), v.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
+                return a.file_off < b.file_off;
+            });
+        }
+        ops_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ops0).count();
+        const auto t_thp0 = Clock::now();
+        if (!pinned_experts.reserve_thp_host(experts_bytes, err)) return false;
+        thp_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_thp0).count();
+        ps->thp_reserved = true;
+    }
+
+    auto should_stop = [&]() -> bool {
+        return stop_early != nullptr && stop_early->load(std::memory_order_acquire);
+    };
+
+    double emb_ms = 0.0;
+    double pre_exp_ms = 0.0;
+    uint32_t pre_shards = 0;
+
+    // While the GPU is still waking from PCIe D3cold, stream embed_tokens and expert-only byte ranges
+    // into host RAM via multi-threaded O_DIRECT pread (0 OS page cache, ~5.3 GB/s).
+    if (!should_stop() && host_ram_ok) {
+        const auto t_emb0 = Clock::now();
+        const TensorInfo* emb = ps->ar.find("model.language_model.embed_tokens.weight");
+        if (emb && emb->dtype == DType::BF16 && emb->nbytes == embed_bytes) {
+            host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
+            std::vector<CopySpan> emb_spans = {
+                CopySpan{emb->file_offset, reinterpret_cast<uint8_t*>(host_embed_tokens.data()), emb->nbytes}};
+            if (!read_spans_parallel(ps->ar, emb->shard_index, direct_io_ple, emb_spans, num_threads, err)) {
+                return false;
+            }
+            ps->embed_loaded = true;
+        }
+        emb_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_emb0).count();
+    }
+
+    if (ps->thp_reserved && !should_stop()) {
+        const auto t_pe0 = Clock::now();
+        uint8_t* const exp_base = pinned_experts.host_base();
+        // Start from highest-index shards (shard 11 has only 10 MB of dense weights) and stop as soon as GPU wakes.
+        for (int s = static_cast<int>(ps->ar.shards().size()) - 1; s >= 0; --s) {
+            if (should_stop()) break;
+            const auto& ops = ps->expert_ops_by_shard[static_cast<size_t>(s)];
+            if (ops.empty()) continue;
+            const uint32_t su = static_cast<uint32_t>(s);
+            std::vector<CopySpan> exp_spans;
+            exp_spans.reserve(ops.size());
+            for (const auto& op : ops) {
+                exp_spans.push_back(CopySpan{op.file_off, exp_base + op.dst_off, op.nbytes});
+            }
+            if (!read_spans_parallel(ps->ar, su, direct_io_ple, exp_spans, num_threads, err)) return false;
+            ps->expert_shard_done[su] = 1u;
+            ++pre_shards;
+        }
+        pre_exp_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_pe0).count();
+    }
+
+    ps->preload_sec = std::chrono::duration<double>(Clock::now() - t0).count();
+    if (load_profile_enabled()) {
+        std::fprintf(stderr,
+                     "[load-prof] preload: total=%.0fms ar_open=%.0fms ple=%.0fms collect_ops=%.0fms "
+                     "reserve_thp=%.0fms embed=%.0fms pre_exp=%.0fms(%u shards)\n",
+                     ps->preload_sec * 1000.0, ar_open_ms, ple_ms, ops_ms, thp_ms, emb_ms, pre_exp_ms, pre_shards);
+    }
+    ps->valid = true;
+    preload_ = std::move(ps);
+    return true;
 }
 
 bool Qwen4Weights::load(const std::string& model_dir,
@@ -322,11 +914,22 @@ bool Qwen4Weights::load(const std::string& model_dir,
     lora_merge_sec = 0.0;
     lora_base_model.clear();
 
-    if (!load_config(model_dir, config, err)) return false;
-    std::string mismatch;
-    if (!config.matches_a3b_shape(mismatch)) {
-        err = "config does not match Qwen4-35B-A3B shape: " + mismatch;
-        return false;
+    const bool use_fast_load = fast_load_enabled();
+    std::unique_ptr<PreloadState> pre;
+    if (use_fast_load && preload_ && preload_->valid &&
+        preload_->model_dir == model_dir && preload_->direct_io_ple == direct_io_ple) {
+        pre = std::move(preload_);
+    } else {
+        preload_.reset();
+    }
+
+    if (!pre) {
+        if (!load_config(model_dir, config, err)) return false;
+        std::string mismatch;
+        if (!config.matches_a3b_shape(mismatch)) {
+            err = "config does not match Qwen4-35B-A3B shape: " + mismatch;
+            return false;
+        }
     }
 
     LoraAdapter lora;
@@ -334,8 +937,11 @@ bool Qwen4Weights::load(const std::string& model_dir,
         if (!lora.load(lora_dir, lora_scale, err)) return false;
     }
 
-    SafeTensorsArchive ar;
-    if (!ar.open(model_dir, err)) return false;
+    SafeTensorsArchive local_ar;
+    if (!pre) {
+        if (!local_ar.open(model_dir, err)) return false;
+    }
+    SafeTensorsArchive& ar = pre ? pre->ar : local_ar;
 
     const bool dense_bf16 =
         (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
@@ -363,7 +969,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
             return false;
         }
 
-        const HostMemInfo hmem = query_host_mem_info();
+        const HostMemInfo hmem = pre ? pre->pre_host_mem : query_host_mem_info();
         // The opt-in file-backed store keeps experts in the page cache, so only embeddings need RAM + swap.
         const bool file_store = (expert_store.mode == ExpertStoreMode::Mmap);
         const uint64_t needed_host = plan.host_embed_ram_bytes + (file_store ? 0ull : plan.pinned_experts_ram_bytes);
@@ -412,115 +1018,217 @@ bool Qwen4Weights::load(const std::string& model_dir,
     }
 
     // 1. Setup PLE io_uring store (Shards 1..5, ZERO RAM copy!)
-    {
-        std::vector<std::string> ple_paths;
-        std::unordered_map<uint32_t, uint32_t> shard_to_io_idx;
-        ple.total_rows = 0;
-        ple.total_bytes = 0;
-        for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
-            const std::string name =
-                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_" + std::to_string(s) + ".weight";
-            const TensorInfo* t = ar.find(name);
-            if (!t || t->dtype != DType::F8_E4M3 || t->shape.size() != 2 ||
-                static_cast<uint32_t>(t->shape[1]) != S::kPleRowDim) {
-                err = "invalid or missing PLE shard tensor: " + name;
-                return false;
-            }
-            auto it = shard_to_io_idx.find(t->shard_index);
-            uint32_t io_idx = 0;
-            if (it == shard_to_io_idx.end()) {
-                io_idx = static_cast<uint32_t>(ple_paths.size());
-                shard_to_io_idx.emplace(t->shard_index, io_idx);
-                ple_paths.push_back(ar.shards()[t->shard_index].path);
-            } else {
-                io_idx = it->second;
-            }
-            const uint64_t rows = static_cast<uint64_t>(t->shape[0]);
-            if (s == 0) ple.rows_per_shard = rows;
-            ple.shards[s] = {io_idx, t->file_offset, rows};
-            ple.total_rows += rows;
-            ple.total_bytes += t->nbytes;
-        }
-        auto read_meta = [&](const std::string& name, void* dst, uint64_t expected_bytes) -> bool {
-            const TensorInfo* t = ar.find(name);
-            if (!t || t->nbytes != expected_bytes) {
-                err = "missing/size-mismatch PLE metadata tensor: " + name;
-                return false;
-            }
-            return ar.read_tensor(*t, dst, err);
-        };
-        if (!read_meta("model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
-                       ple.head_offsets.data(), sizeof(ple.head_offsets))) return false;
-        if (!read_meta("model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes",
-                       ple.head_vocab_sizes.data(), sizeof(ple.head_vocab_sizes))) return false;
-        if (!read_meta("model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
-                       ple.layer_multipliers.data(), sizeof(ple.layer_multipliers))) return false;
-        {
-            // SPEC-09 C1: Support both F32 (4 B) and BF16 (2 B, Integral-Inference) PLE weight_scale!
-            const std::string ws_name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale";
-            const TensorInfo* ws_t = ar.find(ws_name);
-            if (!ws_t) {
-                err = "missing PLE metadata tensor: " + ws_name;
-                return false;
-            }
-            if (ws_t->dtype == DType::F32 && ws_t->nbytes == sizeof(float)) {
-                if (!ar.read_tensor(*ws_t, &ple.weight_scale, err)) return false;
-            } else if (ws_t->dtype == DType::BF16 && ws_t->nbytes == sizeof(uint16_t)) {
-                uint16_t bf16_bits = 0;
-                if (!ar.read_tensor(*ws_t, &bf16_bits, err)) return false;
-                const uint32_t f32_bits = static_cast<uint32_t>(bf16_bits) << 16;
-                std::memcpy(&ple.weight_scale, &f32_bits, sizeof(float));
-            } else {
-                err = "unsupported dtype/size for PLE weight_scale: " + ws_name;
-                return false;
-            }
-        }
-
-        if (!ple.io.init(ple_paths, /*queue_depth=*/128, direct_io_ple, err)) return false;
+    if (!pre) {
+        if (!init_ple_store(ar, direct_io_ple, ple, err)) return false;
     }
 
-    // 2. Load host embed_tokens (BF16, 970 MiB in pageable host RAM)
-    {
-        const TensorInfo* emb = ar.find("model.language_model.embed_tokens.weight");
-        if (!emb || emb->dtype != DType::BF16 || emb->nbytes != plan.host_embed_ram_bytes) {
+    if (!use_fast_load) {
+        // Legacy sequential loader (EXTENSA_FAST_LOAD=0 rollback & A/B baseline).
+        {
+            const TensorInfo* emb = ar.find("model.language_model.embed_tokens.weight");
+            if (!emb || emb->dtype != DType::BF16 || emb->nbytes != plan.host_embed_ram_bytes) {
+                err = "missing or malformed embed_tokens.weight";
+                return false;
+            }
+            host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
+            if (!ar.read_tensor(*emb, host_embed_tokens.data(), err)) return false;
+            if (lora.is_loaded()) {
+                if (!lora.maybe_merge_cpu(host_embed_tokens.data(), "model.language_model.embed_tokens.weight",
+                                          S::kVocabSize, S::kHiddenSize, err)) {
+                    return false;
+                }
+            }
+        }
+
+        const auto t_dense0 = Clock::now();
+        ops::q6_unregister_bitplane(lm_head.blocks);
+        lm_head = {};
+        if (!dense_vram.init(plan.dense_vram_bytes, err)) return false;
+        {
+            VramArena staging;
+            if (!dense_bf16) {
+                const uint64_t max_bf16_bytes =
+                    static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096 + lora_staging_bytes;
+                if (!staging.init(max_bf16_bytes, err)) return false;
+            } else if (lora.is_loaded()) {
+                if (!staging.init(lora_staging_bytes, err)) return false;
+            }
+            StagingUploader up{ar, dense_vram, staging, dense_bf16, lora.is_loaded() ? &lora : nullptr, nullptr};
+
+            auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
+                if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
+                    return false;
+                if (!up.load_fp8_quant(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
+                    return false;
+                if (!up.load_f32_vec(prefix + ".hc_norm.weight", F32Transform::AddOne, hc.hc_norm, err)) return false;
+                if (has_inject) {
+                    if (!up.load_bf16_raw(prefix + ".block_inject_weight.weight", hc.block_inject, err)) return false;
+                }
+                return true;
+            };
+
+            for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+                auto& lw = layers[l];
+                lw.is_qsa = S::is_qsa_layer(l);
+                const std::string lp = "model.language_model.layers." + std::to_string(l);
+
+                if (!load_hc(lp + ".attn_hyper_connection", true, lw.attn_hc)) return false;
+                if (!load_hc(lp + ".mlp_hyper_connection", true, lw.mlp_hc)) return false;
+
+                if (!lw.is_qsa) {
+                    const std::string ap = lp + ".linear_attn";
+                    if (!up.load_q6_quant(ap + ".in_proj_qkv.weight", S::kGdnQkvDim, S::kHiddenSize, lw.gdn_qkv, err)) return false;
+                    if (!up.load_q6_quant(ap + ".in_proj_z.weight", S::kGdnValDim, S::kHiddenSize, lw.gdn_z, err)) return false;
+                    if (!up.load_q6_quant(ap + ".out_proj.weight", S::kHiddenSize, S::kGdnValDim, lw.gdn_out, err)) return false;
+                    if (!up.load_bf16_raw(ap + ".in_proj_a.weight", lw.gdn_in_a, err)) return false;
+                    if (!up.load_bf16_raw(ap + ".in_proj_b.weight", lw.gdn_in_b, err)) return false;
+                    if (!up.load_f32_vec(ap + ".conv1d.weight", F32Transform::Identity, lw.gdn_conv1d, err)) return false;
+                    if (!up.load_f32_vec(ap + ".A_log", F32Transform::NegExp, lw.gdn_a_negexp, err)) return false;
+                    if (!up.load_f32_vec(ap + ".dt_bias", F32Transform::Identity, lw.gdn_dt_bias, err)) return false;
+                    if (!up.load_f32_vec(ap + ".norm.weight", F32Transform::Identity, lw.gdn_norm, err)) return false;
+                } else {
+                    const std::string ap = lp + ".self_attn";
+                    if (!up.load_q6_quant(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, err)) return false;
+                    if (!up.load_q6_quant(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k, err)) return false;
+                    if (!up.load_q6_quant(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v, err)) return false;
+                    if (!up.load_q6_quant(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, err)) return false;
+                    if (!up.load_q6_quant(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk, err)) return false;
+                    if (!up.load_f32_vec(ap + ".q_norm.weight", F32Transform::AddOne, lw.qsa_q_norm, err)) return false;
+                    if (!up.load_f32_vec(ap + ".k_norm.weight", F32Transform::AddOne, lw.qsa_k_norm, err)) return false;
+                    if (!up.load_f32_vec(ap + ".indexer.q_layernorm.weight", F32Transform::AddOne, lw.idx_q_ln, err)) return false;
+                    if (!up.load_f32_vec(ap + ".indexer.k_layernorm.weight", F32Transform::AddOne, lw.idx_k_ln, err)) return false;
+                }
+
+                if (!up.load_bf16_raw(lp + ".mlp.gate.weight", lw.router_gate, err)) return false;
+                if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.gate_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_gate, err)) return false;
+                if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.up_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_up, err)) return false;
+                if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.down_proj.weight", S::kHiddenSize, S::kSharedInter, lw.shared_down, err)) return false;
+                if (!up.load_bf16_raw(lp + ".mlp.shared_expert_gate.weight", lw.shared_expert_gate, err)) return false;
+            }
+
+            const std::string pp = "model.language_model.layers.1.ple";
+            if (!up.load_q6_quant(pp + ".key_proj.weight", S::kHcStreamDim, S::kHiddenSize, ple_key_proj, err)) return false;
+            if (!up.load_q6_quant(pp + ".value_proj.weight", S::kHiddenSize, S::kHiddenSize, ple_val_proj, err)) return false;
+            if (!up.load_f32_vec(pp + ".conv1d.weight", F32Transform::Identity, ple_conv1d, err)) return false;
+            if (!up.load_f32_vec(pp + ".norm_conv.weight", F32Transform::AddOne, ple_norm_conv, err)) return false;
+            if (!up.load_f32_vec(pp + ".norm_key.weight", F32Transform::AddOne, ple_norm_key, err)) return false;
+            if (!up.load_f32_vec(pp + ".norm_query.weight", F32Transform::AddOne, ple_norm_query, err)) return false;
+
+            if (!load_hc("model.language_model.hyper_connection_mixer", false, final_hc_mixer)) return false;
+            if (!up.load_q6_quant("lm_head.weight", S::kVocabSize, S::kHiddenSize, lm_head, err)) return false;
+            if (!cuda_sync(err)) return false;
+            if (lora.is_loaded()) {
+                if (!lora.verify_all_applied(err)) return false;
+                lora_loaded = true;
+                lora_rank = lora.config().r;
+                lora_alpha = lora.config().lora_alpha;
+                lora_effective_scale = lora.default_effective_scale();
+                lora_merged_pairs = static_cast<uint32_t>(lora.applied_count());
+                lora_total_pairs = static_cast<uint32_t>(lora.pair_count());
+                lora_merge_sec = lora.merge_sec();
+                lora_base_model = lora.config().base_model_name_or_path;
+                lora.close();
+                std::fprintf(stderr,
+                             "[extensa] lora=%s r=%u alpha=%.4g scale=%.4g merged=%u/%u in %.2fs\n",
+                             lora_dir.c_str(), lora_rank, static_cast<double>(lora_alpha),
+                             static_cast<double>(lora_effective_scale),
+                             lora_merged_pairs, lora_total_pairs, lora_merge_sec);
+            }
+        }
+        for (uint32_t s = 0; s < ar.shards().size(); ++s) {
+            ar.unmap_shard(s);
+        }
+        dense_load_sec = std::chrono::duration<double>(Clock::now() - t_dense0).count();
+
+        const auto t_exp0 = Clock::now();
+        if (expert_store.mode == ExpertStoreMode::Mmap) {
+            if (!map_expert_store(model_dir, ar, err)) return false;
+        } else if (!pack_experts_in_ram(ar, plan.pinned_experts_ram_bytes, err)) {
+            return false;
+        }
+        ar.close();
+        experts_load_sec = std::chrono::duration<double>(Clock::now() - t_exp0).count();
+    } else {
+        // Fast single-pass per-shard loader:
+        // - Maps each active shard ONCE with selective coalesced MADV_WILLNEED (skips 0.89 GB visual.* on shard 6
+        //   and skips already-packed experts from preload_host, and skips all 19.7 GB experts in mmap mode).
+        // - Runs 12-thread CPU expert+embed packing CONCURRENTLY with double-buffered pinned GPU dense upload/quantize.
+        // - Evicts each shard once before moving to the next (peak page cache <= 1 shard).
+        // - Finalizes 2 MiB THP cudaHostRegister once on the already-populated expert arena (no zero-fault pass).
+        const auto t_stream0 = Clock::now();
+        const uint32_t num_shards = static_cast<uint32_t>(ar.shards().size());
+        const bool ram_experts = (expert_store.mode != ExpertStoreMode::Mmap);
+
+        const TensorInfo* emb_info = ar.find("model.language_model.embed_tokens.weight");
+        if (!emb_info || emb_info->dtype != DType::BF16 || emb_info->nbytes != plan.host_embed_ram_bytes) {
             err = "missing or malformed embed_tokens.weight";
             return false;
         }
-        host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
-        if (!ar.read_tensor(*emb, host_embed_tokens.data(), err)) return false;
-        if (lora.is_loaded()) {
-            if (!lora.maybe_merge_cpu(host_embed_tokens.data(), "model.language_model.embed_tokens.weight",
-                                      S::kVocabSize, S::kHiddenSize, err)) {
+        const bool embed_already_loaded = (pre && pre->embed_loaded);
+        if (!embed_already_loaded) {
+            host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
+        }
+
+        // Collect all dense tensor tasks grouped by shard & sorted by file_offset.
+        std::vector<std::vector<DenseLoadTask>> dense_by_shard(num_shards);
+        auto add_dense = [&](DenseLoadTask task) -> bool {
+            const TensorInfo* t = ar.find(task.name);
+            if (!t) {
+                err = "missing tensor: " + task.name;
                 return false;
             }
-        }
-    }
-
-    // 3. Allocate dense VRAM arena + temporary BF16 staging buffer (~972 MiB, freed right after dense load)
-    const auto t_dense0 = Clock::now();
-    // Drop layout metadata before releasing or replacing its backing allocation.
-    ops::q6_unregister_bitplane(lm_head.blocks);
-    lm_head = {};
-    if (!dense_vram.init(plan.dense_vram_bytes, err)) return false;
-    {
-        VramArena staging;
-        if (!dense_bf16) {
-            const uint64_t max_bf16_bytes =
-                static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096 + lora_staging_bytes;
-            if (!staging.init(max_bf16_bytes, err)) return false;
-        } else if (lora.is_loaded()) {
-            if (!staging.init(lora_staging_bytes, err)) return false;
-        }
-        StagingUploader up{ar, dense_vram, staging, dense_bf16, lora.is_loaded() ? &lora : nullptr};
-
-        auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
-            if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
-                return false;
-            if (!up.load_fp8_quant(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
-                return false;
-            if (!up.load_f32_vec(prefix + ".hc_norm.weight", F32Transform::AddOne, hc.hc_norm, err)) return false;
+            task.info = t;
+            dense_by_shard[t->shard_index].push_back(std::move(task));
+            return true;
+        };
+        auto add_q6 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Q6Matrix& dst) -> bool {
+            DenseLoadTask t;
+            t.kind = DenseKind::Q6;
+            t.name = name;
+            t.rows = rows;
+            t.cols = cols;
+            t.dst_q6 = &dst;
+            return add_dense(std::move(t));
+        };
+        auto add_fp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Fp8Matrix& dst) -> bool {
+            DenseLoadTask t;
+            t.kind = DenseKind::FP8;
+            t.name = name;
+            t.rows = rows;
+            t.cols = cols;
+            t.dst_fp8 = &dst;
+            return add_dense(std::move(t));
+        };
+        auto add_mxfp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::MxFp8Matrix& dst) -> bool {
+            DenseLoadTask t;
+            t.kind = DenseKind::MXFP8;
+            t.name = name;
+            t.rows = rows;
+            t.cols = cols;
+            t.dst_mxfp8 = &dst;
+            return add_dense(std::move(t));
+        };
+        auto add_bf16 = [&](const std::string& name, uint16_t*& dst) -> bool {
+            DenseLoadTask t;
+            t.kind = DenseKind::BF16Raw;
+            t.name = name;
+            t.dst_bf16 = &dst;
+            return add_dense(std::move(t));
+        };
+        auto add_f32 = [&](const std::string& name, F32Transform xform, float*& dst) -> bool {
+            DenseLoadTask t;
+            t.kind = DenseKind::F32Vec;
+            t.f32_xform = xform;
+            t.name = name;
+            t.dst_f32 = &dst;
+            return add_dense(std::move(t));
+        };
+        auto add_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
+            if (!add_q6(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down)) return false;
+            if (!add_fp8(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up)) return false;
+            if (!add_f32(prefix + ".hc_norm.weight", F32Transform::AddOne, hc.hc_norm)) return false;
             if (has_inject) {
-                if (!up.load_bf16_raw(prefix + ".block_inject_weight.weight", hc.block_inject, err)) return false;
+                if (!add_bf16(prefix + ".block_inject_weight.weight", hc.block_inject)) return false;
             }
             return true;
         };
@@ -530,88 +1238,273 @@ bool Qwen4Weights::load(const std::string& model_dir,
             lw.is_qsa = S::is_qsa_layer(l);
             const std::string lp = "model.language_model.layers." + std::to_string(l);
 
-            if (!load_hc(lp + ".attn_hyper_connection", true, lw.attn_hc)) return false;
-            if (!load_hc(lp + ".mlp_hyper_connection", true, lw.mlp_hc)) return false;
+            if (!add_hc(lp + ".attn_hyper_connection", true, lw.attn_hc)) return false;
+            if (!add_hc(lp + ".mlp_hyper_connection", true, lw.mlp_hc)) return false;
 
             if (!lw.is_qsa) {
                 const std::string ap = lp + ".linear_attn";
-                if (!up.load_q6_quant(ap + ".in_proj_qkv.weight", S::kGdnQkvDim, S::kHiddenSize, lw.gdn_qkv, err)) return false;
-                if (!up.load_q6_quant(ap + ".in_proj_z.weight", S::kGdnValDim, S::kHiddenSize, lw.gdn_z, err)) return false;
-                if (!up.load_q6_quant(ap + ".out_proj.weight", S::kHiddenSize, S::kGdnValDim, lw.gdn_out, err)) return false;
-                if (!up.load_bf16_raw(ap + ".in_proj_a.weight", lw.gdn_in_a, err)) return false;
-                if (!up.load_bf16_raw(ap + ".in_proj_b.weight", lw.gdn_in_b, err)) return false;
-                if (!up.load_f32_vec(ap + ".conv1d.weight", F32Transform::Identity, lw.gdn_conv1d, err)) return false;
-                if (!up.load_f32_vec(ap + ".A_log", F32Transform::NegExp, lw.gdn_a_negexp, err)) return false;
-                if (!up.load_f32_vec(ap + ".dt_bias", F32Transform::Identity, lw.gdn_dt_bias, err)) return false;
-                if (!up.load_f32_vec(ap + ".norm.weight", F32Transform::Identity, lw.gdn_norm, err)) return false;
+                if (!add_q6(ap + ".in_proj_qkv.weight", S::kGdnQkvDim, S::kHiddenSize, lw.gdn_qkv)) return false;
+                if (!add_q6(ap + ".in_proj_z.weight", S::kGdnValDim, S::kHiddenSize, lw.gdn_z)) return false;
+                if (!add_q6(ap + ".out_proj.weight", S::kHiddenSize, S::kGdnValDim, lw.gdn_out)) return false;
+                if (!add_bf16(ap + ".in_proj_a.weight", lw.gdn_in_a)) return false;
+                if (!add_bf16(ap + ".in_proj_b.weight", lw.gdn_in_b)) return false;
+                if (!add_f32(ap + ".conv1d.weight", F32Transform::Identity, lw.gdn_conv1d)) return false;
+                if (!add_f32(ap + ".A_log", F32Transform::NegExp, lw.gdn_a_negexp)) return false;
+                if (!add_f32(ap + ".dt_bias", F32Transform::Identity, lw.gdn_dt_bias)) return false;
+                if (!add_f32(ap + ".norm.weight", F32Transform::Identity, lw.gdn_norm)) return false;
             } else {
                 const std::string ap = lp + ".self_attn";
-                if (!up.load_q6_quant(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, err)) return false;
-                if (!up.load_q6_quant(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k, err)) return false;
-                if (!up.load_q6_quant(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v, err)) return false;
-                if (!up.load_q6_quant(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, err)) return false;
-                if (!up.load_q6_quant(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk, err)) return false;
-                if (!up.load_f32_vec(ap + ".q_norm.weight", F32Transform::AddOne, lw.qsa_q_norm, err)) return false;
-                if (!up.load_f32_vec(ap + ".k_norm.weight", F32Transform::AddOne, lw.qsa_k_norm, err)) return false;
-                if (!up.load_f32_vec(ap + ".indexer.q_layernorm.weight", F32Transform::AddOne, lw.idx_q_ln, err)) return false;
-                if (!up.load_f32_vec(ap + ".indexer.k_layernorm.weight", F32Transform::AddOne, lw.idx_k_ln, err)) return false;
+                if (!add_q6(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q)) return false;
+                if (!add_q6(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k)) return false;
+                if (!add_q6(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v)) return false;
+                if (!add_q6(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o)) return false;
+                if (!add_q6(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk)) return false;
+                if (!add_f32(ap + ".q_norm.weight", F32Transform::AddOne, lw.qsa_q_norm)) return false;
+                if (!add_f32(ap + ".k_norm.weight", F32Transform::AddOne, lw.qsa_k_norm)) return false;
+                if (!add_f32(ap + ".indexer.q_layernorm.weight", F32Transform::AddOne, lw.idx_q_ln)) return false;
+                if (!add_f32(ap + ".indexer.k_layernorm.weight", F32Transform::AddOne, lw.idx_k_ln)) return false;
             }
 
-            if (!up.load_bf16_raw(lp + ".mlp.gate.weight", lw.router_gate, err)) return false;
-            if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.gate_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_gate, err)) return false;
-            if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.up_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_up, err)) return false;
-            if (!up.load_mxfp8_quant(lp + ".mlp.shared_expert.down_proj.weight", S::kHiddenSize, S::kSharedInter, lw.shared_down, err)) return false;
-            if (!up.load_bf16_raw(lp + ".mlp.shared_expert_gate.weight", lw.shared_expert_gate, err)) return false;
+            if (!add_bf16(lp + ".mlp.gate.weight", lw.router_gate)) return false;
+            if (!add_mxfp8(lp + ".mlp.shared_expert.gate_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_gate)) return false;
+            if (!add_mxfp8(lp + ".mlp.shared_expert.up_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_up)) return false;
+            if (!add_mxfp8(lp + ".mlp.shared_expert.down_proj.weight", S::kHiddenSize, S::kSharedInter, lw.shared_down)) return false;
+            if (!add_bf16(lp + ".mlp.shared_expert_gate.weight", lw.shared_expert_gate)) return false;
         }
 
-        // Layer 1 PLE projection weights
         const std::string pp = "model.language_model.layers.1.ple";
-        if (!up.load_q6_quant(pp + ".key_proj.weight", S::kHcStreamDim, S::kHiddenSize, ple_key_proj, err)) return false;
-        if (!up.load_q6_quant(pp + ".value_proj.weight", S::kHiddenSize, S::kHiddenSize, ple_val_proj, err)) return false;
-        if (!up.load_f32_vec(pp + ".conv1d.weight", F32Transform::Identity, ple_conv1d, err)) return false;
-        if (!up.load_f32_vec(pp + ".norm_conv.weight", F32Transform::AddOne, ple_norm_conv, err)) return false;
-        if (!up.load_f32_vec(pp + ".norm_key.weight", F32Transform::AddOne, ple_norm_key, err)) return false;
-        if (!up.load_f32_vec(pp + ".norm_query.weight", F32Transform::AddOne, ple_norm_query, err)) return false;
+        if (!add_q6(pp + ".key_proj.weight", S::kHcStreamDim, S::kHiddenSize, ple_key_proj)) return false;
+        if (!add_q6(pp + ".value_proj.weight", S::kHiddenSize, S::kHiddenSize, ple_val_proj)) return false;
+        if (!add_f32(pp + ".conv1d.weight", F32Transform::Identity, ple_conv1d)) return false;
+        if (!add_f32(pp + ".norm_conv.weight", F32Transform::AddOne, ple_norm_conv)) return false;
+        if (!add_f32(pp + ".norm_key.weight", F32Transform::AddOne, ple_norm_key)) return false;
+        if (!add_f32(pp + ".norm_query.weight", F32Transform::AddOne, ple_norm_query)) return false;
 
-        // Final hyper-connection mixer + lm_head
-        if (!load_hc("model.language_model.hyper_connection_mixer", false, final_hc_mixer)) return false;
-        if (!up.load_q6_quant("lm_head.weight", S::kVocabSize, S::kHiddenSize, lm_head, err)) return false;
-        if (!cuda_sync(err)) return false;
-        if (lora.is_loaded()) {
-            if (!lora.verify_all_applied(err)) return false;
-            lora_loaded = true;
-            lora_rank = lora.config().r;
-            lora_alpha = lora.config().lora_alpha;
-            lora_effective_scale = lora.default_effective_scale();
-            lora_merged_pairs = static_cast<uint32_t>(lora.applied_count());
-            lora_total_pairs = static_cast<uint32_t>(lora.pair_count());
-            lora_merge_sec = lora.merge_sec();
-            lora_base_model = lora.config().base_model_name_or_path;
-            lora.close();
-            std::fprintf(stderr,
-                         "[extensa] lora=%s r=%u alpha=%.4g scale=%.4g merged=%u/%u in %.2fs\n",
-                         lora_dir.c_str(), lora_rank, static_cast<double>(lora_alpha),
-                         static_cast<double>(lora_effective_scale),
-                         lora_merged_pairs, lora_total_pairs, lora_merge_sec);
+        if (!add_hc("model.language_model.hyper_connection_mixer", false, final_hc_mixer)) return false;
+        if (!add_q6("lm_head.weight", S::kVocabSize, S::kHiddenSize, lm_head)) return false;
+
+        for (auto& v : dense_by_shard) {
+            std::sort(v.begin(), v.end(), [](const DenseLoadTask& a, const DenseLoadTask& b) {
+                return a.info->file_offset < b.info->file_offset;
+            });
         }
-    }  // staging VRAM (~972 MiB) released here!
-    // Drop dense-weight shard mmaps & page cache BEFORE allocating the 16.9 GiB host expert arena.
-    for (uint32_t s = 0; s < ar.shards().size(); ++s) {
-        ar.unmap_shard(s);
-    }
-    dense_load_sec = std::chrono::duration<double>(Clock::now() - t_dense0).count();
 
-    // 4. Routed experts: packed into the host RAM arena (default), or mapped from the opt-in expert store file.
-    const auto t_exp0 = Clock::now();
-    if (expert_store.mode == ExpertStoreMode::Mmap) {
-        if (!map_expert_store(model_dir, ar, err)) return false;
-    } else if (!pack_experts_in_ram(ar, plan.pinned_experts_ram_bytes, err)) {
-        return false;
-    }
+        // Prepare expert copy ops & reserve 2 MiB THP host arena (if not already reserved by preload_host).
+        std::vector<std::vector<ExpertCopyOp>> local_expert_ops;
+        std::vector<uint8_t> local_expert_done(num_shards, 0u);
+        if (ram_experts) {
+            if (!pre || !pre->thp_reserved) {
+                local_expert_ops.resize(num_shards);
+                for (auto& v : local_expert_ops) v.reserve(24576);
+                std::vector<ExpertStoreCopyOp> all_ops;
+                if (!collect_expert_copy_ops(ar, all_ops, err)) return false;
+                for (const auto& op : all_ops) {
+                    local_expert_ops[op.shard].push_back(ExpertCopyOp{op.src_off, op.dst_off, op.nbytes});
+                }
+                for (auto& v : local_expert_ops) {
+                    std::sort(v.begin(), v.end(), [](const ExpertCopyOp& a, const ExpertCopyOp& b) {
+                        return a.file_off < b.file_off;
+                    });
+                }
+                if (!pinned_experts.reserve_thp_host(plan.pinned_experts_ram_bytes, err)) return false;
+            }
+        }
+        const auto& expert_ops_by_shard = (pre && pre->thp_reserved) ? pre->expert_ops_by_shard : local_expert_ops;
+        const auto& expert_shard_done = (pre && pre->thp_reserved) ? pre->expert_shard_done : local_expert_done;
 
-    // Release file descriptors.
-    ar.close();
-    experts_load_sec = std::chrono::duration<double>(Clock::now() - t_exp0).count();
+        // Allocate dense VRAM arena + VRAM staging + double-buffered 16 MiB pinned host stager.
+        ops::q6_unregister_bitplane(lm_head.blocks);
+        lm_head = {};
+        if (!dense_vram.init(plan.dense_vram_bytes, err)) return false;
+
+        double dense_gpu_sec = 0.0;
+        {
+            VramArena staging;
+            if (!dense_bf16) {
+                const uint64_t max_bf16_bytes =
+                    static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * 2 + 4096 + lora_staging_bytes;
+                if (!staging.init(max_bf16_bytes, err)) return false;
+            } else if (lora.is_loaded()) {
+                if (!staging.init(lora_staging_bytes, err)) return false;
+            }
+            PinnedH2DStager stager;
+            stager.init();
+            StagingUploader up{ar, dense_vram, staging, dense_bf16, lora.is_loaded() ? &lora : nullptr, &stager};
+
+            const uint32_t num_threads = std::min<uint32_t>(12, std::max<uint32_t>(1, std::thread::hardware_concurrency()));
+            uint8_t* const exp_base = ram_experts ? pinned_experts.host_base() : nullptr;
+            // Pre-size dense_buf ONCE to the largest shard's dense span (<= 2 GiB, 2 MiB THP-aligned)
+            // so we never reallocate or re-fault pages between shards.
+            uint64_t max_dense_buf = 0;
+            for (uint32_t s = 0; s < num_shards; ++s) {
+                uint64_t sb = 0;
+                for (const auto& dt : dense_by_shard[s]) sb += align_up(dt.info->nbytes, 64);
+                if (sb <= (2ull << 30) && sb > max_dense_buf) max_dense_buf = sb;
+            }
+            RawAlignedBuf dense_buf;
+            if (max_dense_buf > 0) (void) dense_buf.ensure(max_dense_buf);
+
+            for (uint32_t s = 0; s < num_shards; ++s) {
+                const bool need_embed = (!embed_already_loaded && emb_info->shard_index == s);
+                const auto& dtasks = dense_by_shard[s];
+                const bool need_experts = (ram_experts && !expert_shard_done[s] && !expert_ops_by_shard[s].empty());
+                if (!need_embed && dtasks.empty() && !need_experts) continue;
+
+                const auto ts_sh0 = Clock::now();
+                // 1. Read shard s's dense tensors via 6-thread O_DIRECT pread (~5.3 GB/s, 0 OS page cache)
+                //    into a reusable uninitialized host buffer so GPU upload/quantize runs at full PCIe speed.
+                std::vector<uint64_t> dense_buf_offs(dtasks.size(), 0ull);
+                bool have_dense_buf = false;
+                if (!dtasks.empty()) {
+                    uint64_t total_db = 0;
+                    for (size_t i = 0; i < dtasks.size(); ++i) {
+                        dense_buf_offs[i] = total_db;
+                        total_db += align_up(dtasks[i].info->nbytes, 64);
+                    }
+                    if (total_db <= (2ull << 30) && dense_buf.ensure(total_db)) {
+                        std::vector<CopySpan> dense_spans;
+                        dense_spans.reserve(dtasks.size());
+                        for (size_t i = 0; i < dtasks.size(); ++i) {
+                            dense_spans.push_back(CopySpan{dtasks[i].info->file_offset,
+                                                           dense_buf.ptr + dense_buf_offs[i],
+                                                           dtasks[i].info->nbytes});
+                        }
+                        if (!read_spans_parallel(ar, s, direct_io_ple, dense_spans, num_threads, err)) return false;
+                        have_dense_buf = true;
+                    }
+                }
+
+                // 2. Stream shard s's embed_tokens + experts via 6-thread O_DIRECT pread CONCURRENTLY
+                //    with GPU uploading & quantizing dense_buf into dense_vram!
+                std::thread io_pack_thread;
+                std::string pack_err;
+                bool pack_ok = true;
+                if (need_embed || need_experts) {
+                    std::vector<CopySpan> bg_spans;
+                    bg_spans.reserve((need_embed ? 1u : 0u) + (need_experts ? expert_ops_by_shard[s].size() : 0u));
+                    if (need_embed) {
+                        bg_spans.push_back(CopySpan{emb_info->file_offset,
+                                                    reinterpret_cast<uint8_t*>(host_embed_tokens.data()),
+                                                    emb_info->nbytes});
+                    }
+                    if (need_experts) {
+                        for (const auto& op : expert_ops_by_shard[s]) {
+                            bg_spans.push_back(CopySpan{op.file_off, exp_base + op.dst_off, op.nbytes});
+                        }
+                    }
+                    io_pack_thread = std::thread([&, s, spans = std::move(bg_spans)]() mutable {
+                        pack_ok = read_spans_parallel(ar, s, direct_io_ple, spans, num_threads, pack_err);
+                    });
+                }
+
+                const auto td0 = Clock::now();
+                bool dense_ok = true;
+                for (size_t i = 0; i < dtasks.size(); ++i) {
+                    const auto& dt = dtasks[i];
+                    const uint8_t* ptr_ov = have_dense_buf ? (dense_buf.ptr + dense_buf_offs[i]) : nullptr;
+                    switch (dt.kind) {
+                        case DenseKind::Q6:
+                            dense_ok = up.load_q6_quant(dt.name, dt.rows, dt.cols, *dt.dst_q6, err, ptr_ov);
+                            break;
+                        case DenseKind::FP8:
+                            dense_ok = up.load_fp8_quant(dt.name, dt.rows, dt.cols, *dt.dst_fp8, err, ptr_ov);
+                            break;
+                        case DenseKind::MXFP8:
+                            dense_ok = up.load_mxfp8_quant(dt.name, dt.rows, dt.cols, *dt.dst_mxfp8, err, ptr_ov);
+                            break;
+                        case DenseKind::BF16Raw:
+                            dense_ok = up.load_bf16_raw(dt.name, *dt.dst_bf16, err, ptr_ov);
+                            break;
+                        case DenseKind::F32Vec:
+                            dense_ok = up.load_f32_vec(dt.name, dt.f32_xform, *dt.dst_f32, err, ptr_ov);
+                            break;
+                    }
+                    if (!dense_ok) break;
+                }
+                dense_gpu_sec += std::chrono::duration<double>(Clock::now() - td0).count();
+
+                if (io_pack_thread.joinable()) io_pack_thread.join();
+                if (!have_dense_buf) {
+                    ar.unmap_shard(s, /*evict_page_cache=*/true);
+                }
+                const double sh_ms = std::chrono::duration<double, std::milli>(Clock::now() - ts_sh0).count();
+                if (load_profile_enabled()) {
+                    std::fprintf(stderr,
+                                 "[load-prof] shard %u: wall=%.0fms (dense_tasks=%zu need_emb=%d need_exp=%d)\n",
+                                 s, sh_ms, dtasks.size(), need_embed ? 1 : 0, need_experts ? 1 : 0);
+                }
+                if (!dense_ok) return false;
+                if (!pack_ok) {
+                    err = pack_err;
+                    return false;
+                }
+            }
+            dense_buf.release();
+
+            if (lora.is_loaded()) {
+                if (!lora.maybe_merge_cpu(host_embed_tokens.data(), "model.language_model.embed_tokens.weight",
+                                          S::kVocabSize, S::kHiddenSize, err)) {
+                    return false;
+                }
+            }
+            const auto ts0 = Clock::now();
+            if (!cuda_sync(err)) return false;
+            stager.release();
+            dense_gpu_sec += std::chrono::duration<double>(Clock::now() - ts0).count();
+
+            if (lora.is_loaded()) {
+                if (!lora.verify_all_applied(err)) return false;
+                lora_loaded = true;
+                lora_rank = lora.config().r;
+                lora_alpha = lora.config().lora_alpha;
+                lora_effective_scale = lora.default_effective_scale();
+                lora_merged_pairs = static_cast<uint32_t>(lora.applied_count());
+                lora_total_pairs = static_cast<uint32_t>(lora.pair_count());
+                lora_merge_sec = lora.merge_sec();
+                lora_base_model = lora.config().base_model_name_or_path;
+                lora.close();
+                std::fprintf(stderr,
+                             "[extensa] lora=%s r=%u alpha=%.4g scale=%.4g merged=%u/%u in %.2fs\n",
+                             lora_dir.c_str(), lora_rank, static_cast<double>(lora_alpha),
+                             static_cast<double>(lora_effective_scale),
+                             lora_merged_pairs, lora_total_pairs, lora_merge_sec);
+            }
+        }  // staging VRAM (~972 MiB) & pinned stager released here!
+
+        const double stream_sec = std::chrono::duration<double>(Clock::now() - t_stream0).count();
+        const auto t_pin0 = Clock::now();
+        if (!ram_experts) {
+            if (!map_expert_store(model_dir, ar, err)) return false;
+        } else {
+            uint8_t* const exp_base = pinned_experts.host_base();
+            for (uint64_t slot_idx = 0; slot_idx < S::kTotalExperts; ++slot_idx) {
+                std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
+                            0, sizeof(ExpertMeta::pad));
+            }
+            constexpr uint64_t kPinHeadroomBytes = 2560ull << 20;  // Leave ~2.5 GiB OS headroom
+            if (!pinned_experts.finalize_thp_pin(/*gpu_mapped=*/true, err, kPinHeadroomBytes,
+                                                 UINT64_MAX, 512ull << 20, /*already_populated=*/true)) {
+                return false;
+            }
+            if (pinned_experts.is_partially_pinned()) {
+                std::fprintf(stderr,
+                             "[extensa] partial 2 MiB THP expert pin active: %.2f / %.2f GiB pinned (%u slabs)\n",
+                             static_cast<double>(pinned_experts.pinned_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                             static_cast<double>(pinned_experts.capacity()) / (1024.0 * 1024.0 * 1024.0),
+                             pinned_experts.pinned_slab_count());
+            }
+        }
+        const double pin_sec = std::chrono::duration<double>(Clock::now() - t_pin0).count();
+        if (load_profile_enabled()) {
+            std::fprintf(stderr, "[load-prof] load: stream=%.0fms (dense_gpu=%.0fms) pin=%.0fms\n",
+                         stream_sec * 1000.0, dense_gpu_sec * 1000.0, pin_sec * 1000.0);
+        }
+        ar.close();
+
+        // Report dense GPU work vs remaining overlapped expert+pin wall time so dense+experts = total load wall time.
+        dense_load_sec = std::min(dense_gpu_sec, stream_sec);
+        experts_load_sec = std::max(0.0, stream_sec - dense_load_sec) + pin_sec;
+    }
 
     // 5. Dynamically size and allocate the Unified VRAM Expert Cache from live free VRAM.
     // Stage 4 R1: When `defer_expert_cache == true`, Qwen4Engine::init() calls allocate_expert_cache()
@@ -641,11 +1534,6 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
                      pinned_experts.pinned_slab_count());
     }
 
-    struct ExpertCopyOp {
-        uint64_t file_off;
-        uint64_t dst_off;
-        uint32_t nbytes;
-    };
     std::vector<std::vector<ExpertCopyOp>> ops_by_shard(ar.shards().size());
     for (auto& v : ops_by_shard) v.reserve(24576);
     {
@@ -673,24 +1561,7 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
             return false;
         }
 
-        constexpr size_t kChunkOps = 64;
-        std::atomic<size_t> next_op{0};
-        std::vector<std::thread> workers;
-        workers.reserve(num_threads);
-        for (uint32_t ti = 0; ti < num_threads; ++ti) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    const size_t begin = next_op.fetch_add(kChunkOps, std::memory_order_relaxed);
-                    if (begin >= ops.size()) break;
-                    const size_t end = std::min(begin + kChunkOps, ops.size());
-                    for (size_t i = begin; i < end; ++i) {
-                        const auto& op = ops[i];
-                        std::memcpy(exp_base + op.dst_off, shard_base + op.file_off, op.nbytes);
-                    }
-                }
-            });
-        }
-        for (auto& w : workers) w.join();
+        copy_expert_ops_parallel(shard_base, exp_base, ops, num_threads);
 
         // Immediately evict this shard from OS page cache before mapping the next shard!
         ar.unmap_shard(s);

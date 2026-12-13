@@ -9,7 +9,9 @@
 #include "extensa/ops/fp8_pack.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -91,6 +93,7 @@ struct LayerWeights {
 };
 
 struct Qwen4Weights {
+    Qwen4Weights();
     ~Qwen4Weights();
     std::string model_dir;
     Qwen4Config config;
@@ -136,6 +139,15 @@ struct Qwen4Weights {
     double lora_merge_sec{0.0};
     std::string lora_base_model;
 
+    // Optional pure-CPU/NVMe preload that runs concurrently while the GPU wakes from PCIe D3cold.
+    // Opens safetensors headers, initializes PLE io_uring, reserves the 2 MiB THP host arena, and
+    // streams embed_tokens + expert-only byte ranges until `stop_early` becomes true.
+    // Safe to skip; load() automatically consumes any preloaded state when present.
+    bool preload_host(const std::string& model_dir,
+                      bool direct_io_ple,
+                      const std::atomic<bool>* stop_early,
+                      std::string& err);
+
     bool load(const std::string& model_dir,
               const DeviceInfo& dev,
               uint32_t ctx_tokens,
@@ -153,6 +165,10 @@ struct Qwen4Weights {
 
     bool pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_bytes, std::string& err);
     bool map_expert_store(const std::string& model_dir, const SafeTensorsArchive& ar, std::string& err);
+
+private:
+    struct PreloadState;
+    std::unique_ptr<PreloadState> preload_;
 };
 
 // Expert store spec for this model: slot geometry plus the 12 source ranges of each of the 10,240 experts

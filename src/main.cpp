@@ -26,6 +26,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -34,7 +35,12 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -145,6 +151,59 @@ bool load_api_key_file(const std::string& path, std::string& out_key, std::strin
     return true;
 }
 
+bool fast_load_env_enabled() {
+    if (const char* env = std::getenv("EXTENSA_FAST_LOAD")) {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+struct AsyncGpuWake {
+    std::atomic<bool> done{false};
+    bool ok{false};
+    extensa::DeviceInfo dev{};
+    std::string err;
+    std::thread th;
+
+    void start(int device_id = 0) {
+        done.store(false, std::memory_order_relaxed);
+        ok = false;
+        err.clear();
+        th = std::thread([this, device_id]() {
+            ok = extensa::query_device_info(device_id, dev, err);
+            done.store(true, std::memory_order_release);
+        });
+    }
+
+    bool wait(extensa::DeviceInfo& out_dev, std::string& out_err) {
+        if (th.joinable()) th.join();
+        if (!ok) {
+            out_err = err;
+            return false;
+        }
+        out_dev = dev;
+        return extensa::cuda_set_device(dev.device_id, out_err);
+    }
+
+    ~AsyncGpuWake() {
+        if (th.joinable()) th.join();
+    }
+};
+
+void prefetch_dflash_async(const std::string& dflash_dir) {
+#ifndef _WIN32
+    if (dflash_dir.empty()) return;
+    const std::string p = dflash_dir + "/model.safetensors";
+    const int fd = ::open(p.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+        ::close(fd);
+    }
+#else
+    (void) dflash_dir;
+#endif
+}
+
 int cmd_tokenize(const std::string& model_dir, const std::string& prompt, const std::string& effort) {
     extensa::tokenizer::TiktokenTokenizer tok;
     std::string err;
@@ -243,21 +302,38 @@ int cmd_load_test_qwen4(const std::string& model_dir,
 
     std::string err;
     DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    const uint64_t free_before = dev.vram_free_bytes;
-
     Qwen4Weights w;
     w.expert_store = expert_store;
     w.q4_kv = q4_kv;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
+
+    const auto t_total0 = std::chrono::steady_clock::now();
+    if (fast_load_env_enabled()) {
+        AsyncGpuWake gpu_wake;
+        gpu_wake.start(0);
+        if (!w.preload_host(model_dir, direct_ple, &gpu_wake.done, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        if (!gpu_wake.wait(dev, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+    } else {
+        if (!query_device_info(0, dev, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    const uint64_t free_before = dev.vram_free_bytes;
+
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
         std::fprintf(stderr, "error: %s\n", err.c_str());
         return 1;
     }
+    const double total_load_sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_total0).count();
 
     uint64_t free_after = 0, total_after = 0;
     if (!query_vram_usage(free_after, total_after, err)) {
@@ -266,7 +342,7 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     }
 
     auto gib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0); };
-    std::printf("\n=== Extensa Phase 1 Real-Model Load Verified ===\n");
+    std::printf("\n=== Extensa Phase 1 Real-Model Load Verified (wall=%.2fs) ===\n", total_load_sec);
     std::printf("  Dense FP8 VRAM:         %.2f / %.2f GiB used (loaded & quantized in %.2fs)\n",
                 gib(w.dense_vram.used()), gib(w.dense_vram.capacity()), w.dense_load_sec);
     if (w.lora_loaded) {
@@ -361,18 +437,11 @@ int cmd_generate_qwen4(const std::string& model_dir,
 
     std::string err;
     DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    const auto kv_sel = auto_select_kv_mode(kv_mode_explicit, q4_kv, dev.vram_total_bytes, ctx_tokens);
-    q4_kv = kv_sel.q4_kv;
-    if (kv_sel.auto_selected) {
-        std::fprintf(stderr,
-                     "[extensa] auto-config: kv_mode=int4 (VRAM %.1f GiB <= 10 GiB, ctx=%u >= %u; override with --kv-mode int8)\n",
-                     static_cast<double>(dev.vram_total_bytes) / (1024.0 * 1024.0 * 1024.0),
-                     ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
+    const bool use_fast_load = fast_load_env_enabled();
+    AsyncGpuWake gpu_wake;
+    if (use_fast_load) {
+        gpu_wake.start(0);
+        prefetch_dflash_async(dflash_dir);
     }
 
     tokenizer::Qwen4Tokenizer tok;
@@ -421,6 +490,36 @@ int cmd_generate_qwen4(const std::string& model_dir,
         return 1;
     }
 
+    Qwen4Weights w;
+    w.expert_store = expert_store;
+    w.lora_dir = lora_dir;
+    w.lora_scale = lora_scale;
+    if (use_fast_load) {
+        if (!w.preload_host(model_dir, direct_ple, &gpu_wake.done, err)) {
+            std::fprintf(stderr, "load error: %s\n", err.c_str());
+            return 1;
+        }
+        if (!gpu_wake.wait(dev, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+    } else {
+        if (!query_device_info(0, dev, err)) {
+            std::fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+    }
+
+    const auto kv_sel = auto_select_kv_mode(kv_mode_explicit, q4_kv, dev.vram_total_bytes, ctx_tokens);
+    q4_kv = kv_sel.q4_kv;
+    w.q4_kv = q4_kv;
+    if (kv_sel.auto_selected) {
+        std::fprintf(stderr,
+                     "[extensa] auto-config: kv_mode=int4 (VRAM %.1f GiB <= 10 GiB, ctx=%u >= %u; override with --kv-mode int8)\n",
+                     static_cast<double>(dev.vram_total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
+    }
+
     DFlash2Drafter drafter;
     if (!dflash_dir.empty()) {
         std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
@@ -435,11 +534,6 @@ int cmd_generate_qwen4(const std::string& model_dir,
 
     std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
                  model_dir.c_str(), ctx_tokens, prompt_ids.size());
-    Qwen4Weights w;
-    w.expert_store = expert_store;
-    w.q4_kv = q4_kv;
-    w.lora_dir = lora_dir;
-    w.lora_scale = lora_scale;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
@@ -789,6 +883,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
     }
 
     std::string err;
+    const bool use_fast_load = fast_load_env_enabled();
+    std::unique_ptr<AsyncGpuWake> initial_gpu_wake;
+    if (use_fast_load) {
+        initial_gpu_wake = std::make_unique<AsyncGpuWake>();
+        initial_gpu_wake->start(0);
+        prefetch_dflash_async(dflash_dir);
+    }
+
     std::string api_key;
     if (!api_key_file.empty()) {
         if (!load_api_key_file(api_key_file, api_key, err)) {
@@ -821,7 +923,26 @@ int cmd_serve_qwen4(const std::string& model_dir,
     auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
         if (engine) return &facade;
         DeviceInfo dev{};
-        if (!query_device_info(0, dev, werr)) return nullptr;
+        auto w = std::make_unique<Qwen4Weights>();
+        w->expert_store = expert_store;
+        w->lora_dir = lora_dir;
+        w->lora_scale = lora_scale;
+
+        if (use_fast_load) {
+            std::unique_ptr<AsyncGpuWake> gpu_wake = std::move(initial_gpu_wake);
+            if (!gpu_wake) {
+                gpu_wake = std::make_unique<AsyncGpuWake>();
+                gpu_wake->start(0);
+                prefetch_dflash_async(dflash_dir);
+            }
+            if (!w->preload_host(model_dir, direct_ple, &gpu_wake->done, werr)) {
+                return nullptr;
+            }
+            if (!gpu_wake->wait(dev, werr)) return nullptr;
+        } else {
+            if (!query_device_info(0, dev, werr)) return nullptr;
+        }
+
         if (!kv_auto_resolved) {
             const auto kv_sel =
                 auto_select_kv_mode(/*kv_mode_explicit=*/false, eff_q4_kv, dev.vram_total_bytes, ctx_tokens);
@@ -834,6 +955,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                              ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
             }
         }
+        w->q4_kv = eff_q4_kv;
 
         if (!dflash_dir.empty()) {
             auto df = std::make_unique<DFlash2Drafter>();
@@ -845,11 +967,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
         }
 
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
-        auto w = std::make_unique<Qwen4Weights>();
-        w->expert_store = expert_store;
-        w->q4_kv = eff_q4_kv;
-        w->lora_dir = lora_dir;
-        w->lora_scale = lora_scale;
         if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
             drafter.reset();
             return nullptr;

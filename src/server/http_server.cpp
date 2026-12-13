@@ -32,6 +32,10 @@
 
 #ifdef _WIN32
 static_assert(sizeof(extensa::server::socket_t) == sizeof(SOCKET), "socket_t must match Winsock2 SOCKET");
+#else
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #endif
 
 namespace extensa::server {
@@ -42,6 +46,35 @@ std::atomic<uint64_t> g_req_seq{0};
 
 void on_stop_signal() {
     g_stop.store(true, std::memory_order_relaxed);
+}
+
+// Zero-dependency systemd Type=notify helper (writes e.g. "READY=1" to $NOTIFY_SOCKET).
+void sd_notify_state(const char* state) {
+#ifndef _WIN32
+    if (!state || state[0] == '\0') return;
+    const char* sock_path = std::getenv("NOTIFY_SOCKET");
+    if (!sock_path || sock_path[0] == '\0') return;
+    const size_t path_len = std::strlen(sock_path);
+    struct sockaddr_un addr{};
+    if (path_len == 0 || path_len >= sizeof(addr.sun_path)) return;
+    if (sock_path[0] != '/' && sock_path[0] != '@') return;
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path, path_len);
+    socklen_t addr_len = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + path_len);
+    if (sock_path[0] == '@') {
+        addr.sun_path[0] = '\0';
+    } else {
+        addr.sun_path[path_len] = '\0';
+        addr_len += 1;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    (void) ::sendto(fd, state, std::strlen(state), MSG_NOSIGNAL,
+                    reinterpret_cast<const struct sockaddr*>(&addr), addr_len);
+    ::close(fd);
+#else
+    (void) state;
+#endif
 }
 
 std::string json_escape(std::string_view s) {
@@ -2091,6 +2124,7 @@ int run_openai_server(const ServerHooks& hooks,
     std::fprintf(stderr, "[extensa-srv] listening on http://%s:%u (model=%s, max_ctx=%u, idle_sleep=%us, auth=%s)\n",
                  cfg.host.c_str(), cfg.port, cfg.model_id.c_str(), cfg.max_ctx, cfg.idle_sleep_sec,
                  cfg.api_key.empty() ? "off" : "bearer+x-api-key");
+    sd_notify_state("READY=1");
 
     using Clock = std::chrono::steady_clock;
     auto last_activity = Clock::now();
@@ -2176,6 +2210,7 @@ int run_openai_server(const ServerHooks& hooks,
         compat::close_socket(cfd);
     }
 
+    sd_notify_state("STOPPING=1");
     g_stop.store(true, std::memory_order_release);
     compat::close_socket(sfd);
     work_queue.close();

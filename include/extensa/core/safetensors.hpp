@@ -66,9 +66,14 @@ public:
     bool open(const std::string& model_dir, std::string& err);
     void close();
 
-    // Lazily mmap a shard read-only (MADV_SEQUENTIAL). Safe to call repeatedly.
-    bool map_shard(uint32_t shard_index, std::string& err);
-    void unmap_shard(uint32_t shard_index);
+    // Lazily mmap a shard read-only (MADV_SEQUENTIAL, plus MADV_WILLNEED when willneed=true). Safe to call repeatedly.
+    bool map_shard(uint32_t shard_index, std::string& err, bool willneed = true);
+    void unmap_shard(uint32_t shard_index, bool evict_page_cache = true);
+
+    // Issue POSIX MADV_WILLNEED / POSIX_FADV_DONTNEED on a sub-range [offset, offset + length) of a shard.
+    // No-op on Windows or out-of-range inputs.
+    void advise_range_willneed(uint32_t shard_index, uint64_t offset, uint64_t length) const;
+    void evict_range_dontneed(uint32_t shard_index, uint64_t offset, uint64_t length) const;
 
     const TensorInfo* find(std::string_view name) const;
     const uint8_t* tensor_ptr(const TensorInfo& t, std::string& err);

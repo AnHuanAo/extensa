@@ -300,11 +300,12 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
     return true;
 }
 
-bool SafeTensorsArchive::map_shard(uint32_t shard_index, std::string& err) {
+bool SafeTensorsArchive::map_shard(uint32_t shard_index, std::string& err, bool willneed) {
     EXTENSA_ASSERT(shard_index < shards_.size());
     auto& s = shards_[shard_index];
     if (s.mapped != nullptr) return true;
 #ifdef _WIN32
+    (void) willneed;
     HANDLE hm = ::CreateFileMappingA(static_cast<HANDLE>(s.file_handle), nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (hm == nullptr) {
         err = "CreateFileMappingA(" + s.path + ") failed: " + compat::win32_error_string(::GetLastError());
@@ -327,16 +328,19 @@ bool SafeTensorsArchive::map_shard(uint32_t shard_index, std::string& err) {
         return false;
     }
     ::madvise(p, s.file_size, MADV_SEQUENTIAL);
-    ::madvise(p, s.file_size, MADV_WILLNEED);
+    if (willneed) {
+        ::madvise(p, s.file_size, MADV_WILLNEED);
+    }
     s.mapped = static_cast<const uint8_t*>(p);
     return true;
 #endif
 }
 
-void SafeTensorsArchive::unmap_shard(uint32_t shard_index) {
+void SafeTensorsArchive::unmap_shard(uint32_t shard_index, bool evict_page_cache) {
     EXTENSA_ASSERT(shard_index < shards_.size());
     auto& s = shards_[shard_index];
 #ifdef _WIN32
+    (void) evict_page_cache;
     if (s.mapped != nullptr) {
         ::UnmapViewOfFile(s.mapped);
         s.mapped = nullptr;
@@ -350,8 +354,50 @@ void SafeTensorsArchive::unmap_shard(uint32_t shard_index) {
         ::munmap(const_cast<uint8_t*>(s.mapped), s.file_size);
         s.mapped = nullptr;
     }
-    if (s.fd >= 0) {
+    if (evict_page_cache && s.fd >= 0) {
         (void) ::posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
+}
+
+void SafeTensorsArchive::advise_range_willneed(uint32_t shard_index, uint64_t offset, uint64_t length) const {
+    if (shard_index >= shards_.size() || length == 0) return;
+#ifdef _WIN32
+    (void) offset;
+#else
+    const auto& s = shards_[shard_index];
+    if (s.mapped == nullptr || offset >= s.file_size) return;
+    const uint64_t clamped_len = std::min(length, s.file_size - offset);
+    static const uint64_t kPage = []() -> uint64_t {
+        const long p = ::sysconf(_SC_PAGESIZE);
+        return (p > 0) ? static_cast<uint64_t>(p) : 4096ull;
+    }();
+    const uint64_t aligned_off = offset & ~(kPage - 1ull);
+    const uint64_t end = std::min(s.file_size, offset + clamped_len);
+    if (end > aligned_off) {
+        (void) ::madvise(const_cast<uint8_t*>(s.mapped) + aligned_off,
+                         static_cast<size_t>(end - aligned_off), MADV_WILLNEED);
+    }
+#endif
+}
+
+void SafeTensorsArchive::evict_range_dontneed(uint32_t shard_index, uint64_t offset, uint64_t length) const {
+    if (shard_index >= shards_.size() || length == 0) return;
+#ifdef _WIN32
+    (void) offset;
+#else
+    const auto& s = shards_[shard_index];
+    if (s.fd < 0 || offset >= s.file_size) return;
+    const uint64_t clamped_len = std::min(length, s.file_size - offset);
+    static const uint64_t kPage = []() -> uint64_t {
+        const long p = ::sysconf(_SC_PAGESIZE);
+        return (p > 0) ? static_cast<uint64_t>(p) : 4096ull;
+    }();
+    // Only evict full pages strictly inside [offset, offset + clamped_len) so neighboring tensors aren't evicted.
+    const uint64_t start = (offset + kPage - 1ull) & ~(kPage - 1ull);
+    const uint64_t end = (offset + clamped_len) & ~(kPage - 1ull);
+    if (end > start) {
+        (void) ::posix_fadvise(s.fd, static_cast<off_t>(start), static_cast<off_t>(end - start), POSIX_FADV_DONTNEED);
     }
 #endif
 }

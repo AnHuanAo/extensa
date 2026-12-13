@@ -606,6 +606,145 @@ bool PinnedArena::init(uint64_t capacity_bytes,
     return true;
 }
 
+bool PinnedArena::reserve_thp_host(uint64_t capacity_bytes, std::string& err) {
+    release();
+    if (capacity_bytes == 0) return true;
+    constexpr uint64_t kThp = 2ull << 20;
+    const bool thp_eligible = (capacity_bytes >= (4ull << 20));
+    const uint64_t aligned_cap = thp_eligible ? align_up(capacity_bytes, kThp) : align_up(capacity_bytes, 4096);
+    pre_fault_mem_avail_ = query_host_mem_available();
+
+    void* p = nullptr;
+    if (thp_eligible) {
+        p = compat::aligned_alloc_bytes(kThp, aligned_cap);
+        if (p != nullptr) {
+            compat::advise_hugepage(p, aligned_cap);
+        }
+    }
+    if (p == nullptr) {
+        p = compat::aligned_alloc_bytes(4096, aligned_cap);
+        if (p == nullptr) {
+            err = "aligned_alloc_bytes failed for host expert arena (" + std::to_string(aligned_cap >> 20) + " MiB)";
+            return false;
+        }
+    }
+    host_base_ = static_cast<uint8_t*>(p);
+    dev_base_ = nullptr;
+    capacity_ = aligned_cap;
+    pinned_bytes_ = 0;
+    slab_bytes_ = 0;
+    registered_slabs_.clear();
+    pinned_ = false;
+    registered_ = false;
+    file_backed_ = false;
+    return true;
+}
+
+bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
+                                   std::string& err,
+                                   uint64_t ram_headroom_bytes,
+                                   uint64_t max_pin_bytes,
+                                   uint64_t slab_bytes,
+                                   bool already_populated) {
+    if (host_base_ == nullptr || capacity_ == 0 || file_backed_ || registered_ || pinned_) {
+        return true;
+    }
+    const bool disable_thp_pin = (std::getenv("EXTENSA_DISABLE_THP_PIN") != nullptr &&
+                                  std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
+    if (disable_thp_pin || capacity_ < (4ull << 20)) {
+        return true;
+    }
+
+    uint64_t eff_headroom = ram_headroom_bytes;
+    uint64_t eff_max_pin = max_pin_bytes;
+    uint64_t eff_slab = slab_bytes;
+    if (max_pin_bytes == UINT64_MAX) {
+        if (const char* env_hm = std::getenv("EXTENSA_PIN_HEADROOM_MIB")) {
+            const long v = std::atol(env_hm);
+            if (v >= 256l && v <= 16384l) eff_headroom = static_cast<uint64_t>(v) << 20;
+        }
+        if (const char* env_sl = std::getenv("EXTENSA_PIN_SLAB_MIB")) {
+            const long v = std::atol(env_sl);
+            if (v >= 2l && v <= 4096l) eff_slab = static_cast<uint64_t>(v) << 20;
+        }
+        if (const char* env_mp = std::getenv("EXTENSA_PIN_MAX_MIB")) {
+            const long v = std::atol(env_mp);
+            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
+        }
+        if (const char* env_cl = std::getenv("EXTENSA_PIN_CEILING_MIB")) {
+            const long v = std::atol(env_cl);
+            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
+        }
+    }
+
+    const uint64_t post_avail = query_host_mem_available();
+    uint64_t eff_avail = post_avail;
+    if (already_populated) {
+        const uint64_t credited = (post_avail > UINT64_MAX - capacity_) ? UINT64_MAX : (post_avail + capacity_);
+        eff_avail = (pre_fault_mem_avail_ > 0) ? std::min(pre_fault_mem_avail_, credited) : credited;
+    }
+    const PartialPinPlan plan = compute_partial_pin_plan(capacity_, eff_avail, eff_headroom, eff_slab, eff_max_pin);
+    if (plan.target_pin_bytes == 0) {
+        return true;
+    }
+
+    bool already_faulted = already_populated;
+    if (plan.target_pin_bytes >= capacity_) {
+        if (!already_faulted) {
+            fault_thp_range(host_base_, capacity_);
+            already_faulted = true;
+        }
+        const unsigned int rflags = gpu_mapped ? cudaHostRegisterMapped : cudaHostRegisterDefault;
+        if (cudaHostRegister(host_base_, capacity_, rflags) == cudaSuccess) {
+            registered_slabs_.push_back(RegisteredSlab{0, capacity_});
+            slab_bytes_ = capacity_;
+            pinned_bytes_ = capacity_;
+            pinned_ = true;
+            registered_ = true;
+            if (gpu_mapped) {
+                void* dp = nullptr;
+                if (cudaHostGetDevicePointer(&dp, host_base_, 0) == cudaSuccess) {
+                    dev_base_ = static_cast<uint8_t*>(dp);
+                }
+            }
+            return true;
+        }
+        (void) cudaGetLastError();
+    }
+
+    registered_slabs_.reserve(plan.num_slabs + 8u);
+    bool uniform_slabs = true;
+    uint64_t off = 0;
+    uint64_t cur_slab = plan.slab_bytes;
+    constexpr uint64_t kFallbackSlab = 64ull << 20;
+    while (off < plan.target_pin_bytes) {
+        const uint64_t len = std::min(cur_slab, plan.target_pin_bytes - off);
+        if (!already_faulted) {
+            fault_thp_range(host_base_ + off, len);
+        }
+        if (cudaHostRegister(host_base_ + off, len, cudaHostRegisterDefault) == cudaSuccess) {
+            registered_slabs_.push_back(RegisteredSlab{off, len});
+            off += len;
+            pinned_bytes_ = off;
+        } else {
+            (void) cudaGetLastError();
+            if (cur_slab > kFallbackSlab) {
+                cur_slab = kFallbackSlab;
+                uniform_slabs = false;
+                continue;
+            }
+            break;
+        }
+    }
+    if (pinned_bytes_ > 0) {
+        slab_bytes_ = uniform_slabs ? plan.slab_bytes : 0ull;
+        registered_ = true;
+        pinned_ = (pinned_bytes_ >= capacity_);
+    }
+    (void) err;
+    return true;
+}
+
 #ifndef _WIN32
 bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset, uint64_t capacity_bytes,
                                    MapAdvice advice, std::string& err) {
@@ -696,6 +835,7 @@ void PinnedArena::release() {
     capacity_ = 0;
     pinned_bytes_ = 0;
     slab_bytes_ = 0;
+    pre_fault_mem_avail_ = 0;
     registered_slabs_.clear();
     pinned_ = false;
     registered_ = false;
