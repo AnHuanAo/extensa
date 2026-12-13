@@ -1,4 +1,5 @@
 #include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/json.hpp"
@@ -1732,22 +1733,158 @@ void Qwen4VisionEncoder::compute_layouts() {
     merger_layout_.total_bytes = align_up(off, 256ull);
 }
 
+Qwen4VisionEncoder::Qwen4VisionEncoder() = default;
+Qwen4VisionEncoder::~Qwen4VisionEncoder() { release(); }
+
 bool Qwen4VisionEncoder::init(const std::string& model_dir, std::string& err) {
     release();
     model_dir_ = model_dir;
     if (!load_vision_config(model_dir, cfg_, err)) return false;
-    if (cfg_.has_vision) compute_layouts();
+    if (cfg_.has_vision) {
+        compute_layouts();
+        if (npu_vision_env_enabled()) {
+            auto backend = std::make_unique<Qwen4NpuVisionBackend>();
+            std::string nerr;
+            if (backend->init(model_dir_, cfg_, nerr)) {
+                std::fprintf(stderr,
+                             "[extensa] npu-vision: enabled on %s (prec=%s, max_patches=%u, 0 MiB VRAM)\n",
+                             backend->device_name().c_str(),
+                             (backend->precision() == NpuVisionPrecision::FP16) ? "fp16" : "w8a16",
+                             backend->max_patches());
+                npu_ = std::move(backend);
+            } else {
+                std::fprintf(stderr,
+                             "[extensa] npu-vision: unavailable (%s); falling back to CUDA GPU vision\n",
+                             nerr.c_str());
+            }
+        }
+    }
     return true;
 }
 
 void Qwen4VisionEncoder::release() {
+    if (npu_) {
+        npu_->release();
+        npu_.reset();
+    }
     host_patch_pos_.clear();
     host_patch_pos_.shrink_to_fit();
     host_blocks_.clear();
     host_blocks_.shrink_to_fit();
     host_merger_.clear();
     host_merger_.shrink_to_fit();
+    pos_loaded_ = false;
     loaded_ = false;
+}
+
+bool Qwen4VisionEncoder::npu_available() const { return npu_ != nullptr && npu_->is_ready(); }
+
+bool Qwen4VisionEncoder::can_encode_on_npu(const std::vector<PreprocessedImage>& images) const {
+    return npu_ != nullptr && npu_->can_encode(images);
+}
+
+bool Qwen4VisionEncoder::ensure_pos_weights_loaded(std::string& err) {
+    if (pos_loaded_) return true;
+    if (!cfg_.has_vision) {
+        err = "checkpoint has no vision_config";
+        return false;
+    }
+
+    SafeTensorsArchive ar;
+    if (!ar.open(model_dir_, err)) return false;
+
+    auto read_bf16 = [&](const std::string& name, uint8_t* dst, uint64_t expected_elems) -> bool {
+        const TensorInfo* ti = ar.find(name);
+        if (!ti) { err = "missing vision tensor: " + name; return false; }
+        if (static_cast<uint64_t>(ti->numel()) != expected_elems) {
+            err = "vision tensor shape mismatch for " + name;
+            return false;
+        }
+        if (ti->dtype != DType::BF16) { err = "vision tensor expected BF16 for " + name; return false; }
+        return ar.read_tensor(*ti, dst, err);
+    };
+    auto read_f32_from_any = [&](const std::string& name, float* dst, uint64_t expected_elems) -> bool {
+        const TensorInfo* ti = ar.find(name);
+        if (!ti) { err = "missing vision tensor: " + name; return false; }
+        if (static_cast<uint64_t>(ti->numel()) != expected_elems) {
+            err = "vision tensor shape mismatch for " + name;
+            return false;
+        }
+        if (ti->dtype == DType::F32) return ar.read_tensor(*ti, dst, err);
+        if (ti->dtype == DType::BF16) {
+            std::vector<uint16_t> tmp(expected_elems);
+            if (!ar.read_tensor(*ti, tmp.data(), err)) return false;
+            for (uint64_t i = 0; i < expected_elems; ++i) dst[i] = bf16_to_f32_host(tmp[i]);
+            return true;
+        }
+        err = "unsupported dtype for vision 1D tensor " + name;
+        return false;
+    };
+
+    const uint64_t H = cfg_.hidden_size;
+    const uint64_t P = cfg_.patch_input_dim();
+    host_patch_pos_.assign(patch_pos_layout_.total_bytes, 0);
+    if (!read_bf16("model.visual.patch_embed.proj.weight", host_patch_pos_.data() + patch_pos_layout_.patch_w_off, H * P))
+        return false;
+    if (!read_f32_from_any("model.visual.patch_embed.proj.bias",
+                           reinterpret_cast<float*>(host_patch_pos_.data() + patch_pos_layout_.patch_b_off), H))
+        return false;
+    if (!read_bf16("model.visual.pos_embed.weight", host_patch_pos_.data() + patch_pos_layout_.pos_w_off,
+                   static_cast<uint64_t>(cfg_.num_position_embeddings) * H))
+        return false;
+    pos_loaded_ = true;
+    return true;
+}
+
+bool Qwen4VisionEncoder::encode_images_npu(const std::vector<PreprocessedImage>& images,
+                                           VisionEmbeddingBatch& out,
+                                           NpuVisionStats* stats,
+                                           std::string& err) {
+    if (!npu_ || !npu_->is_ready()) {
+        err = "NPU vision backend is not active";
+        return false;
+    }
+    NpuVisionWeightProvider provider;
+    provider.ensure_pos_loaded = [this](std::string& e) { return this->ensure_pos_weights_loaded(e); };
+    provider.ensure_full_loaded = [this](std::string& e) { return this->ensure_weights_loaded(e); };
+    provider.patch_bias_f32 = [this]() {
+        return reinterpret_cast<const float*>(host_patch_pos_.data() + patch_pos_layout_.patch_b_off);
+    };
+    provider.pos_embed_bf16 = [this]() {
+        return reinterpret_cast<const uint16_t*>(host_patch_pos_.data() + patch_pos_layout_.pos_w_off);
+    };
+    provider.patch_weight_bf16 = [this]() {
+        return reinterpret_cast<const uint16_t*>(host_patch_pos_.data() + patch_pos_layout_.patch_w_off);
+    };
+    provider.block_ptrs = [this](uint32_t l) {
+        const uint8_t* base = host_blocks_[l].data();
+        NpuVisionWeightProvider::BlockPtrs bp{};
+        bp.norm1_w = reinterpret_cast<const float*>(base + block_layout_.norm1_w_off);
+        bp.norm1_b = reinterpret_cast<const float*>(base + block_layout_.norm1_b_off);
+        bp.qkv_w = reinterpret_cast<const uint16_t*>(base + block_layout_.qkv_w_off);
+        bp.qkv_b = reinterpret_cast<const float*>(base + block_layout_.qkv_b_off);
+        bp.proj_w = reinterpret_cast<const uint16_t*>(base + block_layout_.proj_w_off);
+        bp.proj_b = reinterpret_cast<const float*>(base + block_layout_.proj_b_off);
+        bp.norm2_w = reinterpret_cast<const float*>(base + block_layout_.norm2_w_off);
+        bp.norm2_b = reinterpret_cast<const float*>(base + block_layout_.norm2_b_off);
+        bp.fc1_w = reinterpret_cast<const uint16_t*>(base + block_layout_.fc1_w_off);
+        bp.fc1_b = reinterpret_cast<const float*>(base + block_layout_.fc1_b_off);
+        bp.fc2_w = reinterpret_cast<const uint16_t*>(base + block_layout_.fc2_w_off);
+        bp.fc2_b = reinterpret_cast<const float*>(base + block_layout_.fc2_b_off);
+        return bp;
+    };
+    provider.merger_ptrs = [this]() {
+        const uint8_t* base = host_merger_.data();
+        NpuVisionWeightProvider::MergerPtrs mp{};
+        mp.norm_w = reinterpret_cast<const float*>(base + merger_layout_.norm_w_off);
+        mp.norm_b = reinterpret_cast<const float*>(base + merger_layout_.norm_b_off);
+        mp.fc1_w = reinterpret_cast<const uint16_t*>(base + merger_layout_.fc1_w_off);
+        mp.fc1_b = reinterpret_cast<const float*>(base + merger_layout_.fc1_b_off);
+        mp.fc2_w = reinterpret_cast<const uint16_t*>(base + merger_layout_.fc2_w_off);
+        mp.fc2_b = reinterpret_cast<const float*>(base + merger_layout_.fc2_b_off);
+        return mp;
+    };
+    return npu_->encode_images(images, provider, out, stats, err);
 }
 
 bool Qwen4VisionEncoder::ensure_weights_loaded(std::string& err) {
@@ -1806,16 +1943,20 @@ bool Qwen4VisionEncoder::ensure_weights_loaded(std::string& err) {
     const uint64_t M = cfg_.merge_hidden_size();
     const uint64_t O = cfg_.out_hidden_size;
 
-    // 1. PatchEmbed + PosEmbed
-    host_patch_pos_.assign(patch_pos_layout_.total_bytes, 0);
-    if (!read_bf16("model.visual.patch_embed.proj.weight", host_patch_pos_.data() + patch_pos_layout_.patch_w_off, H * P))
-        return false;
-    if (!read_f32_from_any("model.visual.patch_embed.proj.bias",
-                           reinterpret_cast<float*>(host_patch_pos_.data() + patch_pos_layout_.patch_b_off), H))
-        return false;
-    if (!read_bf16("model.visual.pos_embed.weight", host_patch_pos_.data() + patch_pos_layout_.pos_w_off,
-                   static_cast<uint64_t>(cfg_.num_position_embeddings) * H))
-        return false;
+    // 1. PatchEmbed + PosEmbed (reuse if already loaded by NPU warm path)
+    if (!pos_loaded_) {
+        host_patch_pos_.assign(patch_pos_layout_.total_bytes, 0);
+        if (!read_bf16("model.visual.patch_embed.proj.weight",
+                       host_patch_pos_.data() + patch_pos_layout_.patch_w_off, H * P))
+            return false;
+        if (!read_f32_from_any("model.visual.patch_embed.proj.bias",
+                               reinterpret_cast<float*>(host_patch_pos_.data() + patch_pos_layout_.patch_b_off), H))
+            return false;
+        if (!read_bf16("model.visual.pos_embed.weight", host_patch_pos_.data() + patch_pos_layout_.pos_w_off,
+                       static_cast<uint64_t>(cfg_.num_position_embeddings) * H))
+            return false;
+        pos_loaded_ = true;
+    }
 
     // 2. 27 ViT blocks
     host_blocks_.resize(cfg_.depth);

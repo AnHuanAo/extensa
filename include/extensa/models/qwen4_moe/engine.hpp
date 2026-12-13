@@ -263,7 +263,8 @@ public:
 
     bool encode_images(const std::vector<PreprocessedImage>& images,
                        VisionEmbeddingBatch& out,
-                       std::string& err);
+                       std::string& err,
+                       bool allow_npu = true);
 
     bool forward_multimodal_batch(const int32_t* token_ids,
                                   uint32_t count,

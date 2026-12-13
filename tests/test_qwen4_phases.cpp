@@ -6621,4 +6621,227 @@ void test_prefill_phase7c_dense_floor_kernels() {
                 p8a_idx_score_rel, p8a_dense_rel, p8a_chunk_diff, p8a_sparse2k_rel);
 }
 
+void test_qwen4_npu_vision() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+
+    struct ScopedEnv {
+        const char* name;
+        bool had{false};
+        std::string old_val;
+        explicit ScopedEnv(const char* k) : name(k) {
+            if (const char* v = std::getenv(k)) {
+                had = true;
+                old_val = v;
+            }
+        }
+        ~ScopedEnv() {
+            if (had) compat::set_env(name, old_val.c_str());
+            else compat::unset_env(name);
+        }
+    };
+
+    // 1. Env toggle defaults & parsing
+    {
+        ScopedEnv g_en("EXTENSA_NPU_VISION");
+        ScopedEnv g_pr("EXTENSA_NPU_VISION_PREC");
+        ScopedEnv g_mp("EXTENSA_NPU_VISION_MAX_PATCHES");
+
+        compat::unset_env("EXTENSA_NPU_VISION");
+        EXTENSA_ASSERT(!npu_vision_env_enabled());
+        compat::set_env("EXTENSA_NPU_VISION", "0");
+        EXTENSA_ASSERT(!npu_vision_env_enabled());
+        compat::set_env("EXTENSA_NPU_VISION", "1");
+        EXTENSA_ASSERT(npu_vision_env_enabled());
+        compat::set_env("EXTENSA_NPU_VISION", "true");
+        EXTENSA_ASSERT(npu_vision_env_enabled());
+
+        compat::unset_env("EXTENSA_NPU_VISION_PREC");
+        EXTENSA_ASSERT(npu_vision_env_precision() == NpuVisionPrecision::W8A16);
+        compat::set_env("EXTENSA_NPU_VISION_PREC", "fp16");
+        EXTENSA_ASSERT(npu_vision_env_precision() == NpuVisionPrecision::FP16);
+        compat::set_env("EXTENSA_NPU_VISION_PREC", "w8a16");
+        EXTENSA_ASSERT(npu_vision_env_precision() == NpuVisionPrecision::W8A16);
+
+        compat::unset_env("EXTENSA_NPU_VISION_MAX_PATCHES");
+        EXTENSA_ASSERT(npu_vision_env_max_patches() == 2048u);
+        compat::set_env("EXTENSA_NPU_VISION_MAX_PATCHES", "100");
+        EXTENSA_ASSERT(npu_vision_env_max_patches() == 256u);
+        compat::set_env("EXTENSA_NPU_VISION_MAX_PATCHES", "9999");
+        EXTENSA_ASSERT(npu_vision_env_max_patches() == 3200u);
+    }
+
+    // 2. Static bucket selection & CUDA fallback boundary
+    EXTENSA_ASSERT(select_npu_vision_bucket(0u) == 0u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(4u) == 256u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(256u) == 256u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(260u) == 576u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(576u) == 576u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(580u) == 1024u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(1024u) == 1024u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(1028u) == 2048u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(2048u) == 2048u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(2052u, 2048u) == 0u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(3192u, 3200u) == 3200u);
+    EXTENSA_ASSERT(select_npu_vision_bucket(3204u, 3200u) == 0u);
+
+    // 3. FP16 conversion & finite clamping
+    EXTENSA_ASSERT(npu_fp16_to_f32(npu_f32_to_fp16(0.0f)) == 0.0f);
+    EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(npu_f32_to_fp16(1.0f)) - 1.0f) < 1e-6f);
+    EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(npu_f32_to_fp16(-10000.0f)) + 10000.0f) < 16.0f);
+    EXTENSA_ASSERT(std::isfinite(npu_fp16_to_f32(npu_f32_to_fp16(1.0e8f))));
+    EXTENSA_ASSERT(npu_fp16_to_f32(npu_f32_to_fp16(1.0e8f)) == 65504.0f);
+
+    // 4. Padding attention mask math (valid -> 0.0, padded -> -10000.0)
+    {
+        std::vector<uint16_t> mask(576u, 0);
+        fill_npu_vision_attention_mask(480u, 576u, mask.data());
+        for (uint32_t j = 0; j < 480u; ++j) {
+            EXTENSA_ASSERT(npu_fp16_to_f32(mask[j]) == 0.0f);
+        }
+        for (uint32_t j = 480u; j < 576u; ++j) {
+            const float mv = npu_fp16_to_f32(mask[j]);
+            EXTENSA_ASSERT(mv <= -9900.0f && std::isfinite(mv));
+        }
+    }
+
+    // 5. 2D axial RoPE cos/sin table math & padded tail identity
+    {
+        ImageGridTHW g{1u, 4u, 6u};  // 24 patches in 2x2 merge-block order
+        const uint32_t bucket = 32u;
+        const uint32_t hd = 72u;
+        const uint32_t hd2 = hd / 2u;
+        std::vector<uint16_t> ctab(bucket * hd2, 0), stab(bucket * hd2, 0);
+        fill_npu_vision_rope_2d(g, 2u, hd, 10000.0, bucket, ctab.data(), stab.data());
+
+        // Patch 0 -> (row=0, col=0) => cos=1, sin=0 for all dims
+        for (uint32_t j = 0; j < hd2; ++j) {
+            EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(ctab[j]) - 1.0f) < 1e-3f);
+            EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(stab[j])) < 1e-3f);
+        }
+        // Patch 3 in 2x2 block 0 -> (row=1, col=1) => j=0 uses row=1*inv_freq[0]=1.0, j=18 uses col=1*inv_freq[0]=1.0
+        EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(ctab[3u * hd2 + 0u]) - std::cos(1.0f)) < 2e-3f);
+        EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(stab[3u * hd2 + 0u]) - std::sin(1.0f)) < 2e-3f);
+        EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(ctab[3u * hd2 + 18u]) - std::cos(1.0f)) < 2e-3f);
+        EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(stab[3u * hd2 + 18u]) - std::sin(1.0f)) < 2e-3f);
+        // Padded tail patches [24..31] => identity (cos=1, sin=0)
+        for (uint32_t p = 24u; p < bucket; ++p) {
+            for (uint32_t j = 0; j < hd2; ++j) {
+                EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(ctab[p * hd2 + j]) - 1.0f) < 1e-3f);
+                EXTENSA_ASSERT(std::fabs(npu_fp16_to_f32(stab[p * hd2 + j])) < 1e-3f);
+            }
+        }
+    }
+
+    // 6. Graceful no-op / fallback when disabled or uninitialized
+    {
+        Qwen4NpuVisionBackend npu;
+        EXTENSA_ASSERT(!npu.is_ready());
+        std::string err;
+        VisionConfig no_vis{};
+        no_vis.has_vision = false;
+        EXTENSA_ASSERT(!npu.init("/nonexistent", no_vis, err));
+        EXTENSA_ASSERT(!err.empty());
+        PreprocessedImage dummy{};
+        dummy.grid = ImageGridTHW{1u, 16u, 16u};
+        EXTENSA_ASSERT(!npu.can_encode({dummy}));
+        VisionEmbeddingBatch vb;
+        NpuVisionWeightProvider wp{};
+        EXTENSA_ASSERT(!npu.encode_images({dummy}, wp, vb, nullptr, err));
+    }
+
+    // 7. Live NPU vs CUDA BF16 cosine-similarity parity test (when EXTENSA_TEST_MODEL_DIR + EXTENSA_NPU_VISION=1)
+    if (const char* mdir = std::getenv("EXTENSA_TEST_MODEL_DIR"); mdir && mdir[0] != '\0' && npu_vision_env_enabled()) {
+        std::string err;
+        VisionConfig vcfg{};
+        EXTENSA_ASSERT(load_vision_config(mdir, vcfg, err));
+
+        auto make_synth_rgb = [](uint32_t w, uint32_t h) {
+            RgbImage im;
+            im.width = w;
+            im.height = h;
+            im.pixels.resize(static_cast<size_t>(w) * h * 3u);
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+                    im.pixels[idx + 0u] = static_cast<uint8_t>((x * 255u) / std::max(1u, w - 1u));
+                    im.pixels[idx + 1u] = static_cast<uint8_t>((y * 255u) / std::max(1u, h - 1u));
+                    im.pixels[idx + 2u] = static_cast<uint8_t>(((x ^ y) * 37u) & 255u);
+                }
+            }
+            return im;
+        };
+
+        // Test both exact-bucket (256x256 -> 256p) and padded-bucket (384x320 -> 480p in bucket 576)
+        PreprocessedImage pp_exact{}, pp_pad{};
+        EXTENSA_ASSERT(preprocess_image(make_synth_rgb(256u, 256u), vcfg, pp_exact, err));
+        EXTENSA_ASSERT(preprocess_image(make_synth_rgb(384u, 320u), vcfg, pp_pad, err));
+        EXTENSA_ASSERT(pp_exact.grid.num_patches() == 256u && pp_pad.grid.num_patches() == 480u);
+
+        Qwen4VisionEncoder enc;
+        EXTENSA_ASSERT(enc.init(mdir, err));
+        if (enc.npu_available()) {
+            EXTENSA_ASSERT(enc.can_encode_on_npu({pp_exact, pp_pad}));
+
+            // CUDA BF16 ground truth
+            VisionEmbeddingBatch gpu_exact{}, gpu_pad{};
+            EXTENSA_ASSERT(enc.encode_images({pp_exact}, gpu_exact, nullptr, nullptr, nullptr, nullptr, 0, err));
+            EXTENSA_ASSERT(enc.encode_images({pp_pad}, gpu_pad, nullptr, nullptr, nullptr, nullptr, 0, err));
+
+            // NPU forward (0 MiB VRAM)
+            VisionEmbeddingBatch npu_exact{}, npu_pad{}, npu_exact_mem{};
+            NpuVisionStats st_exact{}, st_pad{}, st_mem{};
+            EXTENSA_ASSERT_MSG(enc.encode_images_npu({pp_exact}, npu_exact, &st_exact, err), err.c_str());
+            EXTENSA_ASSERT_MSG(enc.encode_images_npu({pp_pad}, npu_pad, &st_pad, err), err.c_str());
+            EXTENSA_ASSERT_MSG(enc.encode_images_npu({pp_exact}, npu_exact_mem, &st_mem, err), err.c_str());
+            EXTENSA_ASSERT(st_mem.cache_hit_mem);
+
+            auto bf16_to_f32 = [](uint16_t b) {
+                const uint32_t u = static_cast<uint32_t>(b) << 16;
+                float f = 0.0f;
+                std::memcpy(&f, &u, sizeof(f));
+                return f;
+            };
+            auto check_cos = [&](const VisionEmbeddingBatch& g, const VisionEmbeddingBatch& n) -> double {
+                EXTENSA_ASSERT(g.total_tokens == n.total_tokens);
+                EXTENSA_ASSERT(g.embeddings_bf16.size() == n.embeddings_bf16.size());
+                double dot = 0.0, ng = 0.0, nn = 0.0;
+                for (size_t i = 0; i < g.embeddings_bf16.size(); ++i) {
+                    const float fg = bf16_to_f32(g.embeddings_bf16[i]);
+                    const float fn = bf16_to_f32(n.embeddings_bf16[i]);
+                    EXTENSA_ASSERT(std::isfinite(fn));
+                    dot += static_cast<double>(fg) * fn;
+                    ng += static_cast<double>(fg) * fg;
+                    nn += static_cast<double>(fn) * fn;
+                }
+                return (ng > 0.0 && nn > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nn))) : 0.0;
+            };
+
+            const double cos_exact = check_cos(gpu_exact, npu_exact);
+            const double cos_pad = check_cos(gpu_pad, npu_pad);
+            EXTENSA_ASSERT(cos_exact >= 0.995);
+            EXTENSA_ASSERT(cos_pad >= 0.995);
+            enc.release();
+
+            // Fresh encoder instance must hit disk .blob cache WITHOUT loading 893 MB vision weights!
+            Qwen4VisionEncoder enc_cold;
+            EXTENSA_ASSERT(enc_cold.init(mdir, err));
+            EXTENSA_ASSERT(enc_cold.npu_available());
+            VisionEmbeddingBatch npu_disk{};
+            NpuVisionStats st_disk{};
+            EXTENSA_ASSERT_MSG(enc_cold.encode_images_npu({pp_exact}, npu_disk, &st_disk, err), err.c_str());
+            EXTENSA_ASSERT(st_disk.cache_hit_disk);
+            EXTENSA_ASSERT(!enc_cold.weights_loaded());  // Skipped 893 MB safetensors read!
+            EXTENSA_ASSERT(check_cos(gpu_exact, npu_disk) >= 0.995);
+            enc_cold.release();
+
+            std::printf("[PASS] live_qwen4_npu_vision (N=256 cos=%.6f infer=%.1fms; N=480->576 cos=%.6f infer=%.1fms; "
+                        "blob_import=%.1fms, 0 MiB VRAM)\n",
+                        cos_exact, st_mem.infer_ms, cos_pad, st_pad.infer_ms, st_disk.load_or_compile_ms);
+        }
+    }
+
+    std::printf("[PASS] qwen4_npu_vision (env toggle, buckets, FP16/mask/2D-RoPE math, graceful fallback)\n");
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE

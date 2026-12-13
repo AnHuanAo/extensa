@@ -48,6 +48,7 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/lora.cpp",
             "src/models/qwen4_moe/weights.cpp",
             "src/models/qwen4_moe/vision.cpp",
+            "src/models/qwen4_moe/vision_npu.cpp",
             "src/models/qwen4_moe/dflash2.cpp",
             "src/models/qwen4_moe/engine_init.cpp",
             "src/models/qwen4_moe/engine_cache.cpp",

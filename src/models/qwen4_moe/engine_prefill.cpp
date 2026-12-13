@@ -1,4 +1,7 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
+
+#include <future>
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
@@ -3264,13 +3267,24 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
 
 bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
                                 VisionEmbeddingBatch& out,
-                                std::string& err) {
+                                std::string& err,
+                                bool allow_npu) {
     using S = Qwen4A3BShape;
     out = VisionEmbeddingBatch{};
     if (images.empty()) return true;
     if (!vision_.is_available()) {
         err = "this checkpoint does not include Qwen4 vision weights";
         return false;
+    }
+
+    // Opt-in zero-VRAM Intel NPU path (EXTENSA_NPU_VISION=1): 0 MiB borrowed, 0 expert evictions.
+    if (allow_npu && vision_.can_encode_on_npu(images)) {
+        std::string nerr;
+        if (vision_.encode_images_npu(images, out, nullptr, nerr)) {
+            return true;
+        }
+        std::fprintf(stderr, "[extensa] npu-vision warning (%s); falling back to CUDA GPU vision\n", nerr.c_str());
+        out = VisionEmbeddingBatch{};
     }
 
     uint32_t total_patches = 0;
@@ -3519,6 +3533,26 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         grids[i] = preproc[i].grid;
     }
 
+    // Opt-in async Intel NPU Vision (EXTENSA_NPU_VISION=1): launch ViT immediately on /dev/accel/accel0
+    // with 0 MiB VRAM borrowed while the CPU + RTX 5060 concurrently expand pads, compute 3D mRoPE,
+    // restore prefix cache, and prefill pure-text prefix tokens before the first image!
+    const bool launch_npu_async = vision_.can_encode_on_npu(preproc);
+    VisionEmbeddingBatch vbatch;
+    NpuVisionStats npu_stats{};
+    std::string npu_err;
+    const auto tv0 = std::chrono::steady_clock::now();
+    struct NpuAsyncGuard {
+        std::future<bool> fut;
+        ~NpuAsyncGuard() {
+            if (fut.valid()) fut.wait();
+        }
+    } npu_async;
+    if (launch_npu_async) {
+        npu_async.fut = std::async(std::launch::async, [&]() {
+            return vision_.encode_images_npu(preproc, vbatch, &npu_stats, npu_err);
+        });
+    }
+
     out_expanded_ids = unexpanded_prompt_ids;
     if (!expand_image_pads(out_expanded_ids, grids, vcfg, err)) return false;
     if (out_expanded_ids.empty() || out_expanded_ids.size() >= max_ctx_) {
@@ -3531,13 +3565,13 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     int32_t rope_delta = 0;
     if (!compute_mrope_positions(out_expanded_ids, grids, vcfg, full_pos3d, rope_delta, err)) return false;
 
-    // Encode all images on GPU using borrowed tail slots (zero permanent VRAM impact!)
-    const auto tv0 = std::chrono::steady_clock::now();
-    VisionEmbeddingBatch vbatch;
-    if (!encode_images(preproc, vbatch, err)) return false;
-    const double tv_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
-    std::fprintf(stderr, "[extensa] vision: %zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
-                 images.size(), vbatch.total_tokens, tv_sec);
+    if (!launch_npu_async) {
+        // Default path: encode all images on GPU using borrowed tail slots (zero permanent VRAM impact!)
+        if (!encode_images(preproc, vbatch, err)) return false;
+        const double tv_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+        std::fprintf(stderr, "[extensa] vision: %zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
+                     images.size(), vbatch.total_tokens, tv_sec);
+    }
 
     // Only reuse pure-text prefix strictly before the first vision token (never cache across image pads!).
     size_t first_vision_idx = out_expanded_ids.size();
@@ -3594,6 +3628,50 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     } else {
         radix_cache_.record_miss();
         if (!reset(err)) return false;
+    }
+
+    // While NPU encodes the image(s) with 0 MiB VRAM borrowed, overlap pure-text prefix mega-batch prefill
+    // on the RTX 5060 for any uncached pure-text prefix >= gpu_prefill_min before the first vision token!
+    if (launch_npu_async && first_vision_idx > start_off) {
+        uint32_t gpu_prefill_min = 96u;
+        if (const char* env_m = std::getenv("EXTENSA_GPU_PREFILL_MIN")) {
+            const int v = std::atoi(env_m);
+            gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
+        }
+        const size_t text_rem = first_vision_idx - start_off;
+        if (text_rem >= gpu_prefill_min) {
+            if (!forward_batch(out_expanded_ids.data() + start_off, static_cast<uint32_t>(text_rem),
+                               /*compute_last_logits=*/false, err, cancel, out_cancelled)) {
+                return false;
+            }
+            start_off = first_vision_idx;
+        }
+    }
+
+    // Join async NPU vision right before vision embeddings are injected into forward_multimodal_batch!
+    if (launch_npu_async) {
+        const auto tw0 = std::chrono::steady_clock::now();
+        const bool npu_ok = npu_async.fut.get();
+        const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+        if (npu_ok) {
+            const double tv_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+            const char* cache_tag = npu_stats.cache_hit_mem
+                                        ? "mem"
+                                        : (npu_stats.cache_hit_disk ? "blob" : "compiled");
+            std::fprintf(stderr,
+                         "[extensa] vision: %zu image(s), %u vision tokens encoded on NPU (%s, bucket=%u, %s) "
+                         "in %.2fs (infer=%.0fms, wait=%.0fms, 0 MiB VRAM)\n",
+                         images.size(), vbatch.total_tokens,
+                         (npu_stats.precision == NpuVisionPrecision::FP16) ? "fp16" : "w8a16",
+                         npu_stats.last_bucket, cache_tag, tv_sec, npu_stats.infer_ms, wait_ms);
+        } else {
+            std::fprintf(stderr, "[extensa] npu-vision fallback (%s); encoding on CUDA GPU\n", npu_err.c_str());
+            const auto tg0 = std::chrono::steady_clock::now();
+            if (!encode_images(preproc, vbatch, err, /*allow_npu=*/false)) return false;
+            const double tg_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+            std::fprintf(stderr, "[extensa] vision: %zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
+                         images.size(), vbatch.total_tokens, tg_sec);
+        }
     }
 
     const uint32_t rem = static_cast<uint32_t>(out_expanded_ids.size() - start_off);

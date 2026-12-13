@@ -5,11 +5,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace extensa::models::qwen4_moe {
+
+class Qwen4NpuVisionBackend;
+struct NpuVisionStats;
 
 struct VisionConfig {
     bool has_vision{false};
@@ -133,11 +137,12 @@ bool compute_mrope_positions(const std::vector<int32_t>& token_ids,
                              int32_t& out_rope_delta,
                              std::string& err);
 
-// On-demand host-RAM Qwen4 Vision Encoder (0 VRAM at rest; streams blocks into borrowed or transient VRAM).
+// On-demand host-RAM Qwen4 Vision Encoder (0 VRAM at rest; streams blocks into borrowed or transient VRAM,
+// or executes asynchronously on Intel NPU with 0 MiB VRAM borrowed when EXTENSA_NPU_VISION=1).
 class Qwen4VisionEncoder {
 public:
-    Qwen4VisionEncoder() = default;
-    ~Qwen4VisionEncoder() { release(); }
+    Qwen4VisionEncoder();
+    ~Qwen4VisionEncoder();
 
     Qwen4VisionEncoder(const Qwen4VisionEncoder&) = delete;
     Qwen4VisionEncoder& operator=(const Qwen4VisionEncoder&) = delete;
@@ -148,9 +153,20 @@ public:
     bool weights_loaded() const { return loaded_; }
     const VisionConfig& config() const { return cfg_; }
 
+    // Loads only patch_embed + pos_embed (~8.8 MB) for warm NPU .blob runs (skips 893 MB disk read!).
+    bool ensure_pos_weights_loaded(std::string& err);
+
     // Loads all 333 BF16 vision tensors from raw safetensors into host RAM on first call.
     bool ensure_weights_loaded(std::string& err);
     void release();
+
+    // Opt-in Intel NPU Vision backend (EXTENSA_NPU_VISION=1, 0 MiB VRAM borrowed).
+    bool npu_available() const;
+    bool can_encode_on_npu(const std::vector<PreprocessedImage>& images) const;
+    bool encode_images_npu(const std::vector<PreprocessedImage>& images,
+                           VisionEmbeddingBatch& out,
+                           NpuVisionStats* stats,
+                           std::string& err);
 
     // Estimate temporary VRAM needed to encode `total_patches` patches (weights + activations + cuBLAS ws).
     uint64_t estimate_workspace_bytes(uint32_t total_patches) const;
@@ -193,6 +209,7 @@ private:
 
     std::string model_dir_;
     VisionConfig cfg_{};
+    bool pos_loaded_{false};
     bool loaded_{false};
 
     PatchPosLayout patch_pos_layout_{};
@@ -202,6 +219,7 @@ private:
     std::vector<uint8_t> host_patch_pos_;
     std::vector<std::vector<uint8_t>> host_blocks_;
     std::vector<uint8_t> host_merger_;
+    std::unique_ptr<Qwen4NpuVisionBackend> npu_;
 };
 
 namespace vision_kernels {

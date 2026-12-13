@@ -23,6 +23,7 @@
 #include "extensa/models/qwen4_moe/lora.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
+#include "extensa/models/qwen4_moe/vision_npu.hpp"
 #endif
 #ifdef EXTENSA_MODEL_INKLING2_MINI
 #include "extensa/models/inkling2_mini/config.hpp"
@@ -137,6 +138,7 @@ void test_top3_branching_tree_verify();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_qwen4_vision_and_multimodal();
+void test_qwen4_npu_vision();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_stream_aux_overlapped_gdn_commit();
