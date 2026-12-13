@@ -507,10 +507,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     }
     if (!cuda_stream_sync(stream_, err)) return false;
 
-    // Ensure KV pages first so active_expert_slots_ reflects final borrowable VRAM!
+    // Ensure KV pages for this chunk only so active_expert_slots_ reflects final borrowable VRAM
+    // without pre-allocating empty future pages across a multi-chunk 512K-1M prompt!
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) {
         flush_ignore();
         return false;
+    }
+    if (deferred_active_slots_ != 0xFFFFFFFFu && deferred_active_slots_ > active_expert_slots_) {
+        deferred_active_slots_ = active_expert_slots_;
     }
 
     const bool pf_f32 = blas_.is_sm61();
@@ -3146,6 +3150,10 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         return false;
     };
     if (check_cancelled()) return false;
+    if (static_cast<uint64_t>(pos_) + count > static_cast<uint64_t>(max_ctx_)) {
+        err = "KV cache context limit (" + std::to_string(max_ctx_) + ") exceeded";
+        return false;
+    }
 
     // Auto-select full 248K draft vocab for non-ASCII / multilingual prompts, 40960 + dynamic 1024-token supplement otherwise!
     if (drafter_) {
@@ -3171,7 +3179,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
     }
     if (count >= gpu_prefill_min && w_->pinned_experts.host_base() != nullptr && active_expert_slots_ >= 320u) {
-        if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + count, err)) return false;
+        // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk() rather than
+        // upfront for all `count` tokens so 512K-1M prefills never trigger NVMe spill on empty future pages!
         const uint32_t max_mega_cap = read_prefill_max_batch_env();
         const float env_cpu_share = read_prefill_cpu_share_env();
         const bool pinned_fp4_tc = !blas_.is_sm61() && w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
@@ -3450,6 +3459,10 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
     };
     if (check_cancelled()) return false;
     if (count == 0u) return true;
+    if (static_cast<uint64_t>(pos_) + count > static_cast<uint64_t>(max_ctx_)) {
+        err = "KV cache context limit (" + std::to_string(max_ctx_) + ") exceeded";
+        return false;
+    }
     if (full_pos3d.size() < static_cast<size_t>(pos_) + count) {
         err = "full_pos3d shorter than target KV range";
         return false;
@@ -3481,9 +3494,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
 
     bool ok = true;
     if (count >= gpu_prefill_min && w_->pinned_experts.host_base() != nullptr && active_expert_slots_ >= 320u) {
-        if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + count, err)) {
-            ok = false;
-        }
+        // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk()!
         const uint32_t max_mega_cap = read_prefill_max_batch_env();
         const float env_cpu_share = read_prefill_cpu_share_env();
         const bool pinned_fp4_tc = !blas_.is_sm61() && w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
