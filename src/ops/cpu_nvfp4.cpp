@@ -1358,6 +1358,16 @@ inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>* addr, uint64_t see
         (void) _umwait(1u, deadline_tsc);
     }
 }
+inline void waitpkg_umwait_u32_lt(const std::atomic<uint32_t>* addr, uint32_t expected, uint64_t deadline_tsc) {
+    _umonitor(const_cast<void*>(static_cast<const void*>(addr)));
+    if (addr->load(std::memory_order_acquire) < expected) {
+        (void) _umwait(1u, deadline_tsc);
+    }
+}
+inline void waitpkg_tpause_c02(uint64_t deadline_tsc) {
+    // State 0 = C0.2 (deeper power savings for single-thread Core 0 CUDA polling; drops Core 0 by ~20-26 C!)
+    (void) _tpause(0u, deadline_tsc);
+}
 #define EXTENSA_HAS_WAITPKG_INTRIN 1
 #elif (defined(__GNUC__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 9)
 __attribute__((target("waitpkg")))
@@ -1368,9 +1378,27 @@ inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>* addr, uint64_t see
         (void) _umwait(1u, deadline_tsc);
     }
 }
+__attribute__((target("waitpkg")))
+inline void waitpkg_umwait_u32_lt(const std::atomic<uint32_t>* addr, uint32_t expected, uint64_t deadline_tsc) {
+    _umonitor(const_cast<void*>(static_cast<const void*>(addr)));
+    if (addr->load(std::memory_order_acquire) < expected) {
+        (void) _umwait(1u, deadline_tsc);
+    }
+}
+__attribute__((target("waitpkg")))
+inline void waitpkg_tpause_c02(uint64_t deadline_tsc) {
+    // State 0 = C0.2 (deeper power savings for single-thread Core 0 CUDA polling; drops Core 0 by ~20-26 C!)
+    (void) _tpause(0u, deadline_tsc);
+}
 #define EXTENSA_HAS_WAITPKG_INTRIN 1
 #else
 inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>*, uint64_t, uint64_t) {
+    _mm_pause();
+}
+inline void waitpkg_umwait_u32_lt(const std::atomic<uint32_t>*, uint32_t, uint64_t) {
+    _mm_pause();
+}
+inline void waitpkg_tpause_c02(uint64_t) {
     _mm_pause();
 }
 #define EXTENSA_HAS_WAITPKG_INTRIN 0
@@ -1414,9 +1442,15 @@ uint64_t query_tsc_per_us() {
 #else
 inline uint64_t read_tsc_fast() { return 0; }
 inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>*, uint64_t, uint64_t) {}
+inline void waitpkg_umwait_u32_lt(const std::atomic<uint32_t>*, uint32_t, uint64_t) {}
+inline void waitpkg_tpause_c02(uint64_t) {}
 inline uint64_t query_tsc_per_us() { return 3000ull; }
 #define EXTENSA_HAS_WAITPKG_INTRIN 0
 #endif
+
+// Cached low-power CUDA wait toggle (-1 = uninitialized, 0 = disabled, 1 = enabled).
+// Updated lazily from EXTENSA_CPU_SPIN_MODE and refreshed in CpuNvfp4Pool::init() so env overrides in tests take effect.
+std::atomic<int> g_low_power_cuda_wait{-1};
 
 }  // namespace
 
@@ -1442,6 +1476,29 @@ CpuSpinMode parse_cpu_spin_mode(const char* env_val) {
     if (s == "tpause" || s == "umwait" || s == "waitpkg") return CpuSpinMode::Tpause;
     if (s == "short") return CpuSpinMode::Short;
     return CpuSpinMode::Auto;
+}
+
+bool cpu_low_power_cuda_wait_enabled() {
+    int v = g_low_power_cuda_wait.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const CpuSpinMode m = parse_cpu_spin_mode(std::getenv("EXTENSA_CPU_SPIN_MODE"));
+        v = (m != CpuSpinMode::Legacy && cpu_supports_waitpkg()) ? 1 : 0;
+        g_low_power_cuda_wait.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
+void cpu_low_power_cuda_wait_step(uint32_t poll_iter) {
+    // 1) Short hot poll (~10-15 us) for almost-complete GPU events (zero wakeup overhead on tight joins)
+    if (poll_iter < 32u) {
+        _mm_pause();
+        return;
+    }
+    // 2) WaitPkg TPAUSE C0.2: 4 us steps for inter-layer GPU waits (~200 us, ~2 us avg wake),
+    //    10 us steps for multi-ms draft/lm_head waits, 25 us steps for >5 ms prefill waits.
+    const uint64_t tpu = query_tsc_per_us();
+    const uint64_t step_us = (poll_iter < 100u) ? 4ull : ((poll_iter < 600u) ? 10ull : 25ull);
+    waitpkg_tpause_c02(read_tsc_fast() + step_us * tpu);
 }
 
 std::vector<uint32_t> parse_cpu_list_string(const std::string& text) {
@@ -1593,6 +1650,8 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
     spin_mode_ = parse_cpu_spin_mode(std::getenv("EXTENSA_CPU_SPIN_MODE"));
     use_waitpkg_ = cpu_supports_waitpkg() &&
                    (spin_mode_ == CpuSpinMode::Auto || spin_mode_ == CpuSpinMode::Tpause);
+    g_low_power_cuda_wait.store((spin_mode_ != CpuSpinMode::Legacy && cpu_supports_waitpkg()) ? 1 : 0,
+                                std::memory_order_relaxed);
     {
         const char* env_v2 = std::getenv("EXTENSA_CPU_MOE_V2");
         moe_v2_ = !(env_v2 != nullptr && env_v2[0] == '0' && env_v2[1] == '\0');
@@ -1736,8 +1795,15 @@ void CpuNvfp4Pool::dispatch_stage(int stage) {
     run_stage_slice(0, cur_job_);
 
     const uint32_t expected = num_threads_ - 1u;
-    while (done_count_.load(std::memory_order_acquire) < expected) {
-        _mm_pause();
+    if (use_waitpkg_) {
+        const uint64_t tpu = tsc_per_us_;
+        while (done_count_.load(std::memory_order_acquire) < expected) {
+            waitpkg_umwait_u32_lt(&done_count_, expected, read_tsc_fast() + 500ull * tpu);
+        }
+    } else {
+        while (done_count_.load(std::memory_order_acquire) < expected) {
+            _mm_pause();
+        }
     }
 }
 

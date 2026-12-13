@@ -2,6 +2,7 @@
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
+#include "extensa/ops/cpu_nvfp4.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -754,7 +755,19 @@ void cuda_stream_destroy(void* stream) {
 }
 
 bool cuda_stream_sync(void* stream, std::string& err) {
-    return check_cuda(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)), "cudaStreamSynchronize", err);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ops::cpu_low_power_cuda_wait_enabled()) {
+        uint32_t poll_iter = 0u;
+        while (true) {
+            const cudaError_t st = cudaStreamQuery(s);
+            if (st == cudaSuccess) return true;
+            if (st != cudaErrorNotReady) {
+                return check_cuda(st, "cudaStreamQuery", err);
+            }
+            ops::cpu_low_power_cuda_wait_step(poll_iter++);
+        }
+    }
+    return check_cuda(cudaStreamSynchronize(s), "cudaStreamSynchronize", err);
 }
 
 bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err) {
@@ -804,7 +817,19 @@ bool cuda_event_record(void* event, void* stream, std::string& err) {
 }
 
 bool cuda_event_sync(void* event, std::string& err) {
-    return check_cuda(cudaEventSynchronize(static_cast<cudaEvent_t>(event)), "cudaEventSynchronize", err);
+    const auto ev = static_cast<cudaEvent_t>(event);
+    if (ops::cpu_low_power_cuda_wait_enabled()) {
+        uint32_t poll_iter = 0u;
+        while (true) {
+            const cudaError_t st = cudaEventQuery(ev);
+            if (st == cudaSuccess) return true;
+            if (st != cudaErrorNotReady) {
+                return check_cuda(st, "cudaEventQuery", err);
+            }
+            ops::cpu_low_power_cuda_wait_step(poll_iter++);
+        }
+    }
+    return check_cuda(cudaEventSynchronize(ev), "cudaEventSynchronize", err);
 }
 
 bool cuda_event_query_ready(void* event) {
@@ -813,7 +838,8 @@ bool cuda_event_query_ready(void* event) {
 
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev) {
     float ms = 0.0f;
-    cudaEventSynchronize(static_cast<cudaEvent_t>(end_ev));
+    std::string ignored_err;
+    (void) cuda_event_sync(end_ev, ignored_err);
     cudaEventElapsedTime(&ms, static_cast<cudaEvent_t>(start_ev), static_cast<cudaEvent_t>(end_ev));
     return ms;
 }

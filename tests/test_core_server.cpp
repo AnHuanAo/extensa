@@ -2177,10 +2177,20 @@ void test_p1_cpu_topology_physical_cores() {
             extensa::compat::set_env("EXTENSA_CPU_SPIN_MODE", kv.first);
             pool.init(std::min<uint32_t>(4u, hw));
             EXTENSA_ASSERT(pool.spin_mode() == kv.second);
+            const bool expect_lp = (kv.second != CpuSpinMode::Legacy) && cpu_supports_waitpkg();
+            EXTENSA_ASSERT(cpu_low_power_cuda_wait_enabled() == expect_lp);
+            if (expect_lp) {
+                cpu_low_power_cuda_wait_step(0u);
+                cpu_low_power_cuda_wait_step(32u);
+                cpu_low_power_cuda_wait_step(100u);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             pool.shutdown();
         }
         restore_spin();
+        // Refresh cached low-power CUDA wait state back to restored env before subsequent GPU tests.
+        pool.init(std::min<uint32_t>(4u, hw));
+        pool.shutdown();
     }
 
     // 9. Phase 12C V2 vs V1 exact parity (Qwen4 H=2048/I=512 ng==32, cnt in {1,2,3,4,7},

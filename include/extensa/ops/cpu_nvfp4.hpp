@@ -34,6 +34,12 @@ bool cpu_supports_waitpkg();
 // Parse EXTENSA_CPU_SPIN_MODE env string (case-insensitive; unknown/null -> Auto).
 CpuSpinMode parse_cpu_spin_mode(const char* env_val);
 
+// Phase 12B: Low-power host polling helpers for CUDA stream/event sync (eliminates Core 0 103C
+// cudaDeviceScheduleSpin burn across GPU verify/draft waits without adding syscall/futex latency).
+// Enabled when WaitPkg (CPUID.07H.0:ECX[5]) is supported and EXTENSA_CPU_SPIN_MODE != legacy.
+bool cpu_low_power_cuda_wait_enabled();
+void cpu_low_power_cuda_wait_step(uint32_t poll_iter);
+
 // Parse a Linux sysfs CPU list string (e.g. "0-5", "0,8", "0,2-5,8\n") into logical CPU IDs.
 std::vector<uint32_t> parse_cpu_list_string(const std::string& text);
 
