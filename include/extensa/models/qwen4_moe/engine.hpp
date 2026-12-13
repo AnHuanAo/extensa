@@ -56,6 +56,8 @@ struct EngineStats {
     uint64_t decode_pcie_inplace_promos{0};
     uint64_t ple_ram_hits{0};
     uint64_t ple_ssd_reads{0};
+    uint64_t nvme_kv_page_spills{0};
+    uint64_t nvme_kv_page_reads{0};
     double ple_io_ms{0.0};
     double miss_h2d_ms{0.0};
     // Optional fine-grained GPU profile breakdown (populated when set_profile(true))
@@ -164,6 +166,23 @@ inline bool should_pcie_split_decode_miss(uint32_t miss_cnt,
 // Choose smart default PLE cache size (64 MiB when host RAM >= 24 GiB, else 8 MiB).
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes);
 
+// Phase 13A: Decide whether allocating another pinned host KV page should spill the oldest
+// cold host KV page to NVMe to preserve OS RAM headroom (>= 4 GiB by default).
+// Never triggers below 512K on 32 GB hosts unless EXTENSA_KV_HOST_CAP_PAGES forces a tighter cap.
+inline bool should_spill_kv_page_to_nvme(uint32_t current_host_pages,
+                                         uint32_t explicit_host_cap,
+                                         uint64_t mem_avail_bytes,
+                                         uint64_t page_bytes,
+                                         bool nvme_spill_enabled = true,
+                                         uint64_t min_free_ram_bytes = (4ull << 30)) {
+    if (!nvme_spill_enabled) return false;
+    if (explicit_host_cap != UINT32_MAX) {
+        return current_host_pages >= explicit_host_cap;
+    }
+    if (mem_avail_bytes == 0ull) return false;
+    return mem_avail_bytes < (min_free_ram_bytes + page_bytes);
+}
+
 struct PrefillMegaBatchPlan {
     static constexpr uint32_t kHardMaxBatch = 16384u;
     static constexpr uint32_t kDenseTile = 256u;
@@ -218,6 +237,14 @@ public:
 
     // Extra VRAM needed in Qwen4Engine when DFlash2 verification + ReplaySSM deferred commit + Phase 4 PCIe staging are enabled
     static constexpr uint64_t kDFlashVerifyReserveBytes = 51ull << 20;
+    // Phase 13A: Native 1M elastic KV page table (1,024 x 1,024-token pages), zero small-job static VRAM tax (<= 128K cap),
+    // and 65,536-unique GPU repetition penalty capacity (zero extra VRAM bytes).
+    static constexpr uint32_t kMaxKvPages = 1024u;
+    static constexpr uint32_t kStaticIdxScoresMaxCtx = 131072u;
+    static constexpr size_t kMaxGpuPenUnique = 65536u;
+    static constexpr uint32_t kNvmeStageChunkSlots = 64u;
+    static constexpr uint64_t kNvmeKvSpillMinFreeRamBytes = 4ull << 30;
+    static constexpr uint64_t kNvmeKvSpillMinFreeDiskBytes = 4ull << 30;
 
     bool init(Qwen4Weights* weights,
               uint32_t max_ctx,
@@ -325,6 +352,38 @@ public:
     bool q4_kv() const { return q4_kv_; }
     bool gdn_state_fp16() const { return gdn_state_fp16_; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
+    uint32_t max_kv_pages() const { return max_kv_pages_; }
+    uint32_t allocated_kv_pages() const { return allocated_kv_pages_; }
+    uint32_t vram_kv_pages() const { return vram_kv_pages_; }
+    uint32_t host_kv_pages() const { return host_kv_pages_; }
+    uint32_t free_host_kv_pool_pages() const { return static_cast<uint32_t>(free_host_kv_pool_.size()); }
+    uint32_t nvme_spilled_pages() const { return nvme_spilled_pages_; }
+    uint32_t nvme_stage_slot_count() const { return static_cast<uint32_t>(nvme_stage_slots_.size()); }
+    uint64_t runtime_vram_bytes() const { return runtime_vram_.capacity(); }
+    uint64_t idx_scores_cap_blocks() const { return d_idx_scores_cap_blocks_; }
+    bool has_nvme_spilled_kv() const { return nvme_spilled_pages_ > 0u; }
+    // Demand page-in of NVMe-spilled cold KV layer slices selected by QSA indexer top-k.
+    // Fast-path no-op (single untaken branch) when nvme_spilled_pages_ == 0.
+    // When d_cells == nullptr, stages all NVMe-spilled pages <= (max_token_pos >> 10).
+    bool stage_nvme_kv_pages(uint32_t qsa_layer,
+                             const int32_t* d_cells,
+                             uint32_t count,
+                             bool compact_blocks,
+                             uint32_t max_token_pos,
+                             std::string& err);
+    bool ensure_kv_pages(uint32_t needed_tokens, std::string& err);
+    bool release_kv_pages(std::string& err, bool reclaim_host_pool = true);
+    kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
+        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
+    }
+    uint64_t kv_page_bytes() const { return kv_view(0u).page_bytes(); }
+    uint64_t kv_layer_stride() const { return kv_view(0u).layer_stride(); }
+    uint64_t kv_idx_pool_off() const { return kv_view(0u).idx_pool_off(); }
+    uint32_t kv_slots_per_page() const { return kv_view(0u).slots_per_page(); }
+    uint64_t kv_idx_layer_stride() const { return kv_view(0u).idx_layer_stride(); }
+    uint64_t kv_idx_page_bytes() const { return kv_view(0u).idx_page_bytes(); }
+    uint32_t kv_idx_pages_per_chunk() const { return kv_view(0u).idx_pages_per_chunk(); }
+    uint32_t kv_idx_slots_per_chunk() const { return kv_view(0u).idx_slots_per_chunk(); }
     uint32_t ple_cache_entries() const { return ple_cache_layout_.entries; }
     uint32_t ple_cache_mb() const { return ple_cache_layout_.cache_mb; }
     RadixCacheStats radix_cache_stats() const {
@@ -434,20 +493,16 @@ private:
     void ngram_index_range(size_t begin_idx, size_t end_idx);
     void ngram_rebuild();
 
-    // Phase 8 Elastic Demand-Paged KV + Compressed FP8 Pooled QSA Indexer (~0.32 MiB/1K)
-    bool ensure_kv_pages(uint32_t needed_tokens, std::string& err);
-    bool release_kv_pages(std::string& err);
-    kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
-        return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
-    }
-    uint64_t kv_page_bytes() const { return kv_view(0u).page_bytes(); }
-    uint64_t kv_layer_stride() const { return kv_view(0u).layer_stride(); }
-    uint64_t kv_idx_pool_off() const { return kv_view(0u).idx_pool_off(); }
-    uint32_t kv_slots_per_page() const { return kv_view(0u).slots_per_page(); }
-    uint64_t kv_idx_layer_stride() const { return kv_view(0u).idx_layer_stride(); }
-    uint64_t kv_idx_page_bytes() const { return kv_view(0u).idx_page_bytes(); }
-    uint32_t kv_idx_pages_per_chunk() const { return kv_view(0u).idx_pages_per_chunk(); }
-    uint32_t kv_idx_slots_per_chunk() const { return kv_view(0u).idx_slots_per_chunk(); }
+    // Phase 8/13A Elastic Demand-Paged KV + Compressed FP8 Pooled QSA Indexer + NVMe Cold-KV Spill
+    bool open_nvme_spill_file(std::string& err);
+    void close_nvme_spill_file();
+    bool write_nvme_spill_bytes(uint64_t offset, const void* src, uint64_t nbytes, std::string& err);
+    bool read_nvme_spill_bytes(uint64_t offset, void* dst, uint64_t nbytes, std::string& err);
+    bool alloc_nvme_stage_chunk(std::string& err);
+    void release_nvme_stage_chunks();
+    void trim_host_kv_pool(uint32_t keep_pages = 0u);
+    bool read_live_kv_page(uint32_t page_idx, uint8_t* dst, std::string& err);
+    bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err);
@@ -520,18 +575,53 @@ private:
     float* d_ple_hist_{nullptr};
     std::array<float*, Qwen4A3BShape::kNumQsaLayers> d_idx_tail_{};
     std::array<uint64_t, Qwen4A3BShape::kNumQsaLayers> idx_tail_off_{};
-    // Phase 8 Elastic Demand-Paged INT8 KV + Stage 6B VRAM-Resident Pooled QSA Indexer
+    // Phase 8/13A Elastic Demand-Paged KV + Stage 6B VRAM-Resident Pooled QSA Indexer + NVMe Cold-KV Spill
     struct KvPageMeta {
         bool in_vram{false};
-        uint32_t vram_slab{0};    // 0-based slab index from top of expert_cache_vram
-        void* host_ptr{nullptr};  // non-null when backed by GPU-mapped pinned host RAM
+        uint32_t vram_slab{0};           // 0-based slab index from top of expert_cache_vram
+        void* host_ptr{nullptr};         // non-null when backed by GPU-mapped pinned host RAM
         uint8_t* dev_ptr{nullptr};
-        uint8_t* idx_vram_ptr{nullptr};  // non-null compact 1.25 MiB VRAM pooled-k page when KV page spilled!
+        uint8_t* idx_vram_ptr{nullptr};  // non-null compact 0.32 MiB VRAM pooled-k page when KV page spilled!
+        void* idx_host_ptr{nullptr};     // rare pinned-mapped idx fallback when VRAM idx pool is exhausted
+        int32_t nvme_slot{-1};           // >= 0 when cold KV page is spilled to unlinked NVMe temp file
+    };
+    struct NvmeStageChunk {
+        void* host_ptr{nullptr};         // (kNumQsaLayers - 1 + kNvmeStageChunkSlots) * layer_stride, pinned+mapped
+        uint8_t* dev_ptr{nullptr};
+        uint64_t layer_stride{0};
+    };
+    struct NvmeStageSlot {
+        uint8_t* host_ptr{nullptr};      // chunk.host_ptr + (kNumQsaLayers - 1 + local_idx) * layer_stride
+        uint8_t* chunk_dev_base{nullptr};
+        uint32_t local_idx{0};
+        int32_t page_id{-1};
+        int32_t qsa_layer{-1};
+        uint64_t last_used{0};
+        uint64_t pinned_gen{0};
     };
     uint32_t max_kv_pages_{0};
     uint32_t allocated_kv_pages_{0};
     uint32_t vram_kv_pages_{0};
     uint32_t vram_kv_page_cap_{32};
+    bool nvme_spill_enabled_{true};
+    uint32_t host_kv_page_cap_{UINT32_MAX};  // UINT32_MAX = auto (>= 4 GiB MemAvailable headroom)
+    uint32_t host_kv_pages_{0};
+    uint32_t nvme_spilled_pages_{0};
+    uint32_t nvme_next_slot_{0};
+    std::array<uint64_t, 16> nvme_page_mask_{};
+#ifdef _WIN32
+    void* nvme_spill_handle_{nullptr};
+#else
+    int nvme_spill_fd_{-1};
+#endif
+    std::vector<NvmeStageChunk> nvme_stage_chunks_;
+    std::vector<NvmeStageSlot> nvme_stage_slots_;
+    std::vector<int32_t> nvme_page_layer_to_slot_;
+    uint64_t nvme_lru_tick_{0};
+    uint64_t nvme_stage_gen_{0};
+    std::string nvme_spill_dir_;
+    std::vector<int32_t> h_nvme_cells_buf_;
+    std::vector<uint8_t> h_nvme_spill_bounce_;
     bool q4_kv_{false};
     uint32_t active_expert_slots_{0};
     // >4K chunked prefill low-water mark: while restore is deferred between 4K chunks, slots
@@ -544,6 +634,11 @@ private:
     std::vector<KvPageMeta> kv_pages_;
     std::vector<std::pair<void*, uint8_t*>> free_host_kv_pool_;
     std::vector<uint8_t*> free_idx_vram_pool_;
+    float* d_idx_scores_static_{nullptr};
+    uint64_t d_idx_scores_static_cap_blocks_{0};
+    uint64_t d_idx_scores_cap_blocks_{0};
+    uint32_t d_idx_scores_borrowed_slots_{0};
+    VramArena idx_scores_dyn_vram_;
 
     // Scratch activation buffers
     uint16_t* d_emb_bf16_{nullptr};

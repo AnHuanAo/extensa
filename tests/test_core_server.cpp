@@ -943,6 +943,344 @@ void test_phase11_auto_config() {
     }
 
     std::printf("[PASS] phase11_auto_config (KV mode <=10GiB/>=32K auto-int4, serve >=16GiB auto-disk-cache, explicit overrides)\n");
+
+    // Phase 13A: Native 1M Elastic Memory, Zero Small-Job VRAM Tax, Full Reclamation, NVMe Cold-KV Spill & Streaming Disk Cache
+    {
+        using namespace extensa;
+        namespace fs = std::filesystem;
+        std::string err;
+
+        // 1. Direct-to-disk streaming DiskPrefixCache (>1.5 GiB bypass, 0 RAM doubling, bit-identical .ecpk, corruption guard)
+        {
+            const fs::path cache_dir =
+                fs::temp_directory_path() / ("extensa-p13a-stream-cache-" + std::to_string(compat::current_pid()));
+            fs::remove_all(cache_dir);
+
+            constexpr uint64_t kPageBytes = 16384ull;
+            constexpr uint32_t kNumPages = 12u;
+            constexpr uint32_t kTokens = 2048u;
+            constexpr uint64_t kStateBytes = 1024ull;
+
+            DiskPrefixCacheContext ctx;
+            ctx.model_fingerprint = 0x13A013A013A013A0ull;
+            ctx.kv_mode = 0x101u;
+            ctx.state_bytes = kStateBytes;
+            ctx.kv_page_bytes = kPageBytes;
+            ctx.dflash_ring_bytes = 0ull;
+            ctx.check_dflash_bytes = true;
+
+            DiskPrefixCacheOptions opts;
+            opts.dir = cache_dir.string();
+            opts.disk_budget_bytes = 64ull << 20;
+            opts.min_free_disk_bytes = 4ull << 30;
+            opts.min_persist_tokens = 2048u;
+
+            uint64_t mock_free = 16ull << 30;
+            auto free_fn = [&](const std::string&, uint64_t& out) {
+                out = mock_free;
+                return true;
+            };
+
+            DiskPrefixCache dpc;
+            EXTENSA_ASSERT_MSG(dpc.open(opts, ctx, err, free_fn), err.c_str());
+
+            std::vector<int32_t> tokens(kTokens);
+            for (uint32_t i = 0; i < kTokens; ++i) tokens[i] = static_cast<int32_t>(100u + (i * 17u) % 50000u);
+            std::vector<uint8_t> state(kStateBytes);
+            for (size_t i = 0; i < state.size(); ++i) state[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+            std::vector<uint8_t> dflash_empty;
+            std::vector<std::vector<uint8_t>> expected_pages(kNumPages, std::vector<uint8_t>(kPageBytes));
+            for (uint32_t p = 0; p < kNumPages; ++p) {
+                for (uint64_t j = 0; j < kPageBytes; ++j) {
+                    expected_pages[p][static_cast<size_t>(j)] = static_cast<uint8_t>((p * 53u + j * 13u + 7u) & 0xFFu);
+                }
+            }
+
+            // Free-disk < 4 GiB guard skips streaming save cleanly
+            mock_free = 2ull << 30;
+            DiskCheckpointMeta meta;
+            meta.tokens = &tokens;
+            meta.pos = static_cast<int32_t>(kTokens);
+            meta.prev_tok1 = tokens[kTokens - 1u];
+            meta.prev_tok2 = tokens[kTokens - 2u];
+            meta.state_bytes = &state;
+            meta.dflash_ring_bytes = &dflash_empty;
+            meta.kv_pages = kNumPages;
+            meta.kv_page_bytes = kPageBytes;
+            bool saved = false;
+            EXTENSA_ASSERT_MSG(dpc.save_streaming(
+                meta,
+                [&](uint32_t p, uint8_t* dst, uint64_t n, std::string&) {
+                    std::memcpy(dst, expected_pages[p].data(), static_cast<size_t>(n));
+                    return true;
+                },
+                err, &saved), err.c_str());
+            EXTENSA_ASSERT(!saved && dpc.skipped_low_space_count() == 1u);
+
+            // With ample disk space, streaming save succeeds
+            mock_free = 16ull << 30;
+            EXTENSA_ASSERT_MSG(dpc.save_streaming(
+                meta,
+                [&](uint32_t p, uint8_t* dst, uint64_t n, std::string&) {
+                    std::memcpy(dst, expected_pages[p].data(), static_cast<size_t>(n));
+                    return true;
+                },
+                err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved && dpc.saves_count() == 1u && dpc.matching_checkpoint_count() == 1u);
+
+            std::vector<int32_t> query = tokens;
+            query.push_back(99999);
+            EXTENSA_ASSERT(dpc.find_longest_prefix_len(query, false) == kTokens);
+            EXTENSA_ASSERT(dpc.find_longest_prefix_file_bytes(query, false) > kNumPages * kPageBytes);
+
+            // Bit-identical compatibility with standard load_longest_prefix
+            std::unique_ptr<PrefixCheckpoint> loaded_std;
+            EXTENSA_ASSERT_MSG(dpc.load_longest_prefix(query, false, loaded_std, err), err.c_str());
+            EXTENSA_ASSERT(loaded_std && loaded_std->kv_pages == kNumPages && loaded_std->state_bytes == state);
+            for (uint32_t p = 0; p < kNumPages; ++p) {
+                EXTENSA_ASSERT(*loaded_std->kv_page_data[p] == expected_pages[p]);
+            }
+
+            // Streaming restore verifies every single page bit-exactly without allocating all pages at once
+            DiskCheckpointHeaderInfo info{};
+            uint32_t pages_received = 0u;
+            bool prepared = false;
+            uint64_t file_bytes = 0ull;
+            EXTENSA_ASSERT_MSG(dpc.load_longest_prefix_streaming(
+                query, false,
+                [&](const DiskCheckpointHeaderInfo& hi, std::string&) {
+                    prepared = true;
+                    EXTENSA_ASSERT(hi.tokens == tokens && hi.state_bytes == state && hi.kv_pages == kNumPages);
+                    return true;
+                },
+                [&](uint32_t p, const uint8_t* src, uint64_t n, std::string&) {
+                    EXTENSA_ASSERT(p == pages_received && n == kPageBytes);
+                    EXTENSA_ASSERT(std::memcmp(src, expected_pages[p].data(), static_cast<size_t>(n)) == 0);
+                    ++pages_received;
+                    return true;
+                },
+                info, err, &file_bytes), err.c_str());
+            EXTENSA_ASSERT(prepared && pages_received == kNumPages && file_bytes > kNumPages * kPageBytes);
+            EXTENSA_ASSERT(info.tokens == tokens && info.pos == static_cast<int32_t>(kTokens));
+
+            // Flip 1 byte inside the final KV page on disk -> streaming restore detects corruption and deletes file
+            std::string ecpk_path;
+            for (const auto& ent : fs::directory_iterator(cache_dir)) {
+                if (ent.path().extension() == ".ecpk") ecpk_path = ent.path().string();
+            }
+            EXTENSA_ASSERT(!ecpk_path.empty());
+            {
+                std::fstream fs_corrupt(ecpk_path, std::ios::binary | std::ios::in | std::ios::out);
+                EXTENSA_ASSERT(fs_corrupt.is_open());
+                fs_corrupt.seekg(-16, std::ios::end);
+                char b = 0;
+                fs_corrupt.read(&b, 1);
+                b ^= 0x5A;
+                fs_corrupt.seekp(-16, std::ios::end);
+                fs_corrupt.write(&b, 1);
+            }
+            DiskCheckpointHeaderInfo bad_info{};
+            EXTENSA_ASSERT(!dpc.load_longest_prefix_streaming(
+                query, false,
+                [](const DiskCheckpointHeaderInfo&, std::string&) { return true; },
+                [](uint32_t, const uint8_t*, uint64_t, std::string&) { return true; },
+                bad_info, err));
+            EXTENSA_ASSERT(dpc.corrupt_deleted_count() == 1u && !fs::exists(ecpk_path));
+
+            dpc.close();
+            fs::remove_all(cache_dir);
+            std::printf("[PASS] phase13a_streaming_disk_prefix_cache (0-RAM-doubling save/restore, bit-exact, 4GiB guard, corrupt delete)\n");
+        }
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        // 2. Native 1M elastic KV page table, 0 VRAM slot delta (128K vs 512K vs 1M), NVMe cold-KV spill parity & full reclamation
+        {
+            using namespace extensa::models::qwen4_moe;
+            using S = Qwen4A3BShape;
+            using KV = kernels::QsaKvView;
+
+            // 2a. Policy unit checks for should_spill_kv_page_to_nvme
+            constexpr uint64_t kQ4Page = KV::kQ4PageBytes;
+            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(433u, UINT32_MAX, 7ull << 30, kQ4Page, true));   // 512K INT4 on 32GB: NO spill
+            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(700u, UINT32_MAX, 3ull << 30, kQ4Page, true));    // < 4GiB avail: SPILL
+            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(700u, UINT32_MAX, 3ull << 30, kQ4Page, false));  // disabled toggle: NO spill
+            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(3u, 4u, 20ull << 30, kQ4Page, true));
+            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(4u, 4u, 20ull << 30, kQ4Page, true));
+            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(0u, 0u, 20ull << 30, kQ4Page, true));
+
+            // 2b. Zero static VRAM slot delta: 128K vs 512K vs 1M (exact same runtime_vram_bytes & active_expert_slots!)
+            Qwen4Weights synth_w;
+            constexpr uint32_t kTestSlots = 96u;
+            EXTENSA_ASSERT_MSG(synth_w.expert_cache_vram.init(static_cast<uint64_t>(kTestSlots) * S::kExpertSlotBytes, err),
+                               err.c_str());
+            synth_w.expert_cache_slots = kTestSlots;
+            synth_w.q4_kv = true;
+
+            uint64_t vram_128k = 0, vram_512k = 0, vram_1m = 0;
+            uint32_t slots_128k = 0, slots_512k = 0, slots_1m = 0;
+            uint64_t cap_128k = 0, cap_1m = 0;
+            {
+                Qwen4Engine eng;
+                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 131072u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
+                vram_128k = eng.runtime_vram_bytes();
+                slots_128k = eng.active_expert_slots();
+                cap_128k = eng.idx_scores_cap_blocks();
+                EXTENSA_ASSERT(eng.max_kv_pages() == 128u);
+            }
+            {
+                Qwen4Engine eng;
+                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 524288u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
+                vram_512k = eng.runtime_vram_bytes();
+                slots_512k = eng.active_expert_slots();
+                EXTENSA_ASSERT(eng.max_kv_pages() == 512u);
+            }
+            {
+                Qwen4Engine eng;
+                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
+                vram_1m = eng.runtime_vram_bytes();
+                slots_1m = eng.active_expert_slots();
+                cap_1m = eng.idx_scores_cap_blocks();
+                EXTENSA_ASSERT(eng.max_kv_pages() == 1024u);
+                // > 1M must fail cleanly
+                Qwen4Engine eng_over;
+                std::string over_err;
+                EXTENSA_ASSERT(!eng_over.init(&synth_w, 1048577u, over_err, nullptr, 64, 1, /*q4_kv=*/true));
+            }
+            EXTENSA_ASSERT(vram_128k == vram_512k && vram_128k == vram_1m);
+            EXTENSA_ASSERT(slots_128k == slots_512k && slots_128k == slots_1m && slots_1m == kTestSlots);
+            EXTENSA_ASSERT(cap_128k == cap_1m);
+
+            // 2c. NVMe cold-KV spill + demand single-layer LRU page-in bit-exactness + lazy d_idx_scores_ growth + 100% reset reclamation
+            const fs::path spill_dir =
+                fs::temp_directory_path() / ("extensa-p13a-nvme-spill-" + std::to_string(compat::current_pid()));
+            fs::remove_all(spill_dir);
+            compat::set_env("EXTENSA_KV_SPILL_DIR", spill_dir.string().c_str());
+            compat::set_env("EXTENSA_VRAM_KV_PAGES", "4");
+            compat::set_env("EXTENSA_KV_HOST_CAP_PAGES", "2");
+            compat::set_env("EXTENSA_KV_NVME_SPILL", "1");
+
+            auto restore_env = [&]() {
+                compat::unset_env("EXTENSA_KV_SPILL_DIR");
+                compat::unset_env("EXTENSA_VRAM_KV_PAGES");
+                compat::unset_env("EXTENSA_KV_HOST_CAP_PAGES");
+                compat::unset_env("EXTENSA_KV_NVME_SPILL");
+            };
+
+            {
+                Qwen4Engine eng;
+                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
+                const uint64_t page_bytes = eng.kv_page_bytes();
+                const uint64_t layer_stride = eng.kv_layer_stride();
+                EXTENSA_ASSERT(page_bytes == KV::kQ4PageBytes && layer_stride == KV::kQ4LayerStride);
+
+                // Grow pages 0..9 one by one; write deterministic pattern into each newly allocated VRAM page before it spills!
+                constexpr uint32_t kPagesToWrite = 10u;
+                std::vector<uint8_t> page_pat(static_cast<size_t>(page_bytes));
+                auto fill_pattern = [&](uint32_t pid, uint32_t ql, std::vector<uint8_t>& out, size_t len) {
+                    out.resize(len);
+                    for (size_t i = 0; i < len; ++i) {
+                        out[i] = static_cast<uint8_t>(((pid * 73u + ql * 29u) ^ (i * 131u + (i >> 8))) & 0xFFu);
+                    }
+                };
+                for (uint32_t p = 0; p < kPagesToWrite; ++p) {
+                    EXTENSA_ASSERT_MSG(eng.ensure_kv_pages((p + 1u) * KV::kPageTokens, err), err.c_str());
+                    uint8_t* dev_p = nullptr;
+                    const auto kv = eng.kv_view(0u);
+                    EXTENSA_ASSERT_MSG(cuda_copy_d2h(&dev_p, kv.pages + p, sizeof(uint8_t*), err), err.c_str());
+                    EXTENSA_ASSERT(dev_p != nullptr);
+                    std::vector<uint8_t> layer_buf;
+                    for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                        fill_pattern(p, ql, layer_buf, static_cast<size_t>(layer_stride));
+                        std::memcpy(page_pat.data() + static_cast<size_t>(ql) * layer_stride,
+                                    layer_buf.data(), static_cast<size_t>(layer_stride));
+                    }
+                    EXTENSA_ASSERT_MSG(cuda_copy_h2d(dev_p, page_pat.data(), page_bytes, err), err.c_str());
+                }
+                EXTENSA_ASSERT(eng.allocated_kv_pages() == kPagesToWrite);
+                EXTENSA_ASSERT(eng.vram_kv_pages() == 4u);
+                EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
+                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 4u);  // pages 2,3,4,5 spilled to NVMe!
+                EXTENSA_ASSERT(eng.has_nvme_spilled_kv());
+                EXTENSA_ASSERT(eng.idx_scores_cap_blocks() == cap_1m);  // still <= 128K -> static cap!
+
+                // Demand stage all NVMe-spilled pages across all 10 QSA layers via GPU d_cells (including sentinel -1 & out-of-range!)
+                VramArena cell_arena;
+                EXTENSA_ASSERT_MSG(cell_arena.init(4096u, err), err.c_str());
+                auto* d_cells = static_cast<int32_t*>(cell_arena.alloc(64u * sizeof(int32_t), 256));
+                const int32_t h_cells[10] = {
+                    -1,
+                    2 * 1024 + 12,
+                    3 * 1024 + 512,
+                    4 * 1024 + 4,
+                    5 * 1024 + 1020,
+                    999999,  // out-of-range > max_token_pos must be ignored safely
+                    0 * 1024 + 8,
+                    9 * 1024 + 4,
+                    -7,
+                    3 * 1024 + 20,
+                };
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cells, h_cells, sizeof(h_cells), err), err.c_str());
+
+                std::vector<uint8_t> got_layer(static_cast<size_t>(layer_stride));
+                std::vector<uint8_t> ref_layer;
+                for (uint32_t ql = 0u; ql < S::kNumQsaLayers; ++ql) {
+                    const bool compact = (ql & 1u) != 0u;
+                    EXTENSA_ASSERT_MSG(
+                        eng.stage_nvme_kv_pages(ql, d_cells, 10u, compact, kPagesToWrite * KV::kPageTokens - 1u, err),
+                        err.c_str());
+                    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+                    const auto kv = eng.kv_view(ql);
+                    for (uint32_t pid = 2u; pid <= 5u; ++pid) {
+                        uint8_t* page_ptr = nullptr;
+                        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&page_ptr, kv.pages + pid, sizeof(uint8_t*), err), err.c_str());
+                        EXTENSA_ASSERT(page_ptr != nullptr);
+                        const uint8_t* layer_dev_ptr = page_ptr + static_cast<size_t>(ql) * layer_stride;
+                        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_layer.data(), layer_dev_ptr, layer_stride, err), err.c_str());
+                        fill_pattern(pid, ql, ref_layer, static_cast<size_t>(layer_stride));
+                        EXTENSA_ASSERT(got_layer == ref_layer);
+                    }
+                }
+                EXTENSA_ASSERT(eng.nvme_stage_slot_count() >= Qwen4Engine::kNvmeStageChunkSlots);
+                EXTENSA_ASSERT(eng.stats().nvme_kv_page_spills == 4u);
+                EXTENSA_ASSERT(eng.stats().nvme_kv_page_reads == 4u * S::kNumQsaLayers);
+
+                // Cross 128K (129 pages) -> d_idx_scores_ grows dynamically to full 1M capacity!
+                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(132096u, err), err.c_str());
+                EXTENSA_ASSERT(eng.allocated_kv_pages() == 129u);
+                EXTENSA_ASSERT(eng.idx_scores_cap_blocks() > cap_1m);
+                EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
+                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 123u);  // 4 VRAM + 2 host + 123 NVMe = 129!
+
+                // Strict post-long-job reclamation on reset(): 0 leaked pinned RAM, 0 leaked NVMe/staging, 0 leaked VRAM slots!
+                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+                EXTENSA_ASSERT(eng.allocated_kv_pages() == 0u);
+                EXTENSA_ASSERT(eng.vram_kv_pages() == 0u);
+                EXTENSA_ASSERT(eng.host_kv_pages() == 0u);
+                EXTENSA_ASSERT(eng.free_host_kv_pool_pages() == 0u);
+                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u);
+                EXTENSA_ASSERT(eng.nvme_stage_slot_count() == 0u);
+                EXTENSA_ASSERT(eng.idx_scores_cap_blocks() == cap_1m);
+                EXTENSA_ASSERT(eng.active_expert_slots() == kTestSlots);
+            }
+
+            // 2d. Also verify direct VRAM -> NVMe spill when EXTENSA_KV_HOST_CAP_PAGES=0
+            compat::set_env("EXTENSA_KV_HOST_CAP_PAGES", "0");
+            {
+                Qwen4Engine eng;
+                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
+                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(7u * KV::kPageTokens, err), err.c_str());
+                EXTENSA_ASSERT(eng.vram_kv_pages() == 4u && eng.host_kv_pages() == 0u && eng.nvme_spilled_pages() == 3u);
+                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u && eng.free_host_kv_pool_pages() == 0u &&
+                               eng.active_expert_slots() == kTestSlots);
+            }
+
+            restore_env();
+            fs::remove_all(spill_dir);
+            std::printf("[PASS] phase13a_elastic_1m_memory (1024-page table, 0 VRAM slot delta 128K vs 1M, NVMe spill/reload bit-exact, 100%% reset reclaim)\n");
+        }
+#endif
+    }
 }
 
 

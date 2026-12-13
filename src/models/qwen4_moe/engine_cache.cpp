@@ -77,14 +77,57 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
     const HostMemInfo hmem = query_host_mem_info();
     const uint64_t ram_cap =
         (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
-    if (new_bytes > ram_cap) return true;
+    const bool fits_ram =
+        (new_bytes <= ram_cap) &&
+        (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
+    if (!fits_ram) {
+        // Phase 13A: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
+        // kv_pages_ to NVMe DiskPrefixCache using 1 reusable page buffer (0 RAM doubling!).
+        if (disk_cache_.enabled() && history_tokens_.size() >= disk_cache_.min_persist_tokens()) {
+            if (!disk_cache_.touch_if_present(history_tokens_)) {
+                const uint64_t est_file_bytes =
+                    128ull + static_cast<uint64_t>(history_tokens_.size()) * sizeof(int32_t) + state_zero_bytes_ +
+                    (drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull) +
+                    static_cast<uint64_t>(n_pages) * page_bytes;
+                if (est_file_bytes <= disk_cache_.disk_budget_bytes()) {
+                    std::vector<uint8_t> state_buf(state_zero_bytes_);
+                    if (!cuda_copy_d2h_async(state_buf.data(), d_state_base_, state_zero_bytes_, stream_, err)) {
+                        return false;
+                    }
+                    std::vector<uint8_t> dflash_buf;
+                    if (drafter_) {
+                        if (!drafter_->save_ring_checkpoint(dflash_buf, stream_, err)) return false;
+                    }
+                    if (!cuda_stream_sync(stream_, err)) return false;
+
+                    DiskCheckpointMeta meta;
+                    meta.tokens = &history_tokens_;
+                    meta.pos = pos_;
+                    meta.prev_tok1 = prev_tok1_;
+                    meta.prev_tok2 = prev_tok2_;
+                    meta.state_bytes = &state_buf;
+                    meta.dflash_ring_bytes = &dflash_buf;
+                    meta.kv_pages = n_pages;
+                    meta.kv_page_bytes = page_bytes;
+
+                    std::string derr;
+                    if (!disk_cache_.save_streaming(
+                            meta,
+                            [&](uint32_t p, uint8_t* dst, uint64_t /*pbytes*/, std::string& perr) -> bool {
+                                return read_live_kv_page(p, dst, perr);
+                            },
+                            derr)) {
+                        std::fprintf(stderr, "[extensa] prefix-cache streaming disk save warning: %s\n", derr.c_str());
+                    }
+                }
+            }
+        }
+        return true;
+    }
 
     // Evict stale leaf checkpoints upfront so peak unique RAM stays bounded on 32 GB laptops!
     if (ram_cap > new_bytes) {
         radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp);
-    }
-    if (hmem.total_bytes > 0 && hmem.available_bytes + hmem.swap_free_bytes < new_bytes + (512ull << 20)) {
-        return true;  // Avoid OOM when both RAM and swap are nearly exhausted
     }
 
     auto cp = std::make_unique<PrefixCheckpoint>();
@@ -116,7 +159,16 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
                     uint8_t* dst_idx = pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
                     if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
                 }
+            } else if (kv_pages_[p].idx_host_ptr != nullptr) {
+                const auto* idx_src = static_cast<const uint8_t*>(kv_pages_[p].idx_host_ptr);
+                for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
+                    std::memcpy(pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off,
+                                idx_src + static_cast<size_t>(ql) * idx_layer_stride,
+                                static_cast<size_t>(idx_layer_stride));
+                }
             }
+        } else if (kv_pages_[p].nvme_slot >= 0) {
+            if (!read_live_kv_page(p, pg->data(), err)) return false;
         }
         cp->kv_page_data[p] = std::move(pg);
     }
@@ -144,6 +196,85 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
     if (disk_cache_.find_longest_prefix_len(prompt, allow_exact) <= min_len_exclusive) return false;
 
     const auto t0 = std::chrono::steady_clock::now();
+    const HostMemInfo hmem = query_host_mem_info();
+    const uint64_t ram_cap =
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
+    const uint64_t cand_file_bytes = disk_cache_.find_longest_prefix_file_bytes(prompt, allow_exact);
+    const bool use_streaming =
+        (cand_file_bytes > ram_cap) ||
+        (hmem.total_bytes > 0 && hmem.available_bytes + hmem.swap_free_bytes < cand_file_bytes + (512ull << 20));
+
+    if (use_streaming) {
+        // Phase 13A: Stream large disk checkpoints (> 1.5 GiB) directly into live kv_pages_ (0 RAM doubling!).
+        DiskCheckpointHeaderInfo info{};
+        std::string derr;
+        uint64_t file_bytes = 0;
+        bool touched_live = false;
+        const bool ok = disk_cache_.load_longest_prefix_streaming(
+            prompt, allow_exact,
+            [&](const DiskCheckpointHeaderInfo& hdr_info, std::string& perr) -> bool {
+                if (hdr_info.tokens.size() <= min_len_exclusive || hdr_info.state_bytes.size() != state_zero_bytes_) {
+                    perr = "invalid streaming checkpoint metadata";
+                    return false;
+                }
+                touched_live = true;
+                if (!sync_commit_stream(perr)) return false;
+                if (!flush_deferred_borrowed_slots(perr)) return false;
+                if (!release_kv_pages(perr, /*reclaim_host_pool=*/false)) return false;
+                if (hdr_info.pos > 0) {
+                    if (!ensure_kv_pages(static_cast<uint32_t>(hdr_info.pos), perr)) return false;
+                }
+                trim_host_kv_pool(0u);
+                if (!cuda_copy_h2d_async(d_state_base_, hdr_info.state_bytes.data(), state_zero_bytes_, stream_, perr)) {
+                    return false;
+                }
+                if (drafter_) {
+                    if (!drafter_->restore_ring_checkpoint(hdr_info.dflash_ring_bytes, stream_, perr)) return false;
+                }
+                return cuda_stream_sync(stream_, perr);
+            },
+            [&](uint32_t p, const uint8_t* src, uint64_t /*pbytes*/, std::string& cerr) -> bool {
+                return write_live_kv_page(p, src, cerr);
+            },
+            info, derr, &file_bytes);
+
+        if (!ok || info.tokens.size() <= min_len_exclusive) {
+            if (touched_live) {
+                std::string ignore_err;
+                (void) reset(ignore_err);
+            }
+            return false;
+        }
+
+        history_tokens_ = std::move(info.tokens);
+        ngram_rebuild();
+        pos_ = info.pos;
+        rope_delta_ = 0;
+        has_multimodal_history_ = false;
+        prev_tok1_ = info.prev_tok1;
+        prev_tok2_ = info.prev_tok2;
+        if (drafter_) {
+            drafter_->reset_supplement();
+            drafter_->add_supplement_tokens(history_tokens_.data(), static_cast<uint32_t>(history_tokens_.size()));
+        }
+        draft_oov_rej_ = 0;
+        draft_oov_rounds_ = 0;
+        round_decode_hits_ = 0;
+        round_decode_misses_ = 0;
+        decode_miss_ema_ = 0.25f;
+        stoch_beta_ema_[0].fill(0.0f);
+        stoch_beta_ema_[1].fill(0.0f);
+        stoch_beta_low_ = 0.45f;
+        stoch_beta_high_ = 0.45f;
+
+        out_restored_tokens = static_cast<uint32_t>(history_tokens_.size());
+        const double restore_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[extensa] prefix-cache: streamed %u tokens from disk (%.1f MiB in %.1f ms)\n",
+                     out_restored_tokens, static_cast<double>(file_bytes) / (1024.0 * 1024.0), restore_ms);
+        return true;
+    }
+
     std::unique_ptr<PrefixCheckpoint> disk_cp;
     std::string derr;
     uint64_t file_bytes = 0;
@@ -167,9 +298,6 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 
     const uint64_t new_bytes =
         state_zero_bytes_ + static_cast<uint64_t>(disk_cp->kv_pages - shared_full_pages) * kv_page_bytes();
-    const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
 
     // Restore GPU/KV state first; keep in RAM Radix Tree when it fits within the RAM cap.
     if (!restore_checkpoint_entry(*disk_cp, err)) {
@@ -201,10 +329,12 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     }
     if (!sync_commit_stream(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;
-    if (!release_kv_pages(err)) return false;
+    if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
     if (cp.pos > 0) {
         if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err)) return false;
     }
+    // Phase 13A: Immediately return any excess pinned host KV pages left over from a longer previous run!
+    trim_host_kv_pool(0u);
     history_tokens_ = cp.tokens;
     ngram_rebuild();
     pos_ = cp.pos;
@@ -251,7 +381,16 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
                     uint8_t* dst_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
                     if (!cuda_copy_h2d_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
                 }
+            } else if (kv_pages_[p].idx_host_ptr != nullptr) {
+                auto* idx_dst = static_cast<uint8_t*>(kv_pages_[p].idx_host_ptr);
+                for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
+                    std::memcpy(idx_dst + static_cast<size_t>(ql) * idx_layer_stride,
+                                page_src + static_cast<size_t>(ql) * layer_stride + idx_pool_off,
+                                static_cast<size_t>(idx_layer_stride));
+                }
             }
+        } else if (kv_pages_[p].nvme_slot >= 0) {
+            if (!write_live_kv_page(p, page_src, err)) return false;
         }
     }
     return cuda_stream_sync(stream_, err);

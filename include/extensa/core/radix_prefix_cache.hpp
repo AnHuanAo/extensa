@@ -406,6 +406,30 @@ uint64_t compute_model_fingerprint(const std::string& arch,
                                    const std::string& dflash_dir,
                                    bool dense_bf16);
 
+// Lightweight metadata view for direct-to-disk streaming checkpoint saves (> 1.5 GiB without doubling RAM).
+struct DiskCheckpointMeta {
+    const std::vector<int32_t>* tokens{nullptr};
+    int32_t pos{0};
+    int32_t prev_tok1{-1};
+    int32_t prev_tok2{-1};
+    const std::vector<uint8_t>* state_bytes{nullptr};
+    const std::vector<uint8_t>* dflash_ring_bytes{nullptr};
+    uint32_t kv_pages{0};
+    uint64_t kv_page_bytes{0};
+};
+
+// Header + recurrent state loaded during streaming restore (KV pages streamed one-by-one via callback).
+struct DiskCheckpointHeaderInfo {
+    std::vector<int32_t> tokens;
+    int32_t pos{0};
+    int32_t prev_tok1{-1};
+    int32_t prev_tok2{-1};
+    std::vector<uint8_t> state_bytes;
+    std::vector<uint8_t> dflash_ring_bytes;
+    uint32_t kv_pages{0};
+    uint64_t kv_page_bytes{0};
+};
+
 // NVMe-backed atomic disk persistence layer for Radix Prefix Cache checkpoints.
 // - Persists checkpoints >= 2,048 tokens atomically via .tmp.<pid>.<seq> + fdatasync + rename.
 // - Validates header checksum, model fingerprint, kv_mode, token prefix hash, and full payload checksum.
@@ -414,6 +438,9 @@ uint64_t compute_model_fingerprint(const std::string& arch,
 class DiskPrefixCache {
 public:
     using FreeSpaceFn = std::function<bool(const std::string& dir, uint64_t& out_avail_bytes)>;
+    using PageProducerFn = std::function<bool(uint32_t page_idx, uint8_t* dst, uint64_t page_bytes, std::string& err)>;
+    using PreparePagesFn = std::function<bool(const DiskCheckpointHeaderInfo& info, std::string& err)>;
+    using PageConsumerFn = std::function<bool(uint32_t page_idx, const uint8_t* src, uint64_t page_bytes, std::string& err)>;
 
     DiskPrefixCache() = default;
 
@@ -436,11 +463,21 @@ public:
     // with `*out_saved = false`. Unexpected filesystem/I/O errors return false with `err`.
     bool save(const PrefixCheckpoint& cp, std::string& err, bool* out_saved = nullptr);
 
+    // Phase 13A: Stream a checkpoint directly from live engine KV pages to NVMe using 1 reusable page buffer,
+    // bypassing the 1.5 GiB in-RAM Radix Tree cap with zero RAM doubling and bit-identical .ecpk format.
+    bool save_streaming(const DiskCheckpointMeta& meta,
+                        const PageProducerFn& producer,
+                        std::string& err,
+                        bool* out_saved = nullptr);
+
     // If an exact checkpoint for `tokens` is indexed on disk, refresh its LRU / mtime and return true.
     bool touch_if_present(const std::vector<int32_t>& tokens);
 
     // Return the token length of the longest matching on-disk checkpoint for `prompt`, or 0 if none.
     uint32_t find_longest_prefix_len(const std::vector<int32_t>& prompt, bool allow_exact = false) const;
+
+    // Return the file size in bytes of the longest matching on-disk checkpoint for `prompt`, or 0 if none.
+    uint64_t find_longest_prefix_file_bytes(const std::vector<int32_t>& prompt, bool allow_exact = false) const;
 
     // Find and load the longest valid matching on-disk checkpoint for `prompt`.
     // Corrupted files encountered are deleted automatically and skipped so fallback continues cleanly.
@@ -450,11 +487,28 @@ public:
                              std::string& err,
                              uint64_t* out_file_bytes = nullptr);
 
+    // Phase 13A: Stream the longest valid matching on-disk checkpoint directly into live KV pages
+    // using 1 reusable page buffer (0 RAM doubling). Verifies full payload checksum before returning true.
+    bool load_longest_prefix_streaming(const std::vector<int32_t>& prompt,
+                                       bool allow_exact,
+                                       const PreparePagesFn& prepare_fn,
+                                       const PageConsumerFn& consumer_fn,
+                                       DiskCheckpointHeaderInfo& out_info,
+                                       std::string& err,
+                                       uint64_t* out_file_bytes = nullptr);
+
     // Directly load and validate a checkpoint file against the active context.
     bool load_file(const std::string& path,
                    std::unique_ptr<PrefixCheckpoint>& out_cp,
                    std::string& err,
                    bool delete_if_corrupt = true);
+
+    bool load_file_streaming(const std::string& path,
+                             const PreparePagesFn& prepare_fn,
+                             const PageConsumerFn& consumer_fn,
+                             DiskCheckpointHeaderInfo& out_info,
+                             std::string& err,
+                             bool delete_if_corrupt = true);
 
     void fill_stats(RadixCacheStats& st) const;
     uint32_t matching_checkpoint_count() const;

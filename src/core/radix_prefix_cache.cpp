@@ -999,6 +999,247 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
     return true;
 }
 
+bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
+                                     const PageProducerFn& producer,
+                                     std::string& err,
+                                     bool* out_saved) {
+    if (out_saved) *out_saved = false;
+    if (!enabled_) return true;
+    if (!meta.tokens || !meta.state_bytes || !meta.dflash_ring_bytes) return true;
+    const auto& tokens = *meta.tokens;
+    const auto& state_bytes = *meta.state_bytes;
+    const auto& dflash_ring_bytes = *meta.dflash_ring_bytes;
+    if (tokens.empty() || meta.pos <= 0 || static_cast<size_t>(meta.pos) != tokens.size()) return true;
+    if (tokens.size() < opts_.min_persist_tokens) return true;
+    if (tokens.size() > std::numeric_limits<uint32_t>::max()) return true;
+    if (meta.kv_pages > 0 && (meta.kv_page_bytes == 0 || !producer)) return true;
+
+    if (ctx_.state_bytes > 0 && state_bytes.size() != ctx_.state_bytes) return true;
+    if (ctx_.kv_page_bytes > 0 && meta.kv_pages > 0 && meta.kv_page_bytes != ctx_.kv_page_bytes) return true;
+    if (ctx_.check_dflash_bytes && dflash_ring_bytes.size() != ctx_.dflash_ring_bytes) return true;
+
+    DiskCheckpointHeader hdr{};
+    std::memcpy(hdr.magic, kDiskMagic, sizeof(kDiskMagic));
+    hdr.version = kDiskFormatVersion;
+    hdr.header_bytes = sizeof(DiskCheckpointHeader);
+    hdr.model_fingerprint = ctx_.model_fingerprint;
+    hdr.kv_mode = ctx_.kv_mode;
+    hdr.kv_pages = meta.kv_pages;
+    hdr.kv_page_bytes = meta.kv_page_bytes;
+    hdr.state_bytes = state_bytes.size();
+    hdr.dflash_ring_bytes = dflash_ring_bytes.size();
+    hdr.token_count = static_cast<uint32_t>(tokens.size());
+    hdr.pos = meta.pos;
+    hdr.prev_tok1 = meta.prev_tok1;
+    hdr.prev_tok2 = meta.prev_tok2;
+    hdr.token_prefix_hash = hash_token_prefix(tokens.data(), tokens.size());
+
+    uint64_t needed_bytes = 0;
+    if (!compute_expected_file_size(hdr, needed_bytes)) return true;
+    if (needed_bytes > opts_.disk_budget_bytes) return true;
+
+    const std::string target_path = make_ckpt_path(hdr.token_count, hdr.token_prefix_hash);
+
+    uint64_t existing_size = 0;
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].path == target_path) {
+            if (entries_[i].matches_ctx && entries_[i].tokens == tokens) {
+                uint64_t fsz = 0;
+                int64_t mtime_ns = 0;
+                if (get_file_stat(target_path, fsz, mtime_ns) && fsz == needed_bytes) {
+                    entries_[i].lru_seq = ++lru_seq_;
+                    touch_file_mtime(target_path);
+                    return true;
+                }
+                remove_entry_at(i, /*unlink_file=*/false);
+                break;
+            }
+            existing_size = entries_[i].file_size;
+            break;
+        }
+    }
+
+    // 1. Enforce disk budget via LRU eviction.
+    auto projected_total = [&]() -> uint64_t {
+        const uint64_t base = (total_disk_bytes_ >= existing_size) ? (total_disk_bytes_ - existing_size) : 0ull;
+        uint64_t sum = 0;
+        return checked_add_u64(base, needed_bytes, sum) ? sum : std::numeric_limits<uint64_t>::max();
+    };
+    while (projected_total() > opts_.disk_budget_bytes) {
+        if (!evict_one_lru(target_path)) break;
+    }
+    if (projected_total() > opts_.disk_budget_bytes) return true;
+
+    // 2. Enforce >= min_free_disk_bytes (default 4 GiB) free space guard.
+    uint64_t required_avail = 0;
+    if (!checked_add_u64(needed_bytes, opts_.min_free_disk_bytes, required_avail)) {
+        ++skipped_low_space_;
+        return true;
+    }
+    uint64_t avail_bytes = 0;
+    if (!query_free_space(avail_bytes)) {
+        ++skipped_low_space_;
+        return true;
+    }
+    while (avail_bytes < required_avail) {
+        if (!evict_one_lru(target_path)) {
+            ++skipped_low_space_;
+            return true;
+        }
+        if (!query_free_space(avail_bytes)) {
+            ++skipped_low_space_;
+            return true;
+        }
+    }
+
+    // 3. Stream payload + checksum using a SINGLE reusable KV page buffer (0 RAM doubling!).
+    const std::string tmp_path =
+        target_path + ".tmp." + std::to_string(current_pid()) + "." + std::to_string(++tmp_seq_);
+    const uint64_t tok_bytes = static_cast<uint64_t>(tokens.size()) * sizeof(int32_t);
+    FastHash64 ph(0x2545F4914F6CDD1Dull);
+    ph.update(tokens.data(), tok_bytes);
+    if (!state_bytes.empty()) ph.update(state_bytes.data(), state_bytes.size());
+    if (!dflash_ring_bytes.empty()) ph.update(dflash_ring_bytes.data(), dflash_ring_bytes.size());
+
+    std::vector<uint8_t> page_buf;
+    if (meta.kv_pages > 0) {
+        page_buf.resize(static_cast<size_t>(meta.kv_page_bytes));
+    }
+
+#ifndef _WIN32
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        err = "cannot create " + tmp_path + ": " + errno_str();
+        return false;
+    }
+    auto fail_write = [&](const std::string& msg) {
+        ::close(fd);
+        ::unlink(tmp_path.c_str());
+        err = msg;
+        return false;
+    };
+
+    uint64_t off = 0;
+    if (!pwrite_full(fd, &hdr, sizeof(hdr), off)) return fail_write("header placeholder write failed: " + errno_str());
+    off += sizeof(hdr);
+    if (!pwrite_full(fd, tokens.data(), tok_bytes, off)) return fail_write("tokens write failed: " + errno_str());
+    off += tok_bytes;
+    if (!state_bytes.empty()) {
+        if (!pwrite_full(fd, state_bytes.data(), state_bytes.size(), off)) {
+            return fail_write("state write failed: " + errno_str());
+        }
+        off += state_bytes.size();
+    }
+    if (!dflash_ring_bytes.empty()) {
+        if (!pwrite_full(fd, dflash_ring_bytes.data(), dflash_ring_bytes.size(), off)) {
+            return fail_write("dflash ring write failed: " + errno_str());
+        }
+        off += dflash_ring_bytes.size();
+    }
+    for (uint32_t p = 0; p < meta.kv_pages; ++p) {
+        std::string perr;
+        if (!producer(p, page_buf.data(), meta.kv_page_bytes, perr)) {
+            return fail_write(perr.empty() ? "kv page producer failed" : perr);
+        }
+        ph.update(page_buf.data(), meta.kv_page_bytes);
+        if (!pwrite_full(fd, page_buf.data(), meta.kv_page_bytes, off)) {
+            return fail_write("kv page write failed: " + errno_str());
+        }
+        off += meta.kv_page_bytes;
+    }
+    hdr.payload_checksum = ph.finish();
+    hdr.header_checksum = compute_header_checksum(hdr);
+    if (!pwrite_full(fd, &hdr, sizeof(hdr), 0)) return fail_write("final header write failed: " + errno_str());
+    if (::fdatasync(fd) != 0) return fail_write("fdatasync failed: " + errno_str());
+    if (::close(fd) != 0) {
+        ::unlink(tmp_path.c_str());
+        err = "close failed: " + errno_str();
+        return false;
+    }
+    if (::rename(tmp_path.c_str(), target_path.c_str()) != 0) {
+        ::unlink(tmp_path.c_str());
+        err = "rename failed: " + errno_str();
+        return false;
+    }
+    const int dfd = ::open(opts_.dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void) ::fsync(dfd);
+        ::close(dfd);
+    }
+#else
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            err = "cannot create " + tmp_path;
+            return false;
+        }
+        auto fail_win = [&](const std::string& msg) {
+            ofs.close();
+            std::error_code rec;
+            std::filesystem::remove(tmp_path, rec);
+            err = msg;
+            return false;
+        };
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        ofs.write(reinterpret_cast<const char*>(tokens.data()), static_cast<std::streamsize>(tok_bytes));
+        if (!state_bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(state_bytes.data()),
+                      static_cast<std::streamsize>(state_bytes.size()));
+        }
+        if (!dflash_ring_bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(dflash_ring_bytes.data()),
+                      static_cast<std::streamsize>(dflash_ring_bytes.size()));
+        }
+        for (uint32_t p = 0; p < meta.kv_pages; ++p) {
+            std::string perr;
+            if (!producer(p, page_buf.data(), meta.kv_page_bytes, perr)) {
+                return fail_win(perr.empty() ? "kv page producer failed" : perr);
+            }
+            ph.update(page_buf.data(), meta.kv_page_bytes);
+            ofs.write(reinterpret_cast<const char*>(page_buf.data()),
+                      static_cast<std::streamsize>(meta.kv_page_bytes));
+            if (!ofs.good()) return fail_win("kv page write failed on " + tmp_path);
+        }
+        hdr.payload_checksum = ph.finish();
+        hdr.header_checksum = compute_header_checksum(hdr);
+        ofs.seekp(0, std::ios::beg);
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        ofs.flush();
+        if (!ofs.good()) return fail_win("final header write failed on " + tmp_path);
+    }
+    std::error_code rec;
+    std::filesystem::rename(tmp_path, target_path, rec);
+    if (rec) {
+        std::error_code rmec;
+        std::filesystem::remove(tmp_path, rmec);
+        err = "rename failed: " + rec.message();
+        return false;
+    }
+#endif
+
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].path == target_path) {
+            remove_entry_at(i, /*unlink_file=*/false);
+            break;
+        }
+    }
+    DiskEntry de;
+    de.path = target_path;
+    de.file_size = needed_bytes;
+    de.lru_seq = ++lru_seq_;
+    uint64_t fsz = 0;
+    (void) get_file_stat(target_path, fsz, de.mtime_ns);
+    de.token_prefix_hash = hdr.token_prefix_hash;
+    de.token_count = hdr.token_count;
+    de.matches_ctx = true;
+    de.tokens = tokens;
+    total_disk_bytes_ += de.file_size;
+    entries_.push_back(std::move(de));
+    ++saves_;
+    if (out_saved) *out_saved = true;
+    return true;
+}
+
 uint32_t DiskPrefixCache::find_longest_prefix_len(const std::vector<int32_t>& prompt, bool allow_exact) const {
     if (!enabled_ || prompt.empty()) return 0u;
     uint32_t best_len = 0u;
@@ -1012,6 +1253,25 @@ uint32_t DiskPrefixCache::find_longest_prefix_len(const std::vector<int32_t>& pr
         }
     }
     return best_len;
+}
+
+uint64_t DiskPrefixCache::find_longest_prefix_file_bytes(const std::vector<int32_t>& prompt, bool allow_exact) const {
+    if (!enabled_ || prompt.empty()) return 0ull;
+    size_t best_len = 0u;
+    uint64_t best_seq = 0u;
+    uint64_t best_bytes = 0ull;
+    for (const auto& e : entries_) {
+        if (!e.matches_ctx || e.tokens.empty()) continue;
+        const size_t n = e.tokens.size();
+        if (n > prompt.size() || (!allow_exact && n == prompt.size())) continue;
+        if (n < best_len || (n == best_len && e.lru_seq <= best_seq)) continue;
+        if (std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+            best_len = n;
+            best_seq = e.lru_seq;
+            best_bytes = e.file_size;
+        }
+    }
+    return best_bytes;
 }
 
 bool DiskPrefixCache::load_file(const std::string& path,
@@ -1191,6 +1451,284 @@ bool DiskPrefixCache::load_file(const std::string& path,
 
     out_cp = std::move(cp);
     return true;
+}
+
+bool DiskPrefixCache::load_file_streaming(const std::string& path,
+                                          const PreparePagesFn& prepare_fn,
+                                          const PageConsumerFn& consumer_fn,
+                                          DiskCheckpointHeaderInfo& out_info,
+                                          std::string& err,
+                                          bool delete_if_corrupt) {
+    out_info = DiskCheckpointHeaderInfo{};
+    uint64_t fsz = 0;
+    int64_t mtime_ns = 0;
+    if (!get_file_stat(path, fsz, mtime_ns)) {
+        err = "checkpoint file not found: " + path;
+        return false;
+    }
+
+    auto fail_corrupt = [&](const std::string& why) {
+        if (delete_if_corrupt) {
+            std::error_code rec;
+            std::filesystem::remove(path, rec);
+            ++corrupt_deleted_;
+        }
+        err = "corrupt checkpoint (" + why + "): " + path;
+        return false;
+    };
+
+    if (fsz < sizeof(DiskCheckpointHeader)) {
+        return fail_corrupt("file smaller than header");
+    }
+
+    DiskCheckpointHeader h{};
+    DiskCheckpointHeaderInfo info{};
+    uint64_t tok_bytes = 0;
+    FastHash64 ph(0x2545F4914F6CDD1Dull);
+
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        err = "cannot open " + path + ": " + errno_str();
+        return false;
+    }
+    auto close_fd = [&]() { ::close(fd); };
+    if (!pread_full(fd, &h, sizeof(h), 0)) {
+        close_fd();
+        return fail_corrupt("unreadable header");
+    }
+    std::string why;
+    if (!validate_header_structure(h, fsz, why)) {
+        close_fd();
+        return fail_corrupt(why);
+    }
+    if (!header_matches_context(h, ctx_, why)) {
+        close_fd();
+        err = "checkpoint context mismatch (" + why + "): " + path;
+        return false;
+    }
+
+    tok_bytes = static_cast<uint64_t>(h.token_count) * sizeof(int32_t);
+    info.tokens.resize(h.token_count);
+    info.pos = h.pos;
+    info.prev_tok1 = h.prev_tok1;
+    info.prev_tok2 = h.prev_tok2;
+    info.state_bytes.resize(h.state_bytes);
+    info.dflash_ring_bytes.resize(h.dflash_ring_bytes);
+    info.kv_pages = h.kv_pages;
+    info.kv_page_bytes = h.kv_page_bytes;
+
+    uint64_t off = sizeof(DiskCheckpointHeader);
+    if (!pread_full(fd, info.tokens.data(), tok_bytes, off)) {
+        close_fd();
+        return fail_corrupt("tokens read failed");
+    }
+    off += tok_bytes;
+    if (hash_token_prefix(info.tokens.data(), info.tokens.size()) != h.token_prefix_hash) {
+        close_fd();
+        return fail_corrupt("token prefix hash mismatch");
+    }
+    if (h.state_bytes > 0) {
+        if (!pread_full(fd, info.state_bytes.data(), h.state_bytes, off)) {
+            close_fd();
+            return fail_corrupt("state read failed");
+        }
+        off += h.state_bytes;
+    }
+    if (h.dflash_ring_bytes > 0) {
+        if (!pread_full(fd, info.dflash_ring_bytes.data(), h.dflash_ring_bytes, off)) {
+            close_fd();
+            return fail_corrupt("dflash ring read failed");
+        }
+        off += h.dflash_ring_bytes;
+    }
+
+    ph.update(info.tokens.data(), tok_bytes);
+    if (!info.state_bytes.empty()) ph.update(info.state_bytes.data(), info.state_bytes.size());
+    if (!info.dflash_ring_bytes.empty()) ph.update(info.dflash_ring_bytes.data(), info.dflash_ring_bytes.size());
+
+    if (prepare_fn && !prepare_fn(info, err)) {
+        close_fd();
+        return false;
+    }
+
+    std::vector<uint8_t> page_buf;
+    if (h.kv_pages > 0) {
+        page_buf.resize(static_cast<size_t>(h.kv_page_bytes));
+    }
+    for (uint32_t p = 0; p < h.kv_pages; ++p) {
+        if (!pread_full(fd, page_buf.data(), h.kv_page_bytes, off)) {
+            close_fd();
+            return fail_corrupt("kv page read failed");
+        }
+        off += h.kv_page_bytes;
+        ph.update(page_buf.data(), h.kv_page_bytes);
+        if (consumer_fn && !consumer_fn(p, page_buf.data(), h.kv_page_bytes, err)) {
+            close_fd();
+            return false;
+        }
+    }
+    close_fd();
+#else
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        err = "cannot open " + path;
+        return false;
+    }
+    ifs.read(reinterpret_cast<char*>(&h), sizeof(h));
+    if (!ifs) {
+        ifs.close();
+        return fail_corrupt("unreadable header");
+    }
+    std::string why;
+    if (!validate_header_structure(h, fsz, why)) {
+        ifs.close();
+        return fail_corrupt(why);
+    }
+    if (!header_matches_context(h, ctx_, why)) {
+        ifs.close();
+        err = "checkpoint context mismatch (" + why + "): " + path;
+        return false;
+    }
+
+    tok_bytes = static_cast<uint64_t>(h.token_count) * sizeof(int32_t);
+    info.tokens.resize(h.token_count);
+    info.pos = h.pos;
+    info.prev_tok1 = h.prev_tok1;
+    info.prev_tok2 = h.prev_tok2;
+    info.state_bytes.resize(h.state_bytes);
+    info.dflash_ring_bytes.resize(h.dflash_ring_bytes);
+    info.kv_pages = h.kv_pages;
+    info.kv_page_bytes = h.kv_page_bytes;
+
+    ifs.read(reinterpret_cast<char*>(info.tokens.data()), static_cast<std::streamsize>(tok_bytes));
+    if (!ifs) {
+        ifs.close();
+        return fail_corrupt("tokens read failed");
+    }
+    if (hash_token_prefix(info.tokens.data(), info.tokens.size()) != h.token_prefix_hash) {
+        ifs.close();
+        return fail_corrupt("token prefix hash mismatch");
+    }
+    if (h.state_bytes > 0) {
+        ifs.read(reinterpret_cast<char*>(info.state_bytes.data()), static_cast<std::streamsize>(h.state_bytes));
+        if (!ifs) {
+            ifs.close();
+            return fail_corrupt("state read failed");
+        }
+    }
+    if (h.dflash_ring_bytes > 0) {
+        ifs.read(reinterpret_cast<char*>(info.dflash_ring_bytes.data()),
+                 static_cast<std::streamsize>(h.dflash_ring_bytes));
+        if (!ifs) {
+            ifs.close();
+            return fail_corrupt("dflash ring read failed");
+        }
+    }
+
+    ph.update(info.tokens.data(), tok_bytes);
+    if (!info.state_bytes.empty()) ph.update(info.state_bytes.data(), info.state_bytes.size());
+    if (!info.dflash_ring_bytes.empty()) ph.update(info.dflash_ring_bytes.data(), info.dflash_ring_bytes.size());
+
+    if (prepare_fn && !prepare_fn(info, err)) {
+        ifs.close();
+        return false;
+    }
+
+    std::vector<uint8_t> page_buf;
+    if (h.kv_pages > 0) {
+        page_buf.resize(static_cast<size_t>(h.kv_page_bytes));
+    }
+    for (uint32_t p = 0; p < h.kv_pages; ++p) {
+        ifs.read(reinterpret_cast<char*>(page_buf.data()), static_cast<std::streamsize>(h.kv_page_bytes));
+        if (!ifs) {
+            ifs.close();
+            return fail_corrupt("kv page read failed");
+        }
+        ph.update(page_buf.data(), h.kv_page_bytes);
+        if (consumer_fn && !consumer_fn(p, page_buf.data(), h.kv_page_bytes, err)) {
+            ifs.close();
+            return false;
+        }
+    }
+    ifs.close();
+#endif
+
+    if (ph.finish() != h.payload_checksum) {
+        return fail_corrupt("payload checksum mismatch");
+    }
+
+    out_info = std::move(info);
+    return true;
+}
+
+bool DiskPrefixCache::load_longest_prefix_streaming(const std::vector<int32_t>& prompt,
+                                                    bool allow_exact,
+                                                    const PreparePagesFn& prepare_fn,
+                                                    const PageConsumerFn& consumer_fn,
+                                                    DiskCheckpointHeaderInfo& out_info,
+                                                    std::string& err,
+                                                    uint64_t* out_file_bytes) {
+    out_info = DiskCheckpointHeaderInfo{};
+    if (out_file_bytes) *out_file_bytes = 0;
+    if (!enabled_ || prompt.empty()) return false;
+
+    while (true) {
+        size_t best_idx = entries_.size();
+        size_t best_len = 0;
+        uint64_t best_seq = 0;
+
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const auto& e = entries_[i];
+            if (!e.matches_ctx || e.tokens.empty()) continue;
+            const size_t n = e.tokens.size();
+            if (n > prompt.size() || (!allow_exact && n == prompt.size())) continue;
+            if (n < best_len || (n == best_len && e.lru_seq <= best_seq)) continue;
+            if (std::equal(e.tokens.begin(), e.tokens.end(), prompt.begin())) {
+                best_idx = i;
+                best_len = n;
+                best_seq = e.lru_seq;
+            }
+        }
+        if (best_idx >= entries_.size()) return false;
+
+        std::string load_err;
+        const std::string cand_path = entries_[best_idx].path;
+        const uint64_t cand_size = entries_[best_idx].file_size;
+        bool cb_failed = false;
+        auto wrapped_prepare = [&](const DiskCheckpointHeaderInfo& info, std::string& perr) -> bool {
+            if (prepare_fn && !prepare_fn(info, perr)) {
+                cb_failed = true;
+                return false;
+            }
+            return true;
+        };
+        auto wrapped_consumer = [&](uint32_t p, const uint8_t* src, uint64_t pbytes, std::string& cerr) -> bool {
+            if (consumer_fn && !consumer_fn(p, src, pbytes, cerr)) {
+                cb_failed = true;
+                return false;
+            }
+            return true;
+        };
+        if (load_file_streaming(cand_path, wrapped_prepare, wrapped_consumer, out_info, load_err,
+                                /*delete_if_corrupt=*/true)) {
+            if (out_info.tokens == entries_[best_idx].tokens) {
+                entries_[best_idx].lru_seq = ++lru_seq_;
+                touch_file_mtime(cand_path);
+                ++hits_;
+                if (out_file_bytes) *out_file_bytes = cand_size;
+                return true;
+            }
+            out_info = DiskCheckpointHeaderInfo{};
+        } else if (cb_failed) {
+            err = load_err;
+            return false;
+        }
+
+        // File was corrupted, deleted externally, or mismatched -> drop stale index entry and try next longest!
+        remove_entry_at(best_idx, /*unlink_file=*/false);
+        err = load_err;
+    }
 }
 
 bool DiskPrefixCache::load_longest_prefix(const std::vector<int32_t>& prompt,
