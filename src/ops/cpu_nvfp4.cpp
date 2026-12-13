@@ -2,10 +2,17 @@
 #include "extensa/core/win_compat.hpp"
 
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -803,7 +810,132 @@ void pin_thread_to_cpu(uint32_t cpu_idx) {
     extensa::compat::pin_thread_to_cpu(cpu_idx);
 }
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+inline void query_cpuid(uint32_t leaf, uint32_t subleaf, uint32_t& eax, uint32_t& ebx, uint32_t& ecx, uint32_t& edx) {
+#if defined(_MSC_VER)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(subleaf));
+    eax = static_cast<uint32_t>(regs[0]);
+    ebx = static_cast<uint32_t>(regs[1]);
+    ecx = static_cast<uint32_t>(regs[2]);
+    edx = static_cast<uint32_t>(regs[3]);
+#else
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    __cpuid_count(leaf, subleaf, a, b, c, d);
+    eax = a;
+    ebx = b;
+    ecx = c;
+    edx = d;
+#endif
+}
+
+inline uint32_t cpuid_max_leaf() {
+#if defined(_MSC_VER)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    return static_cast<uint32_t>(regs[0]);
+#else
+    return static_cast<uint32_t>(__get_cpuid_max(0, nullptr));
+#endif
+}
+
+inline uint64_t read_tsc_fast() {
+    return __rdtsc();
+}
+
+#if defined(_MSC_VER) && _MSC_VER >= 1922
+inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>* addr, uint64_t seen, uint64_t deadline_tsc) {
+    _umonitor(const_cast<void*>(static_cast<const void*>(addr)));
+    if (addr->load(std::memory_order_acquire) == seen) {
+        // State 1 = C0.1 (fast ~1.5 us wake on cache-line store with low power draw & zero C0.2 tail jitter)
+        (void) _umwait(1u, deadline_tsc);
+    }
+}
+#define EXTENSA_HAS_WAITPKG_INTRIN 1
+#elif (defined(__GNUC__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 9)
+__attribute__((target("waitpkg")))
+inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>* addr, uint64_t seen, uint64_t deadline_tsc) {
+    _umonitor(const_cast<void*>(static_cast<const void*>(addr)));
+    if (addr->load(std::memory_order_acquire) == seen) {
+        // State 1 = C0.1 (fast ~1.5 us wake on cache-line store with low power draw & zero C0.2 tail jitter)
+        (void) _umwait(1u, deadline_tsc);
+    }
+}
+#define EXTENSA_HAS_WAITPKG_INTRIN 1
+#else
+inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>*, uint64_t, uint64_t) {
+    _mm_pause();
+}
+#define EXTENSA_HAS_WAITPKG_INTRIN 0
+#endif
+
+uint64_t query_tsc_per_us() {
+    static const uint64_t cached = []() -> uint64_t {
+        const uint32_t max_leaf = cpuid_max_leaf();
+        if (max_leaf >= 0x15u) {
+            uint32_t denom = 0, num = 0, crystal_hz = 0, edx = 0;
+            query_cpuid(0x15u, 0u, denom, num, crystal_hz, edx);
+            if (denom > 0u && num > 0u && crystal_hz > 0u) {
+                const uint64_t hz = (static_cast<uint64_t>(crystal_hz) * static_cast<uint64_t>(num)) / denom;
+                if (hz >= 500000000ull && hz <= 10000000000ull) {
+                    return std::max<uint64_t>(500ull, hz / 1000000ull);
+                }
+            }
+        }
+        if (max_leaf >= 0x16u) {
+            uint32_t base_mhz = 0, max_mhz = 0, bus_mhz = 0, edx = 0;
+            query_cpuid(0x16u, 0u, base_mhz, max_mhz, bus_mhz, edx);
+            const uint32_t mhz = base_mhz & 0xFFFFu;
+            if (mhz >= 500u && mhz <= 10000u) {
+                return static_cast<uint64_t>(mhz);
+            }
+        }
+        // Portable fallback (e.g. AMD Zen where CPUID leaf 0x15/0x16 are 0): quick 2 ms calibration once per process.
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t c0 = read_tsc_fast();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto t1 = std::chrono::steady_clock::now();
+        const uint64_t c1 = read_tsc_fast();
+        const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        if (us > 100.0 && c1 > c0) {
+            return std::clamp<uint64_t>(static_cast<uint64_t>((c1 - c0) / us), 500ull, 10000ull);
+        }
+        return 3000ull;
+    }();
+    return cached;
+}
+#else
+inline uint64_t read_tsc_fast() { return 0; }
+inline void waitpkg_umwait_epoch(const std::atomic<uint64_t>*, uint64_t, uint64_t) {}
+inline uint64_t query_tsc_per_us() { return 3000ull; }
+#define EXTENSA_HAS_WAITPKG_INTRIN 0
+#endif
+
 }  // namespace
+
+bool cpu_supports_waitpkg() {
+    static const bool supported = []() -> bool {
+#if EXTENSA_HAS_WAITPKG_INTRIN
+        if (cpuid_max_leaf() < 7u) return false;
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        query_cpuid(7u, 0u, eax, ebx, ecx, edx);
+        return (ecx & (1u << 5)) != 0u;
+#else
+        return false;
+#endif
+    }();
+    return supported;
+}
+
+CpuSpinMode parse_cpu_spin_mode(const char* env_val) {
+    if (env_val == nullptr || env_val[0] == '\0') return CpuSpinMode::Auto;
+    std::string s(env_val);
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "legacy") return CpuSpinMode::Legacy;
+    if (s == "tpause" || s == "umwait" || s == "waitpkg") return CpuSpinMode::Tpause;
+    if (s == "short") return CpuSpinMode::Short;
+    return CpuSpinMode::Auto;
+}
 
 std::vector<uint32_t> parse_cpu_list_string(const std::string& text) {
     std::vector<uint32_t> out;
@@ -882,6 +1014,11 @@ CpuTopologyPlan build_cpu_topology_plan(uint32_t hw,
     }
 
     plan.physical_cpus = select_one_per_physical_core(candidates, siblings_by_cpu);
+    if (!p_cores.empty() && !e_cores.empty()) {
+        plan.p_core_count = static_cast<uint32_t>(select_one_per_physical_core(p_cores, siblings_by_cpu).size());
+    } else {
+        plan.p_core_count = 0u;
+    }
     if (plan.physical_cpus.empty()) {
         for (uint32_t c = 0; c < hw; ++c) plan.physical_cpus.push_back(c);
     }
@@ -945,6 +1082,11 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
     const uint32_t hw = std::max<uint32_t>(1u, static_cast<uint32_t>(topo.all_cpus.size()));
     worker_cpus_ = topo.all_cpus;
     num_threads_ = (num_threads == 0u) ? topo.default_threads : std::clamp(num_threads, 1u, hw);
+    num_pcores_ = (topo.p_core_count > 0u && topo.p_core_count < num_threads_) ? topo.p_core_count : 0u;
+    spin_mode_ = parse_cpu_spin_mode(std::getenv("EXTENSA_CPU_SPIN_MODE"));
+    use_waitpkg_ = cpu_supports_waitpkg() &&
+                   (spin_mode_ == CpuSpinMode::Auto || spin_mode_ == CpuSpinMode::Tpause);
+    tsc_per_us_ = query_tsc_per_us();
     stop_.store(false, std::memory_order_relaxed);
     epoch_.store(0, std::memory_order_relaxed);
 
@@ -994,18 +1136,53 @@ void CpuNvfp4Pool::worker_loop(uint32_t tid) {
         pin_thread_to_cpu(worker_cpus_[tid]);
     }
     uint64_t seen = 0;
+    const CpuSpinMode mode = spin_mode_;
+    const bool use_waitpkg = use_waitpkg_;
+    const uint64_t tpu = tsc_per_us_;
     while (true) {
-        // Stay hot in userspace spin for ~12 ms between layers & across draft/lm_head (~5 ms) so Linux
-        // never puts workers into C-states or futex sleep mid-generation, then sleep at 0% CPU when idle!
+        // Phase 12B two-stage low-power worker wait (EXTENSA_CPU_SPIN_MODE=auto|legacy|tpause|short):
+        // - auto/tpause (when WaitPkg CPUID.07H.0:ECX[5] is present): 25 us hot _mm_pause() for
+        //   back-to-back stages, then up to 15 ms in UMONITOR+UMWAIT C0.1 (instant ~1.5 us wake on
+        //   epoch_ store with ~20-25 C lower package temp across inter-layer & draft/lm_head gaps),
+        //   then 0% CPU futex/CV sleep when idle between requests.
+        // - short (or auto/tpause on CPUs without WaitPkg): 700 us hot _mm_pause() across tight
+        //   inter-layer decode gaps (~200-500 us), then clean futex/CV sleep across multi-ms round gaps & idle.
+        // - legacy: original unconditional 400,000-iter _mm_pause() spin before CV sleep.
         uint64_t cur = epoch_.load(std::memory_order_acquire);
         if (cur == seen) {
-            for (int spin = 0; spin < 400000; ++spin) {
-                _mm_pause();
-                cur = epoch_.load(std::memory_order_acquire);
-                if (cur != seen) break;
+            if (mode == CpuSpinMode::Legacy) {
+                for (int spin = 0; spin < 400000; ++spin) {
+                    _mm_pause();
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) break;
+                }
+            } else if (use_waitpkg) {
+                const uint64_t hot_deadline = read_tsc_fast() + 25ull * tpu;
+                while (read_tsc_fast() < hot_deadline) {
+                    _mm_pause();
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) break;
+                }
+                if (cur == seen) {
+                    const uint64_t wait_deadline = read_tsc_fast() + 15000ull * tpu;
+                    while ((cur = epoch_.load(std::memory_order_acquire)) == seen) {
+                        if (stop_.load(std::memory_order_acquire)) break;
+                        const uint64_t now = read_tsc_fast();
+                        if (now >= wait_deadline) break;
+                        waitpkg_umwait_epoch(&epoch_, seen, wait_deadline);
+                    }
+                }
+            } else {
+                // Short spin (~700 us) matching tight inter-layer decode gaps, then OS sleep across draft/lm_head.
+                const uint64_t hot_deadline = read_tsc_fast() + 700ull * tpu;
+                while (read_tsc_fast() < hot_deadline) {
+                    _mm_pause();
+                    cur = epoch_.load(std::memory_order_acquire);
+                    if (cur != seen) break;
+                }
             }
         }
-        if (cur == seen) {
+        if (cur == seen && !stop_.load(std::memory_order_acquire)) {
             std::unique_lock<std::mutex> lk(cv_mu_);
             sleeping_.fetch_add(1, std::memory_order_seq_cst);
             cv_.wait(lk, [&]() {

@@ -16,8 +16,23 @@ namespace extensa::ops {
 struct CpuTopologyPlan {
     std::vector<uint32_t> physical_cpus;  // Preferred physical fast cores (hybrid P+E or non-hybrid 1-per-core)
     std::vector<uint32_t> all_cpus;       // physical_cpus followed by remaining logical CPUs (for explicit overrides)
+    uint32_t p_core_count{0};             // Number of leading physical_cpus that are P-cores (0 on non-hybrid CPUs)
     uint32_t default_threads{1};
 };
+
+// Worker wait policy configured via EXTENSA_CPU_SPIN_MODE=auto|legacy|tpause|short (default: auto).
+enum class CpuSpinMode : uint8_t {
+    Auto = 0,
+    Legacy = 1,
+    Tpause = 2,
+    Short = 3,
+};
+
+// Runtime CPUID Leaf 7 Subleaf 0 ECX bit 5 check for Intel WaitPkg (UMONITOR/UMWAIT/TPAUSE).
+bool cpu_supports_waitpkg();
+
+// Parse EXTENSA_CPU_SPIN_MODE env string (case-insensitive; unknown/null -> Auto).
+CpuSpinMode parse_cpu_spin_mode(const char* env_val);
 
 // Parse a Linux sysfs CPU list string (e.g. "0-5", "0,8", "0,2-5,8\n") into logical CPU IDs.
 std::vector<uint32_t> parse_cpu_list_string(const std::string& text);
@@ -176,6 +191,7 @@ public:
                                      float up_softcap = 0.0f);
 
     uint32_t num_threads() const { return num_threads_; }
+    CpuSpinMode spin_mode() const { return spin_mode_; }
 
 private:
     struct Job {
@@ -212,6 +228,10 @@ private:
     void dispatch_stage(int stage);
 
     uint32_t num_threads_{0};
+    uint32_t num_pcores_{0};
+    CpuSpinMode spin_mode_{CpuSpinMode::Auto};
+    bool use_waitpkg_{false};
+    uint64_t tsc_per_us_{3000};
     std::vector<uint32_t> worker_cpus_;
     std::vector<std::thread> workers_;
 #ifndef _WIN32

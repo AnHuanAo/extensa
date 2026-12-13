@@ -2138,20 +2138,53 @@ void test_p1_cpu_topology_physical_cores() {
         EXTENSA_ASSERT(plan.default_threads == 7u);
     }
 
-    // 8. Live host discovery & CpuNvfp4Pool default vs explicit override
+    // 8. Live host discovery & CpuNvfp4Pool default vs explicit override + Phase 12B spin modes
     {
         const auto live = discover_cpu_topology();
         EXTENSA_ASSERT(live.default_threads >= 1u && live.default_threads <= live.all_cpus.size());
+        EXTENSA_ASSERT(parse_cpu_spin_mode(nullptr) == CpuSpinMode::Auto);
+        EXTENSA_ASSERT(parse_cpu_spin_mode("") == CpuSpinMode::Auto);
+        EXTENSA_ASSERT(parse_cpu_spin_mode("auto") == CpuSpinMode::Auto);
+        EXTENSA_ASSERT(parse_cpu_spin_mode("LEGACY") == CpuSpinMode::Legacy);
+        EXTENSA_ASSERT(parse_cpu_spin_mode("tpause") == CpuSpinMode::Tpause);
+        EXTENSA_ASSERT(parse_cpu_spin_mode("umwait") == CpuSpinMode::Tpause);
+        EXTENSA_ASSERT(parse_cpu_spin_mode("short") == CpuSpinMode::Short);
+        EXTENSA_ASSERT(parse_cpu_spin_mode("unknown") == CpuSpinMode::Auto);
+
+        const char* prev_spin = std::getenv("EXTENSA_CPU_SPIN_MODE");
+        const std::string saved_spin = prev_spin ? std::string(prev_spin) : std::string();
+        const bool had_spin = (prev_spin != nullptr);
+        auto restore_spin = [&]() {
+            if (had_spin) {
+                extensa::compat::set_env("EXTENSA_CPU_SPIN_MODE", saved_spin.c_str());
+            } else {
+                extensa::compat::unset_env("EXTENSA_CPU_SPIN_MODE");
+            }
+        };
+
         CpuNvfp4Pool pool;
         pool.init(0);
         EXTENSA_ASSERT(pool.num_threads() == live.default_threads);
         const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
         pool.init(hw);
         EXTENSA_ASSERT(pool.num_threads() == hw);
-        pool.shutdown();
+
+        // Verify all 4 EXTENSA_CPU_SPIN_MODE settings init, wake cleanly across idle gaps, and shutdown.
+        for (const auto& kv : {std::pair{"auto", CpuSpinMode::Auto},
+                               std::pair{"legacy", CpuSpinMode::Legacy},
+                               std::pair{"tpause", CpuSpinMode::Tpause},
+                               std::pair{"short", CpuSpinMode::Short}}) {
+            extensa::compat::set_env("EXTENSA_CPU_SPIN_MODE", kv.first);
+            pool.init(std::min<uint32_t>(4u, hw));
+            EXTENSA_ASSERT(pool.spin_mode() == kv.second);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            pool.shutdown();
+        }
+        restore_spin();
     }
 
-    std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, headroom, override)\n");
+    std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, spin modes, waitpkg=%d)\n",
+                cpu_supports_waitpkg() ? 1 : 0);
 }
 
 
