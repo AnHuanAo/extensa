@@ -3465,6 +3465,11 @@ void q6_unregister_bitplane(const void* blocks_ptr) {
     }
 }
 
+void q6_clear_bitplane_registry() {
+    std::lock_guard<std::mutex> lk(g_q6_bp_mu);
+    g_q6_bp_entries.clear();
+}
+
 bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err) {
     if (w.rows == 0u || w.cols == 0u || w.blocks == nullptr || w.bf16_ref != nullptr) return true;
     if ((w.cols & 1023u) != 0u) {

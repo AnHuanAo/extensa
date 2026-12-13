@@ -2825,6 +2825,147 @@ static void test_q6_bitplane_registry_lifecycle() {
     std::printf(
         "[PASS] q6_bitplane_registry_lifecycle\n");
 }
+
+static void test_q6_bitplane_lifecycle_reload_and_parity() {
+    using namespace extensa;
+    using namespace extensa::ops;
+    using namespace extensa::models::qwen4_moe;
+    constexpr uint32_t R = 128u;
+    constexpr uint32_t C = 1024u;
+
+    std::string err;
+    DeviceInfo dev{};
+    EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
+    if (dev.cc_major == 6 && dev.cc_minor == 1) {
+        std::printf("[SKIP] q6_bitplane_lifecycle_reload_and_parity (SM61)\n");
+        return;
+    }
+
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+
+    const uint64_t screen_ws = gemv_q6_lmhead_screen_scratch_bytes(R, C, 1u, 1u);
+    const uint64_t full_ws = static_cast<uint64_t>((R + 15u) / 16u) * 8ull * 8ull;
+    const uint64_t ws_bytes = std::max(screen_ws, full_ws);
+
+    VramArena eval_arena;
+    EXTENSA_ASSERT_MSG(
+        eval_arena.init(align_up(C * sizeof(float) + ws_bytes + 4096u, 256u), err),
+        err.c_str());
+    auto* d_x = static_cast<float*>(eval_arena.alloc(C * sizeof(float), 256));
+    void* d_ws = eval_arena.alloc(ws_bytes, 256);
+    auto* d_id = static_cast<int32_t*>(eval_arena.alloc(sizeof(int32_t), 256));
+
+    std::vector<float> h_x(C);
+    for (uint32_t c = 0u; c < C; ++c) {
+        h_x[c] = ((c & 1u) == 0u) ? 0.5f : -0.25f;
+    }
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * sizeof(float), err), err.c_str());
+
+    auto make_weights = [&](uint32_t hot_row) {
+        std::vector<uint16_t> h_bf16(static_cast<size_t>(R) * C);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const float gain = (r == hot_row) ? 0.5f : -0.1f;
+            for (uint32_t c = 0u; c < C; ++c) {
+                h_bf16[static_cast<size_t>(r) * C + c] = f32_to_bf16(gain * h_x[c]);
+            }
+        }
+        return h_bf16;
+    };
+
+    auto check_screened_argmax = [&](const Q6Matrix& q6, int32_t expected_row) {
+        int32_t full_id = -1;
+        int32_t scr_id = -1;
+        EXTENSA_ASSERT_MSG(
+            gemv_q6_lmhead_argmax_batch(q6, d_x, 1u, d_ws, d_id, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&full_id, d_id, sizeof(int32_t), err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(
+            gemv_q6_lmhead_screened_argmax_batch(q6, d_x, 1u, d_ws, d_id, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&scr_id, d_id, sizeof(int32_t), err), err.c_str());
+
+        EXTENSA_ASSERT(full_id == expected_row);
+        EXTENSA_ASSERT(scr_id == expected_row);
+    };
+
+    Q6Matrix probe_sz{};
+    probe_sz.rows = R;
+    probe_sz.cols = C;
+    const uint64_t dense_bytes = align_up(
+        static_cast<uint64_t>(R) * C * sizeof(uint16_t) +
+        probe_sz.data_bytes() + probe_sz.row_scale_bytes() + 4096u, 256u);
+
+    auto populate_weights = [&](Qwen4Weights& w, uint16_t*& d_bf16_out, uint32_t hot_row) {
+        w.lm_head = {};
+        w.lm_head.rows = R;
+        w.lm_head.cols = C;
+        EXTENSA_ASSERT_MSG(w.dense_vram.init(dense_bytes, err), err.c_str());
+        d_bf16_out = static_cast<uint16_t*>(w.dense_vram.alloc(static_cast<size_t>(R) * C * sizeof(uint16_t), 256));
+        w.lm_head.blocks = static_cast<uint8_t*>(w.dense_vram.alloc(w.lm_head.data_bytes(), 256));
+        w.lm_head.row_scales = static_cast<float*>(w.dense_vram.alloc(w.lm_head.row_scale_bytes(), 256));
+        auto h_bf16 = make_weights(hot_row);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bf16_out, h_bf16.data(), h_bf16.size() * sizeof(uint16_t), err), err.c_str());
+        EXTENSA_ASSERT_MSG(quantize_bf16_to_q6_32(d_bf16_out, w.lm_head.blocks, w.lm_head.row_scales, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+    };
+
+    // 1. Destroy + recreate lifecycle (simulating idle-sleep release + address reuse) with distinct weights.
+    const void* first_blocks = nullptr;
+    bool reused_addr = false;
+    {
+        Qwen4Weights w1;
+        uint16_t* d_bf16 = nullptr;
+        populate_weights(w1, d_bf16, 17u);
+        first_blocks = w1.lm_head.blocks;
+        EXTENSA_ASSERT(!q6_is_bitplane(w1.lm_head));
+        EXTENSA_ASSERT_MSG(q6_repack_bitplane_inplace(w1.lm_head, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        EXTENSA_ASSERT(q6_is_bitplane(w1.lm_head));
+        check_screened_argmax(w1.lm_head, 17);
+    }
+
+    {
+        Qwen4Weights w2;
+        uint16_t* d_bf16 = nullptr;
+        populate_weights(w2, d_bf16, 83u);
+        reused_addr = (w2.lm_head.blocks == first_blocks);
+        EXTENSA_ASSERT(!q6_is_bitplane(w2.lm_head));
+        EXTENSA_ASSERT_MSG(q6_repack_bitplane_inplace(w2.lm_head, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        EXTENSA_ASSERT(q6_is_bitplane(w2.lm_head));
+        check_screened_argmax(w2.lm_head, 83);
+
+        // 2. In-place re-quantize into the exact same blocks pointer WITHOUT manual unregister.
+        auto h_bf16_c = make_weights(119u);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bf16, h_bf16_c.data(), h_bf16_c.size() * sizeof(uint16_t), err), err.c_str());
+        EXTENSA_ASSERT_MSG(quantize_bf16_to_q6_32(d_bf16, w2.lm_head.blocks, w2.lm_head.row_scales, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT(!q6_is_bitplane(w2.lm_head));
+        EXTENSA_ASSERT_MSG(q6_repack_bitplane_inplace(w2.lm_head, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        EXTENSA_ASSERT(q6_is_bitplane(w2.lm_head));
+        check_screened_argmax(w2.lm_head, 119);
+
+        // 3. Same-object dense_vram reallocation (matching Qwen4Weights::load() reload sequence).
+        q6_unregister_bitplane(w2.lm_head.blocks);
+        w2.lm_head = {};
+        populate_weights(w2, d_bf16, 42u);
+        EXTENSA_ASSERT(!q6_is_bitplane(w2.lm_head));
+        EXTENSA_ASSERT_MSG(q6_repack_bitplane_inplace(w2.lm_head, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        EXTENSA_ASSERT(q6_is_bitplane(w2.lm_head));
+        check_screened_argmax(w2.lm_head, 42);
+
+        // 4. Global registry clear (called right before cuda_device_reset on idle sleep).
+        q6_clear_bitplane_registry();
+        EXTENSA_ASSERT(!q6_is_bitplane(w2.lm_head));
+    }
+
+    cuda_stream_destroy(stream);
+    std::printf("[PASS] q6_bitplane_lifecycle_reload_and_parity (reused_addr=%d)\n", reused_addr ? 1 : 0);
+}
 static void test_phase9a_screened_lmhead_exact_and_bench() {
     using namespace extensa;
     using namespace extensa::ops;
@@ -3605,6 +3746,7 @@ void test_phase3_decode_spec_promo_and_partial_pin() {
 
     // 5. Phase 9A bit-exact screened lm_head + Phase 10A/10B online cost model & Markov Branch-B re-anchoring
     test_q6_bitplane_registry_lifecycle();
+    test_q6_bitplane_lifecycle_reload_and_parity();
     test_phase9a_screened_lmhead_exact_and_bench();
     test_phase10_cost_model_and_reanchor();
 }

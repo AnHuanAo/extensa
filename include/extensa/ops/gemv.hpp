@@ -106,6 +106,7 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
 bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err);
 bool q6_is_bitplane(const Q6Matrix& w);
 void q6_unregister_bitplane(const void* blocks_ptr);
+void q6_clear_bitplane_registry();
 
 // Runtime toggle for Phase 9A bit-exact screened lm_head (EXTENSA_SCREENED_LMHEAD=1/0, default 1).
 bool screened_lmhead_enabled();

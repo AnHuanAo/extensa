@@ -940,6 +940,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         engine.reset();
         drafter.reset();
         weights.reset();
+        ops::q6_clear_bitplane_registry();
         ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
         cuda_device_reset();
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
@@ -1353,6 +1354,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
         facade = server::ServeEngine{};
         engine.reset();
         weights.reset();
+        ops::q6_clear_bitplane_registry();
         ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
         cuda_device_reset();
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");

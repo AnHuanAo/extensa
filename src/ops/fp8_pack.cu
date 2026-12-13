@@ -1,5 +1,6 @@
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemv.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -473,6 +474,8 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
         err = "quantize_bf16_to_q6_32 requires cols % 1024 == 0";
         return false;
     }
+    // Overwriting dst_blocks_dev with standard Q6Block1024Pod layout invalidates any stale bit-plane metadata.
+    q6_unregister_bitplane(dst_blocks_dev);
     bf16_to_q6_32_kernel<<<rows, 256u>>>(
         static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
     const cudaError_t st = cudaGetLastError();
