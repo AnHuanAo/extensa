@@ -1224,7 +1224,7 @@ bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std:
     return true;
 }
 
-bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
+bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten) {
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
     const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
@@ -1284,6 +1284,9 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
             }
             active_expert_slots_ = new_active;
             if (free_slot_cursor_ > active_expert_slots_) free_slot_cursor_ = active_expert_slots_;
+            if (deferred_active_slots_ != 0xFFFFFFFFu && deferred_active_slots_ >= active_expert_slots_) {
+                deferred_active_slots_ = 0xFFFFFFFFu;
+            }
             d_idx_scores_ =
                 reinterpret_cast<float*>(cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes);
             d_idx_scores_cap_blocks_ = full_blocks;
@@ -1319,6 +1322,9 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
         }
         active_expert_slots_ = new_active;
         if (free_slot_cursor_ > active_expert_slots_) free_slot_cursor_ = active_expert_slots_;
+        if (deferred_active_slots_ != 0xFFFFFFFFu && deferred_active_slots_ >= active_expert_slots_) {
+            deferred_active_slots_ = 0xFFFFFFFFu;
+        }
         uint8_t* chunk_base = cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes;
         for (uint32_t k = idx_pages_per_chunk - 1u; k >= 1u; --k) {
             free_idx_vram_pool_.push_back(chunk_base + static_cast<uint64_t>(k) * idx_page_bytes);
@@ -1353,6 +1359,9 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
             }
             active_expert_slots_ = new_active;
             if (free_slot_cursor_ > active_expert_slots_) free_slot_cursor_ = active_expert_slots_;
+            if (deferred_active_slots_ != 0xFFFFFFFFu && deferred_active_slots_ >= active_expert_slots_) {
+                deferred_active_slots_ = 0xFFFFFFFFu;
+            }
 
             uint8_t* dev_p = cache_base + static_cast<uint64_t>(new_active) * S::kExpertSlotBytes;
             kv_pages_[p] = KvPageMeta{true, vram_kv_pages_, nullptr, dev_p, nullptr, nullptr, -1};
@@ -1387,22 +1396,30 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
             bool spilled_direct_to_nvme = false;
 
             if (want_nvme_spill) {
-                // Find the oldest immutable host-resident page to spill to NVMe and reuse its pinned host buffer!
-                int32_t host_victim = -1;
-                const uint32_t active_write_page =
+                // Defense-in-depth: NEVER spill any page >= write_start_page (max(pos_, 0) / 1024) to NVMe during
+                // live prefill/decode, because upcoming qsa_prep_qkv_rope_* kernels will write directly into
+                // d_kv_page_ptrs_[write_start_page .. needed_pages - 1]!
+                // Only checkpoint restore (allow_spill_unwritten=true) may pre-assign NVMe slots to unwritten pages.
+                const uint32_t write_start_page =
                     static_cast<uint32_t>(std::max<int32_t>(pos_, 0)) / KV::kPageTokens;
+                const uint32_t spill_limit =
+                    allow_spill_unwritten ? allocated_kv_pages_ : std::min<uint32_t>(allocated_kv_pages_, write_start_page);
+
+                // Find the oldest immutable host-resident page (< spill_limit) to spill to NVMe and reuse its pinned host buffer!
+                int32_t host_victim = -1;
                 auto find_host_victim = [&](uint32_t lo, uint32_t hi) -> int32_t {
                     for (uint32_t i = lo; i < hi; ++i) {
                         if (!kv_pages_[i].in_vram && kv_pages_[i].host_ptr != nullptr && kv_pages_[i].nvme_slot < 0) {
-                            if (cold < 0 && i == active_write_page) continue;
                             return static_cast<int32_t>(i);
                         }
                     }
                     return -1;
                 };
-                host_victim = find_host_victim(start_idx, allocated_kv_pages_);
-                if (host_victim < 0 && start_idx > 0u) {
-                    host_victim = find_host_victim(0u, start_idx);
+                if (spill_limit > start_idx) {
+                    host_victim = find_host_victim(start_idx, spill_limit);
+                }
+                if (host_victim < 0 && spill_limit > 0u) {
+                    host_victim = find_host_victim(0u, std::min<uint32_t>(start_idx, spill_limit));
                 }
 
                 if (host_victim >= 0) {
@@ -1441,7 +1458,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err) {
                     nvme_page_mask_[static_cast<uint32_t>(host_victim) >> 6] |=
                         (1ull << (static_cast<uint32_t>(host_victim) & 63u));
                     ++stats_.nvme_kv_page_spills;
-                } else if (cold >= 0) {
+                } else if (cold >= 0 && static_cast<uint32_t>(cold) < spill_limit) {
                     // Direct VRAM -> NVMe spill (e.g. EXTENSA_KV_HOST_CAP_PAGES=0): keep 0 resident host pages!
                     if (!cuda_stream_sync(stream_, err)) return false;
                     if (!open_nvme_spill_file(err)) return false;

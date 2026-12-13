@@ -1184,11 +1184,11 @@ void test_phase11_auto_config() {
             using S = Qwen4A3BShape;
             using KV = kernels::QsaKvView;
 
-            // 2a. Policy unit checks for should_spill_kv_page_to_nvme
+            // 2a. Policy unit checks for should_spill_kv_page_to_nvme (2.5 GiB headroom matching PinnedArena)
             constexpr uint64_t kQ4Page = KV::kQ4PageBytes;
-            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(433u, UINT32_MAX, 7ull << 30, kQ4Page, true));   // 512K INT4 on 32GB: NO spill
-            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(700u, UINT32_MAX, 3ull << 30, kQ4Page, true));    // < 4GiB avail: SPILL
-            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(700u, UINT32_MAX, 3ull << 30, kQ4Page, false));  // disabled toggle: NO spill
+            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(433u, UINT32_MAX, 3500ull << 20, kQ4Page, true));  // 512K INT4 on 30GB: NO spill
+            EXTENSA_ASSERT(should_spill_kv_page_to_nvme(700u, UINT32_MAX, 2048ull << 20, kQ4Page, true));   // < 2.5GiB avail: SPILL
+            EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(700u, UINT32_MAX, 2048ull << 20, kQ4Page, false)); // disabled toggle: NO spill
             EXTENSA_ASSERT(!should_spill_kv_page_to_nvme(3u, 4u, 20ull << 30, kQ4Page, true));
             EXTENSA_ASSERT(should_spill_kv_page_to_nvme(4u, 4u, 20ull << 30, kQ4Page, true));
             EXTENSA_ASSERT(should_spill_kv_page_to_nvme(0u, 0u, 20ull << 30, kQ4Page, true));
@@ -1268,7 +1268,7 @@ void test_phase11_auto_config() {
                     }
                 };
                 for (uint32_t p = 0; p < kPagesToWrite; ++p) {
-                    EXTENSA_ASSERT_MSG(eng.ensure_kv_pages((p + 1u) * KV::kPageTokens, err), err.c_str());
+                    EXTENSA_ASSERT_MSG(eng.ensure_kv_pages((p + 1u) * KV::kPageTokens, err, /*allow_spill_unwritten=*/true), err.c_str());
                     uint8_t* dev_p = nullptr;
                     const auto kv = eng.kv_view(0u);
                     EXTENSA_ASSERT_MSG(cuda_copy_d2h(&dev_p, kv.pages + p, sizeof(uint8_t*), err), err.c_str());
@@ -1330,7 +1330,7 @@ void test_phase11_auto_config() {
                 EXTENSA_ASSERT(eng.stats().nvme_kv_page_reads == 4u * S::kNumQsaLayers);
 
                 // Cross 128K (129 pages) -> d_idx_scores_ grows dynamically to full 1M capacity!
-                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(132096u, err), err.c_str());
+                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(132096u, err, /*allow_spill_unwritten=*/true), err.c_str());
                 EXTENSA_ASSERT(eng.allocated_kv_pages() == 129u);
                 EXTENSA_ASSERT(eng.idx_scores_cap_blocks() > cap_1m);
                 EXTENSA_ASSERT(eng.host_kv_pages() == 2u);
@@ -1348,16 +1348,37 @@ void test_phase11_auto_config() {
                 EXTENSA_ASSERT(eng.active_expert_slots() == kTestSlots);
             }
 
-            // 2d. Also verify direct VRAM -> NVMe spill when EXTENSA_KV_HOST_CAP_PAGES=0
+            // 2d. Also verify direct VRAM -> NVMe spill when EXTENSA_KV_HOST_CAP_PAGES=0 (restore/written mode)
             compat::set_env("EXTENSA_KV_HOST_CAP_PAGES", "0");
             {
                 Qwen4Engine eng;
                 EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
-                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(7u * KV::kPageTokens, err), err.c_str());
+                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(7u * KV::kPageTokens, err, /*allow_spill_unwritten=*/true), err.c_str());
                 EXTENSA_ASSERT(eng.vram_kv_pages() == 4u && eng.host_kv_pages() == 0u && eng.nvme_spilled_pages() == 3u);
                 EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
                 EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u && eng.free_host_kv_pool_pages() == 0u &&
                                eng.active_expert_slots() == kTestSlots);
+            }
+
+            // 2e. Defense-in-depth write-page guard: live prefill/decode (allow_spill_unwritten=false, pos_=0)
+            // MUST NEVER spill any page >= pos_/1024 to NVMe or leave d_kv_page_ptrs_[p] == nullptr, even with cap=0 or 2!
+            for (const char* cap_str : {"2", "0"}) {
+                compat::set_env("EXTENSA_KV_HOST_CAP_PAGES", cap_str);
+                Qwen4Engine eng;
+                EXTENSA_ASSERT_MSG(eng.init(&synth_w, 1048576u, err, nullptr, 64, 1, /*q4_kv=*/true), err.c_str());
+                constexpr uint32_t kChunkPages = 16u;
+                EXTENSA_ASSERT_MSG(eng.ensure_kv_pages(kChunkPages * KV::kPageTokens, err), err.c_str());
+                EXTENSA_ASSERT(eng.allocated_kv_pages() == kChunkPages);
+                EXTENSA_ASSERT(eng.nvme_spilled_pages() == 0u);
+                EXTENSA_ASSERT(!eng.has_nvme_spilled_kv());
+                std::vector<uint8_t*> dev_ptrs(kChunkPages, nullptr);
+                const auto kv = eng.kv_view(0u);
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(dev_ptrs.data(), kv.pages, kChunkPages * sizeof(uint8_t*), err), err.c_str());
+                for (uint32_t p = 0u; p < kChunkPages; ++p) {
+                    EXTENSA_ASSERT(dev_ptrs[p] != nullptr);
+                }
+                EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+                EXTENSA_ASSERT(eng.free_host_kv_pool_pages() == 0u && eng.active_expert_slots() == kTestSlots);
             }
 
             restore_env();

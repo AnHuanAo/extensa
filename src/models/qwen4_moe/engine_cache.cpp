@@ -222,7 +222,9 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 if (!flush_deferred_borrowed_slots(perr)) return false;
                 if (!release_kv_pages(perr, /*reclaim_host_pool=*/false)) return false;
                 if (hdr_info.pos > 0) {
-                    if (!ensure_kv_pages(static_cast<uint32_t>(hdr_info.pos), perr)) return false;
+                    if (!ensure_kv_pages(static_cast<uint32_t>(hdr_info.pos), perr, /*allow_spill_unwritten=*/true)) {
+                        return false;
+                    }
                 }
                 trim_host_kv_pool(0u);
                 if (!cuda_copy_h2d_async(d_state_base_, hdr_info.state_bytes.data(), state_zero_bytes_, stream_, perr)) {
@@ -331,7 +333,7 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     if (!flush_deferred_borrowed_slots(err)) return false;
     if (!release_kv_pages(err, /*reclaim_host_pool=*/false)) return false;
     if (cp.pos > 0) {
-        if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err)) return false;
+        if (!ensure_kv_pages(static_cast<uint32_t>(cp.pos), err, /*allow_spill_unwritten=*/true)) return false;
     }
     // Phase 13A: Immediately return any excess pinned host KV pages left over from a longer previous run!
     trim_host_kv_pool(0u);

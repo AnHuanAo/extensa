@@ -174,7 +174,7 @@ inline bool should_spill_kv_page_to_nvme(uint32_t current_host_pages,
                                          uint64_t mem_avail_bytes,
                                          uint64_t page_bytes,
                                          bool nvme_spill_enabled = true,
-                                         uint64_t min_free_ram_bytes = (4ull << 30)) {
+                                         uint64_t min_free_ram_bytes = (2560ull << 20)) {
     if (!nvme_spill_enabled) return false;
     if (explicit_host_cap != UINT32_MAX) {
         return current_host_pages >= explicit_host_cap;
@@ -243,7 +243,7 @@ public:
     static constexpr uint32_t kStaticIdxScoresMaxCtx = 131072u;
     static constexpr size_t kMaxGpuPenUnique = 65536u;
     static constexpr uint32_t kNvmeStageChunkSlots = 64u;
-    static constexpr uint64_t kNvmeKvSpillMinFreeRamBytes = 4ull << 30;
+    static constexpr uint64_t kNvmeKvSpillMinFreeRamBytes = 2560ull << 20;  // 2.5 GiB OS headroom (matches PinnedArena)
     static constexpr uint64_t kNvmeKvSpillMinFreeDiskBytes = 4ull << 30;
 
     bool init(Qwen4Weights* weights,
@@ -371,7 +371,7 @@ public:
                              bool compact_blocks,
                              uint32_t max_token_pos,
                              std::string& err);
-    bool ensure_kv_pages(uint32_t needed_tokens, std::string& err);
+    bool ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten = false);
     bool release_kv_pages(std::string& err, bool reclaim_host_pool = true);
     kernels::QsaKvView kv_view(uint32_t qsa_layer) const {
         return kernels::QsaKvView{d_kv_page_ptrs_, qsa_layer, d_idx_page_ptrs_, q4_kv_, /*idx_fp8=*/true};
