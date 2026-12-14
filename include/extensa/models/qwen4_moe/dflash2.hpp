@@ -34,13 +34,16 @@ struct DFlash2Config {
 
 struct DFlash2LayerWeights {
     ops::Nvfp4Matrix q;      // Four-over-Six NVFP4 [2048, 2048]
-    ops::Q6Matrix kv;        // Fused Q6_32 K+V [512, 2048] (single 32-CTA launch vs 2x16!)
+    ops::Q6Matrix kv;        // Fused Q6_32 K+V [512, 2048] (when EXTENSA_DF2_NVFP4_ALL=0)
+    ops::Nvfp4Matrix kv_fp4; // Fused NVFP4 (4/6) K+V [512, 2048] (when EXTENSA_DF2_NVFP4_ALL=1)
     ops::Nvfp4Matrix o;      // Four-over-Six NVFP4 [2048, 2048]
     ops::Nvfp4Matrix gate;   // Four-over-Six NVFP4 [6144, 2048]
     ops::Nvfp4Matrix up;     // Four-over-Six NVFP4 [6144, 2048]
     ops::Nvfp4Matrix down;   // Four-over-Six NVFP4 [2048, 6144]
     ops::Q6Matrix conv_a;    // Q6_32 [4 * groups, hidden]
+    ops::Nvfp4Matrix conv_a_fp4;
     ops::Q6Matrix conv_f;    // Q6_32 [4 * groups, hidden]
+    ops::Nvfp4Matrix conv_f_fp4;
     float* input_ln{nullptr};
     float* post_ln{nullptr};
     float* q_norm{nullptr};
@@ -134,6 +137,62 @@ struct ReAnchorState {
     static bool enabled();
 };
 
+// Phase 14B: Adaptive SAM-Skip DFlash2 controller (EXTENSA_SAM_SKIP_DRAFT=1/0, default 1;
+// EXTENSA_SAM_SKIP_MIN_MATCH, default 5). Tracks live per-mode acceptance EMA, context-scaled
+// match confidence, full-window verbatim streak (V<=8 -> V<=16 escalation), and fast backoff to
+// hybrid DFlash2 + SAM Branch B when recent SAM-skip acceptance drops below 50%.
+struct SamSkipController {
+    float acc_ema{0.65f};
+    uint32_t obs{0u};
+    uint32_t cooldown_rounds{0u};
+    uint32_t skip_rounds{0u};
+    uint32_t backoff_events{0u};
+    uint32_t consecutive_full_hits{0u};
+    uint32_t momentum_rounds{0u};
+    uint32_t miss_streak{0u};
+
+    void reset() {
+        acc_ema = 0.65f;
+        obs = 0u;
+        cooldown_rounds = 0u;
+        skip_rounds = 0u;
+        backoff_events = 0u;
+        consecutive_full_hits = 0u;
+        momentum_rounds = 0u;
+        miss_streak = 0u;
+    }
+
+    static bool env_enabled();
+    static uint32_t env_min_match();
+    static bool env_min_match_explicit();
+
+    // Decide whether a SAM match of `match_len` should skip DFlash2 GPU drafting this round.
+    bool should_skip(uint32_t match_len,
+                     uint32_t min_match,
+                     bool stochastic,
+                     size_t context_len = 0u,
+                     bool explicit_min = false) const;
+
+    // Only escalate verify window beyond the N=8 Blackwell TC sweet spot (up to V=16) after a
+    // verified full-window verbatim hit streak so partial code edits never pay 2x B=16 MoE/dense cost.
+    bool allow_wide_window(uint32_t match_len, uint32_t min_match, bool stochastic) const;
+
+    // Record the outcome of a SAM-skip round (updating acc_ema, full-hit streak, and backoff).
+    void observe_skip(uint32_t n_draft_verify, uint32_t matched_drafts);
+
+    // Record a Hybrid DFlash2 + SAM Branch B win (immediately wakes from backoff and grants momentum).
+    void observe_branch_b_win(uint32_t matched_drafts);
+
+    // Tick down cooldown & momentum on non-SAM-skip rounds so prose -> code transitions re-probe cleanly.
+    void tick_dflash_round();
+};
+
+// Phase 14B runtime toggles (read dynamically so tests and A/B harnesses can flip env vars cleanly).
+bool df2_fast_enabled();
+bool df2_nvfp4_all_enabled();
+bool df2_hi4_lmhead_enabled();
+bool decode_fuse_v2_enabled();
+
 class DFlash2Drafter {
 public:
     DFlash2Drafter() = default;
@@ -204,6 +263,11 @@ public:
     // Phase 10B opt-in rejected-row re-anchor state and Markov Branch-B continuation from last draft().
     ReAnchorState& reanchor_state() { return reanchor_state_; }
     const ReAnchorState& reanchor_state() const { return reanchor_state_; }
+
+    // Phase 14B adaptive SAM-skip controllers (separate EMAs for greedy vs stochastic decode).
+    SamSkipController& sam_skip(bool stochastic) { return stochastic ? sam_skip_stoch_ : sam_skip_greedy_; }
+    const SamSkipController& sam_skip(bool stochastic) const { return stochastic ? sam_skip_stoch_ : sam_skip_greedy_; }
+    bool nvfp4_all_active() const { return nvfp4_all_active_; }
     uint32_t last_pos0_alt_cont(int32_t out_ids[2], float out_probs[2]) const {
         if (out_ids) { out_ids[0] = last_alt_cont_[0]; out_ids[1] = last_alt_cont_[1]; }
         if (out_probs) { out_probs[0] = last_alt_cont_probs_[0]; out_probs[1] = last_alt_cont_probs_[1]; }
@@ -249,12 +313,15 @@ private:
         bool stochastic{false};
         bool pdl_active{false};
         bool reanchor{false};
+        bool df2_fast{false};
+        bool df2_hi4{false};
         const void* pen_ids{nullptr};
         const void* pen_counts{nullptr};
     };
 
     DFlash2Config cfg_{};
     bool loaded_{false};
+    bool nvfp4_all_active_{false};
     double load_sec_{0.0};
     uint32_t ring_cap_{2112};
 
@@ -262,7 +329,9 @@ private:
     VramArena runtime_vram_;
 
     ops::Q6Matrix fc_;
+    ops::Nvfp4Matrix fc_fp4_;
     ops::Q6Matrix sel_h_;
+    ops::Nvfp4Matrix sel_h_fp4_;
     float* hidden_norm_{nullptr};
     float* norm_{nullptr};
     std::vector<DFlash2LayerWeights> layers_;
@@ -345,6 +414,8 @@ private:
     SpecCostModel cost_model_greedy_{};
     SpecCostModel cost_model_stoch_{};
     ReAnchorState reanchor_state_{};
+    SamSkipController sam_skip_greedy_{};
+    SamSkipController sam_skip_stoch_{};
     int32_t last_alt_cont_[2]{-1, -1};
     float last_alt_cont_probs_[2]{0.0f, 0.0f};
     uint32_t last_alt_cont_len_{0u};
@@ -539,6 +610,81 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 DraftPosDist* out_dists_dev,
                                 void* stream,
                                 std::string& err);
+
+// Phase 14B: Zero-extra-VRAM 4-bit Plane-0 draft lm_head GEMV over bit-plane Q6_32 lm_head.
+// Reads ONLY Plane 0 (hi4 + gs = 68% of bytes, unbiased midpoint bias 1054.5f) on sm_80+; returns false
+// only on CUDA error (falls back cleanly to ops::gemv_q6_batch when unsupported).
+bool draft_lmhead_hi4_batch(const ops::Q6Matrix& w,
+                            const float* x_dev,
+                            float* y_dev,
+                            uint32_t rows,
+                            uint32_t batch,
+                            void* stream,
+                            std::string& err,
+                            bool* out_used_hi4 = nullptr);
+
+// Phase 14B: Decode Per-Layer Kernel Fusions (EXTENSA_DECODE_FUSE_V2=1/0, default 1; 100% bit-exact FP32):
+// 1. Fused GDN 4-tap causal conv1d + SiLU + Q/K L2-norm + alpha/beta gate/beta preprocess in ONE launch!
+//    Replaces gdn_conv_silu_window + gdn_preprocess_window across 30 GDN layers (-30 launches, -7.86 MB traffic/round).
+bool gdn_conv_silu_preprocess_window(float* hist_dev,
+                                     const float* qkv_in_dev,
+                                     const float* conv_w_dev,
+                                     float* qkv_out_dev,
+                                     const float* alpha_dev,
+                                     const float* beta_in_dev,
+                                     const float* dt_bias_dev,
+                                     const float* a_negexp_dev,
+                                     float* gate_out_dev,
+                                     float* beta_out_dev,
+                                     uint32_t batch,
+                                     uint32_t qkv_stride,
+                                     uint32_t key_dim,
+                                     uint32_t h_k,
+                                     uint32_t h_v,
+                                     uint32_t head_dim,
+                                     float eps,
+                                     void* stream,
+                                     std::string& err,
+                                     bool write_hist = true,
+                                     uint32_t branch_split = 0u);
+
+// 2. Fused MoE Router Top-8 + Device Route Plan in ONE 1-CTA x 256-thread PDL launch (1 <= batch <= 16).
+//    Replaces moe_router_top8 + moe_plan_route_batch across 40 layers (-40 launches + zero router_ids/weights reload).
+bool moe_router_top8_and_plan_batch(const float* logits_dev,
+                                    int32_t* ids_dev,
+                                    float* weights_dev,
+                                    const int32_t* layer_expert_to_slot_dev,
+                                    const uint8_t* cache_base,
+                                    uint64_t slot_bytes,
+                                    uint32_t batch,
+                                    const uint8_t** out_unique_slots_dev,
+                                    uint32_t* out_unique_off_dev,
+                                    uint32_t* out_unique_cnt_dev,
+                                    uint32_t* out_pair_tok_dev,
+                                    float* out_pair_w_dev,
+                                    uint32_t* out_num_unique_hits_dev,
+                                    void* stream,
+                                    std::string& err);
+
+// 3. Fused MoE Combine (GPU hits + optional CPU misses + gated shared expert) + HC Post-Residual + Optional Next RMSNorm.
+//    Replaces add_gated_shared_batch + gr_post_residual[_rmsnorm] across 40 layers (-40 launches, eliminates d_b_block_out_ R/W).
+//    When next_gamma_dev == nullptr or xn_out_dev == nullptr, performs combine + post-residual write to R_dev only.
+bool moe_combine_post_residual_rmsnorm(float* R_dev,
+                                       const float* routed_out_dev,
+                                       const float* shared_out_dev,
+                                       const float* shared_gate_scalars_dev,
+                                       const float* cpu_out_dev,
+                                       uint32_t has_gpu_mask,
+                                       uint32_t has_cpu_mask,
+                                       const float* inject_dev,
+                                       const float* next_gamma_dev,
+                                       float* xn_out_dev,
+                                       uint32_t hidden,
+                                       uint32_t hc,
+                                       float eps,
+                                       uint32_t batch,
+                                       void* stream,
+                                       std::string& err);
 
 }  // namespace dflash2_kernels
 

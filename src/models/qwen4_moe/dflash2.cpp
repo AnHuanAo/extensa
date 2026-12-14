@@ -403,6 +403,151 @@ bool ReAnchorState::enabled() {
     return false;
 }
 
+bool SamSkipController::env_enabled() {
+    const char* env = std::getenv("EXTENSA_SAM_SKIP_DRAFT");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+uint32_t SamSkipController::env_min_match() {
+    const char* env = std::getenv("EXTENSA_SAM_SKIP_MIN_MATCH");
+    if (env != nullptr && env[0] != '\0') {
+        const int v = std::atoi(env);
+        return static_cast<uint32_t>(std::clamp(v, 3, 64));
+    }
+    return 5u;
+}
+
+bool SamSkipController::env_min_match_explicit() {
+    const char* env = std::getenv("EXTENSA_SAM_SKIP_MIN_MATCH");
+    return (env != nullptr && env[0] != '\0');
+}
+
+bool SamSkipController::should_skip(uint32_t match_len,
+                                    uint32_t min_match,
+                                    bool stochastic,
+                                    size_t context_len,
+                                    bool explicit_min) const {
+    uint32_t eff_min = min_match;
+    if (!explicit_min && momentum_rounds == 0u) {
+        // Long documents (e.g. 8K+ technical docs) produce coincidental 5..7-token n-gram matches during
+        // summarization/prose; keep those on zero-risk Hybrid DFlash2+SAM Branch B unless match_len >= 8
+        // or SAM has already proved verbatim copy momentum!
+        if (context_len >= 4096u) {
+            eff_min = std::max<uint32_t>(eff_min, 8u);
+        } else if (context_len >= 1024u) {
+            eff_min = std::max<uint32_t>(eff_min, 6u);
+        }
+    }
+    if (stochastic) {
+        const uint32_t stoch_min = std::max<uint32_t>(eff_min + 2u, 8u);
+        if (match_len < stoch_min) return false;
+        if (cooldown_rounds > 0u) return false;
+        if (obs >= 1u && acc_ema < 0.50f) return false;
+        return true;
+    }
+    if (match_len < eff_min) return false;
+    // During backoff cooldown, require an unmistakable verbatim match (>= eff_min + 5, e.g. >= 10..13 tokens)
+    // unless we haven't had repeated misses.
+    if (cooldown_rounds > 0u) {
+        if (miss_streak >= 2u || match_len < eff_min + 5u) return false;
+        return true;
+    }
+    if (obs >= 1u && acc_ema < 0.50f) return false;
+    return true;
+}
+
+bool SamSkipController::allow_wide_window(uint32_t match_len, uint32_t min_match, bool stochastic) const {
+    if (stochastic) return false;
+    return (consecutive_full_hits >= 1u && match_len >= std::max<uint32_t>(min_match + 5u, 10u));
+}
+
+void SamSkipController::observe_skip(uint32_t n_draft_verify, uint32_t matched_drafts) {
+    ++skip_rounds;
+    ++obs;
+    const uint32_t denom = std::max<uint32_t>(1u, std::min<uint32_t>(n_draft_verify, 7u));
+    const float r_acc = (matched_drafts >= 4u)
+        ? 1.0f
+        : std::min(1.0f, static_cast<float>(matched_drafts) / static_cast<float>(denom));
+    const float alpha = 0.40f;
+    acc_ema = (1.0f - alpha) * acc_ema + alpha * r_acc;
+
+    if (n_draft_verify >= 7u && matched_drafts >= 7u) {
+        ++consecutive_full_hits;
+    } else {
+        consecutive_full_hits = 0u;
+    }
+
+    if (matched_drafts >= 4u) {
+        momentum_rounds = 4u;
+        miss_streak = 0u;
+        cooldown_rounds = 0u;
+    } else if (acc_ema < 0.50f || matched_drafts <= 1u) {
+        momentum_rounds = 0u;
+        ++miss_streak;
+        const uint32_t shift = std::min<uint32_t>(miss_streak - 1u, 2u);
+        cooldown_rounds = 24u << shift;  // 24 -> 48 -> 96 rounds on repeated false-positive prose hits
+        if (acc_ema >= 0.50f) acc_ema = 0.45f;
+        ++backoff_events;
+    }
+}
+
+void SamSkipController::observe_branch_b_win(uint32_t matched_drafts) {
+    if (matched_drafts >= 2u) {
+        cooldown_rounds = 0u;
+        miss_streak = 0u;
+        momentum_rounds = 4u;
+        if (acc_ema < 0.70f) acc_ema = 0.70f;
+    }
+}
+
+void SamSkipController::tick_dflash_round() {
+    consecutive_full_hits = 0u;
+    if (momentum_rounds > 0u) --momentum_rounds;
+    if (cooldown_rounds > 0u) {
+        --cooldown_rounds;
+        if (cooldown_rounds == 0u && acc_ema < 0.55f) {
+            acc_ema = 0.55f;
+        }
+    }
+}
+
+bool df2_fast_enabled() {
+    const char* env = std::getenv("EXTENSA_DF2_FAST");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool df2_nvfp4_all_enabled() {
+    if (!df2_fast_enabled()) return false;
+    const char* env = std::getenv("EXTENSA_DF2_NVFP4_ALL");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool df2_hi4_lmhead_enabled() {
+    if (!df2_fast_enabled()) return false;
+    const char* env = std::getenv("EXTENSA_DF2_HI4_LMHEAD");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return false;
+}
+
+bool decode_fuse_v2_enabled() {
+    const char* env = std::getenv("EXTENSA_DECODE_FUSE_V2");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
 void DFlash2Drafter::release() {
@@ -457,6 +602,7 @@ void DFlash2Drafter::release() {
     layers_.clear();
     d_ring_k_.clear();
     d_ring_v_.clear();
+    nvfp4_all_active_ = false;
     loaded_ = false;
 }
 
@@ -603,15 +749,22 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
         if (!ar.read_tensor(*t_succ, host_succ_cb_.data(), err)) return false;
     }
 
-    // 2. Allocate compact NVFP4 (4/6) + Q6_32 weight VRAM arena (~152 MiB, Stage 4 Q4+R3 saves ~9.5 MiB!)
+    // 2. Allocate compact NVFP4 (4/6) + optional Q6_32 weight VRAM arena (~144 MiB with NVFP4-all, saving ~8.15 MiB!)
+    nvfp4_all_active_ = df2_nvfp4_all_enabled() && ((H * NT) % 64u == 0u) && ((H % 64u) == 0u);
     const uint64_t fc_elems = static_cast<uint64_t>(H) * (H * NT);
-    const uint64_t fc_q6_bytes = (fc_elems * 25ull) / 32ull;
-    const uint64_t sel_q6_bytes = (static_cast<uint64_t>(cfg_.selector_rank) * H * 25ull) / 32ull;
+    const uint64_t sel_elems = static_cast<uint64_t>(cfg_.selector_rank) * H;
+    const uint64_t fc_bytes = nvfp4_all_active_ ? ((fc_elems >> 1) + (fc_elems >> 4) + H * 4ull)
+                                                : ((fc_elems * 25ull) / 32ull);
+    const uint64_t sel_bytes = nvfp4_all_active_ ? ((sel_elems >> 1) + (sel_elems >> 4) + cfg_.selector_rank * 4ull)
+                                                 : ((sel_elems * 25ull) / 32ull);
     const uint64_t per_layer_nvfp4_params = static_cast<uint64_t>(AQ) * H + static_cast<uint64_t>(H) * AQ + 3ull * FF * H;
+    const uint64_t per_layer_small_params = 2ull * KV * H + 2ull * conv_out * H;
     const uint64_t per_layer_nvfp4_bytes = (per_layer_nvfp4_params >> 1) + (per_layer_nvfp4_params >> 4);
-    const uint64_t per_layer_q6 = ((2ull * KV * H + 2ull * conv_out * H) * 25ull) / 32ull;
-    const uint64_t weights_cap = fc_q6_bytes + sel_q6_bytes +
-                                 cfg_.num_hidden_layers * (per_layer_nvfp4_bytes + per_layer_q6) + (1280ull << 10);
+    const uint64_t per_layer_small_bytes = nvfp4_all_active_
+        ? ((per_layer_small_params >> 1) + (per_layer_small_params >> 4) + (2ull * KV + 2ull * conv_out) * 4ull)
+        : ((per_layer_small_params * 25ull) / 32ull);
+    const uint64_t weights_cap = fc_bytes + sel_bytes +
+                                 cfg_.num_hidden_layers * (per_layer_nvfp4_bytes + per_layer_small_bytes) + (1536ull << 10);
     if (!weights_vram_.init(weights_cap, err)) return false;
 
     {
@@ -687,6 +840,36 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
             return ops::quantize_bf16_to_nvfp4_46(tmp, out.data, out.group_scales, out.row_scales, rows, cols, err);
         };
 
+        auto load_nvfp4_pair = [&](const std::string& name_a, const std::string& name_b,
+                                   uint32_t rows_each, uint32_t cols, ops::Nvfp4Matrix& out) -> bool {
+            const TensorInfo* ta = ar.find(name_a);
+            const TensorInfo* tb = ar.find(name_b);
+            if (!ta || ta->dtype != DType::BF16 || ta->shape.size() != 2 ||
+                static_cast<uint32_t>(ta->shape[0]) != rows_each || static_cast<uint32_t>(ta->shape[1]) != cols) {
+                err = "dflash2: missing/mismatch NVFP4 tensor " + name_a;
+                return false;
+            }
+            if (!tb || tb->dtype != DType::BF16 || tb->shape.size() != 2 ||
+                static_cast<uint32_t>(tb->shape[0]) != rows_each || static_cast<uint32_t>(tb->shape[1]) != cols) {
+                err = "dflash2: missing/mismatch NVFP4 tensor " + name_b;
+                return false;
+            }
+            const uint8_t* ptr_a = ar.tensor_ptr(*ta, err);
+            if (!ptr_a) return false;
+            const uint8_t* ptr_b = ar.tensor_ptr(*tb, err);
+            if (!ptr_b) return false;
+            staging.reset();
+            auto* tmp = static_cast<uint8_t*>(staging.alloc(ta->nbytes + tb->nbytes, 256));
+            if (!cuda_copy_h2d(tmp, ptr_a, ta->nbytes, err)) return false;
+            if (!cuda_copy_h2d(tmp + ta->nbytes, ptr_b, tb->nbytes, err)) return false;
+            out.rows = 2u * rows_each;
+            out.cols = cols;
+            out.data = static_cast<uint8_t*>(weights_vram_.alloc(out.data_bytes(), 256));
+            out.group_scales = static_cast<uint8_t*>(weights_vram_.alloc(out.group_scale_bytes(), 256));
+            out.row_scales = static_cast<float*>(weights_vram_.alloc(out.row_scale_bytes(), 256));
+            return ops::quantize_bf16_to_nvfp4_46(tmp, out.data, out.group_scales, out.row_scales, out.rows, cols, err);
+        };
+
         auto load_f32 = [&](const std::string& name, uint64_t expected_elems, float*& out_dev) -> bool {
             const TensorInfo* t = ar.find(name);
             if (!t || (t->dtype != DType::BF16 && t->dtype != DType::F32) ||
@@ -707,8 +890,13 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
             return cuda_copy_h2d(out_dev, host.data(), expected_elems * sizeof(float), err);
         };
 
-        if (!load_q6("fc.weight", H, H * NT, fc_)) return false;
-        if (!load_q6("candidate_selector.hidden_projection.weight", cfg_.selector_rank, H, sel_h_)) return false;
+        if (nvfp4_all_active_) {
+            if (!load_nvfp4("fc.weight", H, H * NT, fc_fp4_)) return false;
+            if (!load_nvfp4("candidate_selector.hidden_projection.weight", cfg_.selector_rank, H, sel_h_fp4_)) return false;
+        } else {
+            if (!load_q6("fc.weight", H, H * NT, fc_)) return false;
+            if (!load_q6("candidate_selector.hidden_projection.weight", cfg_.selector_rank, H, sel_h_)) return false;
+        }
         if (!load_f32("hidden_norm.weight", H, hidden_norm_)) return false;
         if (!load_f32("norm.weight", H, norm_)) return false;
 
@@ -717,13 +905,24 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
             const std::string p = "layers." + std::to_string(l) + ".";
             auto& L = layers_[l];
             if (!load_nvfp4(p + "self_attn.q_proj.weight", AQ, H, L.q)) return false;
-            if (!load_q6_pair(p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight", KV, H, L.kv)) return false;
+            if (nvfp4_all_active_) {
+                if (!load_nvfp4_pair(p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight", KV, H, L.kv_fp4))
+                    return false;
+            } else {
+                if (!load_q6_pair(p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight", KV, H, L.kv))
+                    return false;
+            }
             if (!load_nvfp4(p + "self_attn.o_proj.weight", H, AQ, L.o)) return false;
             if (!load_nvfp4(p + "mlp.gate_proj.weight", FF, H, L.gate)) return false;
             if (!load_nvfp4(p + "mlp.up_proj.weight", FF, H, L.up)) return false;
             if (!load_nvfp4(p + "mlp.down_proj.weight", H, FF, L.down)) return false;
-            if (!load_q6(p + "attention_conv.kernel_projection.weight", conv_out, H, L.conv_a)) return false;
-            if (!load_q6(p + "mlp_conv.kernel_projection.weight", conv_out, H, L.conv_f)) return false;
+            if (nvfp4_all_active_) {
+                if (!load_nvfp4(p + "attention_conv.kernel_projection.weight", conv_out, H, L.conv_a_fp4)) return false;
+                if (!load_nvfp4(p + "mlp_conv.kernel_projection.weight", conv_out, H, L.conv_f_fp4)) return false;
+            } else {
+                if (!load_q6(p + "attention_conv.kernel_projection.weight", conv_out, H, L.conv_a)) return false;
+                if (!load_q6(p + "mlp_conv.kernel_projection.weight", conv_out, H, L.conv_f)) return false;
+            }
             if (!load_f32(p + "input_layernorm.weight", H, L.input_ln)) return false;
             if (!load_f32(p + "post_attention_layernorm.weight", H, L.post_ln)) return false;
             if (!load_f32(p + "self_attn.q_norm.weight", cfg_.head_dim, L.q_norm)) return false;
@@ -815,6 +1014,8 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     cost_model_greedy_.reset_acceptance();
     cost_model_stoch_.reset_acceptance();
     reanchor_state_.clear();
+    sam_skip_greedy_.reset();
+    sam_skip_stoch_.reset();
     last_alt_cont_len_ = 0u;
     return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
 }
@@ -850,14 +1051,22 @@ bool DFlash2Drafter::commit_from_taps(const float* taps_dev, uint32_t count, int
     }
     const uint32_t H = cfg_.hidden_size;
 
-    if (!ops::gemv_q6_batch(fc_, taps_dev, d_ctx_raw_, count, stream, err)) return false;
+    if (nvfp4_all_active_) {
+        if (!ops::gemv_nvfp4_batch(fc_fp4_, taps_dev, d_ctx_raw_, count, stream, err)) return false;
+    } else {
+        if (!ops::gemv_q6_batch(fc_, taps_dev, d_ctx_raw_, count, stream, err)) return false;
+    }
     if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, count, H, cfg_.rms_norm_eps, stream, err))
         return false;
 
     const uint32_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
     for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         const auto& L = layers_[l];
-        if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, count, stream, err)) return false;
+        if (nvfp4_all_active_) {
+            if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_ctx_, d_kvb_, count, stream, err)) return false;
+        } else {
+            if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, count, stream, err)) return false;
+        }
         if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
                                                  d_ring_k_[l], d_ring_v_[l], count, pos0, ring_cap_,
                                                  0, cfg_.num_key_value_heads, cfg_.head_dim,
@@ -982,6 +1191,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
     const bool pdl_active = pdl_enabled();
     const bool reanchor_active = (!stochastic && gpu_sel_active && ReAnchorState::enabled());
+    const bool df2_fast = df2_fast_enabled();
+    const bool df2_hi4 = df2_hi4_lmhead_enabled();
     last_alt_cont_len_ = 0u;
 
     void* graph_exec = nullptr;
@@ -994,6 +1205,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             g.stochastic == stochastic &&
             g.pdl_active == pdl_active &&
             g.reanchor == reanchor_active &&
+            g.df2_fast == df2_fast &&
+            g.df2_hi4 == df2_hi4 &&
             g.pen_ids == g_pen_ids &&
             g.pen_counts == g_pen_cnt) {
             graph_exec = g.exec;
@@ -1015,15 +1228,25 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             }
 
             // 2. Run 5 DFlash2 layers (fused L.kv, fused dyn_conv2_add_rmsnorm, multi-split SWA, PDL!)
+            const uint32_t swa_scratch_floats = static_cast<uint32_t>(
+                std::min<uint64_t>(static_cast<uint64_t>(D1) * target_w.lm_head.rows, 0xFFFFFFFFull));
             for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
                 const auto& L = layers_[l];
 
-                if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
+                if (nvfp4_all_active_) {
+                    if (!ops::gemv_nvfp4_batch(L.conv_a_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
+                } else {
+                    if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
+                }
                 if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
                     return false;
 
                 if (!ops::gemv_nvfp4_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
-                if (!ops::gemv_q6_batch(L.kv, d_bh_, d_kvb_, B, stream, err)) return false;
+                if (nvfp4_all_active_) {
+                    if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_bh_, d_kvb_, B, stream, err)) return false;
+                } else {
+                    if (!ops::gemv_q6_batch(L.kv, d_bh_, d_kvb_, B, stream, err)) return false;
+                }
                 if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kvb_, d_kvb_ + KV, L.q_norm, L.k_norm, d_qo_,
                                                          d_ring_k_[l], d_ring_v_[l], B, 0, ring_cap_,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
@@ -1034,7 +1257,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
-                                                         stream, err, d_anchor_pos_, d_logits_buf, target_w.lm_head.rows)) {
+                                                         stream, err, d_anchor_pos_, d_logits_buf, swa_scratch_floats)) {
                     return false;
                 }
                 if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
@@ -1044,7 +1267,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
 
-                if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
+                if (nvfp4_all_active_) {
+                    if (!ops::gemv_nvfp4_batch(L.conv_f_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
+                } else {
+                    if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
+                }
                 if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
                     return false;
                 if (!ops::gemv_nvfp4_gate_up_swiglu_batch(L.gate, L.up, d_bh_, d_mlp_h_, B, stream, err)) return false;
@@ -1059,12 +1286,20 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 }
             }
 
-            // 3. Score rows 1..7 through pruned Q6_32 lm_head + dynamic 1024-token supplement (0 extra VRAM!)
+            // 3. Score rows 1..7 through pruned Q6_32 (or opt-in zero-VRAM 4-bit Plane-0 under EXTENSA_DF2_HI4_LMHEAD=1)
+            //    lm_head + dynamic 1024-token supplement!
             //    Note: d_xn_ ALREADY holds RMSNorm(d_x_[1..B-1]) * norm_ from final layer's fused dyn_conv2_add_rmsnorm!
             if (use_pruned) {
-                ops::Q6Matrix lm_lo = target_w.lm_head;
-                lm_lo.rows = eff_vocab;
-                if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (df2_hi4) {
+                    if (!dflash2_kernels::draft_lmhead_hi4_batch(target_w.lm_head, d_xn_, d_logits_buf, eff_vocab, D1,
+                                                                 stream, err)) {
+                        return false;
+                    }
+                } else {
+                    ops::Q6Matrix lm_lo = target_w.lm_head;
+                    lm_lo.rows = eff_vocab;
+                    if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                }
                 if (!ops::gemv_q6_gather_batch(target_w.lm_head, d_supp_ids_, d_supp_count_, kMaxSuppTokens,
                                                d_xn_, d_sp_logits_, D1, stream, err)) {
                     return false;
@@ -1077,7 +1312,14 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
             } else {
-                if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (df2_hi4) {
+                    if (!dflash2_kernels::draft_lmhead_hi4_batch(target_w.lm_head, d_xn_, d_logits_buf, cfg_.vocab_size,
+                                                                 D1, stream, err)) {
+                        return false;
+                    }
+                } else {
+                    if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                }
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, k_cand,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     nullptr, 0u, 0u, nullptr, nullptr, 0u,
@@ -1085,7 +1327,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
             }
-            if (!ops::gemv_q6_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+            if (nvfp4_all_active_) {
+                if (!ops::gemv_nvfp4_batch(sel_h_fp4_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+            } else {
+                if (!ops::gemv_q6_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+            }
 
             // 4. GPU Lazy Rank-256 Selector (reads 60.9 KB over PCIe, D2Hs only 128 B!) or CPU fallback
             if (gpu_sel_active) {
@@ -1153,6 +1399,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.stochastic = stochastic;
         entry.pdl_active = pdl_active;
         entry.reanchor = reanchor_active;
+        entry.df2_fast = df2_fast;
+        entry.df2_hi4 = df2_hi4;
         entry.pen_ids = g_pen_ids;
         entry.pen_counts = g_pen_cnt;
         draft_graphs_.push_back(entry);
