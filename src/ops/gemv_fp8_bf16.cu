@@ -1768,6 +1768,9 @@ bool gemv_fp8(const Fp8Matrix& w, const float* x_dev, float* y_dev, void* stream
     if (w.bf16_ref != nullptr) {
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
+    if (w.is_nvfp4()) {
+        return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+    }
     if ((w.cols & 15u) != 0) {
         err = "gemv_fp8 requires cols % 16 == 0";
         return false;
@@ -1806,6 +1809,12 @@ bool gemv_fp8_batch(const Fp8Matrix& w,
                     void* stream,
                     std::string& err) {
     if (batch == 0) return true;
+    if (w.bf16_ref != nullptr) {
+        return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
+    }
+    if (w.is_nvfp4()) {
+        return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+    }
     if (batch == 1) return gemv_fp8(w, x_dev, y_dev, stream, err);
     if ((w.cols & 15u) != 0) {
         err = "gemv_fp8_batch requires cols % 16 == 0";
@@ -2068,6 +2077,9 @@ bool gemv_mxfp8(const MxFp8Matrix& w, const float* x_dev, float* y_dev, void* st
     if (w.bf16_ref != nullptr) {
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
+    if (w.is_nvfp4()) {
+        return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+    }
     if ((w.cols & 31u) != 0) {
         err = "gemv_mxfp8 requires cols % 32 == 0";
         return false;
@@ -2104,6 +2116,9 @@ bool gemv_mxfp8_batch(const MxFp8Matrix& w,
     if (batch == 0u) return true;
     if (w.bf16_ref != nullptr) {
         return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
+    }
+    if (w.is_nvfp4()) {
+        return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
     }
     if (batch == 1u) return gemv_mxfp8(w, x_dev, y_dev, stream, err);
     if ((w.cols & 31u) != 0) {
@@ -2147,6 +2162,13 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                                      void* stream,
                                      std::string& err) {
     if (batch == 0u) return true;
+    if (gate_w.bf16_ref == nullptr && up_w.bf16_ref == nullptr && down_w.bf16_ref == nullptr &&
+        gate_w.is_nvfp4() && up_w.is_nvfp4() && down_w.is_nvfp4()) {
+        return shared_expert_fused_nvfp4_batch(
+            gate_w.as_nvfp4(), up_w.as_nvfp4(), down_w.as_nvfp4(),
+            expert_gate_bf16, x_dev, x_f16_dev, inter_f16_dev, out_dev, gate_scalar_dev,
+            batch, stream, err, /*apply_sigmoid_gate=*/false);
+    }
     if (batch > 16u || (gate_w.cols & 31u) != 0 || (gate_w.rows & 31u) != 0 ||
         up_w.rows != gate_w.rows || up_w.cols != gate_w.cols ||
         down_w.rows != gate_w.cols || down_w.cols != gate_w.rows) {

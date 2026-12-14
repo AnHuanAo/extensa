@@ -212,6 +212,11 @@ private:
     uint64_t ws_bytes_{0};
     void* fallback_ws_dev_{nullptr};
     uint64_t fallback_ws_bytes_{0};
+    uint8_t* nvfp4_fp8_cache_dev_{nullptr};
+    uint64_t nvfp4_fp8_cache_cap_{0};
+    const void* nvfp4_fp8_cache_src_{nullptr};
+    void* nvfp4_fp8_cache_stream_{nullptr};
+    uint64_t nvfp4_fp8_cache_gen_{0};
     int cc_{0};
 };
 

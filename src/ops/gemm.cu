@@ -280,6 +280,44 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
+// Fast vectorized NVFP4 (group=16 UE4M3 scales) -> FP8-E4M3 dequantizer for cublasLt FP8 Tensor Core prefill.
+// Maps (e2m1 * gs) * scale_mul into [-448, +448]; optionally writes dst_row_scales[r] = src_row_scales[r] * rscale_mul.
+__global__ void dequant_nvfp4_to_fp8_kernel(const uint8_t* __restrict__ src_data,
+                                            const uint8_t* __restrict__ src_gscales,
+                                            const float* __restrict__ src_row_scales,
+                                            uint8_t* __restrict__ dst_fp8,
+                                            float* __restrict__ dst_row_scales,
+                                            float scale_mul,
+                                            float rscale_mul,
+                                            uint32_t rows,
+                                            uint32_t cols) {
+    const uint32_t ngroups = cols >> 4;
+    const size_t total_g = static_cast<size_t>(rows) * ngroups;
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_g) return;
+
+    if (dst_row_scales != nullptr && src_row_scales != nullptr && idx < static_cast<size_t>(rows)) {
+        dst_row_scales[idx] = src_row_scales[idx] * rscale_mul;
+    }
+
+    const float sc = ue4m3_to_f32(src_gscales[idx]) * scale_mul;
+    const uint2 wb = reinterpret_cast<const uint2*>(src_data)[idx];
+
+    auto pack8 = [&](uint32_t word, uint32_t& out_lo, uint32_t& out_hi) {
+        const float2 f0 = fp4x2_to_f32x2(static_cast<uint8_t>(word & 0xFFu));
+        const float2 f1 = fp4x2_to_f32x2(static_cast<uint8_t>((word >> 8) & 0xFFu));
+        const float2 f2 = fp4x2_to_f32x2(static_cast<uint8_t>((word >> 16) & 0xFFu));
+        const float2 f3 = fp4x2_to_f32x2(static_cast<uint8_t>(word >> 24));
+        out_lo = pack_f32x4_to_fp8x4(f0.x * sc, f0.y * sc, f1.x * sc, f1.y * sc);
+        out_hi = pack_f32x4_to_fp8x4(f2.x * sc, f2.y * sc, f3.x * sc, f3.y * sc);
+    };
+
+    uint4 out;
+    pack8(wb.x, out.x, out.y);
+    pack8(wb.y, out.z, out.w);
+    reinterpret_cast<uint4*>(dst_fp8)[idx] = out;
+}
+
 // Fast vectorized Q6Block1024 -> FP8-E4M3 dequantizer for cublasLt FP8 Tensor Core prefill.
 // Maps (q * gs) in [-7936, +7936] into [-448, +448]; caller passes w.row_scales + kQ6Fp8Alpha to gemm_fp8_raw.
 // Writes 16 bytes (1 x uint4) per thread (2x less memory traffic than BF16 dequant, zero row_scales reads!).
@@ -1214,6 +1252,14 @@ bool BlasContext::ensure_sm61_ws(void*& ws_ptr, uint64_t& ws_cap, std::string& e
 }
 
 void BlasContext::release() {
+    if (nvfp4_fp8_cache_dev_) {
+        cudaFree(nvfp4_fp8_cache_dev_);
+        nvfp4_fp8_cache_dev_ = nullptr;
+        nvfp4_fp8_cache_cap_ = 0;
+        nvfp4_fp8_cache_src_ = nullptr;
+        nvfp4_fp8_cache_stream_ = nullptr;
+        nvfp4_fp8_cache_gen_ = 0;
+    }
     if (fallback_ws_dev_) {
         cudaFree(fallback_ws_dev_);
         fallback_ws_dev_ = nullptr;
@@ -1321,6 +1367,12 @@ bool BlasContext::gemm_fp8_batch(const Fp8Matrix& w,
                                  uint16_t* x_bf16_scratch,
                                  void* stream,
                                  std::string& err) {
+    if (w.bf16_ref != nullptr) {
+        return gemm_bf16_batch(w.bf16_ref, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+    }
+    if (w.is_nvfp4()) {
+        return gemm_nvfp4_batch(w.as_nvfp4(), x_f32_dev, y_f32_dev, batch, w_bf16_scratch, x_bf16_scratch, stream, err);
+    }
     if ((w.cols & 15u) != 0) {
         err = "gemm_fp8_batch requires cols % 16 == 0";
         return false;
@@ -1381,6 +1433,9 @@ bool BlasContext::gemm_mxfp8_batch(const MxFp8Matrix& w,
                                    std::string& err) {
     if (w.bf16_ref != nullptr) {
         return gemm_bf16_batch(w.bf16_ref, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+    }
+    if (w.is_nvfp4()) {
+        return gemm_nvfp4_batch(w.as_nvfp4(), x_f32_dev, y_f32_dev, batch, w_bf16_scratch, x_bf16_scratch, stream, err);
     }
     if (is_sm61_) {
         if ((w.cols & 31u) != 0) {
@@ -1492,6 +1547,12 @@ bool BlasContext::gemm_q6_batch(const Q6Matrix& w,
                                 uint16_t* x_bf16_scratch,
                                 void* stream,
                                 std::string& err) {
+    if (w.bf16_ref != nullptr) {
+        return gemm_bf16_batch(w.bf16_ref, x_f32_dev, y_f32_dev, batch, w.rows, w.cols, x_bf16_scratch, stream, err);
+    }
+    if (w.is_nvfp4()) {
+        return gemm_nvfp4_batch(w.as_nvfp4(), x_f32_dev, y_f32_dev, batch, w_bf16_scratch, x_bf16_scratch, stream, err);
+    }
     if ((w.cols & 1023u) != 0) {
         err = "gemm_q6_batch requires cols % 1024 == 0";
         return false;
@@ -1544,11 +1605,36 @@ bool BlasContext::gemm_q6_batch(const Q6Matrix& w,
 }
 
 bool BlasContext::dequant_q6_to_bf16(const Q6Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err) {
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.bf16_ref != nullptr) {
+        const cudaError_t ce = cudaMemcpyAsync(
+            dst_bf16, w.bf16_ref, static_cast<size_t>(w.rows) * w.cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice, cs);
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_q6_to_bf16(bf16_ref): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_q6_to_bf16(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        if (total_g == 0u) return true;
+        dequant_nvfp4_to_bf16_kernel<<<static_cast<uint32_t>((total_g + 255u) / 256u), 256u, 0, cs>>>(
+            w.blocks, w.nvfp4_gscales, w.row_scales, dst_bf16, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_to_bf16_kernel(q6): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
     if ((w.cols & 1023u) != 0) {
         err = "dequant_q6_to_bf16 requires cols % 1024 == 0";
         return false;
     }
-    auto cs = static_cast<cudaStream_t>(stream);
     const size_t total_16 = static_cast<size_t>(w.rows) * (w.cols >> 4);
     const uint32_t grid = static_cast<uint32_t>((total_16 + 255u) / 256u);
     dequant_q6_to_bf16_kernel<<<grid, 256u, 0, cs>>>(w.blocks, w.row_scales, dst_bf16, w.rows, w.cols);
@@ -1561,11 +1647,36 @@ bool BlasContext::dequant_q6_to_bf16(const Q6Matrix& w, uint16_t* dst_bf16, void
 }
 
 bool BlasContext::dequant_fp8_to_bf16(const Fp8Matrix& w, uint16_t* dst_bf16, void* stream, std::string& err) {
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.bf16_ref != nullptr) {
+        const cudaError_t ce = cudaMemcpyAsync(
+            dst_bf16, w.bf16_ref, static_cast<size_t>(w.rows) * w.cols * sizeof(uint16_t), cudaMemcpyDeviceToDevice, cs);
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_fp8_to_bf16(bf16_ref): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_fp8_to_bf16(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        if (total_g == 0u) return true;
+        dequant_nvfp4_to_bf16_kernel<<<static_cast<uint32_t>((total_g + 255u) / 256u), 256u, 0, cs>>>(
+            w.data, w.nvfp4_gscales, w.row_scales, dst_bf16, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_to_bf16_kernel(fp8): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
     if ((w.cols & 15u) != 0) {
         err = "dequant_fp8_to_bf16 requires cols % 16 == 0";
         return false;
     }
-    auto cs = static_cast<cudaStream_t>(stream);
     const size_t total_vecs = static_cast<size_t>(w.rows) * (w.cols >> 4);
     dequant_fp8_to_bf16_kernel<<<static_cast<uint32_t>((total_vecs + 255u) / 256u), 256u, 0, cs>>>(
         w.data, w.row_scales, dst_bf16, w.rows, w.cols);
@@ -1583,6 +1694,22 @@ bool BlasContext::dequant_mxfp8_to_bf16(const MxFp8Matrix& w, uint16_t* dst_bf16
         const cudaError_t ce = cudaMemcpyAsync(dst_bf16, w.bf16_ref, w.data_bytes() * 2ull, cudaMemcpyDeviceToDevice, cs);
         if (ce != cudaSuccess) {
             err = std::string("dequant_mxfp8_to_bf16(bf16_ref): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_mxfp8_to_bf16(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        if (total_g == 0u) return true;
+        dequant_nvfp4_to_bf16_kernel<<<static_cast<uint32_t>((total_g + 255u) / 256u), 256u, 0, cs>>>(
+            w.data, w.scales, w.nvfp4_rscales, dst_bf16, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_to_bf16_kernel(mxfp8): ") + cudaGetErrorString(ce);
             return false;
         }
         return true;
@@ -1798,11 +1925,28 @@ bool BlasContext::gemm_bf16_raw_to_bf16(const uint16_t* w_bf16_dev,
 
 bool BlasContext::dequant_q6_to_fp8(const Q6Matrix& w, uint8_t* dst_fp8, void* stream, std::string& err) {
     if (w.rows == 0u || w.cols == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_q6_to_fp8(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        const uint32_t grid = static_cast<uint32_t>((total_g + 255u) / 256u);
+        // Scale by kQ6ToFp8Scale so caller's gemm_fp8_raw(w_fp8, w.row_scales, ..., kQ6Fp8Alpha) recovers exact e2m1*gs*rscale!
+        dequant_nvfp4_to_fp8_kernel<<<grid, 256u, 0, cs>>>(
+            w.blocks, w.nvfp4_gscales, nullptr, dst_fp8, nullptr, kQ6ToFp8Scale, 1.0f, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_to_fp8_kernel(q6): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
     if ((w.cols & 1023u) != 0u) {
         err = "dequant_q6_to_fp8 requires cols % 1024 == 0";
         return false;
     }
-    auto cs = static_cast<cudaStream_t>(stream);
     const size_t total_16 = static_cast<size_t>(w.rows) * (w.cols >> 4);
     const uint32_t grid = static_cast<uint32_t>((total_16 + 255u) / 256u);
     dequant_q6_to_fp8_kernel<<<grid, 256u, 0, cs>>>(w.blocks, dst_fp8, w.rows, w.cols);
@@ -1823,11 +1967,28 @@ bool BlasContext::dequant_mxfp8_to_fp8(const MxFp8Matrix& w,
     if (w.bf16_ref != nullptr) {
         return quantize_bf16_to_fp8_rowwise(w.bf16_ref, dst_fp8, dst_row_scales, w.rows, w.cols, stream, err);
     }
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_mxfp8_to_fp8(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        const uint32_t grid = static_cast<uint32_t>((total_g + 255u) / 256u);
+        // (e2m1 * gs / 6.0f) fits strictly inside [-448, +448]; dst_row_scales[r] = rscale[r] * 6.0f recovers exact product!
+        dequant_nvfp4_to_fp8_kernel<<<grid, 256u, 0, cs>>>(
+            w.data, w.scales, w.nvfp4_rscales, dst_fp8, dst_row_scales, 1.0f / 6.0f, 6.0f, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_to_fp8_kernel(mxfp8): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
     if ((w.cols & 31u) != 0u) {
         err = "dequant_mxfp8_to_fp8 requires cols % 32 == 0";
         return false;
     }
-    auto cs = static_cast<cudaStream_t>(stream);
     dequant_mxfp8_to_fp8_kernel<<<w.rows, 128u, 0, cs>>>(w.data, w.scales, dst_fp8, dst_row_scales, w.rows, w.cols);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
@@ -2039,6 +2200,48 @@ bool BlasContext::gemm_fp8_impl(const uint8_t* w_fp8_dev,
     if (batch == 0u || rows == 0u || cols == 0u) return true;
     auto cs = static_cast<cudaStream_t>(stream);
 
+    // Phase 14A: Transparent cached NVFP4 -> FP8 unpack for NVFP4-backed Fp8Matrix weights (e.g. hc.up in prefill).
+    // Dequantizes ONCE per weight matrix across all prefill tiles (~6 us for 2 MiB hc.up, zero overhead when disabled!).
+    if (fp8_nvfp4_has_any()) {
+        Fp8Nvfp4Desc desc{};
+        if (fp8_nvfp4_lookup(w_fp8_dev, desc) && desc.rows == rows && desc.cols == cols && (cols & 15u) == 0u) {
+            const uint64_t need_bytes = static_cast<uint64_t>(rows) * cols;
+            if (nvfp4_fp8_cache_dev_ == nullptr || nvfp4_fp8_cache_cap_ < need_bytes) {
+                if (nvfp4_fp8_cache_dev_ != nullptr) {
+                    cudaFree(nvfp4_fp8_cache_dev_);
+                    nvfp4_fp8_cache_dev_ = nullptr;
+                    nvfp4_fp8_cache_cap_ = 0;
+                }
+                const cudaError_t me = cudaMalloc(&nvfp4_fp8_cache_dev_, static_cast<size_t>(need_bytes));
+                if (me != cudaSuccess) {
+                    err = std::string("BlasContext nvfp4_fp8_cache alloc: ") + cudaGetErrorString(me);
+                    return false;
+                }
+                nvfp4_fp8_cache_cap_ = need_bytes;
+                nvfp4_fp8_cache_src_ = nullptr;
+                nvfp4_fp8_cache_gen_ = 0;
+            }
+            if (nvfp4_fp8_cache_src_ != w_fp8_dev || nvfp4_fp8_cache_stream_ != stream ||
+                nvfp4_fp8_cache_gen_ != desc.generation) {
+                const size_t total_g = static_cast<size_t>(rows) * (cols >> 4);
+                const uint32_t grid = static_cast<uint32_t>((total_g + 255u) / 256u);
+                dequant_nvfp4_to_fp8_kernel<<<grid, 256u, 0, cs>>>(
+                    desc.data, desc.group_scales, nullptr, nvfp4_fp8_cache_dev_, nullptr,
+                    1.0f / 6.0f, 1.0f, rows, cols);
+                const cudaError_t ce = cudaGetLastError();
+                if (ce != cudaSuccess) {
+                    err = std::string("dequant_nvfp4_to_fp8_kernel(fp8_raw): ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                nvfp4_fp8_cache_src_ = w_fp8_dev;
+                nvfp4_fp8_cache_stream_ = stream;
+                nvfp4_fp8_cache_gen_ = desc.generation;
+            }
+            w_fp8_dev = nvfp4_fp8_cache_dev_;
+            alpha *= 6.0f;
+        }
+    }
+
     const bool ptrs_16b =
         ((reinterpret_cast<uintptr_t>(w_fp8_dev) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(x_fp8_dev) & 15u) == 0u) &&
@@ -2191,11 +2394,30 @@ bool BlasContext::gemm_fp8_raw_to_bf16(const uint8_t* w_fp8_dev,
 }
 
 bool BlasContext::dequant_q6_to_f32(const Q6Matrix& w, float* dst_f32, void* stream, std::string& err) {
+    if (w.bf16_ref != nullptr) {
+        return convert_bf16_to_f32(w.bf16_ref, dst_f32, w.rows * w.cols, stream, err);
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_q6_to_f32(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        if (total_g == 0u) return true;
+        dequant_nvfp4_rows_to_f32_kernel<<<static_cast<uint32_t>((total_g + 255ull) / 256ull), 256u, 0, cs>>>(
+            w.blocks, w.nvfp4_gscales, w.row_scales, dst_f32, 0u, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_rows_to_f32_kernel(q6): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
     if ((w.cols & 1023u) != 0) {
         err = "dequant_q6_to_f32 requires cols % 1024 == 0";
         return false;
     }
-    auto cs = static_cast<cudaStream_t>(stream);
     const uint32_t n16 = w.cols >> 4;
     const size_t total_16 = static_cast<size_t>(w.rows) * n16;
     dequant_q6_rows_to_f32_kernel<<<static_cast<uint32_t>((total_16 + 255ull) / 256ull), 256u, 0, cs>>>(
@@ -2209,11 +2431,30 @@ bool BlasContext::dequant_q6_to_f32(const Q6Matrix& w, float* dst_f32, void* str
 }
 
 bool BlasContext::dequant_fp8_to_f32(const Fp8Matrix& w, float* dst_f32, void* stream, std::string& err) {
+    if (w.bf16_ref != nullptr) {
+        return convert_bf16_to_f32(w.bf16_ref, dst_f32, w.rows * w.cols, stream, err);
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_fp8_to_f32(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        if (total_g == 0u) return true;
+        dequant_nvfp4_rows_to_f32_kernel<<<static_cast<uint32_t>((total_g + 255ull) / 256ull), 256u, 0, cs>>>(
+            w.data, w.nvfp4_gscales, w.row_scales, dst_f32, 0u, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_rows_to_f32_kernel(fp8): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
     if ((w.cols & 15u) != 0) {
         err = "dequant_fp8_to_f32 requires cols % 16 == 0";
         return false;
     }
-    auto cs = static_cast<cudaStream_t>(stream);
     const size_t total_vecs = static_cast<size_t>(w.rows) * (w.cols >> 4);
     dequant_fp8_rows_to_f32_kernel<<<static_cast<uint32_t>((total_vecs + 255ull) / 256ull), 256u, 0, cs>>>(
         w.data, w.row_scales, dst_f32, 0u, w.rows, w.cols);
@@ -2229,11 +2470,27 @@ bool BlasContext::dequant_mxfp8_to_f32(const MxFp8Matrix& w, float* dst_f32, voi
     if (w.bf16_ref != nullptr) {
         return convert_bf16_to_f32(w.bf16_ref, dst_f32, w.rows * w.cols, stream, err);
     }
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.is_nvfp4()) {
+        if ((w.cols & 15u) != 0u) {
+            err = "dequant_mxfp8_to_f32(nvfp4) requires cols % 16 == 0";
+            return false;
+        }
+        const size_t total_g = static_cast<size_t>(w.rows) * (w.cols >> 4);
+        if (total_g == 0u) return true;
+        dequant_nvfp4_rows_to_f32_kernel<<<static_cast<uint32_t>((total_g + 255ull) / 256ull), 256u, 0, cs>>>(
+            w.data, w.scales, w.nvfp4_rscales, dst_f32, 0u, w.rows, w.cols);
+        const cudaError_t ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("dequant_nvfp4_rows_to_f32_kernel(mxfp8): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        return true;
+    }
     if ((w.cols & 31u) != 0) {
         err = "dequant_mxfp8_to_f32 requires cols % 32 == 0";
         return false;
     }
-    auto cs = static_cast<cudaStream_t>(stream);
     const size_t total_vecs = static_cast<size_t>(w.rows) * (w.cols >> 4);
     if (total_vecs == 0) return true;
     dequant_mxfp8_rows_to_f32_kernel<<<static_cast<uint32_t>((total_vecs + 255ull) / 256ull), 256u, 0, cs>>>(

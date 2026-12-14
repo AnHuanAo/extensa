@@ -3774,6 +3774,9 @@ bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, 
     if (w.bf16_ref != nullptr) {
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
+    if (w.is_nvfp4()) {
+        return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+    }
     if ((w.cols & 1023u) != 0) {
         err = "gemv_q6 requires cols % 1024 == 0";
         return false;
@@ -3807,6 +3810,12 @@ bool gemv_q6_batch(const Q6Matrix& w,
                    void* stream,
                    std::string& err) {
     if (batch == 0) return true;
+    if (w.bf16_ref != nullptr) {
+        return gemv_bf16_batch(w.bf16_ref, x_dev, y_dev, batch, w.rows, w.cols, stream, err);
+    }
+    if (w.is_nvfp4()) {
+        return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+    }
     if (batch == 1) return gemv_q6(w, x_dev, y_dev, stream, err);
     if ((w.cols & 1023u) != 0) {
         err = "gemv_q6_batch requires cols % 1024 == 0";
@@ -4097,21 +4106,31 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    if (detail::sm61_device()) {
+    if (detail::sm61_device() && !down.is_nvfp4() && !up.is_nvfp4()) {
         return detail::hc_read_fused_q6_fp8_batch_sm61(
             down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev);
     }
-    const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 68u : 64u;
-    hc_down_splitk_q6_tc_kernel<<<grid_down, 128u, 0, cs>>>(
-        down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
-    cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        err = std::string("hc_down_splitk_q6 launch: ") + cudaGetErrorString(e);
-        return false;
+    if (down.is_nvfp4()) {
+        if (!detail::launch_hc_down_splitk_nvfp4(
+                down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev)) {
+            return false;
+        }
+    } else {
+        const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 68u : 64u;
+        hc_down_splitk_q6_tc_kernel<<<grid_down, 128u, 0, cs>>>(
+            down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("hc_down_splitk_q6 launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    if (up.is_nvfp4()) {
+        return detail::launch_hc_up_silu_mix_4sk_nvfp4(up.as_nvfp4(), partial_dev, xn_dev, mixed_dev, batch, cs, err);
     }
     hc_up_silu_mix_4sk_fp8_tc_kernel<<<64u, 128u, 0, cs>>>(
         up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch);
-    e = cudaGetLastError();
+    const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("hc_up_silu_mix_4sk launch: ") + cudaGetErrorString(e);
         return false;

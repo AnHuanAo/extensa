@@ -6,6 +6,11 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <cfloat>
+#include <mutex>
+#include <unordered_map>
+
 namespace extensa::ops {
 namespace {
 
@@ -253,6 +258,109 @@ __global__ void bf16_to_nvfp4_46_kernel(const __nv_bfloat16* __restrict__ src,
     }
 }
 
+// Exact MSE-optimal NVFP4 packer for lossless dense weights (shared_expert, QSA, HC):
+// Evaluates 10 adjacent positive E4M3 group-scale codes [u0 - 2 .. u0 + 7] around fp8(amax / 6.0)
+// (clamped to [1..126], strictly covering both amax/6 and amax/4 plus intermediate/clipping codes)
+// and picks the exact L2-MSE minimizer per 16-element group.
+__global__ void bf16_to_nvfp4_mse_kernel(const __nv_bfloat16* __restrict__ src,
+                                         uint8_t* __restrict__ dst_data,
+                                         uint8_t* __restrict__ dst_gscales,
+                                         float* __restrict__ dst_rscales,
+                                         uint32_t rows,
+                                         uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    const __nv_bfloat16* row_in = src + static_cast<uint64_t>(row) * cols;
+    uint8_t* row_data = dst_data + static_cast<uint64_t>(row) * (cols >> 1);
+    uint8_t* row_gs = dst_gscales + static_cast<uint64_t>(row) * (cols >> 4);
+
+    float max_abs = 0.0f;
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = fabsf(__bfloat162float(row_in[c]));
+        if (v > max_abs) max_abs = v;
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xFFFFFFFFu, max_abs, offset));
+    }
+    __shared__ float warp_max[8];
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane_id = threadIdx.x & 31u;
+    if (lane_id == 0) warp_max[warp_id] = max_abs;
+    __syncthreads();
+    if (warp_id == 0) {
+        float v = (lane_id < (blockDim.x >> 5)) ? warp_max[lane_id] : 0.0f;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, offset));
+        }
+        if (lane_id == 0) warp_max[0] = v;
+    }
+    __syncthreads();
+
+    const float rmax = warp_max[0];
+    const float rscale = (rmax > 0.0f) ? fmaxf(rmax / (6.0f * 240.0f), 1e-30f) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? (1.0f / rscale) : 0.0f;
+    if (threadIdx.x == 0) dst_rscales[row] = rscale;
+
+    const uint32_t num_groups = cols >> 4;
+    for (uint32_t g = threadIdx.x; g < num_groups; g += blockDim.x) {
+        float v[16];
+        float gamax = 0.0f;
+#pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const float x = __bfloat162float(row_in[g * 16u + j]) * inv_rscale;
+            v[j] = x;
+            gamax = fmaxf(gamax, fabsf(x));
+        }
+
+        if (gamax == 0.0f) {
+            row_gs[g] = 0u;
+#pragma unroll
+            for (uint32_t j = 0; j < 8u; ++j) row_data[g * 8u + j] = 0u;
+            continue;
+        }
+
+        const __nv_fp8_e4m3 s6_q(fminf(gamax / 6.0f, kFp8E4M3Max));
+        const int u0 = static_cast<int>(s6_q.__x & 0x7Fu);
+        const int lo_u = max(1, u0 - 2);
+        const int hi_u = min(126, u0 + 7);
+
+        int best_u = max(1, min(126, u0));
+        float best_mse = FLT_MAX;
+        for (int u = lo_u; u <= hi_u; ++u) {
+            const float s = ue4m3_to_f32(static_cast<uint8_t>(u));
+            const float inv_s = 1.0f / s;
+            float mse = 0.0f;
+#pragma unroll
+            for (uint32_t j = 0; j < 16u; ++j) {
+                float qv = 0.0f;
+                (void) f32_to_e2m1_nibble(v[j] * inv_s, qv);
+                const float e = qv * s - v[j];
+                mse = fmaf(e, e, mse);
+            }
+            if (mse < best_mse) {
+                best_mse = mse;
+                best_u = u;
+            }
+        }
+
+        const float best_s = ue4m3_to_f32(static_cast<uint8_t>(best_u));
+        const float inv_best = 1.0f / best_s;
+        uint8_t nib[16];
+#pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) {
+            float qv = 0.0f;
+            nib[j] = f32_to_e2m1_nibble(v[j] * inv_best, qv);
+        }
+
+        row_gs[g] = static_cast<uint8_t>(best_u);
+#pragma unroll
+        for (uint32_t j = 0; j < 8u; ++j) {
+            row_data[g * 8u + j] = static_cast<uint8_t>(nib[2u * j] | (nib[2u * j + 1u] << 4));
+        }
+    }
+}
+
 // Pack [rows, cols] FP8-E4M3 matrix into 2-bit Lloyd-Max stride-4 __dp4a codes.
 // Grid: rows, Block: 128 threads (each thread packs 16 weights/iter -> 1 uint32).
 __global__ void fp8_to_screen2bit_kernel(const uint8_t* __restrict__ src_fp8,
@@ -441,6 +549,66 @@ bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
         err = std::string("bf16_to_nvfp4_46_kernel launch failed: ") + cudaGetErrorString(st);
         return false;
     }
+    return true;
+}
+
+bool quantize_bf16_to_nvfp4_mse(const void* src_bf16_dev,
+                                uint8_t* dst_data_dev,
+                                uint8_t* dst_group_scales_dev,
+                                float* dst_row_scales_dev,
+                                uint32_t rows,
+                                uint32_t cols,
+                                std::string& err) {
+    if (rows == 0 || cols == 0) return true;
+    if ((cols & 15u) != 0) {
+        err = "quantize_bf16_to_nvfp4_mse requires cols % 16 == 0";
+        return false;
+    }
+    bf16_to_nvfp4_mse_kernel<<<rows, 256u>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_data_dev, dst_group_scales_dev, dst_row_scales_dev,
+        rows, cols);
+    const cudaError_t st = cudaGetLastError();
+    if (st != cudaSuccess) {
+        err = std::string("bf16_to_nvfp4_mse_kernel launch failed: ") + cudaGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+
+namespace {
+std::mutex g_fp8_nvfp4_mu;
+std::unordered_map<const void*, Fp8Nvfp4Desc> g_fp8_nvfp4_map;
+std::atomic<bool> g_fp8_nvfp4_nonempty{false};
+uint64_t g_fp8_nvfp4_gen{0};
+}  // namespace
+
+void fp8_nvfp4_register(const Fp8Matrix& w) {
+    if (w.data == nullptr || w.nvfp4_gscales == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_fp8_nvfp4_mu);
+    const uint64_t gen = ++g_fp8_nvfp4_gen;
+    g_fp8_nvfp4_map[w.data] = Fp8Nvfp4Desc{w.data, w.nvfp4_gscales, w.rows, w.cols, gen};
+    g_fp8_nvfp4_nonempty.store(true, std::memory_order_release);
+}
+
+void fp8_nvfp4_unregister(const void* data_ptr) {
+    if (data_ptr == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_fp8_nvfp4_mu);
+    if (g_fp8_nvfp4_map.erase(data_ptr) > 0) {
+        ++g_fp8_nvfp4_gen;
+    }
+    g_fp8_nvfp4_nonempty.store(!g_fp8_nvfp4_map.empty(), std::memory_order_release);
+}
+
+bool fp8_nvfp4_has_any() {
+    return g_fp8_nvfp4_nonempty.load(std::memory_order_acquire);
+}
+
+bool fp8_nvfp4_lookup(const void* data_ptr, Fp8Nvfp4Desc& out) {
+    if (data_ptr == nullptr || !fp8_nvfp4_has_any()) return false;
+    std::lock_guard<std::mutex> lk(g_fp8_nvfp4_mu);
+    auto it = g_fp8_nvfp4_map.find(data_ptr);
+    if (it == g_fp8_nvfp4_map.end()) return false;
+    out = it->second;
     return true;
 }
 

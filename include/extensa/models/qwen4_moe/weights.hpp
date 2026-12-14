@@ -116,6 +116,7 @@ struct Qwen4Weights {
     float* ple_norm_query{nullptr};// F32 [8192] (+1.0f)
 
     uint32_t expert_cache_slots{0};
+    DenseNvfp4Policy nvfp4_policy{};
     double dense_load_sec{0.0};
     double experts_load_sec{0.0};
 

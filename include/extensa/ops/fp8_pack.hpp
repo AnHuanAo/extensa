@@ -5,51 +5,7 @@
 
 namespace extensa::ops {
 
-// Per-row FP8-E4M3 tensor quantized on load from BF16.
-// Original value ≈ float(data[r, c]) * row_scales[r].
-struct Fp8Matrix {
-    uint8_t* data{nullptr};      // [rows, cols] FP8 E4M3 on device
-    float* row_scales{nullptr};  // [rows] F32 scale on device (max_abs / 448.0f)
-    uint32_t rows{0};
-    uint32_t cols{0};
-    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
-
-    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * cols; }
-    uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
-};
-
-// Quantize a [rows, cols] BF16 matrix on device into FP8-E4M3 with per-row scales.
-bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
-                                  uint8_t* dst_fp8_dev,
-                                  float* dst_scales_dev,
-                                  uint32_t rows,
-                                  uint32_t cols,
-                                  std::string& err);
-
-// Block-32 OCP MXFP8-E4M3 tensor quantized on load from BF16.
-// Original value ≈ float(data[r, c]) * 2^(int(scales[r, c / 32]) - 127).
-// Memory: 33/32 = 1.03125 bytes/weight (FP8-E4M3 data + 1-byte UE8M0 scale per 32 K elements).
-struct MxFp8Matrix {
-    uint8_t* data{nullptr};      // [rows, cols] FP8 E4M3 on device (row-major)
-    uint8_t* scales{nullptr};    // [rows, cols / 32] UE8M0 power-of-two scales on device (row-major)
-    uint32_t rows{0};
-    uint32_t cols{0};
-    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
-
-    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * cols; }
-    uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 5); }
-};
-
-// Quantize a [rows, cols] BF16 matrix on device into Block-32 OCP MXFP8 (FP8-E4M3 + UE8M0 scales).
-// Requires cols % 32 == 0.
-bool quantize_bf16_to_mxfp8_block32(const void* src_bf16_dev,
-                                    uint8_t* dst_fp8_dev,
-                                    uint8_t* dst_scales_dev,
-                                    uint32_t rows,
-                                    uint32_t cols,
-                                    std::string& err);
-
-// NVFP4 (E2M1, group=16 FP8-E4M3 scales, per-row F32 scale) quantized on load with Four-over-Six scale search.
+// NVFP4 (E2M1, group=16 FP8-E4M3 scales, per-row F32 scale) quantized on load with Four-over-Six or exact MSE search.
 // Value ≈ e2m1(data) * fp8(group_scales[r, c/16]) * row_scales[r].
 // Memory: 0.5625 bytes/weight (4.5 bits/weight) — 1.78x smaller & faster than FP8!
 struct Nvfp4Matrix {
@@ -73,6 +29,86 @@ bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
                                uint32_t rows,
                                uint32_t cols,
                                std::string& err);
+
+// Quantize a [rows, cols] BF16 matrix on device into NVFP4 using exact 10-code E4M3 per-group L2 MSE search
+// (strictly <= Four-over-Six MSE; used for lossless Blackwell dense packing of shared_expert / QSA / HC).
+// Requires cols % 16 == 0.
+bool quantize_bf16_to_nvfp4_mse(const void* src_bf16_dev,
+                                uint8_t* dst_data_dev,
+                                uint8_t* dst_group_scales_dev,
+                                float* dst_row_scales_dev,
+                                uint32_t rows,
+                                uint32_t cols,
+                                std::string& err);
+
+// Per-row FP8-E4M3 tensor quantized on load from BF16.
+// Original value ≈ float(data[r, c]) * row_scales[r].
+// When nvfp4_gscales != nullptr (Phase 14A EXTENSA_HC_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
+// `nvfp4_gscales` stores [rows, cols/16] UE4M3 group scales, and `row_scales` stores [rows] NVFP4 row scales.
+struct Fp8Matrix {
+    uint8_t* data{nullptr};          // [rows, cols] FP8 E4M3 on device (or NVFP4 [rows, cols/2] when nvfp4_gscales != nullptr)
+    float* row_scales{nullptr};      // [rows] F32 scale on device (max_abs / 448.0f, or NVFP4 row_scale)
+    uint32_t rows{0};
+    uint32_t cols{0};
+    uint16_t* bf16_ref{nullptr};     // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
+    uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales
+
+    bool is_nvfp4() const { return nvfp4_gscales != nullptr; }
+    Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{data, nvfp4_gscales, row_scales, rows, cols}; }
+
+    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * cols; }
+    uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
+};
+
+// Lightweight device-pointer registry for NVFP4-backed Fp8Matrix weights passed as raw pointers to cublasLt prefill.
+struct Fp8Nvfp4Desc {
+    const uint8_t* data{nullptr};
+    const uint8_t* group_scales{nullptr};
+    uint32_t rows{0};
+    uint32_t cols{0};
+    uint64_t generation{0};
+};
+void fp8_nvfp4_register(const Fp8Matrix& w);
+void fp8_nvfp4_unregister(const void* data_ptr);
+bool fp8_nvfp4_has_any();
+bool fp8_nvfp4_lookup(const void* data_ptr, Fp8Nvfp4Desc& out);
+
+// Quantize a [rows, cols] BF16 matrix on device into FP8-E4M3 with per-row scales.
+bool quantize_bf16_to_fp8_rowwise(const void* src_bf16_dev,
+                                  uint8_t* dst_fp8_dev,
+                                  float* dst_scales_dev,
+                                  uint32_t rows,
+                                  uint32_t cols,
+                                  std::string& err);
+
+// Block-32 OCP MXFP8-E4M3 tensor quantized on load from BF16.
+// Original value ≈ float(data[r, c]) * 2^(int(scales[r, c / 32]) - 127).
+// Memory: 33/32 = 1.03125 bytes/weight (FP8-E4M3 data + 1-byte UE8M0 scale per 32 K elements).
+// When nvfp4_rscales != nullptr (Phase 14A EXTENSA_SHARED_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
+// `scales` stores [rows, cols/16] UE4M3 group scales, and `nvfp4_rscales` stores [rows] F32 row scales.
+struct MxFp8Matrix {
+    uint8_t* data{nullptr};       // [rows, cols] FP8 E4M3 (or NVFP4 [rows, cols/2] when nvfp4_rscales != nullptr)
+    uint8_t* scales{nullptr};     // [rows, cols / 32] UE8M0 (or NVFP4 [rows, cols/16] UE4M3 when nvfp4_rscales != nullptr)
+    uint32_t rows{0};
+    uint32_t cols{0};
+    uint16_t* bf16_ref{nullptr};  // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
+    float* nvfp4_rscales{nullptr};// optional NVFP4 [rows] F32 row scales
+
+    bool is_nvfp4() const { return nvfp4_rscales != nullptr; }
+    Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{data, scales, nvfp4_rscales, rows, cols}; }
+
+    uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * cols; }
+    uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 5); }
+};
+
+// Quantize a [rows, cols] BF16 matrix on device into Block-32 OCP MXFP8 (FP8-E4M3 + UE8M0 scales).
+// Requires cols % 32 == 0.
+bool quantize_bf16_to_mxfp8_block32(const void* src_bf16_dev,
+                                    uint8_t* dst_fp8_dev,
+                                    uint8_t* dst_scales_dev,
+                                    uint32_t rows,
+                                    uint32_t cols,
+                                    std::string& err);
 
 // 2-bit Lloyd-Max screening index for large vocab lm_head [rows, cols] (e.g. 248320 x 2048 = 121.25 MiB).
 // Packed stride-4 bit-interleaved for single-instruction __dp4a unpacking:
@@ -101,11 +137,15 @@ bool pack_fp8_to_screen2bit(const Fp8Matrix& src,
 //   [512..767] 32 x uint2  hi_pair (8 exact 32-B sectors: paired K=64 even/odd high-2-bits)
 //   [768..799] 32 x uint8  gs      (1 exact 32-B sector: 32 FP8-E4M3 group scales in [0, 256])
 struct Q6Matrix {
-    uint8_t* blocks{nullptr};    // [rows, (cols / 1024) * 800] sector-aligned Q6Block1024
-    float* row_scales{nullptr};  // [rows] F32 (row_amax / (31.0f * 256.0f))
+    uint8_t* blocks{nullptr};        // [rows, (cols / 1024) * 800] sector-aligned Q6Block1024 (or NVFP4 [rows, cols/2])
+    float* row_scales{nullptr};      // [rows] F32 (row_amax / (31.0f * 256.0f), or NVFP4 row_scale)
     uint32_t rows{0};
     uint32_t cols{0};
-    uint16_t* bf16_ref{nullptr}; // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
+    uint16_t* bf16_ref{nullptr};     // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
+    uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales (Phase 14A: EXTENSA_QSA/HC_NVFP4=1)
+
+    bool is_nvfp4() const { return nvfp4_gscales != nullptr; }
+    Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{blocks, nvfp4_gscales, row_scales, rows, cols}; }
 
     uint64_t row_bytes() const { return static_cast<uint64_t>(cols >> 10) * 800ull; }
     uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * row_bytes(); }

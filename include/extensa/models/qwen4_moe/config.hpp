@@ -35,6 +35,16 @@ struct Qwen4Config {
     bool matches_a3b_shape(std::string& mismatch) const;
 };
 
+struct DenseNvfp4Policy {
+    bool shared_nvfp4{false};  // EXTENSA_SHARED_NVFP4=1/0 (default 1 on sm_100+, auto 0 on <sm_100 / EXTENSA_DENSE_BF16=1)
+    bool qsa_nvfp4{false};     // EXTENSA_QSA_NVFP4=1/0 (opt-in until KLD <= 0.025 verified)
+    bool hc_nvfp4{false};      // EXTENSA_HC_NVFP4=1/0 (opt-in until KLD <= 0.025 verified)
+
+    bool any() const { return shared_nvfp4 || qsa_nvfp4 || hc_nvfp4; }
+};
+
+DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf16);
+
 struct MemoryPlan {
     uint64_t dense_vram_bytes{0};
     uint64_t gdn_state_vram_bytes{0};
@@ -50,6 +60,7 @@ struct MemoryPlan {
     bool fp8_dense{true};
     bool q4_kv{false};
     bool gdn_state_fp16{true};
+    DenseNvfp4Policy nvfp4_policy{};
 };
 
 bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& err);

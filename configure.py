@@ -27,6 +27,7 @@ CORE_CU = [
     "src/core/memory.cu",
     "src/ops/fp8_pack.cu",
     "src/ops/gemv_fp8_bf16.cu",
+    "src/ops/gemv_dense_nvfp4.cu",
     "src/ops/gemv_moe_nvfp4.cu",
     "src/ops/gemv_q6.cu",
     "src/ops/gemv_sm61.cu",

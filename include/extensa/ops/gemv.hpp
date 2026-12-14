@@ -295,6 +295,37 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                                      void* stream,
                                      std::string& err);
 
+// Phase 14A: Fused Blackwell NVFP4 Shared Expert (Gate+Up+SwiGLU + shared_expert_gate + x->FP16 + Down,
+// optionally fusing `* sigmoid(gate_scalar[b])` into the Down store epilogue when apply_sigmoid_gate == true).
+// Handles 1 <= batch <= 16 in 2 kernel launches total (eliminates standalone f32->f16 conversion launch!).
+// Requires gate_w.cols % 64 == 0, gate_w.rows % 64 == 0, down_w.rows == gate_w.cols, down_w.cols == gate_w.rows.
+bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
+                                     const Nvfp4Matrix& up_w,
+                                     const Nvfp4Matrix& down_w,
+                                     const uint16_t* expert_gate_bf16,
+                                     const float* x_dev,
+                                     uint16_t* x_f16_dev,
+                                     uint16_t* inter_f16_dev,
+                                     float* out_dev,
+                                     float* gate_scalar_dev,
+                                     uint32_t batch,
+                                     void* stream,
+                                     std::string& err,
+                                     bool apply_sigmoid_gate = false);
+
+// Phase 14A: Fused Blackwell NVFP4 Hyper-Connection Read (4-way Split-K NVFP4 hc.down + block_inject,
+// 2-tile 64-block NVFP4 hc.up + silu(x/4) + pre_gated_mix). Supports 1 <= batch <= 8, [256, 8192] & [8192, 256].
+bool hc_read_fused_nvfp4_batch(const Nvfp4Matrix& down,
+                               const Nvfp4Matrix& up,
+                               const float* xn_dev,
+                               float* partial_dev,
+                               float* mixed_dev,
+                               uint32_t batch,
+                               void* stream,
+                               std::string& err,
+                               const uint16_t* block_inject_bf16 = nullptr,
+                               float* inject_out_dev = nullptr);
+
 // Returns true when Blackwell sm_100+/sm_120a native W4A4 FP4 Tensor Core prefill MoE is available & enabled
 // (default enabled on sm_100+, toggleable via EXTENSA_PREFILL_FP4_TC=1/0).
 bool prefill_fp4_tc_enabled();

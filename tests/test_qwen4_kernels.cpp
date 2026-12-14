@@ -3040,6 +3040,8 @@ void test_top3_vk_igpu_nvfp4_parity() {
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_phase14a_dense_nvfp4_kernels();
+
 void test_top3_branching_tree_verify() {
     using namespace extensa;
     namespace K = models::qwen4_moe::kernels;
@@ -3288,6 +3290,483 @@ void test_top3_branching_tree_verify() {
     }
 
     std::printf("[PASS] top3_branching_tree_verify (PLE=0.00e+00, GDN_4CTA<1e-5, QSA_split2+compact=exact)\n");
+    test_phase14a_dense_nvfp4_kernels();
+}
+
+static void test_phase14a_dense_nvfp4_kernels() {
+    using namespace extensa;
+    std::string err;
+    DeviceInfo dev{};
+    if (!query_device_info(0, dev, err)) {
+        std::printf("[SKIP] phase14a_dense_nvfp4_kernels (no CUDA device)\n");
+        return;
+    }
+
+    auto fill_det = [](std::vector<float>& v, uint32_t seed, float scale) {
+        uint64_t st = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(seed) * 0xBF58476D1CE4E5B9ull;
+        for (float& x : v) {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            const uint32_t r0 = static_cast<uint32_t>((st * 0x2545F4914F6CDD1Dull) >> 32);
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            const uint32_t r1 = static_cast<uint32_t>((st * 0x2545F4914F6CDD1Dull) >> 32);
+            // Approximate Gaussian via sum of 2 uniforms - 1
+            const float u0 = static_cast<float>(r0 & 0xFFFFu) / 32768.0f - 1.0f;
+            const float u1 = static_cast<float>(r1 & 0xFFFFu) / 32768.0f - 1.0f;
+            x = (u0 + u1) * 0.5f * scale;
+        }
+    };
+    auto to_bf16_vec = [](const std::vector<float>& src) {
+        std::vector<uint16_t> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = f32_to_bf16(src[i]);
+        return dst;
+    };
+    auto rel_l2 = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            EXTENSA_ASSERT_MSG(std::isfinite(a[i]) && std::isfinite(b[i]), "NaN/Inf detected in Phase 14A output");
+            const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            num += d * d;
+            den += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+    };
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(96ull << 20, err), err.c_str());
+    ops::BlasContext blas;
+    EXTENSA_ASSERT_MSG(blas.init(nullptr, err), err.c_str());
+
+    // 1. NVFP4 MSE packer vs Four-over-Six packer: strictly <= MSE, zero NaN scales!
+    {
+        constexpr uint32_t R = 512u, C = 2048u;
+        std::vector<float> h_w(static_cast<size_t>(R) * C);
+        fill_det(h_w, 1401u, 0.25f);
+        auto h_w16 = to_bf16_vec(h_w);
+
+        auto* d_w16 = static_cast<uint16_t*>(arena.alloc(h_w16.size() * 2u, 256));
+        auto* d_d46 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(R) * (C >> 1), 256));
+        auto* d_g46 = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(R) * (C >> 4), 256));
+        auto* d_r46 = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
+        auto* d_dmse = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(R) * (C >> 1), 256));
+        auto* d_gmse = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(R) * (C >> 4), 256));
+        auto* d_rmse = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
+        auto* d_f32_46 = static_cast<float*>(arena.alloc(h_w.size() * sizeof(float), 256));
+        auto* d_f32_mse = static_cast<float*>(arena.alloc(h_w.size() * sizeof(float), 256));
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w16, h_w16.data(), h_w16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_46(d_w16, d_d46, d_g46, d_r46, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_mse(d_w16, d_dmse, d_gmse, d_rmse, R, C, err), err.c_str());
+
+        ops::Q6Matrix m46{};
+        m46.blocks = d_d46; m46.nvfp4_gscales = d_g46; m46.row_scales = d_r46; m46.rows = R; m46.cols = C;
+        ops::Q6Matrix mmse{};
+        mmse.blocks = d_dmse; mmse.nvfp4_gscales = d_gmse; mmse.row_scales = d_rmse; mmse.rows = R; mmse.cols = C;
+        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_f32(m46, d_f32_46, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_f32(mmse, d_f32_mse, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<uint8_t> h_gs(static_cast<size_t>(R) * (C >> 4));
+        std::vector<float> h_46(h_w.size()), h_mse(h_w.size());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_gs.data(), d_gmse, h_gs.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_46.data(), d_f32_46, h_46.size() * sizeof(float), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_mse.data(), d_f32_mse, h_mse.size() * sizeof(float), err), err.c_str());
+        for (uint8_t b : h_gs) {
+            EXTENSA_ASSERT_MSG((b & 0x7Fu) != 0x7Fu, "NVFP4 MSE packer emitted E4M3 NaN scale");
+        }
+        const double r46 = rel_l2(h_46, h_w);
+        const double rmse = rel_l2(h_mse, h_w);
+        std::printf("[PASS] phase14a_nvfp4_mse_packer (4/6_rel=%.5f -> mse_rel=%.5f)\n", r46, rmse);
+        EXTENSA_ASSERT_MSG(rmse <= r46 + 1e-6, "NVFP4 MSE packer should beat or match Four-over-Six");
+        EXTENSA_ASSERT_MSG(rmse < 0.12, "NVFP4 MSE packer relative error too high");
+    }
+
+    // 2. Fused Shared-Expert NVFP4 (B = 1, 2, 4, 8, 9) + apply_sigmoid_gate + MXFP8 dispatch + FP8 prefill dequant
+    {
+        arena.reset();
+        constexpr uint32_t H = 2048u, INTER = 512u, MAX_B = 9u;
+        std::vector<float> h_g(INTER * H), h_u(INTER * H), h_d(H * INTER), h_eg(H), h_x(MAX_B * H);
+        fill_det(h_g, 1411u, 0.15f);
+        fill_det(h_u, 1412u, 0.15f);
+        fill_det(h_d, 1413u, 0.15f);
+        fill_det(h_eg, 1414u, 0.15f);
+        fill_det(h_x, 1415u, 0.50f);
+        auto h_g16 = to_bf16_vec(h_g);
+        auto h_u16 = to_bf16_vec(h_u);
+        auto h_d16 = to_bf16_vec(h_d);
+        auto h_eg16 = to_bf16_vec(h_eg);
+
+        auto* d_tmp = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(H) * INTER * 2u, 256));
+        auto* d_eg = static_cast<uint16_t*>(arena.alloc(H * 2u, 256));
+        auto* d_x = static_cast<float*>(arena.alloc(MAX_B * H * sizeof(float), 256));
+        auto* d_xf16 = static_cast<uint16_t*>(arena.alloc(MAX_B * H * 2u, 256));
+        auto* d_if16 = static_cast<uint16_t*>(arena.alloc(MAX_B * INTER * 2u, 256));
+        auto* d_out = static_cast<float*>(arena.alloc(MAX_B * H * sizeof(float), 256));
+        auto* d_out_gated = static_cast<float*>(arena.alloc(MAX_B * H * sizeof(float), 256));
+        auto* d_gs_out = static_cast<float*>(arena.alloc(MAX_B * sizeof(float), 256));
+
+        auto alloc_mxfp8_nvfp4 = [&](const std::vector<uint16_t>& w16, uint32_t r, uint32_t c) {
+            ops::MxFp8Matrix m{};
+            m.rows = r; m.cols = c;
+            m.data = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(r) * (c >> 1), 256));
+            m.scales = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(r) * (c >> 4), 256));
+            m.nvfp4_rscales = static_cast<float*>(arena.alloc(r * sizeof(float), 256));
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp, w16.data(), w16.size() * 2u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_mse(d_tmp, m.data, m.scales, m.nvfp4_rscales, r, c, err), err.c_str());
+            return m;
+        };
+        ops::MxFp8Matrix mg = alloc_mxfp8_nvfp4(h_g16, INTER, H);
+        ops::MxFp8Matrix mu = alloc_mxfp8_nvfp4(h_u16, INTER, H);
+        ops::MxFp8Matrix md = alloc_mxfp8_nvfp4(h_d16, H, INTER);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_eg, h_eg16.data(), h_eg16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * sizeof(float), err), err.c_str());
+
+        // Dequant exact NVFP4 weights to FP32 on GPU to build exact quantized reference on CPU.
+        auto* d_wg_f32 = static_cast<float*>(arena.alloc(INTER * H * sizeof(float), 256));
+        auto* d_wu_f32 = static_cast<float*>(arena.alloc(INTER * H * sizeof(float), 256));
+        auto* d_wd_f32 = static_cast<float*>(arena.alloc(H * INTER * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_mxfp8_to_f32(mg, d_wg_f32, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.dequant_mxfp8_to_f32(mu, d_wu_f32, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.dequant_mxfp8_to_f32(md, d_wd_f32, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> wg_q(INTER * H), wu_q(INTER * H), wd_q(H * INTER);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(wg_q.data(), d_wg_f32, wg_q.size() * sizeof(float), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(wu_q.data(), d_wu_f32, wu_q.size() * sizeof(float), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(wd_q.data(), d_wd_f32, wd_q.size() * sizeof(float), err), err.c_str());
+
+        std::vector<float> ref_out(MAX_B * H, 0.0f), ref_gated(MAX_B * H, 0.0f), ref_gs(MAX_B, 0.0f);
+        for (uint32_t b = 0; b < MAX_B; ++b) {
+            float gs = 0.0f;
+            for (uint32_t k = 0; k < H; ++k) {
+                uint32_t bits = static_cast<uint32_t>(h_eg16[k]) << 16;
+                float egf = 0.0f; std::memcpy(&egf, &bits, 4);
+                gs += egf * h_x[b * H + k];
+            }
+            ref_gs[b] = gs;
+            const float sig_g = 1.0f / (1.0f + std::exp(-gs));
+            std::vector<float> inter(INTER, 0.0f);
+            for (uint32_t r = 0; r < INTER; ++r) {
+                float gv = 0.0f, uv = 0.0f;
+                for (uint32_t k = 0; k < H; ++k) {
+                    gv += wg_q[r * H + k] * h_x[b * H + k];
+                    uv += wu_q[r * H + k] * h_x[b * H + k];
+                }
+                inter[r] = (gv / (1.0f + std::exp(-gv))) * uv;
+            }
+            for (uint32_t r = 0; r < H; ++r) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < INTER; ++k) acc += wd_q[r * INTER + k] * inter[k];
+                ref_out[b * H + r] = acc;
+                ref_gated[b * H + r] = acc * sig_g;
+            }
+        }
+
+        double max_rel_ungated = 0.0, max_rel_gated = 0.0;
+        for (uint32_t B : {1u, 2u, 4u, 8u, 9u}) {
+            EXTENSA_ASSERT_MSG(ops::shared_expert_fused_mxfp8_batch(
+                mg, mu, md, d_eg, d_x, d_xf16, d_if16, d_out, d_gs_out, B, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(ops::shared_expert_fused_nvfp4_batch(
+                mg.as_nvfp4(), mu.as_nvfp4(), md.as_nvfp4(), d_eg, d_x, d_xf16, d_if16, d_out_gated, d_gs_out,
+                B, nullptr, err, /*apply_sigmoid_gate=*/true), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+            std::vector<float> got_u(B * H), got_g(B * H), got_gs(B);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_u.data(), d_out, B * H * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_g.data(), d_out_gated, B * H * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_gs.data(), d_gs_out, B * sizeof(float), err), err.c_str());
+
+            std::vector<float> ru(ref_out.begin(), ref_out.begin() + B * H);
+            std::vector<float> rg(ref_gated.begin(), ref_gated.begin() + B * H);
+            const double rel_u = rel_l2(got_u, ru);
+            const double rel_g = rel_l2(got_g, rg);
+            max_rel_ungated = std::max(max_rel_ungated, rel_u);
+            max_rel_gated = std::max(max_rel_gated, rel_g);
+            EXTENSA_ASSERT_MSG(rel_u < 3e-3, "shared_expert NVFP4 ungated parity failed");
+            EXTENSA_ASSERT_MSG(rel_g < 3e-3, "shared_expert NVFP4 gated parity failed");
+            for (uint32_t b = 0; b < B; ++b) {
+                EXTENSA_ASSERT_MSG(std::fabs(got_gs[b] - ref_gs[b]) < 2e-3f, "shared_expert gate_scalar mismatch");
+            }
+        }
+
+        // Also test prefill dequant_mxfp8_to_fp8 + gemm_fp8_raw on NVFP4-backed MxFp8Matrix
+        auto* d_wfp8 = static_cast<uint8_t*>(arena.alloc(INTER * H, 256));
+        auto* d_wsc = static_cast<float*>(arena.alloc(INTER * sizeof(float), 256));
+        auto* d_xfp8 = static_cast<uint8_t*>(arena.alloc(MAX_B * H, 256));
+        auto* d_xsc = static_cast<float*>(arena.alloc(MAX_B * sizeof(float), 256));
+        auto* d_yfp8 = static_cast<float*>(arena.alloc(MAX_B * INTER * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_mxfp8_to_fp8(mg, d_wfp8, d_wsc, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_x, d_xfp8, d_xsc, MAX_B, H, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(d_wfp8, d_wsc, d_xfp8, d_xsc, d_yfp8, MAX_B, INTER, H, 1.0f, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> got_pf(MAX_B * INTER), ref_pf(MAX_B * INTER, 0.0f);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_pf.data(), d_yfp8, got_pf.size() * sizeof(float), err), err.c_str());
+        for (uint32_t b = 0; b < MAX_B; ++b) {
+            for (uint32_t r = 0; r < INTER; ++r) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < H; ++k) acc += wg_q[r * H + k] * h_x[b * H + k];
+                ref_pf[b * INTER + r] = acc;
+            }
+        }
+        const double rel_pf = rel_l2(got_pf, ref_pf);
+        EXTENSA_ASSERT_MSG(rel_pf < 0.05, "shared_expert NVFP4 FP8-TC prefill parity failed");
+        std::printf("[PASS] phase14a_shared_expert_nvfp4 (B=1..9, ungated_rel=%.5f, gated_rel=%.5f, fp8_prefill_rel=%.5f)\n",
+                    max_rel_ungated, max_rel_gated, rel_pf);
+    }
+
+    // 3. QSA NVFP4 (Q6Matrix with nvfp4_gscales: gemv_q6, gemv_q6_batch B=1..9, dequant_q6_to_fp8 + kQ6Fp8Alpha)
+    {
+        arena.reset();
+        constexpr uint32_t R = 640u, C = 2048u, MAX_B = 9u;
+        std::vector<float> h_w(R * C), h_x(MAX_B * C);
+        fill_det(h_w, 1421u, 0.20f);
+        fill_det(h_x, 1422u, 0.40f);
+        auto h_w16 = to_bf16_vec(h_w);
+
+        auto* d_w16 = static_cast<uint16_t*>(arena.alloc(h_w16.size() * 2u, 256));
+        auto* d_x = static_cast<float*>(arena.alloc(MAX_B * C * sizeof(float), 256));
+        auto* d_y = static_cast<float*>(arena.alloc(MAX_B * R * sizeof(float), 256));
+        ops::Q6Matrix mq{};
+        mq.rows = R; mq.cols = C;
+        mq.blocks = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(R) * (C >> 1), 256));
+        mq.nvfp4_gscales = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(R) * (C >> 4), 256));
+        mq.row_scales = static_cast<float*>(arena.alloc(R * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w16, h_w16.data(), h_w16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * sizeof(float), err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_mse(d_w16, mq.blocks, mq.nvfp4_gscales, mq.row_scales, R, C, err), err.c_str());
+
+        auto* d_wq = static_cast<float*>(arena.alloc(R * C * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_f32(mq, d_wq, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> wq(R * C);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(wq.data(), d_wq, wq.size() * sizeof(float), err), err.c_str());
+        std::vector<float> ref_y(MAX_B * R, 0.0f);
+        for (uint32_t b = 0; b < MAX_B; ++b) {
+            for (uint32_t r = 0; r < R; ++r) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < C; ++k) acc += wq[r * C + k] * h_x[b * C + k];
+                ref_y[b * R + r] = acc;
+            }
+        }
+
+        double max_rel = 0.0;
+        for (uint32_t B : {1u, 4u, 8u, 9u}) {
+            if (B == 1u) {
+                EXTENSA_ASSERT_MSG(ops::gemv_q6(mq, d_x, d_y, nullptr, err), err.c_str());
+            } else {
+                EXTENSA_ASSERT_MSG(ops::gemv_q6_batch(mq, d_x, d_y, B, nullptr, err), err.c_str());
+            }
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            std::vector<float> got(B * R);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got.data(), d_y, B * R * sizeof(float), err), err.c_str());
+            std::vector<float> rr(ref_y.begin(), ref_y.begin() + B * R);
+            const double rel = rel_l2(got, rr);
+            max_rel = std::max(max_rel, rel);
+            EXTENSA_ASSERT_MSG(rel < 3e-3, "QSA NVFP4 gemv_q6_batch parity failed");
+        }
+
+        // Verify Q6-prefill FP8-TC contract: dequant_q6_to_fp8 + gemm_fp8_raw(..., mq.row_scales, ..., kQ6Fp8Alpha)
+        auto* d_wfp8 = static_cast<uint8_t*>(arena.alloc(R * C, 256));
+        auto* d_xfp8 = static_cast<uint8_t*>(arena.alloc(MAX_B * C, 256));
+        auto* d_xsc = static_cast<float*>(arena.alloc(MAX_B * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_fp8(mq, d_wfp8, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_x, d_xfp8, d_xsc, MAX_B, C, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(d_wfp8, mq.row_scales, d_xfp8, d_xsc, d_y, MAX_B, R, C,
+                                             ops::BlasContext::kQ6Fp8Alpha, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> got_pf(MAX_B * R);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_pf.data(), d_y, got_pf.size() * sizeof(float), err), err.c_str());
+        const double rel_pf = rel_l2(got_pf, ref_y);
+        EXTENSA_ASSERT_MSG(rel_pf < 0.05, "QSA NVFP4 FP8-TC prefill contract failed");
+        std::printf("[PASS] phase14a_qsa_nvfp4 (B=1..9, gemv_rel=%.5f, fp8_prefill_rel=%.5f)\n", max_rel, rel_pf);
+    }
+
+    // 4. HC NVFP4 (hc_read_fused_q6_fp8_batch with NVFP4 down + up + block_inject & cached Fp8Matrix prefill)
+    {
+        arena.reset();
+        constexpr uint32_t LO = 256u, SDIM = 8192u, H = 2048u, HC = 4u, MAX_B = 8u;
+        std::vector<float> h_dn(LO * SDIM), h_up(SDIM * LO), h_inj(HC * SDIM), h_xn(MAX_B * SDIM);
+        fill_det(h_dn, 1431u, 0.12f);
+        fill_det(h_up, 1432u, 0.12f);
+        fill_det(h_inj, 1433u, 0.12f);
+        fill_det(h_xn, 1434u, 0.50f);
+        auto h_dn16 = to_bf16_vec(h_dn);
+        auto h_up16 = to_bf16_vec(h_up);
+        auto h_inj16 = to_bf16_vec(h_inj);
+
+        auto* d_tmp = static_cast<uint16_t*>(arena.alloc(static_cast<size_t>(LO) * SDIM * 2u, 256));
+        ops::Q6Matrix mdn{};
+        mdn.rows = LO; mdn.cols = SDIM;
+        mdn.blocks = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(LO) * (SDIM >> 1), 256));
+        mdn.nvfp4_gscales = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(LO) * (SDIM >> 4), 256));
+        mdn.row_scales = static_cast<float*>(arena.alloc(LO * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp, h_dn16.data(), h_dn16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_mse(d_tmp, mdn.blocks, mdn.nvfp4_gscales, mdn.row_scales, LO, SDIM, err), err.c_str());
+
+        ops::Fp8Matrix mup{};
+        mup.rows = SDIM; mup.cols = LO;
+        mup.data = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(SDIM) * (LO >> 1), 256));
+        mup.nvfp4_gscales = static_cast<uint8_t*>(arena.alloc(static_cast<size_t>(SDIM) * (LO >> 4), 256));
+        mup.row_scales = static_cast<float*>(arena.alloc(SDIM * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tmp, h_up16.data(), h_up16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_nvfp4_mse(d_tmp, mup.data, mup.nvfp4_gscales, mup.row_scales, SDIM, LO, err), err.c_str());
+        ops::fp8_nvfp4_register(mup);
+
+        auto* d_inj = static_cast<uint16_t*>(arena.alloc(h_inj16.size() * 2u, 256));
+        auto* d_xn = static_cast<float*>(arena.alloc(h_xn.size() * sizeof(float), 256));
+        auto* d_part = static_cast<float*>(arena.alloc(4u * MAX_B * LO * sizeof(float), 256));
+        auto* d_mix = static_cast<float*>(arena.alloc(MAX_B * H * sizeof(float), 256));
+        auto* d_inj_out = static_cast<float*>(arena.alloc(MAX_B * HC * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_inj, h_inj16.data(), h_inj16.size() * 2u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_xn, h_xn.data(), h_xn.size() * sizeof(float), err), err.c_str());
+
+        auto* d_wdn_f32 = static_cast<float*>(arena.alloc(LO * SDIM * sizeof(float), 256));
+        auto* d_wup_f32 = static_cast<float*>(arena.alloc(SDIM * LO * sizeof(float), 256));
+        EXTENSA_ASSERT_MSG(blas.dequant_q6_to_f32(mdn, d_wdn_f32, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.dequant_fp8_to_f32(mup, d_wup_f32, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> wdn_q(LO * SDIM), wup_q(SDIM * LO);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(wdn_q.data(), d_wdn_f32, wdn_q.size() * sizeof(float), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(wup_q.data(), d_wup_f32, wup_q.size() * sizeof(float), err), err.c_str());
+
+        std::vector<float> ref_mix(MAX_B * H, 0.0f), ref_inj(MAX_B * HC, 0.0f), h_lo_silu(MAX_B * LO, 0.0f);
+        for (uint32_t b = 0; b < MAX_B; ++b) {
+            for (uint32_t r = 0; r < LO; ++r) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < SDIM; ++k) acc += wdn_q[r * SDIM + k] * h_xn[b * SDIM + k];
+                const float v = acc * 0.25f;
+                h_lo_silu[b * LO + r] = v / (1.0f + std::exp(-v));
+            }
+            for (uint32_t c = 0; c < HC; ++c) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < SDIM; ++k) {
+                    uint32_t bits = static_cast<uint32_t>(h_inj16[c * SDIM + k]) << 16;
+                    float f = 0.0f; std::memcpy(&f, &bits, 4);
+                    acc += f * h_xn[b * SDIM + k];
+                }
+                ref_inj[b * HC + c] = acc;
+            }
+            for (uint32_t d = 0; d < H; ++d) {
+                float sum = 0.0f;
+                for (uint32_t c = 0; c < HC; ++c) {
+                    const uint32_t r = c * H + d;
+                    float g = 0.0f;
+                    for (uint32_t k = 0; k < LO; ++k) g += wup_q[r * LO + k] * h_lo_silu[b * LO + k];
+                    const float sig = 1.0f / (1.0f + std::exp(-g));
+                    sum += h_xn[b * SDIM + r] * sig;
+                }
+                ref_mix[b * H + d] = 0.25f * sum;
+            }
+        }
+
+        double max_mix_rel = 0.0, max_inj_rel = 0.0;
+        for (uint32_t B : {1u, 4u, 8u}) {
+            EXTENSA_ASSERT_MSG(ops::hc_read_fused_q6_fp8_batch(
+                mdn, mup, d_xn, d_part, d_mix, B, nullptr, err, d_inj, d_inj_out), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            std::vector<float> got_m(B * H), got_i(B * HC);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_m.data(), d_mix, B * H * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_i.data(), d_inj_out, B * HC * sizeof(float), err), err.c_str());
+            std::vector<float> rm(ref_mix.begin(), ref_mix.begin() + B * H);
+            std::vector<float> ri(ref_inj.begin(), ref_inj.begin() + B * HC);
+            max_mix_rel = std::max(max_mix_rel, rel_l2(got_m, rm));
+            max_inj_rel = std::max(max_inj_rel, rel_l2(got_i, ri));
+            EXTENSA_ASSERT_MSG(max_mix_rel < 3e-3, "HC NVFP4 fused read mixed parity failed");
+            EXTENSA_ASSERT_MSG(max_inj_rel < 2e-3, "HC NVFP4 fused block_inject parity failed");
+        }
+
+        // Test transparent cached NVFP4->FP8 unpack inside BlasContext::gemm_fp8_raw_to_bf16 across 2 calls (miss + hit)
+        auto* d_lo_f32 = static_cast<float*>(arena.alloc(MAX_B * LO * sizeof(float), 256));
+        auto* d_lo_fp8 = static_cast<uint8_t*>(arena.alloc(MAX_B * LO, 256));
+        auto* d_lo_sc = static_cast<float*>(arena.alloc(MAX_B * sizeof(float), 256));
+        auto* d_gate_bf16 = static_cast<uint16_t*>(arena.alloc(MAX_B * SDIM * 2u, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_lo_f32, h_lo_silu.data(), h_lo_silu.size() * sizeof(float), err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_lo_f32, d_lo_fp8, d_lo_sc, MAX_B, LO, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw_to_bf16(mup.data, mup.row_scales, d_lo_fp8, d_lo_sc, d_gate_bf16,
+                                                     4u, SDIM, LO, 1.0f, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw_to_bf16(mup.data, mup.row_scales, d_lo_fp8 + 4u * LO, d_lo_sc + 4u,
+                                                     d_gate_bf16 + 4u * SDIM, 4u, SDIM, LO, 1.0f, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<uint16_t> got_g16(MAX_B * SDIM);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_g16.data(), d_gate_bf16, got_g16.size() * 2u, err), err.c_str());
+        std::vector<float> got_gf(MAX_B * SDIM), ref_gf(MAX_B * SDIM, 0.0f);
+        for (size_t i = 0; i < got_g16.size(); ++i) {
+            uint32_t bits = static_cast<uint32_t>(got_g16[i]) << 16;
+            std::memcpy(&got_gf[i], &bits, 4);
+        }
+        for (uint32_t b = 0; b < MAX_B; ++b) {
+            for (uint32_t r = 0; r < SDIM; ++r) {
+                float g = 0.0f;
+                for (uint32_t k = 0; k < LO; ++k) g += wup_q[r * LO + k] * h_lo_silu[b * LO + k];
+                ref_gf[b * SDIM + r] = g;
+            }
+        }
+        const double rel_up_pf = rel_l2(got_gf, ref_gf);
+        EXTENSA_ASSERT_MSG(rel_up_pf < 0.05, "HC.up NVFP4 cached FP8-TC prefill parity failed");
+        ops::fp8_nvfp4_unregister(mup.data);
+        std::printf("[PASS] phase14a_hc_nvfp4 (B=1..8, mix_rel=%.5f, inj_rel=%.5f, cached_fp8_prefill_rel=%.5f)\n",
+                    max_mix_rel, max_inj_rel, rel_up_pf);
+    }
+
+    // 5. MemoryPlan exact VRAM & extra hot VRAM expert slot accounting across toggles & architectures
+    {
+        auto set_env_var = [](const char* k, const char* v) {
+#ifdef _WIN32
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        };
+        auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+            const char* v = std::getenv(k);
+            return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
+        };
+        const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
+        const auto prev_qsa = save_env("EXTENSA_QSA_NVFP4");
+        const auto prev_hc = save_env("EXTENSA_HC_NVFP4");
+
+        models::qwen4_moe::Qwen4Config cfg{};
+        DeviceInfo d120 = dev; d120.cc_major = 12; d120.cc_minor = 0;
+        d120.vram_total_bytes = 8ull << 30; d120.vram_free_bytes = 7800ull << 20;
+        DeviceInfo d89 = d120; d89.cc_major = 8; d89.cc_minor = 9;
+        DeviceInfo d61 = d120; d61.cc_major = 6; d61.cc_minor = 1;
+
+        set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
+        set_env_var("EXTENSA_QSA_NVFP4", nullptr);
+        set_env_var("EXTENSA_HC_NVFP4", nullptr);
+        const auto p_def_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
+        const auto p_def_89 = models::qwen4_moe::compute_memory_plan(cfg, d89, 131072u, true, true);
+        const auto p_def_61 = models::qwen4_moe::compute_memory_plan(cfg, d61, 131072u, true, true);
+        const auto p_bf16 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, false, true);
+        EXTENSA_ASSERT(p_def_120.nvfp4_policy.shared_nvfp4 && !p_def_120.nvfp4_policy.qsa_nvfp4 && !p_def_120.nvfp4_policy.hc_nvfp4);
+        EXTENSA_ASSERT(!p_def_89.nvfp4_policy.any());
+        EXTENSA_ASSERT(!p_def_61.nvfp4_policy.any());
+        EXTENSA_ASSERT(!p_bf16.nvfp4_policy.any());
+
+        set_env_var("EXTENSA_SHARED_NVFP4", "0");
+        const auto p_base = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
+        set_env_var("EXTENSA_SHARED_NVFP4", "1");
+        set_env_var("EXTENSA_QSA_NVFP4", "1");
+        const auto p_sh_qsa = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
+        set_env_var("EXTENSA_HC_NVFP4", "1");
+        const auto p_all = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
+
+        set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
+        set_env_var("EXTENSA_QSA_NVFP4", prev_qsa.first ? prev_qsa.second.c_str() : nullptr);
+        set_env_var("EXTENSA_HC_NVFP4", prev_hc.first ? prev_hc.second.c_str() : nullptr);
+
+        EXTENSA_ASSERT(p_def_120.expert_cache_slots >= p_base.expert_cache_slots + 32u);
+        EXTENSA_ASSERT(p_sh_qsa.expert_cache_slots >= p_base.expert_cache_slots + 67u);
+        EXTENSA_ASSERT(p_all.expert_cache_slots >= p_base.expert_cache_slots + 130u);
+        std::printf("[PASS] phase14a_memory_plan_slots (base=%u, +sh=%u[+%u], +qsa=%u[+%u], +all=%u[+%u])\n",
+                    p_base.expert_cache_slots,
+                    p_def_120.expert_cache_slots, p_def_120.expert_cache_slots - p_base.expert_cache_slots,
+                    p_sh_qsa.expert_cache_slots, p_sh_qsa.expert_cache_slots - p_base.expert_cache_slots,
+                    p_all.expert_cache_slots, p_all.expert_cache_slots - p_base.expert_cache_slots);
+    }
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
