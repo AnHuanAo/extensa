@@ -30,7 +30,7 @@
   <text x="84" y="43" text-anchor="middle" class="mono bar-dim">2</text>
   <text x="110" y="43" text-anchor="middle" class="mono bar-dim">3</text>
   <text x="136" y="43" text-anchor="middle" class="mono bar-dim">4</text>
-  <text x="600" y="43.5" text-anchor="middle" class="mono bar-txt">extensa v0.5.0 · Qwen4-35B-A3B</text>
+  <text x="600" y="43.5" text-anchor="middle" class="mono bar-txt">extensa v0.6.0 · Qwen4-35B-A3B</text>
   <text x="1146" y="43" text-anchor="end" class="mono bar-hi">36 GB MODEL → 8 GB LAPTOP GPU</text>
   <line x1="36" y1="55.5" x2="720" y2="55.5" stroke="#b59790" stroke-width="1.2"/>
 
@@ -95,14 +95,14 @@
     <text x="1132" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#87a9b0">3,388 tok/s</text>
     <rect x="668" y="7" width="464" height="11" fill="#1e1d1e"/>
     <rect x="668" y="7" width="302.3" height="11" fill="#87a9b0"/>
-    <text x="668" y="31" class="mono row-sub">2.29s cold · +46% in v0.5 (+11% vs v0.4)</text>
+    <text x="668" y="31" class="mono row-sub">2.29s cold · +46% in v0.6 (+11% vs v0.4)</text>
   </g>
   <g transform="translate(0, 312)">
-    <text x="668" y="0" class="mono row-name-hi">EXTENSA v0.5 (8.4K COLD)</text>
+    <text x="668" y="0" class="mono row-name-hi">EXTENSA v0.6 (8.4K COLD)</text>
     <text x="1132" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#b59790">4,940 tok/s</text>
     <rect x="668" y="7" width="464" height="11" fill="#1e1d1e"/>
     <rect x="668" y="7" width="440.8" height="11" fill="#b59790"/>
-    <text x="668" y="31" class="mono row-sub">1.70s cold (sub-1.8s) · 52K NVMe cache (90 ms)</text>
+    <text x="668" y="31" class="mono row-sub">1.70s cold · 52K (8K) / 236K (470K) NVMe cache</text>
   </g>
 
   <!-- BOTTOM-LEFT PANE 03: CONTEXT WINDOW -->
@@ -111,17 +111,17 @@
   <text x="110" y="434" class="mono kicker-txt">CONTEXT WINDOW · ELASTIC INT4/8 KV</text>
   <line x1="68" y1="446" x2="592" y2="446" stroke="#211e1f" stroke-width="1"/>
 
-  <text x="66" y="502" class="sans" font-size="46" font-weight="700" fill="#FAFCFB" letter-spacing="-1.8">128K <tspan font-size="18" font-weight="300" fill="#87a9b0" letter-spacing="0">tokens</tspan></text>
-  <text x="592" y="494" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#c4d8e2">3,225 VRAM SLOTS</text>
-  <text x="592" y="512" text-anchor="end" class="mono row-sub">0 MiB static KV · zero-flag auto-config</text>
+  <text x="66" y="502" class="sans" font-size="46" font-weight="700" fill="#FAFCFB" letter-spacing="-1.8">1M <tspan font-size="18" font-weight="300" fill="#87a9b0" letter-spacing="0">tokens</tspan></text>
+  <text x="592" y="494" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#c4d8e2">0 SLOTS LOST VS 128K</text>
+  <text x="592" y="512" text-anchor="end" class="mono row-sub">3,225 VRAM slots · 0 MiB static KV</text>
 
   <g transform="translate(68, 554)">
-    <text x="0" y="0" class="mono fid-k">ELASTIC INT4/INT8 KV</text>
-    <text x="524" y="0" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#87a9b0">4 slots / 1K page · 4Q/2Q FP8-TC QSA</text>
-    <text x="0" y="34" class="mono fid-k">NVME PREFIX CACHE</text>
-    <text x="524" y="34" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#cfd3cd">90 ms restore (52K tok/s) · v2 auto-on</text>
-    <text x="0" y="68" class="mono fid-k">THERMAL &amp; IDLE-SLEEP</text>
-    <text x="524" y="68" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#b59790">79.7°C CPU (-23.5°C) · 0 MiB idle VRAM</text>
+    <text x="0" y="0" class="mono fid-k">LONG-CTX RECALL</text>
+    <text x="524" y="0" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#87a9b0">470K NIAH 3/3 · 155.9 tok/s decode</text>
+    <text x="0" y="34" class="mono fid-k">NVME COLD-KV SPILL</text>
+    <text x="524" y="34" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#cfd3cd">650K NIAH 3/3 · 18.2 GiB RSS · 0 OOM</text>
+    <text x="0" y="68" class="mono fid-k">NVME PREFIX CACHE</text>
+    <text x="524" y="68" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#b59790">236K tok/s restore (470K) · 0 MiB idle</text>
   </g>
 
   <!-- BOTTOM-RIGHT PANE 04: MODEL FIDELITY -->
@@ -131,9 +131,9 @@
   <text x="710" y="434" class="mono kicker-txt">MODEL FIDELITY · VS RAW BF16 DENSE</text>
   <line x1="668" y1="446" x2="1132" y2="446" stroke="#211e1f" stroke-width="1"/>
 
-  <text x="666" y="502" class="sans" font-size="46" font-weight="700" fill="#87a9b0" letter-spacing="-1.8">0.0176 <tspan font-size="20" font-weight="300" fill="#cfd3cd" letter-spacing="0">KLD dense</tspan></text>
-  <text x="1132" y="494" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#c38b7b">0.0204 DECODE KLD</text>
-  <text x="1132" y="512" text-anchor="end" class="mono row-sub">97.5% top-1 · 100% top-5 · 110/110</text>
+  <text x="666" y="502" class="sans" font-size="46" font-weight="700" fill="#87a9b0" letter-spacing="-1.8">0.0171 <tspan font-size="20" font-weight="300" fill="#cfd3cd" letter-spacing="0">KLD decode</tspan></text>
+  <text x="1132" y="494" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#c38b7b">0.0176 DENSE KLD</text>
+  <text x="1132" y="512" text-anchor="end" class="mono row-sub">100% top-5 · n=1454 · 117/117</text>
 
   <g transform="translate(668, 554)">
     <text x="0" y="0" class="mono fid-k">EXPERTS &amp; DENSE</text>
