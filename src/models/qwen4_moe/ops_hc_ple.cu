@@ -1,17 +1,45 @@
 #include "ops_common.cuh"
 
+#include <type_traits>
+
 namespace extensa::models::qwen4_moe::kernels {
 using namespace detail;
 
 namespace {
 
 
+__device__ __forceinline__ float4 ld_cs_f4(const float4* p) {
+    float4 r;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+                 : "l"(p));
+    return r;
+}
+
+__device__ __forceinline__ void st_cs_f4(float4* p, float4 v) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+}
+
 __global__ void replicate_embed_kernel(const uint16_t* __restrict__ emb_bf16,
                                        float* __restrict__ R,
                                        uint32_t hidden,
                                        uint32_t hc) {
-    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t b = blockIdx.y;
+    if ((hidden & 3u) == 0u) {
+        const uint32_t d4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+        if (d4 >= hidden) return;
+        const uint2 raw = *reinterpret_cast<const uint2*>(emb_bf16 + static_cast<size_t>(b) * hidden + d4);
+        const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+        const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+        const float4 v = make_float4(f01.x, f01.y, f23.x, f23.y);
+        float* Rb = R + static_cast<size_t>(b) * hc * hidden;
+        for (uint32_t c = 0; c < hc; ++c) {
+            st_cs_f4(reinterpret_cast<float4*>(Rb + static_cast<size_t>(c) * hidden + d4), v);
+        }
+        return;
+    }
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= hidden) return;
     const float v = bf16_to_f32(emb_bf16[static_cast<size_t>(b) * hidden + d]);
     float* Rb = R + static_cast<size_t>(b) * hc * hidden;
@@ -250,10 +278,99 @@ __global__ void gr_pre_gated_mix_bf16_xn_gate_kernel(const uint16_t* __restrict_
     }
 }
 
-// Phase 7C: 1 CTA of 512 threads (4 streams x 128 threads) per token (hidden==2048, hc==4).
+// Phase 14C: 1 CTA (256 threads) per token b for hidden==2048, hc==4.
+// Computes mixed[b, 0..2047] in registers (2x float4/thread), streaming-stores optional F32,
+// optional BF16, and optional rowwise dynamic FP8-E4M3 + scale in ONE pass (eliminates ~6.8 GB GDDR7!).
+__global__ void __launch_bounds__(256, 4)
+gr_pre_gated_mix_bf16_xn_gate_quant_kernel(const uint16_t* __restrict__ xn_bf16,
+                                           const uint16_t* __restrict__ gate_bf16,
+                                           float* __restrict__ mixed_f32,
+                                           uint16_t* __restrict__ mixed_bf16,
+                                           uint8_t* __restrict__ mixed_fp8,
+                                           float* __restrict__ mixed_scales) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const size_t b_hc = static_cast<size_t>(b) * 8192u;
+    const uint32_t d0 = tid * 4u;
+    const uint32_t d1 = d0 + 1024u;
+
+    float4 acc0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 acc1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        const size_t base = b_hc + static_cast<size_t>(c) * 2048u;
+        const uint2 xv0 = *reinterpret_cast<const uint2*>(xn_bf16 + base + d0);
+        const uint2 gv0 = *reinterpret_cast<const uint2*>(gate_bf16 + base + d0);
+        const uint2 xv1 = *reinterpret_cast<const uint2*>(xn_bf16 + base + d1);
+        const uint2 gv1 = *reinterpret_cast<const uint2*>(gate_bf16 + base + d1);
+        const float2 x00 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv0.x));
+        const float2 x01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv0.y));
+        const float2 g00 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv0.x));
+        const float2 g01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv0.y));
+        acc0.x = fmaf(x00.x, sigmoidf(g00.x), acc0.x);
+        acc0.y = fmaf(x00.y, sigmoidf(g00.y), acc0.y);
+        acc0.z = fmaf(x01.x, sigmoidf(g01.x), acc0.z);
+        acc0.w = fmaf(x01.y, sigmoidf(g01.y), acc0.w);
+        const float2 x10 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv1.x));
+        const float2 x11 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv1.y));
+        const float2 g10 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv1.x));
+        const float2 g11 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gv1.y));
+        acc1.x = fmaf(x10.x, sigmoidf(g10.x), acc1.x);
+        acc1.y = fmaf(x10.y, sigmoidf(g10.y), acc1.y);
+        acc1.z = fmaf(x11.x, sigmoidf(g11.x), acc1.z);
+        acc1.w = fmaf(x11.y, sigmoidf(g11.y), acc1.w);
+    }
+
+    acc0.x *= 0.25f; acc0.y *= 0.25f; acc0.z *= 0.25f; acc0.w *= 0.25f;
+    acc1.x *= 0.25f; acc1.y *= 0.25f; acc1.z *= 0.25f; acc1.w *= 0.25f;
+
+    const size_t out_base = static_cast<size_t>(b) * 2048u;
+    if (mixed_f32 != nullptr) {
+        st_cs_f4(reinterpret_cast<float4*>(mixed_f32 + out_base + d0), acc0);
+        st_cs_f4(reinterpret_cast<float4*>(mixed_f32 + out_base + d1), acc1);
+    }
+    if (mixed_bf16 != nullptr) {
+        const __nv_bfloat162 b00 = __floats2bfloat162_rn(acc0.x, acc0.y);
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(acc0.z, acc0.w);
+        const __nv_bfloat162 b10 = __floats2bfloat162_rn(acc1.x, acc1.y);
+        const __nv_bfloat162 b11 = __floats2bfloat162_rn(acc1.z, acc1.w);
+        *reinterpret_cast<uint2*>(mixed_bf16 + out_base + d0) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&b00), *reinterpret_cast<const uint32_t*>(&b01));
+        *reinterpret_cast<uint2*>(mixed_bf16 + out_base + d1) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&b10), *reinterpret_cast<const uint32_t*>(&b11));
+    }
+    if (mixed_fp8 != nullptr) {
+        float amax = fmaxf(fmaxf(fabsf(acc0.x), fabsf(acc0.y)), fmaxf(fabsf(acc0.z), fabsf(acc0.w)));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(acc1.x), fabsf(acc1.y)), fmaxf(fabsf(acc1.z), fabsf(acc1.w))));
+        amax = warp_max(amax);
+        __shared__ float sm[8];
+        if ((tid & 31u) == 0u) sm[tid >> 5] = amax;
+        __syncthreads();
+        if (tid < 32u) {
+            float m = warp_max((tid < 8u) ? sm[tid] : 0.0f);
+            if (tid == 0u) sm[0] = m;
+        }
+        __syncthreads();
+        const float rmax = sm[0];
+        const float sc = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / 448.0f), 1e-30f) : 1.0f;
+        const float inv = (rmax > 0.0f) ? (1.0f / sc) : 0.0f;
+        if (tid == 0u) mixed_scales[b] = sc;
+        const uint16_t p00 = f32x2_to_fp8x2_u16(acc0.x * inv, acc0.y * inv);
+        const uint16_t p01 = f32x2_to_fp8x2_u16(acc0.z * inv, acc0.w * inv);
+        const uint16_t p10 = f32x2_to_fp8x2_u16(acc1.x * inv, acc1.y * inv);
+        const uint16_t p11 = f32x2_to_fp8x2_u16(acc1.z * inv, acc1.w * inv);
+        *reinterpret_cast<uint32_t*>(mixed_fp8 + out_base + d0) =
+            static_cast<uint32_t>(p00) | (static_cast<uint32_t>(p01) << 16);
+        *reinterpret_cast<uint32_t*>(mixed_fp8 + out_base + d1) =
+            static_cast<uint32_t>(p10) | (static_cast<uint32_t>(p11) << 16);
+    }
+}
+
+// Phase 7C + 14C: 1 CTA of 512 threads (4 streams x 128 threads) per token (hidden==2048, hc==4).
 // Fuses optional post-residual R update + per-stream RMSNorm + L2-compact xn_bf16 + token-wide FP8-E4M3 quant
 // + L2-resident block_inject[4, 8192] dot product in ONE single read of R (eliminates ~100 GB/8K prefill!).
-template <bool kPostRes, bool kHasInject>
+// kStreamR=true uses ld.global.cs / st.global.cs on R & block_out so 275 MiB R never evicts L2-resident xn/weights!
+template <bool kPostRes, bool kHasInject, bool kStreamR>
 __global__ void __launch_bounds__(512, 2)
 gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
                              const float* __restrict__ block_out,
@@ -285,18 +402,28 @@ gr_rmsnorm_fp8_inject_kernel(float* __restrict__ R,
         const float w = 2.0f * sigmoidf(prev_inject[static_cast<size_t>(b) * 4u + c] * 0.25f);
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float4 rv = *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
-            const float4 bv = *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]);
+            const float4 rv = kStreamR
+                ? ld_cs_f4(reinterpret_cast<const float4*>(R + io_base + d_off[i]))
+                : *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
+            const float4 bv = kStreamR
+                ? ld_cs_f4(reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]))
+                : *reinterpret_cast<const float4*>(block_out + bo_base + d_off[i]);
             const float4 nv = make_float4(fmaf(bv.x, w, rv.x), fmaf(bv.y, w, rv.y),
                                           fmaf(bv.z, w, rv.z), fmaf(bv.w, w, rv.w));
-            *reinterpret_cast<float4*>(R + io_base + d_off[i]) = nv;
+            if constexpr (kStreamR) {
+                st_cs_f4(reinterpret_cast<float4*>(R + io_base + d_off[i]), nv);
+            } else {
+                *reinterpret_cast<float4*>(R + io_base + d_off[i]) = nv;
+            }
             y[i] = nv;
             sum_sq = fmaf(nv.x, nv.x, fmaf(nv.y, nv.y, fmaf(nv.z, nv.z, fmaf(nv.w, nv.w, sum_sq))));
         }
     } else {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float4 rv = *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
+            const float4 rv = kStreamR
+                ? ld_cs_f4(reinterpret_cast<const float4*>(R + io_base + d_off[i]))
+                : *reinterpret_cast<const float4*>(R + io_base + d_off[i]);
             y[i] = rv;
             sum_sq = fmaf(rv.x, rv.x, fmaf(rv.y, rv.y, fmaf(rv.z, rv.z, fmaf(rv.w, rv.w, sum_sq))));
         }
@@ -930,6 +1057,86 @@ __global__ void swiglu_kernel(const float* __restrict__ gate,
     if (i < n) {
         const float g = gate[i];
         out[i] = (g * sigmoidf(g)) * up[i];
+    }
+}
+
+// Phase 14C: Fast warp-per-row fused SwiGLU + rowwise FP8-E4M3 quantization for cols == 512 (8 warps = 256 threads/CTA).
+// Each lane holds 4 float4s = 16 elements in registers (zero __syncthreads(), zero F32 intermediate!).
+__global__ void __launch_bounds__(256, 4)
+swiglu_quantize_f32_to_fp8_warp512_kernel(const float* __restrict__ gate,
+                                          const float* __restrict__ up,
+                                          uint8_t* __restrict__ dst_fp8,
+                                          float* __restrict__ dst_scales,
+                                          uint32_t rows) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = blockIdx.x * 8u + wid;
+    if (row >= rows) return;
+
+    const float4* g4 = reinterpret_cast<const float4*>(gate + static_cast<size_t>(row) * 512u);
+    const float4* u4 = reinterpret_cast<const float4*>(up + static_cast<size_t>(row) * 512u);
+    uint32_t* out4 = reinterpret_cast<uint32_t*>(dst_fp8 + static_cast<size_t>(row) * 512u);
+
+    float4 v[4];
+    float amax = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const float4 gv = g4[i * 32u + lane];
+        const float4 uv = u4[i * 32u + lane];
+        const float x0 = (gv.x * sigmoidf(gv.x)) * uv.x;
+        const float x1 = (gv.y * sigmoidf(gv.y)) * uv.y;
+        const float x2 = (gv.z * sigmoidf(gv.z)) * uv.z;
+        const float x3 = (gv.w * sigmoidf(gv.w)) * uv.w;
+        v[i] = make_float4(x0, x1, x2, x3);
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+    }
+    const float rmax = warp_max(amax);
+    const float sc = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / 448.0f), 1e-30f) : 1.0f;
+    const float inv = (rmax > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (lane == 0u) dst_scales[row] = sc;
+
+#pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint16_t p0 = f32x2_to_fp8x2_u16(v[i].x * inv, v[i].y * inv);
+        const uint16_t p1 = f32x2_to_fp8x2_u16(v[i].z * inv, v[i].w * inv);
+        out4[i * 32u + lane] = static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16);
+    }
+}
+
+__global__ void swiglu_quantize_f32_to_fp8_block_kernel(const float* __restrict__ gate,
+                                                        const float* __restrict__ up,
+                                                        uint8_t* __restrict__ dst_fp8,
+                                                        float* __restrict__ dst_scales,
+                                                        uint32_t rows,
+                                                        uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    const uint32_t tid = threadIdx.x;
+    const size_t base = static_cast<size_t>(row) * cols;
+    float amax = 0.0f;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        const float g = gate[base + c];
+        const float v = (g * sigmoidf(g)) * up[base + c];
+        amax = fmaxf(amax, fabsf(v));
+    }
+    amax = warp_max(amax);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = amax;
+    __syncthreads();
+    if (tid < 32u) {
+        float m = warp_max((tid < 8u) ? sm[tid] : 0.0f);
+        if (tid == 0u) sm[0] = m;
+    }
+    __syncthreads();
+    const float rmax = sm[0];
+    const float sc = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / 448.0f), 1e-30f) : 1.0f;
+    const float inv = (rmax > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (tid == 0u) dst_scales[row] = sc;
+    for (uint32_t c = tid; c < cols; c += blockDim.x) {
+        const float g = gate[base + c];
+        const float v = (g * sigmoidf(g)) * up[base + c];
+        dst_fp8[base + c] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3));
     }
 }
 
@@ -1623,7 +1830,8 @@ moe_plan_route_batch_kernel(const int32_t* __restrict__ router_ids,
 bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev, float* R_dev, uint32_t hidden, uint32_t hc,
                                 void* stream, std::string& err, uint32_t batch) {
     if (batch == 0u) return true;
-    replicate_embed_kernel<<<dim3((hidden + 255u) / 256u, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+    const uint32_t n = ((hidden & 3u) == 0u) ? (hidden >> 2) : hidden;
+    replicate_embed_kernel<<<dim3((n + 255u) / 256u, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         emb_bf16_dev, R_dev, hidden, hc);
     return check_launch("replicate_embed", err);
 }
@@ -1678,6 +1886,31 @@ bool gr_pre_gated_mix_bf16_xn_gate(const uint16_t* xn_bf16_dev, const uint16_t* 
     return check_launch("gr_pre_gated_mix_bf16_xn_gate", err);
 }
 
+bool gr_pre_gated_mix_bf16_xn_gate_quant(const uint16_t* xn_bf16_dev,
+                                         const uint16_t* gate_bf16_dev,
+                                         float* mixed_f32_dev,
+                                         uint16_t* mixed_bf16_dev,
+                                         uint8_t* mixed_fp8_dev,
+                                         float* mixed_scales_dev,
+                                         uint32_t hidden,
+                                         uint32_t hc,
+                                         void* stream,
+                                         std::string& err,
+                                         uint32_t batch) {
+    if (batch == 0u) return true;
+    if (hidden != 2048u || hc != 4u) {
+        err = "gr_pre_gated_mix_bf16_xn_gate_quant requires hidden==2048 and hc==4";
+        return false;
+    }
+    if (mixed_fp8_dev != nullptr && mixed_scales_dev == nullptr) {
+        err = "gr_pre_gated_mix_bf16_xn_gate_quant requires mixed_scales_dev when mixed_fp8_dev != nullptr";
+        return false;
+    }
+    gr_pre_gated_mix_bf16_xn_gate_quant_kernel<<<batch, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        xn_bf16_dev, gate_bf16_dev, mixed_f32_dev, mixed_bf16_dev, mixed_fp8_dev, mixed_scales_dev);
+    return check_launch("gr_pre_gated_mix_bf16_xn_gate_quant", err);
+}
+
 bool gr_rmsnorm_fp8_inject(float* R_dev,
                            const float* block_out_dev,
                            const float* prev_inject_dev,
@@ -1692,7 +1925,8 @@ bool gr_rmsnorm_fp8_inject(float* R_dev,
                            float eps,
                            void* stream,
                            std::string& err,
-                           uint32_t batch) {
+                           uint32_t batch,
+                           bool streaming_r) {
     if (batch == 0u) return true;
     if (hidden != 2048u || hc != 4u) {
         err = "gr_rmsnorm_fp8_inject requires hidden==2048 and hc==4";
@@ -1701,22 +1935,27 @@ bool gr_rmsnorm_fp8_inject(float* R_dev,
     const bool post_res = (block_out_dev != nullptr && prev_inject_dev != nullptr);
     const bool has_inj = (block_inject_bf16_dev != nullptr && next_inject_out_dev != nullptr);
     auto cs = static_cast<cudaStream_t>(stream);
-    if (post_res && has_inj) {
-        gr_rmsnorm_fp8_inject_kernel<true, true><<<batch, 512u, 0, cs>>>(
-            R_dev, block_out_dev, prev_inject_dev, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
-            block_inject_bf16_dev, next_inject_out_dev, eps);
-    } else if (post_res && !has_inj) {
-        gr_rmsnorm_fp8_inject_kernel<true, false><<<batch, 512u, 0, cs>>>(
-            R_dev, block_out_dev, prev_inject_dev, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
-            nullptr, nullptr, eps);
-    } else if (!post_res && has_inj) {
-        gr_rmsnorm_fp8_inject_kernel<false, true><<<batch, 512u, 0, cs>>>(
-            R_dev, nullptr, nullptr, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
-            block_inject_bf16_dev, next_inject_out_dev, eps);
-    } else {
-        gr_rmsnorm_fp8_inject_kernel<false, false><<<batch, 512u, 0, cs>>>(
-            R_dev, nullptr, nullptr, gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
-            nullptr, nullptr, eps);
+    auto launch = [&](auto post_tag, auto inj_tag, auto stream_tag) {
+        gr_rmsnorm_fp8_inject_kernel<decltype(post_tag)::value, decltype(inj_tag)::value,
+                                     decltype(stream_tag)::value><<<batch, 512u, 0, cs>>>(
+            R_dev,
+            decltype(post_tag)::value ? block_out_dev : nullptr,
+            decltype(post_tag)::value ? prev_inject_dev : nullptr,
+            gamma_dev, xn_bf16_out_dev, x_fp8_out_dev, x_scales_out_dev,
+            decltype(inj_tag)::value ? block_inject_bf16_dev : nullptr,
+            decltype(inj_tag)::value ? next_inject_out_dev : nullptr,
+            eps);
+    };
+    const uint32_t key = (post_res ? 4u : 0u) | (has_inj ? 2u : 0u) | (streaming_r ? 1u : 0u);
+    switch (key) {
+        case 0u: launch(std::false_type{}, std::false_type{}, std::false_type{}); break;
+        case 1u: launch(std::false_type{}, std::false_type{}, std::true_type{}); break;
+        case 2u: launch(std::false_type{}, std::true_type{}, std::false_type{}); break;
+        case 3u: launch(std::false_type{}, std::true_type{}, std::true_type{}); break;
+        case 4u: launch(std::true_type{}, std::false_type{}, std::false_type{}); break;
+        case 5u: launch(std::true_type{}, std::false_type{}, std::true_type{}); break;
+        case 6u: launch(std::true_type{}, std::true_type{}, std::false_type{}); break;
+        default: launch(std::true_type{}, std::true_type{}, std::true_type{}); break;
     }
     return check_launch("gr_rmsnorm_fp8_inject", err);
 }
@@ -1846,6 +2085,26 @@ bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t
             void* stream, std::string& err) {
     swiglu_kernel<<<(n + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(gate_dev, up_dev, out_dev, n);
     return check_launch("swiglu", err);
+}
+
+bool swiglu_quantize_f32_to_fp8_rowwise(const float* gate_dev,
+                                        const float* up_dev,
+                                        uint8_t* dst_fp8_dev,
+                                        float* dst_row_scales_dev,
+                                        uint32_t rows,
+                                        uint32_t cols,
+                                        void* stream,
+                                        std::string& err) {
+    if (rows == 0u || cols == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (cols == 512u) {
+        swiglu_quantize_f32_to_fp8_warp512_kernel<<<(rows + 7u) / 8u, 256u, 0, cs>>>(
+            gate_dev, up_dev, dst_fp8_dev, dst_row_scales_dev, rows);
+    } else {
+        swiglu_quantize_f32_to_fp8_block_kernel<<<rows, 256u, 0, cs>>>(
+            gate_dev, up_dev, dst_fp8_dev, dst_row_scales_dev, rows, cols);
+    }
+    return check_launch("swiglu_quantize_f32_to_fp8_rowwise", err);
 }
 
 bool add_gated_shared(float* routed_out_dev, const float* shared_out_dev, const float* shared_gate_scalar_dev,

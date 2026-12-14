@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,7 +24,7 @@ struct IoReadReq {
 // via pre-allocated 4 KiB-aligned bounce slabs, or buffered async reads.
 class IoUringStore {
 public:
-    IoUringStore() = default;
+    IoUringStore();
     ~IoUringStore();
 
     IoUringStore(const IoUringStore&) = delete;
@@ -67,9 +68,14 @@ private:
         uint8_t* bounce_ptr{nullptr};
     };
 
+    struct MtPool;
+    bool ensure_mt_pool(std::string& err);
+    bool read_batch_mt(const IoReadReq* reqs, size_t count, std::string& err);
+
     io_uring* ring_{nullptr};
     std::vector<int> fds_;
     std::vector<Pending> pending_;
+    std::unique_ptr<MtPool> mt_pool_;
 #endif
     std::vector<uint8_t> completed_;
     uint32_t queue_depth_{0};

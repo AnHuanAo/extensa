@@ -76,11 +76,26 @@ bool gr_pre_gated_mix_bf16_xn_gate(const uint16_t* xn_bf16_dev,
                                    uint32_t batch = 1,
                                    uint16_t* mixed_bf16_dev = nullptr);
 
-// Phase 7C: Single-CTA-per-token fused HC prefill kernel (hidden==2048, hc==4):
+// Phase 14C: Fused HC gated mix + optional streaming F32 / BF16 / rowwise FP8-E4M3 output (hidden==2048, hc==4).
+// Any subset of (mixed_f32_dev, mixed_bf16_dev, mixed_fp8_dev+mixed_scales_dev) may be non-null; skips unneeded DRAM writes!
+bool gr_pre_gated_mix_bf16_xn_gate_quant(const uint16_t* xn_bf16_dev,
+                                         const uint16_t* gate_bf16_dev,
+                                         float* mixed_f32_dev,
+                                         uint16_t* mixed_bf16_dev,
+                                         uint8_t* mixed_fp8_dev,
+                                         float* mixed_scales_dev,
+                                         uint32_t hidden,
+                                         uint32_t hc,
+                                         void* stream,
+                                         std::string& err,
+                                         uint32_t batch = 1);
+
+// Phase 7C + 14C: Single-CTA-per-token fused HC prefill kernel (hidden==2048, hc==4):
 //   - Optional post-residual update: R[b,c,d] += block_out[b,d] * (2 * sigmoid(prev_inject[b,c] / 4))
 //   - Per-stream RMSNorm -> compact BF16 xn_bf16_out (4 MiB/256 tok, L2-resident!)
 //   - Token-wide dynamic FP8-E4M3 quantization -> x_fp8_out + x_scales_out (for hc.down FP8 TC!)
 //   - Optional fused block_inject[4, 8192] BF16 dot product -> next_inject_out (eliminates BF16 scratch + GEMM launch!)
+//   - streaming_r=true uses ld.global.cs/st.global.cs on R & block_out to keep xn_bf16/x_fp8/weights L2-resident!
 bool gr_rmsnorm_fp8_inject(float* R_dev,
                            const float* block_out_dev,
                            const float* prev_inject_dev,
@@ -95,7 +110,8 @@ bool gr_rmsnorm_fp8_inject(float* R_dev,
                            float eps,
                            void* stream,
                            std::string& err,
-                           uint32_t batch);
+                           uint32_t batch,
+                           bool streaming_r = false);
 
 // Hyper-connection residual write (batched): R[b, c, d] += block_out[b, d] * (2 * sigmoid(inject[b, c] / hc)).
 bool gr_post_residual(float* R_dev,
@@ -1038,6 +1054,16 @@ bool moe_plan_route_batch(const int32_t* router_ids_dev,
 
 // Shared expert SwiGLU: inter[i] = silu(gate[i]) * up[i].
 bool swiglu(const float* gate_dev, const float* up_dev, float* out_dev, uint32_t n, void* stream, std::string& err);
+
+// Phase 14C: Fused SwiGLU + rowwise dynamic FP8-E4M3 quantization (eliminates intermediate F32 write+read!).
+bool swiglu_quantize_f32_to_fp8_rowwise(const float* gate_dev,
+                                        const float* up_dev,
+                                        uint8_t* dst_fp8_dev,
+                                        float* dst_row_scales_dev,
+                                        uint32_t rows,
+                                        uint32_t cols,
+                                        void* stream,
+                                        std::string& err);
 
 // Combine GPU routed output (optional if has_gpu_hits=false), CPU routed output (optional if cpu_out_dev=nullptr),
 // and sigmoid(shared_gate[0]) * shared_out[d] into routed_out_dev[d].

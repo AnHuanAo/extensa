@@ -2888,8 +2888,85 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 #endif
 
     restore_env();
+
+    // E. Phase 14C: Large-batch (2,048 reads across 2 files) multi-ring IoUringStore parity (V2=1 vs V2=0, sorted + unsorted, buffered + direct)
+    {
+        const auto tmp_path2 =
+            (std::filesystem::temp_directory_path() / "extensa_p14c_iouring_mt_file2.bin").string();
+        std::vector<uint8_t> ref2(kFileBytes);
+        for (size_t i = 0; i < kFileBytes; ++i) {
+            ref2[i] = static_cast<uint8_t>((i * 53u + 19u) & 0xFFu);
+        }
+        {
+            std::ofstream ofs2(tmp_path2, std::ios::binary | std::ios::trunc);
+            EXTENSA_ASSERT(ofs2.is_open());
+            ofs2.write(reinterpret_cast<const char*>(ref2.data()), static_cast<std::streamsize>(ref2.size()));
+            EXTENSA_ASSERT(ofs2.good());
+        }
+
+        const char* prev_v2 = std::getenv("EXTENSA_PREFILL_V2");
+        const std::string saved_v2 = prev_v2 ? std::string(prev_v2) : std::string();
+        const bool had_v2 = (prev_v2 != nullptr);
+
+        constexpr size_t kLargeN = 2048u;
+        std::vector<std::vector<uint8_t>> large_bufs(kLargeN);
+        std::vector<IoReadReq> large_reqs(kLargeN);
+        auto prep_large = [&](bool sorted) {
+            std::mt19937_64 rng(sorted ? 1401ull : 1402ull);
+            for (size_t i = 0; i < kLargeN; ++i) {
+                const uint32_t fi = static_cast<uint32_t>(rng() & 1u);
+                const uint32_t len = 128u + static_cast<uint32_t>((rng() % 4u) * 128u);
+                const uint64_t off = (i + 1u == kLargeN)
+                                         ? (kFileBytes - len)
+                                         : (rng() % (kFileBytes - len));
+                large_bufs[i].assign(len, 0xCCu);
+                large_reqs[i] = IoReadReq{fi, off, len, large_bufs[i].data()};
+            }
+            if (sorted) {
+                std::sort(large_reqs.begin(), large_reqs.end(), [](const IoReadReq& a, const IoReadReq& b) {
+                    return (a.file_index != b.file_index) ? (a.file_index < b.file_index) : (a.file_offset < b.file_offset);
+                });
+                for (size_t i = 0; i < kLargeN; ++i) {
+                    large_bufs[i].assign(large_reqs[i].nbytes, 0xCCu);
+                    large_reqs[i].dst = large_bufs[i].data();
+                }
+            }
+        };
+        auto check_large = [&]() {
+            for (size_t i = 0; i < kLargeN; ++i) {
+                const auto& r = large_reqs[i];
+                if (r.nbytes == 0u) continue;
+                const auto& src = (r.file_index == 0u) ? ref : ref2;
+                EXTENSA_ASSERT(std::memcmp(large_bufs[i].data(), src.data() + r.file_offset, r.nbytes) == 0);
+            }
+        };
+
+        for (bool try_direct : {false, true}) {
+            for (const char* v2_val : {"1", "0"}) {
+                compat::set_env("EXTENSA_PREFILL_V2", v2_val);
+                IoUringStore io;
+                EXTENSA_ASSERT_MSG(io.init({tmp_path, tmp_path2}, 64u, try_direct, err), err.c_str());
+                // Exercise two consecutive large batches (verifies persistent MtPool reuse!) + sorted & unsorted
+                for (bool sorted : {true, false}) {
+                    prep_large(sorted);
+                    EXTENSA_ASSERT_MSG(io.read_batch(large_reqs.data(), large_reqs.size(), err), err.c_str());
+                    EXTENSA_ASSERT(!io.used_pread_fallback());
+                    check_large();
+                }
+            }
+        }
+
+        if (had_v2) {
+            compat::set_env("EXTENSA_PREFILL_V2", saved_v2.c_str());
+        } else {
+            compat::unset_env("EXTENSA_PREFILL_V2");
+        }
+        std::error_code ec2;
+        std::filesystem::remove(tmp_path2, ec2);
+    }
+
     std::filesystem::remove(tmp_path);
-    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe)\n");
+    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring V2 parity)\n");
 }
 
 
@@ -3360,6 +3437,188 @@ void test_mxfp8_shared_expert_gpu() {
                     static_cast<double>(expected_shared_mxfp8) / (1024.0 * 1024.0),
                     static_cast<double>(expected_shared_mxfp8 - expected_shared_fp8) / (1024.0 * 1024.0),
                     static_cast<double>(plan.dense_vram_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    // 4. Phase 14C: HC-V2 streaming-R, fused mix+quant, vectorized replicate_embed, and SwiGLU-FP8 GPU parity!
+    {
+        using S = models::qwen4_moe::Qwen4A3BShape;
+        namespace K = models::qwen4_moe::kernels;
+        constexpr uint32_t B = 64u;
+        constexpr uint32_t H = S::kHiddenSize;       // 2048
+        constexpr uint32_t HC = S::kHcCount;         // 4
+        constexpr uint32_t D = S::kHcStreamDim;      // 8192
+        constexpr float kEps = 1e-6f;
+
+        VramArena p14_arena;
+        EXTENSA_ASSERT_MSG(p14_arena.init(48ull << 20, err), err.c_str());
+        uint64_t p_off = 0u;
+        auto p_alloc = [&](uint64_t bytes) -> void* {
+            p_off = (p_off + 255ull) & ~255ull;
+            void* p = p14_arena.base() + p_off;
+            p_off += bytes;
+            return p;
+        };
+
+        auto* d_R_ref = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * D * sizeof(float)));
+        auto* d_R_cs  = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * D * sizeof(float)));
+        auto* d_bo    = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * H * sizeof(float)));
+        auto* d_pinj  = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * HC * sizeof(float)));
+        auto* d_gamma = static_cast<float*>(p_alloc(static_cast<uint64_t>(D) * sizeof(float)));
+        auto* d_inj_w = static_cast<uint16_t*>(p_alloc(static_cast<uint64_t>(HC) * D * sizeof(uint16_t)));
+        auto* d_xn_ref = static_cast<uint16_t*>(p_alloc(static_cast<uint64_t>(B) * D * sizeof(uint16_t)));
+        auto* d_xn_cs  = static_cast<uint16_t*>(p_alloc(static_cast<uint64_t>(B) * D * sizeof(uint16_t)));
+        auto* d_fp8_ref = static_cast<uint8_t*>(p_alloc(static_cast<uint64_t>(B) * D));
+        auto* d_fp8_cs  = static_cast<uint8_t*>(p_alloc(static_cast<uint64_t>(B) * D));
+        auto* d_sc_ref = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * sizeof(float)));
+        auto* d_sc_cs  = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * sizeof(float)));
+        auto* d_ninj_ref = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * HC * sizeof(float)));
+        auto* d_ninj_cs  = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * HC * sizeof(float)));
+        auto* d_gate_bf16 = static_cast<uint16_t*>(p_alloc(static_cast<uint64_t>(B) * D * sizeof(uint16_t)));
+        auto* d_mix_f32_ref = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * H * sizeof(float)));
+        auto* d_mix_f32_v2  = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * H * sizeof(float)));
+        auto* d_mix_bf16_ref = static_cast<uint16_t*>(p_alloc(static_cast<uint64_t>(B) * H * sizeof(uint16_t)));
+        auto* d_mix_bf16_v2  = static_cast<uint16_t*>(p_alloc(static_cast<uint64_t>(B) * H * sizeof(uint16_t)));
+        auto* d_mix_fp8_ref  = static_cast<uint8_t*>(p_alloc(static_cast<uint64_t>(B) * H));
+        auto* d_mix_fp8_v2   = static_cast<uint8_t*>(p_alloc(static_cast<uint64_t>(B) * H));
+        auto* d_mix_sc_ref   = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * sizeof(float)));
+        auto* d_mix_sc_v2    = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * sizeof(float)));
+        auto* d_emb_bf16     = static_cast<uint16_t*>(p_alloc(static_cast<uint64_t>(B) * H * sizeof(uint16_t)));
+        auto* d_sg           = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * 512u * sizeof(float)));
+        auto* d_su           = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * 512u * sizeof(float)));
+        auto* d_si_tmp       = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * 512u * sizeof(float)));
+        auto* d_si_fp8_ref   = static_cast<uint8_t*>(p_alloc(static_cast<uint64_t>(B) * 512u));
+        auto* d_si_fp8_v2    = static_cast<uint8_t*>(p_alloc(static_cast<uint64_t>(B) * 512u));
+        auto* d_si_sc_ref    = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * sizeof(float)));
+        auto* d_si_sc_v2     = static_cast<float*>(p_alloc(static_cast<uint64_t>(B) * sizeof(float)));
+
+        std::mt19937 rng14(140014u);
+        std::normal_distribution<float> nd14(0.0f, 1.0f);
+        std::vector<float> h_R(B * D), h_bo(B * H), h_pinj(B * HC), h_gamma(D), h_sg(B * 512u), h_su(B * 512u);
+        std::vector<uint16_t> h_inj_w(HC * D), h_gate_bf16(B * D), h_emb_bf16(B * H);
+        for (float& v : h_R) v = nd14(rng14);
+        for (float& v : h_bo) v = nd14(rng14) * 0.5f;
+        for (float& v : h_pinj) v = nd14(rng14);
+        for (float& v : h_gamma) v = 0.8f + 0.4f * std::fabs(nd14(rng14));
+        for (uint16_t& v : h_inj_w) v = to_bf16(nd14(rng14) * 0.05f);
+        for (uint16_t& v : h_gate_bf16) v = to_bf16(nd14(rng14));
+        for (uint16_t& v : h_emb_bf16) v = to_bf16(nd14(rng14));
+        for (float& v : h_sg) v = nd14(rng14) * 1.5f;
+        for (float& v : h_su) v = nd14(rng14) * 1.5f;
+
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bo, h_bo.data(), h_bo.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pinj, h_pinj.data(), h_pinj.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gamma, h_gamma.data(), h_gamma.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_inj_w, h_inj_w.data(), h_inj_w.size() * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_gate_bf16, h_gate_bf16.data(), h_gate_bf16.size() * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_emb_bf16, h_emb_bf16.data(), h_emb_bf16.size() * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_sg, h_sg.data(), h_sg.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_su, h_su.data(), h_su.size() * 4, err), err.c_str());
+
+        // 4a. Vectorized replicate_embed_bf16_to_hc parity
+        EXTENSA_ASSERT_MSG(K::replicate_embed_bf16_to_hc(d_emb_bf16, d_R_cs, H, HC, nullptr, err, B), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        std::vector<float> h_rep(B * D);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_rep.data(), d_R_cs, h_rep.size() * 4, err), err.c_str());
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t d = 0; d < H; ++d) {
+                const uint32_t bits = static_cast<uint32_t>(h_emb_bf16[b * H + d]) << 16;
+                float exp_v = 0.0f;
+                std::memcpy(&exp_v, &bits, 4);
+                for (uint32_t c = 0; c < HC; ++c) {
+                    EXTENSA_ASSERT(h_rep[(b * HC + c) * H + d] == exp_v);
+                }
+            }
+        }
+
+        // 4b. gr_rmsnorm_fp8_inject streaming_r=true vs false bit-exact parity (post_res=true/false, has_inj=true)
+        for (bool post_res : {false, true}) {
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_ref, h_R.data(), h_R.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_cs, h_R.data(), h_R.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(K::gr_rmsnorm_fp8_inject(
+                d_R_ref, post_res ? d_bo : nullptr, post_res ? d_pinj : nullptr,
+                d_gamma, d_xn_ref, d_fp8_ref, d_sc_ref, d_inj_w, d_ninj_ref,
+                H, HC, kEps, nullptr, err, B, /*streaming_r=*/false), err.c_str());
+            EXTENSA_ASSERT_MSG(K::gr_rmsnorm_fp8_inject(
+                d_R_cs, post_res ? d_bo : nullptr, post_res ? d_pinj : nullptr,
+                d_gamma, d_xn_cs, d_fp8_cs, d_sc_cs, d_inj_w, d_ninj_cs,
+                H, HC, kEps, nullptr, err, B, /*streaming_r=*/true), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+            std::vector<float> oR1(B * D), oR2(B * D), osc1(B), osc2(B), oinj1(B * HC), oinj2(B * HC);
+            std::vector<uint16_t> oxn1(B * D), oxn2(B * D);
+            std::vector<uint8_t> ofp1(B * D), ofp2(B * D);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(oR1.data(), d_R_ref, oR1.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(oR2.data(), d_R_cs, oR2.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(oxn1.data(), d_xn_ref, oxn1.size() * 2, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(oxn2.data(), d_xn_cs, oxn2.size() * 2, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ofp1.data(), d_fp8_ref, ofp1.size(), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ofp2.data(), d_fp8_cs, ofp2.size(), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(osc1.data(), d_sc_ref, osc1.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(osc2.data(), d_sc_cs, osc2.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(oinj1.data(), d_ninj_ref, oinj1.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(oinj2.data(), d_ninj_cs, oinj2.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT(std::memcmp(oR1.data(), oR2.data(), oR1.size() * 4) == 0);
+            EXTENSA_ASSERT(std::memcmp(oxn1.data(), oxn2.data(), oxn1.size() * 2) == 0);
+            EXTENSA_ASSERT(std::memcmp(ofp1.data(), ofp2.data(), ofp1.size()) == 0);
+            EXTENSA_ASSERT(std::memcmp(osc1.data(), osc2.data(), osc1.size() * 4) == 0);
+            EXTENSA_ASSERT(std::memcmp(oinj1.data(), oinj2.data(), oinj1.size() * 4) == 0);
+        }
+
+        // 4c. gr_pre_gated_mix_bf16_xn_gate_quant vs gr_pre_gated_mix_bf16_xn_gate + quantize_f32_to_fp8_and_bf16
+        EXTENSA_ASSERT_MSG(K::gr_pre_gated_mix_bf16_xn_gate(
+            d_xn_ref, d_gate_bf16, d_mix_f32_ref, H, HC, nullptr, err, B, nullptr), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_and_bf16(
+            d_mix_f32_ref, d_mix_fp8_ref, d_mix_sc_ref, d_mix_bf16_ref, B, H, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(K::gr_pre_gated_mix_bf16_xn_gate_quant(
+            d_xn_ref, d_gate_bf16, d_mix_f32_v2, d_mix_bf16_v2, d_mix_fp8_v2, d_mix_sc_v2,
+            H, HC, nullptr, err, B), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        std::vector<float> mf1(B * H), mf2(B * H), ms1(B), ms2(B);
+        std::vector<uint16_t> mb1(B * H), mb2(B * H);
+        std::vector<uint8_t> mp1(B * H), mp2(B * H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(mf1.data(), d_mix_f32_ref, mf1.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(mf2.data(), d_mix_f32_v2, mf2.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(mb1.data(), d_mix_bf16_ref, mb1.size() * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(mb2.data(), d_mix_bf16_v2, mb2.size() * 2, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(mp1.data(), d_mix_fp8_ref, mp1.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(mp2.data(), d_mix_fp8_v2, mp2.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(ms1.data(), d_mix_sc_ref, ms1.size() * 4, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(ms2.data(), d_mix_sc_v2, ms2.size() * 4, err), err.c_str());
+        float max_mix_diff = 0.0f;
+        for (size_t i = 0; i < mf1.size(); ++i) max_mix_diff = std::max(max_mix_diff, std::fabs(mf1[i] - mf2[i]));
+        EXTENSA_ASSERT(max_mix_diff < 1e-6f);
+        EXTENSA_ASSERT(std::memcmp(mb1.data(), mb2.data(), mb1.size() * 2) == 0);
+        EXTENSA_ASSERT(std::memcmp(mp1.data(), mp2.data(), mp1.size()) == 0);
+        EXTENSA_ASSERT(std::memcmp(ms1.data(), ms2.data(), ms1.size() * 4) == 0);
+
+        // Also test nullptr F32 mode (non-tap Attn HC path)
+        std::vector<uint8_t> zeros_fp8(mp2.size(), 0u);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_mix_fp8_v2, zeros_fp8.data(), zeros_fp8.size(), err), err.c_str());
+        EXTENSA_ASSERT_MSG(K::gr_pre_gated_mix_bf16_xn_gate_quant(
+            d_xn_ref, d_gate_bf16, nullptr, d_mix_bf16_v2, d_mix_fp8_v2, d_mix_sc_v2,
+            H, HC, nullptr, err, B), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(mp2.data(), d_mix_fp8_v2, mp2.size(), err), err.c_str());
+        EXTENSA_ASSERT(std::memcmp(mp1.data(), mp2.data(), mp1.size()) == 0);
+
+        // 4d. swiglu_quantize_f32_to_fp8_rowwise parity (cols=512 fast warp path + cols=384 generic block path)
+        for (uint32_t cols : {512u, 384u}) {
+            EXTENSA_ASSERT_MSG(K::swiglu(d_sg, d_su, d_si_tmp, B * cols, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_si_tmp, d_si_fp8_ref, d_si_sc_ref, B, cols, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(K::swiglu_quantize_f32_to_fp8_rowwise(d_sg, d_su, d_si_fp8_v2, d_si_sc_v2, B, cols, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            std::vector<uint8_t> sp1(B * cols), sp2(B * cols);
+            std::vector<float> ss1(B), ss2(B);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(sp1.data(), d_si_fp8_ref, sp1.size(), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(sp2.data(), d_si_fp8_v2, sp2.size(), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ss1.data(), d_si_sc_ref, ss1.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ss2.data(), d_si_sc_v2, ss2.size() * 4, err), err.c_str());
+            EXTENSA_ASSERT(std::memcmp(sp1.data(), sp2.data(), sp1.size()) == 0);
+            EXTENSA_ASSERT(std::memcmp(ss1.data(), ss2.data(), ss1.size() * 4) == 0);
+        }
+        std::printf("[PASS] p14c_hc_v2_and_swiglu_fp8_parity (replicate_embed, streaming_r bit-exact, mix_quant max_diff=%.2e, swiglu_fp8 bit-exact)\n",
+                    max_mix_diff);
     }
 #endif
 }
