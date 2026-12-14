@@ -150,6 +150,7 @@ struct SamSkipController {
     uint32_t consecutive_full_hits{0u};
     uint32_t momentum_rounds{0u};
     uint32_t miss_streak{0u};
+    size_t prompt_len{0u};
 
     void reset() {
         acc_ema = 0.65f;
@@ -160,6 +161,7 @@ struct SamSkipController {
         consecutive_full_hits = 0u;
         momentum_rounds = 0u;
         miss_streak = 0u;
+        prompt_len = 0u;
     }
 
     static bool env_enabled();
@@ -167,15 +169,28 @@ struct SamSkipController {
     static bool env_min_match_explicit();
 
     // Decide whether a SAM match of `match_len` should skip DFlash2 GPU drafting this round.
+    // `from_prompt` distinguishes prompt-sourced verbatim copies (code edits, refactoring, quoting)
+    // from self-generated output template repeats (e.g. JSON arrays with changing IDs/IPs).
     bool should_skip(uint32_t match_len,
                      uint32_t min_match,
                      bool stochastic,
                      size_t context_len = 0u,
-                     bool explicit_min = false) const;
+                     bool explicit_min = false,
+                     bool from_prompt = true) const;
 
-    // Only escalate verify window beyond the N=8 Blackwell TC sweet spot (up to V=16) after a
-    // verified full-window verbatim hit streak so partial code edits never pay 2x B=16 MoE/dense cost.
-    bool allow_wide_window(uint32_t match_len, uint32_t min_match, bool stochastic) const;
+    // Only escalate verify window beyond the N=8 Blackwell TC sweet spot (up to V=16) after >=2
+    // consecutive full-window (100% accepted) prompt-verbatim hits with match_len >= 12 (or >=3
+    // hits with match_len >= 20 for self-generated repeats).
+    bool allow_wide_window(uint32_t match_len, uint32_t min_match, bool stochastic, bool from_prompt = true) const;
+
+    // Conservative cap for a cold marginal match (5..6 tokens without verified momentum) so prose
+    // never forces a wide V=8 verify round on a weak coincidental n-gram.
+    uint32_t max_skip_verify_window(uint32_t match_len,
+                                    uint32_t min_match,
+                                    bool stochastic,
+                                    uint32_t max_v,
+                                    uint32_t max_wide_v,
+                                    bool from_prompt = true) const;
 
     // Record the outcome of a SAM-skip round (updating acc_ema, full-hit streak, and backoff).
     void observe_skip(uint32_t n_draft_verify, uint32_t matched_drafts);

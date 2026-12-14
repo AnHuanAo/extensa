@@ -1915,6 +1915,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const bool sam_skip_on = SamSkipController::env_enabled();
         const uint32_t sam_min_match = SamSkipController::env_min_match();
         const bool sam_min_explicit = SamSkipController::env_min_match_explicit();
+        auto& sam_ctrl = drafter_->sam_skip(is_stoch_req);
+        if (sam_ctrl.prompt_len == 0u) sam_ctrl.prompt_len = n;
         int32_t match_pos = -1;
         uint32_t match_len = 0u;
         if (sam_query_longest_suffix(anchor_tok, match_pos, match_len) && match_pos >= 0) {
@@ -1924,20 +1926,15 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             // high-confidence verbatim matches (staying <= V=8 Blackwell TC sweet spot by default,
             // escalating to V<=16 on proven full-window copy streaks) and backs off immediately to
             // hybrid DFlash2+SAM Branch B if recent SAM-skip acceptance drops below 50%.
-            auto& sam_ctrl = drafter_->sam_skip(is_stoch_req);
-            if (sam_skip_on && sam_ctrl.should_skip(match_len, sam_min_match, is_stoch_req, n, sam_min_explicit)) {
-                uint32_t sam_cap = 0u;
-                uint32_t min_take = 3u;
-                if (!is_stoch_req) {
-                    if (sam_ctrl.allow_wide_window(match_len, sam_min_match, false)) {
-                        sam_cap = std::min<uint32_t>({kMaxVerifyWindow, max_new_tokens, rem_ctx});  // verified verbatim streak -> up to V=16!
-                    } else {
-                        sam_cap = std::min<uint32_t>({max_V, max_new_tokens, rem_ctx});             // fast B<=8 TC sweet spot (0.00ms draft!)
-                    }
-                } else {
-                    // Stochastic T>0: stay <= kMaxLogitsRows (8) so exact target verification uses d_logits_/topk cleanly.
-                    sam_cap = std::min<uint32_t>({max_V, kMaxLogitsRows, max_new_tokens, rem_ctx});
-                }
+            const bool from_prompt = (i < sam_ctrl.prompt_len);
+            if (sam_skip_on && sam_ctrl.should_skip(match_len, sam_min_match, is_stoch_req, n, sam_min_explicit, from_prompt)) {
+                const uint32_t min_take = 3u;
+                const uint32_t base_cap = is_stoch_req
+                    ? std::min<uint32_t>(max_V, kMaxLogitsRows)
+                    : max_V;
+                const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
+                    match_len, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
+                const uint32_t sam_cap = std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx});
                 if (sam_cap >= min_take + 1u && i + min_take < n) {
                     const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(sam_cap - 1u, n - 1u - i));
                     uint32_t take = 0u;

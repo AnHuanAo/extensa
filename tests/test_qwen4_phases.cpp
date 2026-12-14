@@ -3820,37 +3820,55 @@ static void test_phase14b_spec_decode_fuse() {
         EXTENSA_ASSERT(!ctrl.should_skip(7u, 5u, true, 256u));
         EXTENSA_ASSERT(ctrl.should_skip(8u, 5u, true, 256u));
 
-        // Default SAM-skip stays on V<=8 TC sweet spot until a verified full-window (7/7) verbatim streak!
-        EXTENSA_ASSERT(!ctrl.allow_wide_window(12u, 5u, false));
+        // Self-generated repeats (e.g. JSON arrays with changing values) stay on Hybrid DFlash2+Branch B until match_len >= 14!
+        EXTENSA_ASSERT(!ctrl.should_skip(5u, 5u, false, 256u, false, false));
+        EXTENSA_ASSERT(!ctrl.should_skip(13u, 5u, false, 256u, false, false));
+        EXTENSA_ASSERT(ctrl.should_skip(14u, 5u, false, 256u, false, false));
+        EXTENSA_ASSERT(ctrl.should_skip(5u, 5u, false, 256u, true, false));  // explicit env override honored
+
+        // Default SAM-skip caps cold 5..6-token matches at V<=6, stays on V<=8 TC sweet spot until >=2
+        // consecutive full-window prompt-verbatim hits with match_len >= 12 (or >=3 & >=20 for self-repeats)!
+        EXTENSA_ASSERT(ctrl.max_skip_verify_window(5u, 5u, false, 8u, 16u, true) == 6u);
+        EXTENSA_ASSERT(ctrl.max_skip_verify_window(7u, 5u, false, 8u, 16u, true) == 8u);
+        EXTENSA_ASSERT(!ctrl.allow_wide_window(12u, 5u, false, true));
         ctrl.observe_skip(7u, 7u);
-        EXTENSA_ASSERT(ctrl.acc_ema > 0.75f && ctrl.cooldown_rounds == 0u);
-        EXTENSA_ASSERT(ctrl.allow_wide_window(12u, 5u, false));
-        EXTENSA_ASSERT(!ctrl.allow_wide_window(12u, 5u, true));
+        EXTENSA_ASSERT(!ctrl.allow_wide_window(12u, 5u, false, true));   // 1 hit not enough
+        ctrl.observe_skip(7u, 7u);
+        EXTENSA_ASSERT(ctrl.acc_ema > 0.80f && ctrl.cooldown_rounds == 0u);
+        EXTENSA_ASSERT(ctrl.allow_wide_window(12u, 5u, false, true));    // 2x full prompt hits -> V=16!
+        EXTENSA_ASSERT(ctrl.max_skip_verify_window(12u, 5u, false, 8u, 16u, true) == 16u);
+        EXTENSA_ASSERT(!ctrl.allow_wide_window(12u, 5u, false, false));  // self-repeat needs 3x & >=20!
+        EXTENSA_ASSERT(!ctrl.allow_wide_window(11u, 5u, false, true));
+        EXTENSA_ASSERT(!ctrl.allow_wide_window(12u, 5u, true, true));
+        // Any partial rejection drops immediately back to V<=8!
+        ctrl.observe_skip(15u, 10u);
+        EXTENSA_ASSERT(!ctrl.allow_wide_window(12u, 5u, false, true));
         // Verified momentum drops 8K context threshold back to min_match=5!
         EXTENSA_ASSERT(ctrl.should_skip(5u, 5u, false, 8192u, false));
 
-        // 1-strike false-positive backoff (< 50% / <=1 accepted) -> backs off immediately to hybrid DFlash2+SAM Branch B!
+        // 1-strike false-positive backoff (< 50% accepted) -> backs off immediately for 32 rounds to hybrid DFlash2+SAM Branch B!
         ctrl.reset();
-        ctrl.observe_skip(7u, 0u);
+        ctrl.observe_skip(7u, 2u);
         EXTENSA_ASSERT(ctrl.acc_ema < 0.50f);
-        EXTENSA_ASSERT(ctrl.cooldown_rounds == 24u && ctrl.backoff_events == 1u);
+        EXTENSA_ASSERT(ctrl.cooldown_rounds == 32u && ctrl.backoff_events == 1u);
         EXTENSA_ASSERT(!ctrl.should_skip(5u, 5u, false, 256u));
+        EXTENSA_ASSERT(!ctrl.should_skip(10u, 5u, false, 256u));
         EXTENSA_ASSERT(!ctrl.should_skip(8u, 5u, false, 8192u));
         EXTENSA_ASSERT(!ctrl.should_skip(8u, 5u, true, 256u));
 
-        // Hybrid Branch-B win wakes immediately from cooldown & grants copy momentum!
+        // Hybrid Branch-B win (>=3 tokens) wakes immediately from cooldown & grants copy momentum!
         ctrl.observe_branch_b_win(3u);
         EXTENSA_ASSERT(ctrl.cooldown_rounds == 0u && ctrl.acc_ema >= 0.70f);
         EXTENSA_ASSERT(ctrl.should_skip(5u, 5u, false, 8192u, false));
 
-        // Tick 24 DFlash2 rounds -> cooldown expires cleanly without Branch-B win too!
+        // Tick 32 DFlash2 rounds -> cooldown expires cleanly without Branch-B win too!
         ctrl.reset();
         ctrl.observe_skip(7u, 0u);
-        EXTENSA_ASSERT(ctrl.cooldown_rounds == 24u);
-        for (uint32_t i = 0u; i < 24u; ++i) ctrl.tick_dflash_round();
+        EXTENSA_ASSERT(ctrl.cooldown_rounds == 32u);
+        for (uint32_t i = 0u; i < 32u; ++i) ctrl.tick_dflash_round();
         EXTENSA_ASSERT(ctrl.cooldown_rounds == 0u && ctrl.acc_ema >= 0.55f);
         EXTENSA_ASSERT(ctrl.should_skip(5u, 5u, false, 256u));
-        std::printf("[PASS] phase14b_sam_skip_controller (min=5/8K=8, V8->V16_streak=ok, 1-strike_backoff+branchB_wake=ok)\n");
+        std::printf("[PASS] phase14b_sam_skip_controller (min=5/8K=8/self=14, prompt2x_self3x_V16=ok, 1-strike_32r_backoff+branchB_wake=ok)\n");
     }
 
     std::string err;

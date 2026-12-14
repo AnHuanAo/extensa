@@ -429,73 +429,100 @@ bool SamSkipController::should_skip(uint32_t match_len,
                                     uint32_t min_match,
                                     bool stochastic,
                                     size_t context_len,
-                                    bool explicit_min) const {
+                                    bool explicit_min,
+                                    bool from_prompt) const {
     uint32_t eff_min = min_match;
-    if (!explicit_min && momentum_rounds == 0u) {
-        // Long documents (e.g. 8K+ technical docs) produce coincidental 5..7-token n-gram matches during
-        // summarization/prose; keep those on zero-risk Hybrid DFlash2+SAM Branch B unless match_len >= 8
-        // or SAM has already proved verbatim copy momentum!
-        if (context_len >= 4096u) {
-            eff_min = std::max<uint32_t>(eff_min, 8u);
-        } else if (context_len >= 1024u) {
-            eff_min = std::max<uint32_t>(eff_min, 6u);
+    if (!explicit_min) {
+        if (!from_prompt) {
+            // Self-generated repeats (e.g. JSON arrays / numbered lists where keys repeat but values change)
+            // stay on Hybrid DFlash2 + SAM Branch B unless the verbatim self-copy is unmistakably deep (>= 14)!
+            eff_min = std::max<uint32_t>(eff_min, 14u);
+        } else if (momentum_rounds == 0u) {
+            // Longer contexts have higher coincidental n-gram collision rates; keep 5..7-token matches on
+            // zero-risk Hybrid DFlash2+SAM Branch B unless match_len >= 8 (4K+) or SAM has proved verbatim momentum!
+            if (context_len >= 4096u) {
+                eff_min = std::max<uint32_t>(eff_min, 8u);
+            } else if (context_len >= 512u) {
+                eff_min = std::max<uint32_t>(eff_min, 6u);
+            }
         }
     }
     if (stochastic) {
-        const uint32_t stoch_min = std::max<uint32_t>(eff_min + 2u, 8u);
+        const uint32_t stoch_min = std::max<uint32_t>(eff_min + 3u, 8u);
         if (match_len < stoch_min) return false;
         if (cooldown_rounds > 0u) return false;
         if (obs >= 1u && acc_ema < 0.50f) return false;
         return true;
     }
     if (match_len < eff_min) return false;
-    // During backoff cooldown, require an unmistakable verbatim match (>= eff_min + 5, e.g. >= 10..13 tokens)
-    // unless we haven't had repeated misses.
+    // During backoff cooldown, require an unmistakable deep verbatim match (>= 12 tokens) and no repeat misses;
+    // shorter matches stay on Hybrid DFlash2+SAM Branch B (which wakes us immediately if Branch B wins!).
     if (cooldown_rounds > 0u) {
-        if (miss_streak >= 2u || match_len < eff_min + 5u) return false;
+        if (miss_streak >= 2u || match_len < std::max<uint32_t>(eff_min + 7u, 12u)) return false;
         return true;
     }
     if (obs >= 1u && acc_ema < 0.50f) return false;
     return true;
 }
 
-bool SamSkipController::allow_wide_window(uint32_t match_len, uint32_t min_match, bool stochastic) const {
+bool SamSkipController::allow_wide_window(uint32_t match_len,
+                                          uint32_t min_match,
+                                          bool stochastic,
+                                          bool from_prompt) const {
     if (stochastic) return false;
-    return (consecutive_full_hits >= 1u && match_len >= std::max<uint32_t>(min_match + 5u, 10u));
+    if (from_prompt) {
+        return (consecutive_full_hits >= 2u && match_len >= std::max<uint32_t>(min_match + 7u, 12u));
+    }
+    return (consecutive_full_hits >= 3u && match_len >= std::max<uint32_t>(min_match + 15u, 20u));
+}
+
+uint32_t SamSkipController::max_skip_verify_window(uint32_t match_len,
+                                                   uint32_t min_match,
+                                                   bool stochastic,
+                                                   uint32_t max_v,
+                                                   uint32_t max_wide_v,
+                                                   bool from_prompt) const {
+    if (allow_wide_window(match_len, min_match, stochastic, from_prompt)) {
+        return max_wide_v;
+    }
+    // Cold marginal matches (5..6 tokens without verified momentum) cap at V<=6 so coincidental
+    // prose/template matches never bloat verify cost past a small draft window.
+    if (!stochastic && momentum_rounds == 0u && match_len < min_match + 2u) {
+        return std::min<uint32_t>(max_v, 6u);
+    }
+    return max_v;
 }
 
 void SamSkipController::observe_skip(uint32_t n_draft_verify, uint32_t matched_drafts) {
     ++skip_rounds;
     ++obs;
-    const uint32_t denom = std::max<uint32_t>(1u, std::min<uint32_t>(n_draft_verify, 7u));
-    const float r_acc = (matched_drafts >= 4u)
-        ? 1.0f
-        : std::min(1.0f, static_cast<float>(matched_drafts) / static_cast<float>(denom));
-    const float alpha = 0.40f;
+    const uint32_t denom = std::max<uint32_t>(1u, n_draft_verify);
+    const float r_acc = std::min(1.0f, static_cast<float>(matched_drafts) / static_cast<float>(denom));
+    const float alpha = (r_acc < 0.50f) ? 0.50f : 0.35f;
     acc_ema = (1.0f - alpha) * acc_ema + alpha * r_acc;
 
-    if (n_draft_verify >= 7u && matched_drafts >= 7u) {
+    if (n_draft_verify >= 7u && matched_drafts == n_draft_verify) {
         ++consecutive_full_hits;
     } else {
         consecutive_full_hits = 0u;
     }
 
-    if (matched_drafts >= 4u) {
+    if (r_acc >= 0.65f && matched_drafts >= 4u) {
         momentum_rounds = 4u;
         miss_streak = 0u;
         cooldown_rounds = 0u;
-    } else if (acc_ema < 0.50f || matched_drafts <= 1u) {
+    } else if (acc_ema < 0.50f || r_acc < 0.50f) {
         momentum_rounds = 0u;
         ++miss_streak;
         const uint32_t shift = std::min<uint32_t>(miss_streak - 1u, 2u);
-        cooldown_rounds = 24u << shift;  // 24 -> 48 -> 96 rounds on repeated false-positive prose hits
+        cooldown_rounds = 32u << shift;  // 32 -> 64 -> 128 rounds on false-positive prose/template misses
         if (acc_ema >= 0.50f) acc_ema = 0.45f;
         ++backoff_events;
     }
 }
 
 void SamSkipController::observe_branch_b_win(uint32_t matched_drafts) {
-    if (matched_drafts >= 2u) {
+    if (matched_drafts >= 3u) {
         cooldown_rounds = 0u;
         miss_streak = 0u;
         momentum_rounds = 4u;
