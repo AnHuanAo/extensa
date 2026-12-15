@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -204,8 +205,13 @@ public:
 
     // Evict stale checkpoints until checkpoints <= max_ckpts AND unique_ram_bytes <= max_ram_bytes.
     // Prefers evicting leaf checkpoints before internal ancestor checkpoints (keeping shared repo prompts alive!),
-    // never evicting `protect`.
-    void evict_to_budget(uint32_t max_ckpts, uint64_t max_ram_bytes, const PrefixCheckpoint* protect = nullptr) {
+    // never evicting `protect`. If `on_evict` is set, invokes `on_evict(*victim_ckpt, is_leaf)` right before removal.
+    using EvictCallback = std::function<void(const PrefixCheckpoint& evicted, bool is_leaf)>;
+
+    void evict_to_budget(uint32_t max_ckpts,
+                         uint64_t max_ram_bytes,
+                         const PrefixCheckpoint* protect = nullptr,
+                         const EvictCallback& on_evict = {}) {
         while (true) {
             const RadixCacheStats st = stats();
             if (st.checkpoints <= 1u) break;
@@ -219,10 +225,26 @@ public:
             find_victim(root_.get(), protect, best_leaf, best_leaf_seq, best_any, best_any_seq);
             Node* victim = best_leaf ? best_leaf : best_any;
             if (!victim) break;
+            if (on_evict && victim->ckpt) {
+                const bool victim_is_leaf = !has_descendant_ckpt(victim);
+                on_evict(*victim->ckpt, victim_is_leaf);
+            }
             victim->ckpt.reset();
             ++evictions_;
             prune_empty(root_.get());
         }
+    }
+
+    // Collect all leaf checkpoints (checkpoints with no descendant checkpoint in the Radix Tree),
+    // ordered by `last_used_seq` ascending (oldest leaf first, newest leaf last).
+    std::vector<const PrefixCheckpoint*> collect_leaf_checkpoints() const {
+        std::vector<const PrefixCheckpoint*> leaves;
+        collect_leaves(root_.get(), leaves);
+        std::sort(leaves.begin(), leaves.end(), [](const PrefixCheckpoint* a, const PrefixCheckpoint* b) {
+            return a->last_used_seq != b->last_used_seq ? a->last_used_seq < b->last_used_seq
+                                                        : a->tokens.size() < b->tokens.size();
+        });
+        return leaves;
     }
 
     PrefixCheckpoint* find_most_recent() {
@@ -259,6 +281,16 @@ private:
             if (ch->ckpt || has_descendant_ckpt(ch.get())) return true;
         }
         return false;
+    }
+
+    static void collect_leaves(const Node* n, std::vector<const PrefixCheckpoint*>& out) {
+        if (!n) return;
+        if (n->ckpt && !has_descendant_ckpt(n)) {
+            out.push_back(n->ckpt.get());
+        }
+        for (const auto& ch : n->children) {
+            collect_leaves(ch.get(), out);
+        }
     }
 
     static void find_victim(Node* n,
@@ -365,6 +397,15 @@ private:
 // Deterministic 64-bit hash of a token prefix.
 uint64_t hash_token_prefix(const int32_t* tokens, size_t count);
 
+// Deterministic 64-bit content hash of a completed KV page payload.
+uint64_t hash_kv_page(const void* data, uint64_t bytes);
+
+// Disk write-back policy for NVMe Prefix Cache (EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager).
+enum class DiskPrefixCacheWriteMode : uint8_t {
+    Lazy = 0,   // Default: RAM-only during active turns; flush leaves on idle-sleep/shutdown/RAM-evict; throttled streaming
+    Eager = 1,  // Legacy immediate per-turn persistence (for testing/rollback)
+};
+
 // Configuration for optional NVMe-backed persistent disk Radix Prefix Cache.
 struct DiskPrefixCacheOptions {
     static constexpr uint32_t kDefaultMinPersistTokens = 2048u;
@@ -374,6 +415,7 @@ struct DiskPrefixCacheOptions {
     uint64_t disk_budget_bytes{0};  // 0 = disabled
     uint64_t min_free_disk_bytes{kDefaultMinFreeDiskBytes};
     uint32_t min_persist_tokens{kDefaultMinPersistTokens};
+    DiskPrefixCacheWriteMode write_mode{DiskPrefixCacheWriteMode::Lazy};
 
     bool enabled() const { return disk_budget_bytes > 0 && !dir.empty(); }
 };
@@ -430,13 +472,16 @@ struct DiskCheckpointHeaderInfo {
     uint64_t kv_page_bytes{0};
 };
 
-// NVMe-backed atomic disk persistence layer for Radix Prefix Cache checkpoints.
-// - Persists checkpoints >= 2,048 tokens atomically via .tmp.<pid>.<seq> + fdatasync + rename.
-// - Validates header checksum, model fingerprint, kv_mode, token prefix hash, and full payload checksum.
-// - Deletes structurally corrupted/truncated files automatically and cleanly ignores foreign-context files.
-// - Enforces disk budget via LRU eviction and always leaves >= 4 GiB free on the target filesystem.
+// NVMe-backed atomic disk persistence layer for Radix Prefix Cache checkpoints (v3 content-addressed KV pages).
+// - Stores completed 1,024-token KV pages ONCE under <dir>/pages/<hash16>-<bytes>.kvpg (skipping writes if present).
+// - Manifest .ecpk (v3) stores header + tokens + GDN/small state + DFlash2 ring + page hashes + trailing partial page.
+// - Persists atomically via .tmp.<pid>.<seq> + fdatasync + rename; validates header, payload, and per-page hashes.
+// - Auto-purges stale v1/v2 manifests, orphan .tmp/.kvpg files on open(), and GCs unreferenced .kvpg files on eviction.
+// - Enforces total disk budget across manifests + pages via LRU eviction and always leaves >= 4 GiB free.
 class DiskPrefixCache {
 public:
+    static constexpr uint32_t kKvPageTokens = 1024u;
+
     using FreeSpaceFn = std::function<bool(const std::string& dir, uint64_t& out_avail_bytes)>;
     using PageProducerFn = std::function<bool(uint32_t page_idx, uint8_t* dst, uint64_t page_bytes, std::string& err)>;
     using PreparePagesFn = std::function<bool(const DiskCheckpointHeaderInfo& info, std::string& err)>;
@@ -455,16 +500,21 @@ public:
     uint32_t min_persist_tokens() const { return opts_.min_persist_tokens; }
     uint64_t disk_budget_bytes() const { return opts_.disk_budget_bytes; }
     uint64_t total_disk_bytes() const { return total_disk_bytes_; }
+    uint64_t manifest_disk_bytes() const { return manifest_disk_bytes_; }
+    uint64_t page_disk_bytes() const { return page_disk_bytes_; }
     uint64_t min_free_disk_bytes() const { return opts_.min_free_disk_bytes; }
+    DiskPrefixCacheWriteMode write_mode() const { return opts_.write_mode; }
+    bool is_lazy_write_mode() const { return opts_.write_mode == DiskPrefixCacheWriteMode::Lazy; }
     const std::string& cache_dir() const { return opts_.dir; }
 
     // Atomically persist `cp` if enabled and tokens.size() >= min_persist_tokens.
+    // Completed 1,024-token KV pages are content-addressed in pages/*.kvpg and never rewritten if already present.
     // Clean skips (too short, exceeds total budget, already present, or < min_free_disk_bytes) return true
     // with `*out_saved = false`. Unexpected filesystem/I/O errors return false with `err`.
     bool save(const PrefixCheckpoint& cp, std::string& err, bool* out_saved = nullptr);
 
-    // Phase 13A: Stream a checkpoint directly from live engine KV pages to NVMe using 1 reusable page buffer,
-    // bypassing the 1.5 GiB in-RAM Radix Tree cap with zero RAM doubling and bit-identical .ecpk format.
+    // Phase 13A + v3: Stream a checkpoint directly from live engine KV pages to NVMe using 1 reusable page buffer,
+    // deduplicating completed 1,024-token pages in pages/*.kvpg with zero RAM doubling.
     bool save_streaming(const DiskCheckpointMeta& meta,
                         const PageProducerFn& producer,
                         std::string& err,
@@ -473,22 +523,32 @@ public:
     // If an exact checkpoint for `tokens` is indexed on disk, refresh its LRU / mtime and return true.
     bool touch_if_present(const std::vector<int32_t>& tokens);
 
+    // Returns true if an exact checkpoint or a longer descendant checkpoint matching `tokens` as a prefix
+    // is already indexed on disk for the active context (touches LRU on exact match).
+    bool has_exact_or_longer_descendant(const std::vector<int32_t>& tokens);
+
+    // Prune matching-context ancestor .ecpk entries that are strict prefixes of `leaf_tokens` and are NOT
+    // strict prefixes of any other indexed disk checkpoint (collapsing single-session lineage while keeping
+    // shared multi-branch roots), and garbage-collect any newly unreferenced pages/*.kvpg.
+    size_t prune_superseded_ancestors(const std::vector<int32_t>& leaf_tokens);
+
     // Return the token length of the longest matching on-disk checkpoint for `prompt`, or 0 if none.
     uint32_t find_longest_prefix_len(const std::vector<int32_t>& prompt, bool allow_exact = false) const;
 
-    // Return the file size in bytes of the longest matching on-disk checkpoint for `prompt`, or 0 if none.
+    // Return the total logical checkpoint bytes (manifest + referenced external KV pages) of the longest
+    // matching on-disk checkpoint for `prompt`, or 0 if none.
     uint64_t find_longest_prefix_file_bytes(const std::vector<int32_t>& prompt, bool allow_exact = false) const;
 
     // Find and load the longest valid matching on-disk checkpoint for `prompt`.
-    // Corrupted files encountered are deleted automatically and skipped so fallback continues cleanly.
+    // Corrupted manifest or missing/corrupt .kvpg files encountered are deleted automatically and skipped.
     bool load_longest_prefix(const std::vector<int32_t>& prompt,
                              bool allow_exact,
                              std::unique_ptr<PrefixCheckpoint>& out_cp,
                              std::string& err,
                              uint64_t* out_file_bytes = nullptr);
 
-    // Phase 13A: Stream the longest valid matching on-disk checkpoint directly into live KV pages
-    // using 1 reusable page buffer (0 RAM doubling). Verifies full payload checksum before returning true.
+    // Phase 13A + v3: Stream the longest valid matching on-disk checkpoint directly into live KV pages
+    // using 1 reusable page buffer (0 RAM doubling). Verifies manifest + per-page hashes before returning true.
     bool load_longest_prefix_streaming(const std::vector<int32_t>& prompt,
                                        bool allow_exact,
                                        const PreparePagesFn& prepare_fn,
@@ -497,7 +557,7 @@ public:
                                        std::string& err,
                                        uint64_t* out_file_bytes = nullptr);
 
-    // Directly load and validate a checkpoint file against the active context.
+    // Directly load and validate a checkpoint file (and its referenced pages/*.kvpg) against the active context.
     bool load_file(const std::string& path,
                    std::unique_ptr<PrefixCheckpoint>& out_cp,
                    std::string& err,
@@ -513,34 +573,62 @@ public:
     void fill_stats(RadixCacheStats& st) const;
     uint32_t matching_checkpoint_count() const;
     uint32_t total_file_count() const { return static_cast<uint32_t>(entries_.size()); }
+    uint64_t unique_page_count() const { return static_cast<uint64_t>(page_refcounts_.size()); }
     uint64_t saves_count() const { return saves_; }
     uint64_t hits_count() const { return hits_; }
     uint64_t evictions_count() const { return evictions_; }
     uint64_t corrupt_deleted_count() const { return corrupt_deleted_; }
+    uint64_t legacy_deleted_count() const { return legacy_deleted_; }
     uint64_t skipped_low_space_count() const { return skipped_low_space_; }
+    uint64_t pages_written_count() const { return pages_written_; }
+    uint64_t bytes_written_total() const { return bytes_written_; }
+    uint64_t pages_gc_deleted_count() const { return pages_gc_deleted_; }
 
 private:
+    struct PageKey {
+        uint64_t hash{0};
+        uint64_t bytes{0};
+        bool operator==(const PageKey& o) const { return hash == o.hash && bytes == o.bytes; }
+    };
+    struct PageKeyHash {
+        size_t operator()(const PageKey& k) const {
+            return static_cast<size_t>(k.hash ^ (k.bytes * 0x9E3779B97F4A7C15ull));
+        }
+    };
+
     struct DiskEntry {
         std::string path;
-        uint64_t file_size{0};
+        uint64_t file_size{0};      // .ecpk manifest size on disk
+        uint64_t logical_bytes{0};  // manifest size + external_kv_pages * kv_page_bytes
         uint64_t lru_seq{0};
         int64_t mtime_ns{0};
         uint64_t token_prefix_hash{0};
         uint32_t token_count{0};
         bool matches_ctx{false};
         std::vector<int32_t> tokens;
+        std::vector<PageKey> page_keys;  // deduplicated unique external .kvpg keys referenced by this .ecpk
     };
 
     bool query_free_space(uint64_t& out_avail_bytes) const;
     bool evict_one_lru(const std::string& exclude_path);
     void remove_entry_at(size_t idx, bool unlink_file);
+    void add_page_ref(const PageKey& key);
+    void release_page_ref(const PageKey& key);
+    bool verify_entry_pages_present(const DiskEntry& e) const;
+    bool write_page_file_atomic(const PageKey& key, const uint8_t* data, std::string& err);
+    void sync_pages_dir() const;
+    std::string pages_dir() const;
     std::string make_ckpt_path(uint32_t token_count, uint64_t token_hash) const;
+    std::string make_page_path(const PageKey& key) const;
 
     DiskPrefixCacheOptions opts_{};
     DiskPrefixCacheContext ctx_{};
     FreeSpaceFn free_space_fn_{};
     bool enabled_{false};
     std::vector<DiskEntry> entries_;
+    std::unordered_map<PageKey, uint32_t, PageKeyHash> page_refcounts_;
+    uint64_t manifest_disk_bytes_{0};
+    uint64_t page_disk_bytes_{0};
     uint64_t total_disk_bytes_{0};
     uint64_t lru_seq_{0};
     uint64_t tmp_seq_{0};
@@ -548,7 +636,40 @@ private:
     uint64_t hits_{0};
     uint64_t evictions_{0};
     uint64_t corrupt_deleted_{0};
+    uint64_t legacy_deleted_{0};
     uint64_t skipped_low_space_{0};
+    uint64_t pages_written_{0};
+    uint64_t bytes_written_{0};
+    uint64_t pages_gc_deleted_{0};
 };
+
+// Flush all leaf (deepest, non-superseded) RAM checkpoints in `radix` meeting `disk.min_persist_tokens()`
+// that are not already persisted or superseded by a longer descendant on disk.
+bool flush_radix_leaves_to_disk(const RadixPrefixCache& radix,
+                                DiskPrefixCache& disk,
+                                std::string& err,
+                                uint32_t* out_flushed = nullptr,
+                                bool prune_superseded_ancestors = true);
+
+// Persist an evicted RAM leaf checkpoint if it meets `disk.min_persist_tokens()` and is not superseded
+// by `pending_tokens` (currently being inserted into RAM) or by an exact/longer checkpoint on disk.
+bool persist_evicted_ram_leaf(const PrefixCheckpoint& evicted,
+                              bool is_leaf,
+                              const std::vector<int32_t>* pending_tokens,
+                              DiskPrefixCache& disk,
+                              std::string& err,
+                              bool* out_saved = nullptr);
+
+// Decide whether an oversized (!fits_ram) streaming disk save should be throttled in lazy mode.
+// In lazy mode (when !force_flush), throttles after the first save unless BOTH
+// `>= min_new_tokens` (16,384) AND `>= min_interval_sec` (60s) have elapsed.
+bool should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode mode,
+                                         bool force_flush,
+                                         bool has_prev_save,
+                                         uint32_t cur_tokens,
+                                         uint32_t prev_tokens,
+                                         int64_t elapsed_sec,
+                                         uint32_t min_new_tokens = 16384u,
+                                         int64_t min_interval_sec = 60);
 
 }  // namespace extensa

@@ -23,6 +23,8 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
                                               uint64_t model_fingerprint,
                                               std::string& err) {
     disk_cache_.close();
+    has_stream_saved_ = false;
+    last_stream_save_tokens_ = 0u;
     if (!opts.enabled()) return true;
     DiskPrefixCacheContext ctx;
     ctx.model_fingerprint = model_fingerprint;
@@ -35,8 +37,49 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     return disk_cache_.open(opts, ctx, err);
 }
 
-bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
+bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushed) {
+    if (out_flushed) *out_flushed = 0u;
+    if (!disk_cache_.enabled()) return true;
+
+    uint32_t flushed = 0u;
+
+    // 1. Capture live engine state into RAM (or force-flush streaming directly to disk if > 1.5 GiB).
+    if (!has_multimodal_history_ && !history_tokens_.empty() &&
+        pos_ >= static_cast<int32_t>(disk_cache_.min_persist_tokens())) {
+        bool stream_saved = false;
+        if (!save_checkpoint_entry(err, /*force_streaming_flush=*/true, &stream_saved)) {
+            return false;
+        }
+        if (stream_saved) {
+            ++flushed;
+        }
+    }
+
+    // 2. Persist ONLY leaf (deepest, non-superseded) RAM checkpoints >= min_persist_tokens not already on disk!
+    uint32_t leaf_flushed = 0u;
+    std::string ferr;
+    const bool ok = flush_radix_leaves_to_disk(radix_cache_, disk_cache_, ferr, &leaf_flushed,
+                                               /*prune_superseded_ancestors=*/true);
+    flushed += leaf_flushed;
+    if (out_flushed) *out_flushed = flushed;
+    if (flushed > 0u) {
+        const auto rc = radix_cache_stats();
+        std::fprintf(stderr,
+                     "[extensa] prefix-cache: flushed %u leaf checkpoint(s) to disk (%.1f / %.0f MiB used)\n",
+                     flushed,
+                     static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0),
+                     static_cast<double>(rc.disk_budget_bytes) / (1024.0 * 1024.0));
+    }
+    if (!ok) {
+        err = ferr;
+        return false;
+    }
+    return true;
+}
+
+bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_flush, bool* out_stream_saved) {
     using KV = kernels::QsaKvView;
+    if (out_stream_saved) *out_stream_saved = false;
     if (has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0) return true;
     if (!sync_commit_stream(err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
@@ -47,7 +90,8 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
     if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
         existing->last_used_seq = radix_cache_.next_lru();
-        if (disk_cache_.enabled() && existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
+        if (disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
+            existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
             if (!disk_cache_.touch_if_present(existing->tokens)) {
                 std::string derr;
                 if (!disk_cache_.save(*existing, derr)) {
@@ -81,13 +125,29 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
         (new_bytes <= ram_cap) &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
     if (!fits_ram) {
-        // Phase 13A: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
+        // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
         // kv_pages_ to NVMe DiskPrefixCache using 1 reusable page buffer (0 RAM doubling!).
+        // In lazy mode, throttle active streaming saves to at most once per >= 16,384 new tokens AND >= 60s
+        // (bypassed on --idle-sleep/shutdown via force_streaming_flush=true).
         if (disk_cache_.enabled() && history_tokens_.size() >= disk_cache_.min_persist_tokens()) {
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t elapsed_sec =
+                has_stream_saved_
+                    ? std::chrono::duration_cast<std::chrono::seconds>(now - last_stream_save_time_).count()
+                    : 0;
+            if (should_throttle_streaming_disk_save(disk_cache_.write_mode(), force_streaming_flush, has_stream_saved_,
+                                                    static_cast<uint32_t>(history_tokens_.size()),
+                                                    last_stream_save_tokens_, elapsed_sec, kLazyStreamMinNewTokens,
+                                                    kLazyStreamMinIntervalSec)) {
+                return true;
+            }
             if (!disk_cache_.touch_if_present(history_tokens_)) {
+                const uint32_t ext_pages =
+                    std::min<uint32_t>(n_pages, static_cast<uint32_t>(history_tokens_.size() / KV::kPageTokens));
                 const uint64_t est_file_bytes =
                     128ull + static_cast<uint64_t>(history_tokens_.size()) * sizeof(int32_t) + state_zero_bytes_ +
                     (drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull) +
+                    static_cast<uint64_t>(ext_pages) * sizeof(uint64_t) +
                     static_cast<uint64_t>(n_pages) * page_bytes;
                 if (est_file_bytes <= disk_cache_.disk_budget_bytes()) {
                     std::vector<uint8_t> state_buf(state_zero_bytes_);
@@ -111,13 +171,20 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
                     meta.kv_page_bytes = page_bytes;
 
                     std::string derr;
+                    bool saved = false;
                     if (!disk_cache_.save_streaming(
                             meta,
                             [&](uint32_t p, uint8_t* dst, uint64_t /*pbytes*/, std::string& perr) -> bool {
                                 return read_live_kv_page(p, dst, perr);
                             },
-                            derr)) {
+                            derr, &saved)) {
                         std::fprintf(stderr, "[extensa] prefix-cache streaming disk save warning: %s\n", derr.c_str());
+                    } else if (saved) {
+                        has_stream_saved_ = true;
+                        last_stream_save_tokens_ = static_cast<uint32_t>(history_tokens_.size());
+                        last_stream_save_time_ = now;
+                        (void) disk_cache_.prune_superseded_ancestors(history_tokens_);
+                        if (out_stream_saved) *out_stream_saved = true;
                     }
                 }
             }
@@ -125,9 +192,20 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
         return true;
     }
 
+    auto make_ram_evict_cb = [&](const std::vector<int32_t>* pending_toks) {
+        return [this, pending_toks](const PrefixCheckpoint& evicted, bool is_leaf) {
+            std::string derr;
+            if (!persist_evicted_ram_leaf(evicted, is_leaf, pending_toks, disk_cache_, derr)) {
+                std::fprintf(stderr, "[extensa] prefix-cache eviction disk save warning: %s\n", derr.c_str());
+            }
+        };
+    };
+
     // Evict stale leaf checkpoints upfront so peak unique RAM stays bounded on 32 GB laptops!
+    // Any evicted leaf >= min_persist_tokens not superseded by the incoming checkpoint or disk is flushed to SSD.
     if (ram_cap > new_bytes) {
-        radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp);
+        radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp,
+                                     make_ram_evict_cb(&history_tokens_));
     }
 
     auto cp = std::make_unique<PrefixCheckpoint>();
@@ -175,8 +253,11 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err) {
     if (!cuda_stream_sync(stream_, err)) return false;
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
-    radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored);
-    if (stored && disk_cache_.enabled() && stored->tokens.size() >= disk_cache_.min_persist_tokens()) {
+    radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored, make_ram_evict_cb(nullptr));
+    // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
+    // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
+    if (stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
+        stored->tokens.size() >= disk_cache_.min_persist_tokens()) {
         std::string derr;
         if (!disk_cache_.save(*stored, derr)) {
             std::fprintf(stderr, "[extensa] prefix-cache disk save warning: %s\n", derr.c_str());
@@ -314,12 +395,18 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 
     if (new_bytes <= ram_cap &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20))) {
+        auto on_ram_evict = [this](const PrefixCheckpoint& evicted, bool is_leaf) {
+            std::string ederr;
+            if (!persist_evicted_ram_leaf(evicted, is_leaf, nullptr, disk_cache_, ederr)) {
+                std::fprintf(stderr, "[extensa] prefix-cache eviction disk save warning: %s\n", ederr.c_str());
+            }
+        };
         if (ram_cap > new_bytes) {
-            radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp);
+            radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp, on_ram_evict);
         }
         disk_cp->last_used_seq = radix_cache_.next_lru();
         PrefixCheckpoint* stored = radix_cache_.insert(std::move(disk_cp));
-        radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored);
+        radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored, on_ram_evict);
     }
     return true;
 }

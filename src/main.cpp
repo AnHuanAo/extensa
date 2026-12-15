@@ -125,8 +125,9 @@ void print_usage() {
         "  qwen4_moe auto-config (when flags are omitted): serve/generate auto-select --kv-mode int4 on <= 10 GiB VRAM GPUs\n"
         "  when --ctx >= 32768 (otherwise int8); serve auto-enables --prefix-cache-disk-mib 2048 when >= 16 GiB disk is free\n"
         "  (pass --prefix-cache-disk-mib 0 or EXTENSA_PREFIX_CACHE_DISK_MIB=0 to disable). Dir defaults to\n"
-        "  $XDG_CACHE_HOME/extensa/prefix-cache (persists >= 2,048-token checkpoints across --idle-sleep and restarts,\n"
-        "  with LRU eviction and a >= 4 GiB free disk space guard).\n",
+        "  $XDG_CACHE_HOME/extensa/prefix-cache (v3 content-addressed page-deduped KV store; EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager,\n"
+        "  default lazy: RAM-only during active turns, flushing leaf checkpoints >= 2,048 tokens on --idle-sleep, clean shutdown,\n"
+        "  or RAM eviction, with LRU eviction, orphan page GC, and a >= 4 GiB free disk space guard).\n",
         mods.c_str());
 }
 
@@ -761,6 +762,12 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      ds.prof_moe_gpu_ms / nt, ds.prof_lm_head_ms / nt,
                      ds.prof_ple_gpu_ms / nt, ds.ple_io_ms / nt);
     }
+    if (eng.disk_prefix_cache_enabled()) {
+        std::string ferr;
+        if (!eng.flush_disk_prefix_cache(ferr)) {
+            std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", ferr.c_str());
+        }
+    }
     if (!warm_path.empty()) {
         std::string serr;
         (void) eng.save_warm_profile(warm_path, serr);
@@ -997,10 +1004,11 @@ int cmd_serve_qwen4(const std::string& model_dir,
                      eng->has_drafter() ? " [DFlash2 ON]" : "");
         if (eng->disk_prefix_cache_enabled()) {
             const auto rc = eng->radix_cache_stats();
-            std::fprintf(stderr, "[extensa] disk prefix-cache: %u checkpoints (%.1f / %.0f MiB) in %s\n",
+            std::fprintf(stderr, "[extensa] disk prefix-cache: %u checkpoints (%.1f / %.0f MiB, v3 %s) in %s\n",
                          rc.disk_checkpoints,
                          static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(rc.disk_budget_bytes) / (1024.0 * 1024.0),
+                         prefix_cache_opts.write_mode == DiskPrefixCacheWriteMode::Eager ? "eager" : "lazy",
                          prefix_cache_opts.dir.c_str());
         }
         weights = std::move(w);
@@ -1037,10 +1045,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
     const std::string warm_path_save = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
     auto flush_before_teardown = [&]() {
         if (!engine) return;
-        if (engine->disk_prefix_cache_enabled() &&
-            engine->current_pos() >= static_cast<int32_t>(prefix_cache_opts.min_persist_tokens)) {
+        if (engine->disk_prefix_cache_enabled()) {
             std::string cerr;
-            if (!engine->save_checkpoint(cerr)) {
+            if (!engine->flush_disk_prefix_cache(cerr)) {
                 std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", cerr.c_str());
             }
         }

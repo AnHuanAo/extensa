@@ -419,10 +419,12 @@ void test_phase6_disk_prefix_cache() {
         };
         const auto orig_mib = save_env("EXTENSA_PREFIX_CACHE_DISK_MIB");
         const auto orig_dir = save_env("EXTENSA_PREFIX_CACHE_DIR");
+        const auto orig_mode = save_env("EXTENSA_PREFIX_CACHE_WRITE_MODE");
         const auto orig_xdg = save_env("XDG_CACHE_HOME");
 
         set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", nullptr);
         set_env("EXTENSA_PREFIX_CACHE_DIR", nullptr);
+        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", nullptr);
         set_env("XDG_CACHE_HOME", (root / "xdg-cache").string().c_str());
 
         DiskPrefixCacheOptions opts;
@@ -430,6 +432,18 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(!opts.enabled() && opts.disk_budget_bytes == 0);
         EXTENSA_ASSERT(opts.min_free_disk_bytes == (4ull << 30));
         EXTENSA_ASSERT(opts.min_persist_tokens == 2048u);
+        EXTENSA_ASSERT(opts.write_mode == DiskPrefixCacheWriteMode::Lazy);
+
+        // EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager|invalid
+        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", "eager");
+        EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
+        EXTENSA_ASSERT(opts.write_mode == DiskPrefixCacheWriteMode::Eager);
+        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", "lazy");
+        EXTENSA_ASSERT(resolve_prefix_cache_options("", "", opts, err));
+        EXTENSA_ASSERT(opts.write_mode == DiskPrefixCacheWriteMode::Lazy);
+        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", "invalid_mode");
+        EXTENSA_ASSERT(!resolve_prefix_cache_options("", "", opts, err) && !err.empty());
+        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", nullptr);
 
         // Env sets budget -> XDG default directory resolved
         set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", "2048");
@@ -454,6 +468,7 @@ void test_phase6_disk_prefix_cache() {
         // Restore original environment
         set_env("EXTENSA_PREFIX_CACHE_DISK_MIB", orig_mib.first ? orig_mib.second.c_str() : nullptr);
         set_env("EXTENSA_PREFIX_CACHE_DIR", orig_dir.first ? orig_dir.second.c_str() : nullptr);
+        set_env("EXTENSA_PREFIX_CACHE_WRITE_MODE", orig_mode.first ? orig_mode.second.c_str() : nullptr);
         set_env("XDG_CACHE_HOME", orig_xdg.first ? orig_xdg.second.c_str() : nullptr);
     }
 
@@ -664,11 +679,12 @@ void test_phase6_disk_prefix_cache() {
             {
                 std::fstream fs_io(turn_file, std::ios::binary | std::ios::in | std::ios::out);
                 EXTENSA_ASSERT(fs_io.is_open());
-                fs_io.seekg(-16, std::ios::end);
+                // Flip a byte inside the manifest state/dflash payload (before trailing v3 page hash table)
+                fs_io.seekg(-64, std::ios::end);
                 char b = 0;
                 fs_io.read(&b, 1);
                 b ^= 0x5A;
-                fs_io.seekp(-16, std::ios::end);
+                fs_io.seekp(-64, std::ios::end);
                 fs_io.write(&b, 1);
             }
 
@@ -741,7 +757,8 @@ void test_phase6_disk_prefix_cache() {
         auto make_branch = [&](int32_t base_id) {
             std::vector<int32_t> t(2048);
             std::iota(t.begin(), t.end(), base_id);
-            return make_cp(t, base_id + 2047, base_id + 2046, static_cast<uint8_t>(base_id & 0xFF), 0x11, 2, 8192, 0x22);
+            const uint8_t pseed = static_cast<uint8_t>(((base_id / 100) * 19 + 0x22) & 0xFF);
+            return make_cp(t, base_id + 2047, base_id + 2046, static_cast<uint8_t>(base_id & 0xFF), 0x11, 2, 8192, pseed);
         };
         auto cpA = make_branch(10000);
         auto cpB = make_branch(20000);
@@ -826,14 +843,15 @@ void test_phase6_disk_prefix_cache() {
 
         // Case B: Simulated filesystem capacity where writing cp2 requires evicting cp1 to keep >= 4 GiB free
         {
-            const uint64_t ckpt_bytes = 29824ull;
+            // v3 2048-token 2-page checkpoint = 128 + 8192 + 4096 + 1024 + 2*8 manifest + 2*8192 kvpg = 29,840 bytes.
+            const uint64_t ckpt_bytes = 29840ull;
             // Free space when directory is empty = 4 GiB + ckpt_bytes + 4096 -> fits 1 checkpoint while leaving >= 4 GiB,
             // but adding a 2nd without evicting would drop free space below 4 GiB!
             const uint64_t base_empty_free = (4ull << 30) + ckpt_bytes + 4096ull;
             auto dynamic_fs = [&](const std::string& d, uint64_t& avail) {
                 uint64_t used = 0;
                 std::error_code ec;
-                for (const auto& ent : fs::directory_iterator(d, ec)) {
+                for (const auto& ent : fs::recursive_directory_iterator(d, ec)) {
                     if (ent.is_regular_file(ec)) used += ent.file_size(ec);
                 }
                 avail = (base_empty_free > used) ? (base_empty_free - used) : 0ull;
@@ -855,8 +873,385 @@ void test_phase6_disk_prefix_cache() {
         }
     }
 
+    // 6. Lazy write-back policy: 10 growing turns in RAM -> 0 SSD writes; flush -> 1 leaf .ecpk only;
+    //    RAM-eviction leaf persistence; oversized streaming throttle policy.
+    {
+        const fs::path lazy_dir = root / "cache-lazy";
+        DiskPrefixCacheOptions opts;
+        opts.dir = lazy_dir.string();
+        opts.disk_budget_bytes = 64ull << 20;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+        opts.write_mode = DiskPrefixCacheWriteMode::Lazy;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0x778899AABBCCDDEEull;
+        ctx.kv_mode = 0x101u;
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = 8192u;
+        ctx.dflash_ring_bytes = 1024u;
+        ctx.check_dflash_bytes = true;
+
+        DiskPrefixCache dc;
+        EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+        EXTENSA_ASSERT(dc.is_lazy_write_mode());
+
+        RadixPrefixCache ram;
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> shared_pages;
+        for (uint32_t p = 0; p < 11u; ++p) {
+            auto pg = std::make_shared<std::vector<uint8_t>>(8192u);
+            for (size_t i = 0; i < pg->size(); ++i) {
+                (*pg)[i] = static_cast<uint8_t>((0x31u + p * 41u + i * 7u) & 0xFFu);
+            }
+            shared_pages.push_back(std::move(pg));
+        }
+
+        auto count_ext = [](const fs::path& dir, const std::string& ext) -> size_t {
+            size_t n = 0;
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) return 0;
+            for (const auto& ent : fs::directory_iterator(dir, ec)) {
+                if (!ent.is_regular_file(ec)) continue;
+                const std::string nm = ent.path().filename().string();
+                if (nm.size() > ext.size() && nm.compare(nm.size() - ext.size(), ext.size(), ext) == 0) ++n;
+            }
+            return n;
+        };
+
+        // Simulate 10 growing turns in RAM (2,048 -> 11,264 tokens): 0 SSD writes during active chat!
+        std::vector<int32_t> conv_toks;
+        for (uint32_t turn = 0; turn < 10u; ++turn) {
+            const uint32_t target_len = (turn + 2u) * 1024u;
+            while (conv_toks.size() < target_len) {
+                conv_toks.push_back(static_cast<int32_t>(1000u + conv_toks.size()));
+            }
+            auto cp = std::make_unique<PrefixCheckpoint>();
+            cp->tokens = conv_toks;
+            cp->pos = static_cast<int32_t>(conv_toks.size());
+            cp->prev_tok1 = conv_toks.back();
+            cp->prev_tok2 = conv_toks[conv_toks.size() - 2u];
+            cp->last_used_seq = ram.next_lru();
+            cp->state_bytes.assign(4096u, static_cast<uint8_t>(0x10u + turn));
+            cp->dflash_ring_bytes.assign(1024u, static_cast<uint8_t>(0x20u + turn));
+            cp->kv_pages = turn + 2u;
+            cp->kv_page_data.assign(shared_pages.begin(), shared_pages.begin() + static_cast<ptrdiff_t>(cp->kv_pages));
+            EXTENSA_ASSERT(ram.insert(std::move(cp)) != nullptr);
+        }
+        EXTENSA_ASSERT(ram.stats().checkpoints == 10u);
+        EXTENSA_ASSERT(dc.saves_count() == 0u && dc.pages_written_count() == 0u && dc.bytes_written_total() == 0u);
+        EXTENSA_ASSERT(count_ext(lazy_dir, ".ecpk") == 0u && count_ext(lazy_dir / "pages", ".kvpg") == 0u);
+
+        // Flush on --idle-sleep / shutdown: ONLY the 1 deepest leaf (11,264 tokens) is written; 9 ancestors skipped!
+        uint32_t flushed = 0u;
+        EXTENSA_ASSERT_MSG(flush_radix_leaves_to_disk(ram, dc, err, &flushed), err.c_str());
+        EXTENSA_ASSERT(flushed == 1u);
+        EXTENSA_ASSERT(dc.saves_count() == 1u && dc.matching_checkpoint_count() == 1u);
+        EXTENSA_ASSERT(count_ext(lazy_dir, ".ecpk") == 1u);
+        EXTENSA_ASSERT(count_ext(lazy_dir / "pages", ".kvpg") == 11u);
+        EXTENSA_ASSERT(dc.pages_written_count() == 11u);
+
+        // Second flush is a zero-write no-op (leaf already on disk!)
+        const uint64_t bytes_after_first_flush = dc.bytes_written_total();
+        EXTENSA_ASSERT_MSG(flush_radix_leaves_to_disk(ram, dc, err, &flushed), err.c_str());
+        EXTENSA_ASSERT(flushed == 0u && dc.bytes_written_total() == bytes_after_first_flush);
+
+        // RAM-eviction write-back: evicting an unpersisted leaf persists it; evicting a superseded ancestor does NOT!
+        std::vector<int32_t> branch_b(3072);
+        std::iota(branch_b.begin(), branch_b.end(), 80000);
+        auto cp_b = make_cp(branch_b, 83071, 83070, 0xB1, 0xB2, 3, 8192, 0xB3);
+        cp_b->last_used_seq = 1u;  // oldest leaf so it gets evicted first!
+        PrefixCheckpoint* stored_b = ram.insert(std::move(cp_b));
+        EXTENSA_ASSERT(stored_b != nullptr);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(branch_b, /*allow_exact=*/true) == 0u);
+
+        std::vector<int32_t> branch_c(3072);
+        std::iota(branch_c.begin(), branch_c.end(), 90000);
+        auto cp_c = make_cp(branch_c, 93071, 93070, 0xC1, 0xC2, 3, 8192, 0xC3);
+        cp_c->last_used_seq = ram.next_lru();
+        PrefixCheckpoint* stored_c = ram.insert(std::move(cp_c));
+        EXTENSA_ASSERT(stored_c != nullptr);
+
+        // Evict down to 2 checkpoints (evicts branch_b leaf AND all 9 ancestors of conv_toks):
+        // ONLY branch_b leaf should be persisted to disk (9 ancestors are non-leaves -> skipped!).
+        uint32_t evict_persisted = 0u;
+        ram.evict_to_budget(2u, 1024ull << 20, stored_c, [&](const PrefixCheckpoint& evicted, bool is_leaf) {
+            bool saved = false;
+            std::string eerr;
+            EXTENSA_ASSERT_MSG(persist_evicted_ram_leaf(evicted, is_leaf, nullptr, dc, eerr, &saved), eerr.c_str());
+            if (saved) ++evict_persisted;
+        });
+        EXTENSA_ASSERT(evict_persisted == 1u);
+        EXTENSA_ASSERT(dc.find_longest_prefix_len(branch_b, /*allow_exact=*/true) == 3072u);
+        EXTENSA_ASSERT(dc.matching_checkpoint_count() == 2u);
+
+        // Oversized streaming throttle policy checks (lazy: >= 16,384 new tokens AND >= 60s; eager/force: never throttled)
+        EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Eager, false, true, 300000u, 299990u, 1));
+        EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, true, true, 300000u, 299990u, 1));
+        EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, false, 260000u, 0u, 0));
+        EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 268192u, 260000u, 120));   // < 16384 toks
+        EXTENSA_ASSERT(should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 280000u, 260000u, 59));    // < 60s
+        EXTENSA_ASSERT(!should_throttle_streaming_disk_save(DiskPrefixCacheWriteMode::Lazy, false, true, 276384u, 260000u, 60));   // exact threshold!
+    }
+
+    // 7. v3 Content-addressed page deduplication (10-page -> 12-page writes ONLY 2 new .kvpg, existing 10 untouched!),
+    //    bit-exact restore (external + trailing inline page), lineage pruning, and orphan .kvpg GC under max_bytes.
+    {
+        const fs::path dedup_dir = root / "cache-v3-dedup";
+        constexpr uint64_t kPageBytes = 8192ull;
+        // Budget of 220 KiB fits cp10 + cp12 with shared pages (~203.6 KiB),
+        // but NOT cp12 + disjoint cp_other (~290.4 KiB) so saving cp_other must evict cp12 & GC all 12 orphan .kvpg!
+        DiskPrefixCacheOptions opts;
+        opts.dir = dedup_dir.string();
+        opts.disk_budget_bytes = 220ull << 10;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0xCAFEBABE12345678ull;
+        ctx.kv_mode = 0x101u;
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = kPageBytes;
+        ctx.dflash_ring_bytes = 1024u;
+        ctx.check_dflash_bytes = true;
+
+        DiskPrefixCache dc;
+        EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+
+        auto make_page = [&](uint32_t seed) {
+            auto pg = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(kPageBytes));
+            for (size_t i = 0; i < static_cast<size_t>(kPageBytes); ++i) {
+                (*pg)[i] = static_cast<uint8_t>(((seed * 97u) ^ (i * 29u + (i >> 6))) & 0xFFu);
+            }
+            return pg;
+        };
+
+        std::vector<std::shared_ptr<std::vector<uint8_t>>> pages12;
+        for (uint32_t p = 0; p < 12u; ++p) pages12.push_back(make_page(100u + p));
+        auto trailing_partial = make_page(999u);
+
+        // Save 10-page checkpoint (10,240 tokens -> 10 external .kvpg pages, 0 inline)
+        std::vector<int32_t> tok10(10u * 1024u);
+        std::iota(tok10.begin(), tok10.end(), 1);
+        auto cp10 = std::make_unique<PrefixCheckpoint>();
+        cp10->tokens = tok10;
+        cp10->pos = static_cast<int32_t>(tok10.size());
+        cp10->prev_tok1 = tok10.back();
+        cp10->prev_tok2 = tok10[tok10.size() - 2u];
+        cp10->state_bytes.assign(4096u, 0x41);
+        cp10->dflash_ring_bytes.assign(1024u, 0x42);
+        cp10->kv_pages = 10u;
+        cp10->kv_page_data.assign(pages12.begin(), pages12.begin() + 10);
+
+        bool saved = false;
+        EXTENSA_ASSERT_MSG(dc.save(*cp10, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && dc.pages_written_count() == 10u && dc.unique_page_count() == 10u);
+
+        // Record exact filenames + mtimes of all 10 .kvpg files
+        std::vector<std::pair<fs::path, fs::file_time_type>> orig_pages;
+        for (const auto& ent : fs::directory_iterator(dedup_dir / "pages")) {
+            if (ent.is_regular_file() && ent.path().extension() == ".kvpg") {
+                orig_pages.emplace_back(ent.path(), fs::last_write_time(ent.path()));
+            }
+        }
+        EXTENSA_ASSERT(orig_pages.size() == 10u);
+        const uint64_t bytes_after_10 = dc.bytes_written_total();
+
+        // Save 12-page + 300-token extension (12,588 tokens -> 12 external .kvpg + 1 inline partial page!)
+        std::vector<int32_t> tok12 = tok10;
+        for (int32_t i = 0; i < 2 * 1024 + 300; ++i) tok12.push_back(50000 + i);
+        auto cp12 = std::make_unique<PrefixCheckpoint>();
+        cp12->tokens = tok12;
+        cp12->pos = static_cast<int32_t>(tok12.size());
+        cp12->prev_tok1 = tok12.back();
+        cp12->prev_tok2 = tok12[tok12.size() - 2u];
+        cp12->state_bytes.assign(4096u, 0x51);
+        cp12->dflash_ring_bytes.assign(1024u, 0x52);
+        cp12->kv_pages = 13u;
+        cp12->kv_page_data = pages12;
+        cp12->kv_page_data.push_back(trailing_partial);
+
+        EXTENSA_ASSERT_MSG(dc.save(*cp12, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved);
+        // CRITICAL: ONLY 2 new .kvpg files written (10 existing .kvpg files completely untouched!)
+        EXTENSA_ASSERT(dc.pages_written_count() == 12u);
+        EXTENSA_ASSERT(dc.unique_page_count() == 12u);
+        for (const auto& op : orig_pages) {
+            EXTENSA_ASSERT(fs::exists(op.first));
+            EXTENSA_ASSERT(fs::last_write_time(op.first) == op.second);
+        }
+        const uint64_t expected_manifest12 =
+            128ull + tok12.size() * sizeof(int32_t) + 4096ull + 1024ull + 12ull * sizeof(uint64_t) + kPageBytes;
+        EXTENSA_ASSERT(dc.bytes_written_total() - bytes_after_10 == 2ull * kPageBytes + expected_manifest12);
+
+        // Restore 12-page + trailing partial checkpoint -> 100% bit-exact!
+        std::vector<int32_t> q12 = tok12;
+        q12.push_back(777777);
+        std::unique_ptr<PrefixCheckpoint> restored12;
+        EXTENSA_ASSERT_MSG(dc.load_longest_prefix(q12, false, restored12, err), err.c_str());
+        EXTENSA_ASSERT(restored12 && restored12->tokens == cp12->tokens && restored12->pos == cp12->pos);
+        EXTENSA_ASSERT(restored12->state_bytes == cp12->state_bytes && restored12->dflash_ring_bytes == cp12->dflash_ring_bytes);
+        EXTENSA_ASSERT(restored12->kv_pages == 13u && restored12->kv_page_data.size() == 13u);
+        for (uint32_t p = 0; p < 13u; ++p) {
+            EXTENSA_ASSERT(*restored12->kv_page_data[p] == *cp12->kv_page_data[p]);
+        }
+
+        // Prune superseded 10-page ancestor -> manifest removed, all 12 shared .kvpg preserved!
+        EXTENSA_ASSERT(dc.prune_superseded_ancestors(cp12->tokens) == 1u);
+        EXTENSA_ASSERT(dc.matching_checkpoint_count() == 1u && dc.unique_page_count() == 12u);
+
+        // Save a disjoint 10-page checkpoint -> evicts cp12 AND garbage-collects all 12 orphaned .kvpg files!
+        std::vector<int32_t> tok_other(10u * 1024u);
+        std::iota(tok_other.begin(), tok_other.end(), 200000);
+        auto cp_other = make_cp(tok_other, 210239, 210238, 0x91, 0x92, 10u, kPageBytes, 0xD5);
+        EXTENSA_ASSERT_MSG(dc.save(*cp_other, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && dc.evictions_count() == 1u);
+        EXTENSA_ASSERT(dc.total_disk_bytes() <= opts.disk_budget_bytes);
+        EXTENSA_ASSERT(dc.unique_page_count() == 10u);
+        EXTENSA_ASSERT(dc.pages_gc_deleted_count() >= 12u);
+
+        // Verify actual filesystem bytes match total_disk_bytes() exactly (0 leaked orphan .kvpg!)
+        uint64_t actual_disk_bytes = 0;
+        size_t actual_kvpg = 0;
+        for (const auto& ent : fs::recursive_directory_iterator(dedup_dir)) {
+            if (ent.is_regular_file()) {
+                actual_disk_bytes += ent.file_size();
+                if (ent.path().extension() == ".kvpg") ++actual_kvpg;
+            }
+        }
+        EXTENSA_ASSERT(actual_kvpg == 10u);
+        EXTENSA_ASSERT(actual_disk_bytes == dc.total_disk_bytes());
+        EXTENSA_ASSERT(actual_disk_bytes <= opts.disk_budget_bytes);
+    }
+
+    // 8. Corrupt/missing .kvpg recovery (graceful miss + cleanup + fallback), legacy v1/v2 auto-purge & orphan .kvpg GC on open()
+    {
+        const fs::path rec_dir = root / "cache-v3-recovery";
+        constexpr uint64_t kPageBytes = 8192ull;
+        DiskPrefixCacheOptions opts;
+        opts.dir = rec_dir.string();
+        opts.disk_budget_bytes = 64ull << 20;
+        opts.min_free_disk_bytes = 4ull << 30;
+        opts.min_persist_tokens = 2048u;
+
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0xDEADBEEFCAFE0001ull;
+        ctx.kv_mode = 0x100u;
+        ctx.state_bytes = 4096u;
+        ctx.kv_page_bytes = kPageBytes;
+        ctx.dflash_ring_bytes = 1024u;
+        ctx.check_dflash_bytes = true;
+
+        std::vector<int32_t> tok_base(2048);
+        std::iota(tok_base.begin(), tok_base.end(), 500);
+        auto cp_base = make_cp(tok_base, 2547, 2546, 0x11, 0x12, 2, kPageBytes, 0x13);
+
+        std::vector<int32_t> tok_ext = tok_base;
+        for (int32_t i = 0; i < 2048; ++i) tok_ext.push_back(40000 + i);
+        auto cp_ext = make_cp(tok_ext, 42047, 42046, 0x21, 0x22, 4, kPageBytes, 0x77);
+        // Share pages 0 & 1 with cp_base; pages 2 & 3 are unique to cp_ext
+        cp_ext->kv_page_data[0] = cp_base->kv_page_data[0];
+        cp_ext->kv_page_data[1] = cp_base->kv_page_data[1];
+
+        auto kvpg_path_for = [&](const std::vector<uint8_t>& pg) -> fs::path {
+            char nm[96];
+            std::snprintf(nm, sizeof(nm), "%016llx-%llu.kvpg",
+                          static_cast<unsigned long long>(hash_kv_page(pg.data(), pg.size())),
+                          static_cast<unsigned long long>(pg.size()));
+            return rec_dir / "pages" / nm;
+        };
+
+        {
+            DiskPrefixCache dc;
+            EXTENSA_ASSERT_MSG(dc.open(opts, ctx, err, abundant_space), err.c_str());
+            bool saved = false;
+            EXTENSA_ASSERT_MSG(dc.save(*cp_base, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT_MSG(dc.save(*cp_ext, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved && dc.unique_page_count() == 4u);
+
+            // Case A: Delete one unique .kvpg of cp_ext -> load falls back cleanly to cp_base & GCs the other unique .kvpg!
+            const fs::path ext_pg2 = kvpg_path_for(*cp_ext->kv_page_data[2]);
+            const fs::path ext_pg3 = kvpg_path_for(*cp_ext->kv_page_data[3]);
+            EXTENSA_ASSERT(fs::exists(ext_pg2) && fs::exists(ext_pg3));
+            fs::remove(ext_pg2);
+
+            std::vector<int32_t> q_ext = tok_ext;
+            q_ext.push_back(999);
+            std::unique_ptr<PrefixCheckpoint> restored;
+            EXTENSA_ASSERT(dc.load_longest_prefix(q_ext, false, restored, err));
+            EXTENSA_ASSERT(restored && restored->tokens == cp_base->tokens);
+            EXTENSA_ASSERT(dc.corrupt_deleted_count() == 1u);
+            EXTENSA_ASSERT(!fs::exists(ext_pg3));  // orphan unique page GC'd!
+            EXTENSA_ASSERT(dc.unique_page_count() == 2u);
+
+            // Case B: Re-save cp_ext, flip 1 byte inside ext_pg3 -> hash mismatch detected, corrupt .kvpg + .ecpk deleted, falls back!
+            EXTENSA_ASSERT_MSG(dc.save(*cp_ext, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved && fs::exists(ext_pg3));
+            {
+                std::fstream fio(ext_pg3, std::ios::binary | std::ios::in | std::ios::out);
+                EXTENSA_ASSERT(fio.is_open());
+                fio.seekg(128, std::ios::beg);
+                char b = 0;
+                fio.read(&b, 1);
+                b ^= 0x3C;
+                fio.seekp(128, std::ios::beg);
+                fio.write(&b, 1);
+            }
+            EXTENSA_ASSERT(dc.load_longest_prefix(q_ext, false, restored, err));
+            EXTENSA_ASSERT(restored && restored->tokens == cp_base->tokens);
+            EXTENSA_ASSERT(dc.corrupt_deleted_count() == 2u);
+            EXTENSA_ASSERT(!fs::exists(ext_pg3) && !fs::exists(ext_pg2));
+            EXTENSA_ASSERT(dc.unique_page_count() == 2u);
+        }
+
+        // Case C: Legacy v1 & v2 monolithic .ecpk auto-purge + orphan .kvpg + stale pages/.tmp sweep on open()!
+        {
+            auto write_legacy_ecpk = [](const fs::path& p, uint32_t ver) {
+                uint8_t hdr[128]{};
+                std::memcpy(hdr, "EXPC0001", 8);
+                std::memcpy(hdr + 8, &ver, sizeof(ver));
+                const uint32_t hbytes = 128u;
+                std::memcpy(hdr + 12, &hbytes, sizeof(hbytes));
+                std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+                ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+                const std::string payload(512, 'Z');
+                ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            };
+            const fs::path v1_file = rec_dir / "ckpt-legacy-v1.ecpk";
+            const fs::path v2_file = rec_dir / "ckpt-legacy-v2.ecpk";
+            const fs::path orphan_kvpg = rec_dir / "pages" / "0123456789abcdef-8192.kvpg";
+            const fs::path stale_pg_tmp = rec_dir / "pages" / "0123456789abcdef-8192.kvpg.tmp.99999999.1";
+            write_legacy_ecpk(v1_file, 1u);
+            write_legacy_ecpk(v2_file, 2u);
+            {
+                std::ofstream ofs(orphan_kvpg, std::ios::binary);
+                std::vector<char> junk(kPageBytes, 'O');
+                ofs.write(junk.data(), static_cast<std::streamsize>(junk.size()));
+            }
+            {
+                std::ofstream ofs(stale_pg_tmp, std::ios::binary);
+                ofs << "partial";
+            }
+
+            DiskPrefixCache dc_reopen;
+            EXTENSA_ASSERT_MSG(dc_reopen.open(opts, ctx, err, abundant_space), err.c_str());
+            EXTENSA_ASSERT(!fs::exists(v1_file) && !fs::exists(v2_file));
+            EXTENSA_ASSERT(!fs::exists(orphan_kvpg) && !fs::exists(stale_pg_tmp));
+            EXTENSA_ASSERT(dc_reopen.legacy_deleted_count() == 2u);
+            EXTENSA_ASSERT(dc_reopen.pages_gc_deleted_count() >= 1u);
+            EXTENSA_ASSERT(dc_reopen.matching_checkpoint_count() == 1u);
+            EXTENSA_ASSERT(dc_reopen.unique_page_count() == 2u);
+
+            std::vector<int32_t> q_base = tok_base;
+            q_base.push_back(42);
+            std::unique_ptr<PrefixCheckpoint> restored;
+            EXTENSA_ASSERT_MSG(dc_reopen.load_longest_prefix(q_base, false, restored, err), err.c_str());
+            EXTENSA_ASSERT(restored && restored->tokens == cp_base->tokens && restored->state_bytes == cp_base->state_bytes);
+        }
+    }
+
     fs::remove_all(root);
-    std::printf("[PASS] phase6_disk_prefix_cache (round-trip, mismatch/corrupt reject, LRU evict, 4 GiB guard OK)\n");
+    std::printf("[PASS] phase6_disk_prefix_cache (v3 dedup, lazy write-back, leaf flush, orphan GC, v1/v2 auto-purge, corrupt .kvpg recovery OK)\n");
 }
 
 
@@ -1027,6 +1422,77 @@ void test_phase11_auto_config() {
                 },
                 err, &saved), err.c_str());
             EXTENSA_ASSERT(saved && dpc.saves_count() == 1u && dpc.matching_checkpoint_count() == 1u);
+            EXTENSA_ASSERT(dpc.pages_written_count() == 2u && dpc.unique_page_count() == 2u);  // 2048 toks -> 2 external .kvpg + 10 inline!
+
+            // Streaming v3 dedup extension: 4096 tokens + 128 trailing (5 pages: 2 shared + 2 new external .kvpg + 1 inline)
+            // MUST write ONLY 2 new .kvpg files (reusing the 2 already on disk!) and stream-restore 100% bit-exact!
+            {
+                std::vector<int32_t> ext_tokens = tokens;
+                for (uint32_t i = 0; i < 2048u + 128u; ++i) ext_tokens.push_back(static_cast<int32_t>(70000u + i));
+                std::vector<std::vector<uint8_t>> ext_pages(5u, std::vector<uint8_t>(kPageBytes));
+                ext_pages[0] = expected_pages[0];
+                ext_pages[1] = expected_pages[1];
+                for (uint32_t p = 2u; p < 5u; ++p) {
+                    for (uint64_t j = 0; j < kPageBytes; ++j) {
+                        ext_pages[p][static_cast<size_t>(j)] = static_cast<uint8_t>((0xA0u + p * 31u + j * 11u) & 0xFFu);
+                    }
+                }
+                DiskCheckpointMeta ext_meta = meta;
+                ext_meta.tokens = &ext_tokens;
+                ext_meta.pos = static_cast<int32_t>(ext_tokens.size());
+                ext_meta.prev_tok1 = ext_tokens.back();
+                ext_meta.prev_tok2 = ext_tokens[ext_tokens.size() - 2u];
+                ext_meta.kv_pages = 5u;
+                bool ext_saved = false;
+                EXTENSA_ASSERT_MSG(dpc.save_streaming(
+                    ext_meta,
+                    [&](uint32_t p, uint8_t* dst, uint64_t n, std::string&) {
+                        std::memcpy(dst, ext_pages[p].data(), static_cast<size_t>(n));
+                        return true;
+                    },
+                    err, &ext_saved), err.c_str());
+                EXTENSA_ASSERT(ext_saved && dpc.pages_written_count() == 4u && dpc.unique_page_count() == 4u);
+
+                std::vector<int32_t> q_ext = ext_tokens;
+                q_ext.push_back(12345);
+                DiskCheckpointHeaderInfo ext_info{};
+                uint32_t ext_recv = 0u;
+                EXTENSA_ASSERT_MSG(dpc.load_longest_prefix_streaming(
+                    q_ext, false,
+                    [&](const DiskCheckpointHeaderInfo& hi, std::string&) {
+                        EXTENSA_ASSERT(hi.tokens == ext_tokens && hi.kv_pages == 5u);
+                        return true;
+                    },
+                    [&](uint32_t p, const uint8_t* src, uint64_t n, std::string&) {
+                        EXTENSA_ASSERT(p == ext_recv && n == kPageBytes);
+                        EXTENSA_ASSERT(std::memcmp(src, ext_pages[p].data(), static_cast<size_t>(n)) == 0);
+                        ++ext_recv;
+                        return true;
+                    },
+                    ext_info, err), err.c_str());
+                EXTENSA_ASSERT(ext_recv == 5u);
+
+                // Delete one unique .kvpg of ext_tokens -> streaming load gracefully cleans up broken ext & falls back to 2048-tok!
+                char pg3_name[96];
+                std::snprintf(pg3_name, sizeof(pg3_name), "%016llx-%llu.kvpg",
+                              static_cast<unsigned long long>(hash_kv_page(ext_pages[3].data(), kPageBytes)),
+                              static_cast<unsigned long long>(kPageBytes));
+                const fs::path ext_pg3_path = cache_dir / "pages" / pg3_name;
+                EXTENSA_ASSERT(fs::exists(ext_pg3_path));
+                fs::remove(ext_pg3_path);
+                DiskCheckpointHeaderInfo fb_info{};
+                uint32_t fb_recv = 0u;
+                EXTENSA_ASSERT_MSG(dpc.load_longest_prefix_streaming(
+                    q_ext, false,
+                    [](const DiskCheckpointHeaderInfo&, std::string&) { return true; },
+                    [&](uint32_t, const uint8_t*, uint64_t, std::string&) {
+                        ++fb_recv;
+                        return true;
+                    },
+                    fb_info, err), err.c_str());
+                EXTENSA_ASSERT(fb_info.tokens == tokens && fb_recv == kNumPages);
+                EXTENSA_ASSERT(dpc.matching_checkpoint_count() == 1u && dpc.unique_page_count() == 2u);
+            }
 
             std::vector<int32_t> query = tokens;
             query.push_back(99999);
@@ -1085,7 +1551,7 @@ void test_phase11_auto_config() {
                 [](const DiskCheckpointHeaderInfo&, std::string&) { return true; },
                 [](uint32_t, const uint8_t*, uint64_t, std::string&) { return true; },
                 bad_info, err));
-            EXTENSA_ASSERT(dpc.corrupt_deleted_count() == 1u && !fs::exists(ecpk_path));
+            EXTENSA_ASSERT(dpc.corrupt_deleted_count() == 2u && !fs::exists(ecpk_path));
 
             dpc.close();
             fs::remove_all(cache_dir);

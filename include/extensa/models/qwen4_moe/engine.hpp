@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <random>
@@ -322,6 +323,9 @@ public:
                                      uint64_t model_fingerprint,
                                      std::string& err);
     bool disk_prefix_cache_enabled() const { return disk_cache_.enabled(); }
+    // Flush active live state + all leaf (deepest, non-superseded) RAM checkpoints >= min_persist_tokens to disk.
+    // Called on --idle-sleep, clean shutdown (SIGTERM/SIGINT), and end of CLI generate when disk cache is enabled.
+    bool flush_disk_prefix_cache(std::string& err, uint32_t* out_flushed = nullptr);
 
     // Sample next token from the current logits buffer (optionally constrained by JSON Schema grammar or tool_choice).
     bool sample_next(const SamplingParams& params,
@@ -505,7 +509,7 @@ private:
     bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
-    bool save_checkpoint_entry(std::string& err);
+    bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr);
     bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
     bool try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                  bool allow_exact,
@@ -514,8 +518,13 @@ private:
                                  std::string& err);
     static constexpr uint32_t kMaxCheckpoints = 64;
     static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
+    static constexpr uint32_t kLazyStreamMinNewTokens = 16384u;
+    static constexpr int64_t kLazyStreamMinIntervalSec = 60;
     RadixPrefixCache radix_cache_;
     DiskPrefixCache disk_cache_;
+    bool has_stream_saved_{false};
+    uint32_t last_stream_save_tokens_{0u};
+    std::chrono::steady_clock::time_point last_stream_save_time_{};
 
     void* stream_{nullptr};
     void* copy_stream_{nullptr};

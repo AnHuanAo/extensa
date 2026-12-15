@@ -226,7 +226,8 @@ printf '{"type":"object","properties":{"name":{"type":"string"},"version":{"type
 - `EXTENSA_FAST_LOAD` / `EXTENSA_LOAD_PROFILE` — Toggle overlapped GPU-wake + multi-threaded `O_DIRECT` single-pass shard loading (default: `1`; set `0` for legacy sequential loader) and optional per-phase load timing diagnostics (`1`/`0`, default: `0`)
 - `EXTENSA_EXPERT_STORE` / `EXTENSA_EXPERT_STORE_PATH` — Same as `--expert-store` / `--expert-store-path` (the flags win)
 - `EXTENSA_EXPERT_STORE_MADV` — `madvise` hint for the mapped expert store: `random` (default), `normal` or `sequential`
-- `EXTENSA_PREFIX_CACHE_DISK_MIB` / `EXTENSA_PREFIX_CACHE_DIR` — Same as `--prefix-cache-disk-mib` / `--prefix-cache-dir` (CLI flags win)
+- `EXTENSA_PREFIX_CACHE_DISK_MIB` / `EXTENSA_PREFIX_CACHE_DIR` — Same as `--prefix-cache-disk-mib` / `--prefix-cache-dir` (CLI flags win); stores checkpoints in v3 content-addressed page-deduped format (`pages/<hash16>-<bytes>.kvpg` + compact `.ecpk` manifests, auto-purging stale v1/v2 files and unreferenced `.kvpg` pages)
+- `EXTENSA_PREFIX_CACHE_WRITE_MODE` — Disk prefix-cache write policy: `lazy` (default: 0 SSD writes during active turns, flushing leaf checkpoints on `--idle-sleep`, clean `SIGTERM`/`SIGINT` shutdown, or RAM eviction; throttles `> 1.5 GiB` streaming saves to `>= 16,384` new tokens and `>= 60s`) or `eager` (immediate per-turn persistence for testing/rollback)
 
 ### HTTP Endpoints
 - `POST /v1/chat/completions` — OpenAI chat completions (SSE streaming, `<think>` separation, `reasoning_effort`, `developer` role, incremental streaming `tools` / `tool_calls` & `tool` messages, token-level forced `tool_choice` (`none` / `auto` / `required` / named function) + `parallel_tool_calls`, exact SSE `stop` sequences, `seed`, `repetition_penalty`, `stream_options.include_usage`, `response_format`: `json_object` / `json_schema`)
@@ -248,7 +249,7 @@ extensa/
 ├── docs/                        # Architecture, roadmap & performance notes (ROADMAP.md, DEAD_ENDS.md, SM61_DP4A_REPORT.md)
 ├── tools/                       # Interleaved thermal-gated A/B/B/A benchmark judge (bench_ab.py)
 ├── include/extensa/ & src/
-│   ├── core/                    # TigerStyle asserts, zero-dep JSON, safetensors, auto-config, 2 MiB THP/VRAM/mmap arenas, v2 NVMe Radix Prefix Cache, io_uring/IOCP PLE
+│   ├── core/                    # TigerStyle asserts, zero-dep JSON, safetensors, auto-config, 2 MiB THP/VRAM/mmap arenas, v3 page-deduped NVMe Radix Prefix Cache, io_uring/IOCP PLE
 │   ├── ops/                     # Modular CUDA kernels (gemm.cu, gemv_{fp8_bf16,moe_nvfp4,q6,sm61}.cu), cpu_nvfp4 V2 + WaitPkg & Vulkan iGPU shaders
 │   ├── tokenizer/               # Native tiktoken.model BPE + PCRE2-JIT pretokenizer + chat framing
 │   ├── server/                  # Non-blocking OpenAI + Anthropic HTTP/SSE server, incremental streaming tool calling, forced tool_choice, JSON Schema PDA grammar, exact SSE stop filter, /metrics & idle-sleep
