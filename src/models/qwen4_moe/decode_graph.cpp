@@ -31,14 +31,17 @@ bool DecodeGraphManager::init(std::string& err) {
     }
     d_params_ = static_cast<DecodeGraphParams*>(params_vram_.alloc(sizeof(DecodeGraphParams), 64));
     void* hp = nullptr;
-    if (!cuda_alloc_pinned_small(hp, sizeof(DecodeGraphParams), err)) {
+    if (!cuda_alloc_pinned_small(hp, sizeof(DecodeGraphParams) * kParamRingSlots, err)) {
         params_vram_.release();
         d_params_ = nullptr;
         return false;
     }
     h_params_ = static_cast<DecodeGraphParams*>(hp);
-    *h_params_ = DecodeGraphParams{};
-    if (!cuda_copy_h2d(d_params_, h_params_, sizeof(DecodeGraphParams), err)) {
+    for (size_t i = 0; i < kParamRingSlots; ++i) {
+        h_params_[i] = DecodeGraphParams{};
+    }
+    param_ring_idx_ = 0u;
+    if (!cuda_copy_h2d(d_params_, &h_params_[0], sizeof(DecodeGraphParams), err)) {
         release();
         return false;
     }
@@ -75,6 +78,7 @@ void DecodeGraphManager::release() {
     }
     params_vram_.release();
     d_params_ = nullptr;
+    param_ring_idx_ = 0u;
     use_conditionals_ = false;
 }
 
@@ -83,19 +87,28 @@ bool DecodeGraphManager::update_round_params(const DecodeGraphParams& params, vo
         err = "DecodeGraphManager not initialized";
         return false;
     }
-    *h_params_ = params;
-    return cuda_copy_h2d_async(d_params_, h_params_, sizeof(DecodeGraphParams), stream, err);
+    const uint32_t slot = param_ring_idx_;
+    param_ring_idx_ = (param_ring_idx_ + 1u) % static_cast<uint32_t>(kParamRingSlots);
+    h_params_[slot] = params;
+    return cuda_copy_h2d_async(d_params_, &h_params_[slot], sizeof(DecodeGraphParams), stream, err);
 }
 
-DecodeGraphManager::GraphBucket& DecodeGraphManager::find_or_create_bucket(const DecodeGraphKey& key) {
+DecodeGraphManager::GraphBucket* DecodeGraphManager::find_or_create_bucket(const DecodeGraphKey& key,
+                                                                           void* stream,
+                                                                           std::string& err) {
     ++lru_tick_;
     for (auto& b : buckets_) {
         if (b.key == key) {
             b.last_use = lru_tick_;
-            return b;
+            return &b;
         }
     }
     if (buckets_.size() >= kMaxCachedBuckets) {
+        // Synchronize stream before destroying an evicted executable graph so no in-flight
+        // conditional or multi-layer graph exec is torn down while still executing on GPU.
+        if (stream != nullptr && !cuda_stream_sync(stream, err)) {
+            return nullptr;
+        }
         auto victim = std::min_element(buckets_.begin(), buckets_.end(),
                                        [](const GraphBucket& a, const GraphBucket& b) {
                                            return a.last_use < b.last_use;
@@ -104,12 +117,13 @@ DecodeGraphManager::GraphBucket& DecodeGraphManager::find_or_create_bucket(const
         *victim = GraphBucket{};
         victim->key = key;
         victim->last_use = lru_tick_;
-        return *victim;
+        ++total_evictions_;
+        return &(*victim);
     }
     buckets_.push_back(GraphBucket{});
     buckets_.back().key = key;
     buckets_.back().last_use = lru_tick_;
-    return buckets_.back();
+    return &buckets_.back();
 }
 
 bool DecodeGraphManager::capture_layer_conditional(const LayerPreMoeCallbacks& cbs,
@@ -232,13 +246,14 @@ bool DecodeGraphManager::run_or_capture_layer_pre_moe(const DecodeGraphKey& key,
                                                       const LayerPreMoeCallbacks& cbs,
                                                       void* stream,
                                                       std::string& err) {
-    if (!is_initialized() || layer_idx >= kNumLayers) {
-        err = "DecodeGraphManager::run_or_capture_layer_pre_moe invalid state/layer";
+    if (!is_initialized() || layer_idx >= kNumLayers || key.batch == 0u) {
+        err = "DecodeGraphManager::run_or_capture_layer_pre_moe invalid state/layer/batch";
         return false;
     }
 
-    GraphBucket& bucket = find_or_create_bucket(key);
-    LayerSlot& slot = bucket.layers[layer_idx];
+    GraphBucket* bucket = find_or_create_bucket(key, stream, err);
+    if (bucket == nullptr) return false;
+    LayerSlot& slot = bucket->layers[layer_idx];
 
     const bool use_cond = use_conditionals_;
     void*& target_exec = (!use_cond && cbs.is_qsa && is_sparse_now) ? slot.sparse_exec : slot.unified_exec;
@@ -268,14 +283,15 @@ bool DecodeGraphManager::run_or_capture_all_vram_verify(const DecodeGraphKey& ke
                                                         const AllVramLayerCallbacks& cbs,
                                                         void* stream,
                                                         std::string& err) {
-    if (!is_initialized()) {
-        err = "DecodeGraphManager::run_or_capture_all_vram_verify not initialized";
+    if (!is_initialized() || key.batch == 0u) {
+        err = "DecodeGraphManager::run_or_capture_all_vram_verify not initialized or invalid batch";
         return false;
     }
 
-    GraphBucket& bucket = find_or_create_bucket(key);
+    GraphBucket* bucket = find_or_create_bucket(key, stream, err);
+    if (bucket == nullptr) return false;
     const bool use_cond = use_conditionals_;
-    void*& target_exec = (!use_cond && is_sparse_now) ? bucket.all_vram_sparse_exec : bucket.all_vram_unified_exec;
+    void*& target_exec = (!use_cond && is_sparse_now) ? bucket->all_vram_sparse_exec : bucket->all_vram_unified_exec;
 
     if (target_exec == nullptr) {
         if (!cuda_stream_sync(stream, err)) return false;
