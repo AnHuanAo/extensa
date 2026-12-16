@@ -769,8 +769,8 @@ bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset
     }
     void* p = ::mmap(nullptr, capacity_bytes, PROT_READ, MAP_SHARED, fd, static_cast<off_t>(file_offset));
     const int map_errno = errno;
-    ::close(fd);  // the mapping keeps the file referenced
     if (p == MAP_FAILED) {
+        ::close(fd);
         err = "mmap(expert store " + path + ") failed: " + std::strerror(map_errno);
         return false;
     }
@@ -787,6 +787,8 @@ bool PinnedArena::init_file_backed(const std::string& path, uint64_t file_offset
     pinned_ = false;
     registered_ = false;
     file_backed_ = true;
+    file_fd_ = fd;
+    file_offset_ = file_offset;
     return true;
 }
 
@@ -800,6 +802,60 @@ void PinnedArena::advise_willneed(uint64_t offset, uint64_t bytes) const {
     const uint64_t end = offset + std::min(bytes, capacity_ - offset);
     (void) ::madvise(host_base_ + begin, end - begin, MADV_WILLNEED);
 }
+
+bool PinnedArena::is_range_resident(uint64_t offset, uint64_t bytes) const {
+    if (!file_backed_) return true;
+    if (host_base_ == nullptr || bytes == 0 || offset >= capacity_) return false;
+    static const uint64_t page_size = []() -> uint64_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0 && (ps & (ps - 1)) == 0) ? static_cast<uint64_t>(ps) : 4096ull;
+    }();
+    const uint64_t page_mask = page_size - 1ull;
+    const uint64_t begin = offset & ~page_mask;
+    const uint64_t end = align_up(offset + std::min(bytes, capacity_ - offset), page_size);
+    const uint64_t n_pages = (end - begin) / page_size;
+    if (n_pages == 0ull) return true;
+    constexpr size_t kStackPages = 512u;
+    unsigned char stack_vec[kStackPages];
+    std::vector<unsigned char> heap_vec;
+    unsigned char* vec = stack_vec;
+    if (n_pages > kStackPages) {
+        heap_vec.resize(static_cast<size_t>(n_pages));
+        vec = heap_vec.data();
+    }
+    if (::mincore(host_base_ + begin, static_cast<size_t>(end - begin), vec) != 0) {
+        return false;
+    }
+    for (uint64_t i = 0; i < n_pages; ++i) {
+        if ((vec[i] & 1u) == 0u) return false;
+    }
+    return true;
+}
+
+void PinnedArena::advise_willneed_if_cold(uint64_t offset, uint64_t bytes) const {
+    if (!file_backed_ || host_base_ == nullptr || bytes == 0 || offset >= capacity_) return;
+    if (is_range_resident(offset, bytes)) return;
+    advise_willneed(offset, bytes);
+}
+
+void PinnedArena::advise_dontneed(uint64_t offset, uint64_t bytes) const {
+    if (!file_backed_ || host_base_ == nullptr || bytes == 0 || offset >= capacity_) return;
+    static const uint64_t page_size = []() -> uint64_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0 && (ps & (ps - 1)) == 0) ? static_cast<uint64_t>(ps) : 4096ull;
+    }();
+    const uint64_t page_mask = page_size - 1ull;
+    const uint64_t begin = offset & ~page_mask;
+    const uint64_t end = offset + std::min(bytes, capacity_ - offset);
+    const uint64_t len = end - begin;
+    if (len == 0ull) return;
+    // Drop process PTEs first, then advise kernel page cache eviction on the backing file range.
+    (void) ::madvise(host_base_ + begin, static_cast<size_t>(len), MADV_DONTNEED);
+    if (file_fd_ >= 0) {
+        (void) ::posix_fadvise(file_fd_, static_cast<off_t>(file_offset_ + begin),
+                               static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+    }
+}
 #else
 bool PinnedArena::init_file_backed(const std::string& path, uint64_t, uint64_t, MapAdvice, std::string& err) {
     release();
@@ -808,6 +864,9 @@ bool PinnedArena::init_file_backed(const std::string& path, uint64_t, uint64_t, 
 }
 
 void PinnedArena::advise_willneed(uint64_t, uint64_t) const {}
+void PinnedArena::advise_willneed_if_cold(uint64_t, uint64_t) const {}
+void PinnedArena::advise_dontneed(uint64_t, uint64_t) const {}
+bool PinnedArena::is_range_resident(uint64_t, uint64_t) const { return true; }
 #endif
 
 void PinnedArena::release() {
@@ -815,6 +874,11 @@ void PinnedArena::release() {
         if (file_backed_) {
 #ifndef _WIN32
             (void) ::munmap(host_base_, capacity_);
+            if (file_fd_ >= 0) {
+                ::close(file_fd_);
+                file_fd_ = -1;
+            }
+            file_offset_ = 0;
 #endif
         } else if (!registered_slabs_.empty()) {
             for (const auto& slab : registered_slabs_) {
@@ -843,7 +907,15 @@ void PinnedArena::release() {
 }
 
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {
-    return check_cuda(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(H2D)", err);
+    if (!check_cuda(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(H2D)", err)) {
+        return false;
+    }
+    // CUDA Programming Guide: H2D transfers <= 64 KiB from pageable host memory return asynchronously
+    // after driver staging on default stream 0; sync stream 0 so non-blocking streams observe the write.
+    if (bytes <= 65536ull) {
+        return check_cuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(H2D)", err);
+    }
+    return true;
 }
 
 bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::string& err) {

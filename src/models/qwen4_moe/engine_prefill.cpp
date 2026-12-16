@@ -632,7 +632,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         batch, n_slots, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
         drafter_win, NT, hybrid_cpu_enabled, kMaxMegaBatch, pf_f32);
 
-    if (plan.mega_batch < batch || plan.n_borrow_slots + 64u > n_slots) {
+    if (plan.mega_batch < batch || plan.n_borrow_slots + 64u > n_slots ||
+        (w_->pinned_experts.host_base() == nullptr && n_slots >= S::kTotalExperts &&
+         plan.n_borrow_slots > n_slots - S::kTotalExperts)) {
         // Fallback to standard chunked prefill if VRAM expert pool is tiny (join early PLE thread & flush deferred tail first).
         if (ple_fetch_thread.joinable()) ple_fetch_thread.join();
         if (!flush_deferred_borrowed_slots(err)) return false;
@@ -936,6 +938,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
         device_expert_map_dirty_ = true;
         heap_rebuild();
+        if (cache_policy_v2_) seed_promo_backlog(prompt_hits);
         return cuda_stream_sync(copy_stream_, rerr);
     };
 
@@ -2517,7 +2520,16 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         {
             constexpr uint32_t kRouterTile = 4096u;  // 4096 * 256 * 4 = 4 MiB <= 32 MiB d_w_bf16_extra
             auto* d_r_logits = reinterpret_cast<float*>(d_w_bf16_extra);
-            if (pf_f32) {
+            auto* d_r_w_bf16 = d_w_bf16_extra + (4ull << 20) / sizeof(uint16_t);  // 1 MiB scratch inside 32 MiB extra
+            const uint16_t* router_w_bf16 = lw.router_gate;
+            if (lw.router_gate_q6.blocks != nullptr) {
+                if (pf_f32) {
+                    if (!blas_.dequant_q6_to_f32(lw.router_gate_q6, d_w_small_f32, stream_, err)) return fail();
+                } else {
+                    if (!blas_.dequant_q6_to_bf16(lw.router_gate_q6, d_r_w_bf16, stream_, err)) return fail();
+                    router_w_bf16 = d_r_w_bf16;
+                }
+            } else if (pf_f32) {
                 if (!blas_.convert_bf16_to_f32(lw.router_gate, d_w_small_f32, S::kNumExperts * S::kHiddenSize, stream_, err))
                     return fail();
             }
@@ -2529,7 +2541,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         return fail();
                 } else {
                     const uint16_t* mx_bf16 = d_m_mixed_bf16 + static_cast<size_t>(off) * S::kHiddenSize;
-                    if (!blas_.gemm_bf16_raw(lw.router_gate, mx_bf16, d_r_logits, tc, S::kNumExperts, S::kHiddenSize, stream_, err))
+                    if (!blas_.gemm_bf16_raw(router_w_bf16, mx_bf16, d_r_logits, tc, S::kNumExperts, S::kHiddenSize, stream_, err))
                         return fail();
                 }
                 if (!kernels::moe_router_top8(d_r_logits,
@@ -3323,6 +3335,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
         // Rebuild host LRFU heap while GPU + PCIe DMA run in parallel!
         heap_rebuild();
+        if (cache_policy_v2_) seed_promo_backlog(prompt_hits);
 
         // Always finish late_copies & drain both streams so VRAM cache stays 100% consistent even on error.
         if (!ok_ov && !late_copies.empty()) {
@@ -3454,7 +3467,11 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         const int v = std::atoi(env_m);
         gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
     }
-    if (count >= gpu_prefill_min && w_->pinned_experts.host_base() != nullptr && active_expert_slots_ >= 320u) {
+    const bool all_vram_prefill_ok =
+        (w_->pinned_experts.host_base() == nullptr &&
+         active_expert_slots_ >= Qwen4A3BShape::kTotalExperts + 1024u &&
+         free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
+    if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk() rather than
         // upfront for all `count` tokens so 512K-1M prefills never trigger NVMe spill on empty future pages!
         const uint32_t max_mega_cap = read_prefill_max_batch_env();
@@ -3769,7 +3786,11 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
     }
 
     bool ok = true;
-    if (count >= gpu_prefill_min && w_->pinned_experts.host_base() != nullptr && active_expert_slots_ >= 320u) {
+    const bool all_vram_prefill_ok =
+        (w_->pinned_experts.host_base() == nullptr &&
+         active_expert_slots_ >= Qwen4A3BShape::kTotalExperts + 1024u &&
+         free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
+    if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk()!
         const uint32_t max_mega_cap = read_prefill_max_batch_env();
         const float env_cpu_share = read_prefill_cpu_share_env();

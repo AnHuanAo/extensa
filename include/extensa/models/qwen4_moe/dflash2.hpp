@@ -362,11 +362,14 @@ private:
     std::vector<uint16_t> host_pred_cb_;  // Fallback BF16 [vocab, rank]
     std::vector<uint16_t> host_succ_cb_;  // Fallback BF16 [vocab, rank]
 
-    // Contiguous BF16 sliding-window KV ring (zeroed/checkpointed as one slab)
+    // Contiguous BF16 or INT8+FP16-scale sliding-window KV ring (zeroed/checkpointed as one slab)
+    bool kv_ring_int8_{false};
     uint8_t* d_ring_base_{nullptr};
     uint64_t ring_total_bytes_{0};
-    std::vector<uint16_t*> d_ring_k_;
+    std::vector<uint16_t*> d_ring_k_;      // uint16_t BF16 data when !kv_ring_int8_, else int8_t* cast to uint16_t*
     std::vector<uint16_t*> d_ring_v_;
+    std::vector<uint16_t*> d_ring_k_sc_;   // per-(cell, kv_h) FP16 scale when kv_ring_int8_, else empty
+    std::vector<uint16_t*> d_ring_v_sc_;
 
     // Device scratch buffers
     float* d_taps_{nullptr};      // [kMaxTapBatch, num_targets * hidden]
@@ -540,11 +543,14 @@ bool qk_rope_ring_write(const float* q_in,
                         void* stream,
                         std::string& err,
                         const int32_t* pos0_dev = nullptr,
-                        uint32_t kv_row_stride = 0u);
+                        uint32_t kv_row_stride = 0u,
+                        uint16_t* ring_k_sc = nullptr,
+                        uint16_t* ring_v_sc = nullptr);
 
-// Sliding-window GQA over BF16 circular KV ring (4-warp parallel Split-KV, zero barriers inside KV loop).
+// Sliding-window GQA over BF16 or INT8 circular KV ring (4-warp parallel Split-KV, zero barriers inside KV loop).
 // If pos0_dev != nullptr, reads pos0 from device memory (for CUDA Graph capture!).
 // If split_scratch_floats > 0, dynamically selects up to 6 splits (192 CTAs on 26 SMs) for 2K windows.
+// If ring_k_sc != nullptr && ring_v_sc != nullptr, reads per-head INT8+FP16-scale KV ring (-5.16 MiB VRAM!).
 bool sliding_window_gqa(const float* q_dev,
                         const uint16_t* ring_k,
                         const uint16_t* ring_v,
@@ -561,7 +567,9 @@ bool sliding_window_gqa(const float* q_dev,
                         std::string& err,
                         const int32_t* pos0_dev = nullptr,
                         float* split_scratch_dev = nullptr,
-                        uint32_t split_scratch_floats = 0u);
+                        uint32_t split_scratch_floats = 0u,
+                        const uint16_t* ring_k_sc = nullptr,
+                        const uint16_t* ring_v_sc = nullptr);
 
 // Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
 // Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.
@@ -688,7 +696,7 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                        const float* routed_out_dev,
                                        const float* shared_out_dev,
                                        const float* shared_gate_scalars_dev,
-                                       const float* cpu_out_dev,
+                                       const void* cpu_out_dev,
                                        uint32_t has_gpu_mask,
                                        uint32_t has_cpu_mask,
                                        const float* inject_dev,
@@ -699,7 +707,8 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                        float eps,
                                        uint32_t batch,
                                        void* stream,
-                                       std::string& err);
+                                       std::string& err,
+                                       bool cpu_out_f16 = false);
 
 }  // namespace dflash2_kernels
 

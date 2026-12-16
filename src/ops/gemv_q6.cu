@@ -4106,7 +4106,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    if (detail::sm61_device() && !down.is_nvfp4() && !up.is_nvfp4()) {
+    if (detail::sm61_device() && !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256()) {
         return detail::hc_read_fused_q6_fp8_batch_sm61(
             down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev);
     }
@@ -4127,6 +4127,9 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     }
     if (up.is_nvfp4()) {
         return detail::launch_hc_up_silu_mix_4sk_nvfp4(up.as_nvfp4(), partial_dev, xn_dev, mixed_dev, batch, cs, err);
+    }
+    if (up.is_q6_256()) {
+        return detail::launch_hc_up_silu_mix_4sk_q6_256(up, partial_dev, xn_dev, mixed_dev, batch, cs, err);
     }
     hc_up_silu_mix_4sk_fp8_tc_kernel<<<64u, 128u, 0, cs>>>(
         up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch);

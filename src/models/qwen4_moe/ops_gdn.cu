@@ -616,6 +616,121 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_kernel(float* __
     }
 }
 
+// B6 inline-conv FP32 GDN commit: recomputes depthwise 1D conv_silu + K L2-norm directly from
+// verify_conv_in + conv_hist + conv_w_ptrs[g] (bit-exact with gdn_commit_all_layers_kernel, -15 MiB VRAM!).
+__global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_inline_kernel(
+    float* __restrict__ state_base,
+    uint64_t state_layer_stride_floats,
+    const float* __restrict__ verify_conv_in,
+    const float* __restrict__ conv_hist_base,
+    uint64_t conv_hist_layer_stride_floats,
+    const float* const* __restrict__ conv_w_ptrs,
+    const float* __restrict__ verify_gate,
+    const float* __restrict__ verify_beta,
+    uint32_t max_window,
+    uint32_t accepted,
+    uint32_t qkv_stride,
+    uint32_t key_dim,
+    uint32_t h_v,
+    uint32_t ratio_v_per_k,
+    float eps,
+    uint32_t branch_b_start) {
+    constexpr uint32_t S = 128u;
+    const uint32_t g = blockIdx.y;
+    const uint32_t head = blockIdx.x >> 2;
+    const uint32_t ctile = blockIdx.x & 3u;
+    const uint32_t c_local = threadIdx.x;  // 0..31
+    const uint32_t col = ctile * 32u + c_local;
+    const uint32_t rg = threadIdx.y;       // 0..3
+    const uint32_t row_base = rg * 32u;
+    const uint32_t tid = row_base + c_local;  // 0..127
+    const uint32_t qh = head / ratio_v_per_k;
+
+    __shared__ float smem_k[S];
+    __shared__ float smem_v[32];
+    __shared__ float smem_kv[4][32];
+    __shared__ float smem_ksq[4];
+
+    float* head_state = state_base + static_cast<size_t>(g) * state_layer_stride_floats
+                      + static_cast<size_t>(head) * S * S;
+    float s_reg[32];
+#pragma unroll
+    for (uint32_t r = 0; r < 32u; ++r) {
+        s_reg[r] = head_state[static_cast<size_t>(row_base + r) * S + col];
+    }
+
+    const float* conv_in_layer = verify_conv_in + static_cast<size_t>(g) * max_window * qkv_stride;
+    const float* hist_layer = conv_hist_base + static_cast<size_t>(g) * conv_hist_layer_stride_floats;
+    const float* conv_w = conv_w_ptrs[g];
+    const float* gate_layer = verify_gate + static_cast<size_t>(g) * max_window * h_v;
+    const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
+
+    // Each thread tid (0..127) tracks K channel c_k; threads rg==0 (0..31) also track V channel c_v!
+    const uint32_t c_k = key_dim + qh * S + tid;
+    const float* wk = conv_w + static_cast<size_t>(c_k) * 4u;
+    const float wk0 = wk[0], wk1 = wk[1], wk2 = wk[2], wk3 = wk[3];
+    const float* hk_p = hist_layer + static_cast<size_t>(c_k) * 3u;
+    float hk0 = hk_p[0], hk1 = hk_p[1], hk2 = hk_p[2];
+
+    const uint32_t c_v = 2u * key_dim + head * S + col;
+    float wv0 = 0.0f, wv1 = 0.0f, wv2 = 0.0f, wv3 = 0.0f;
+    float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
+    if (rg == 0u) {
+        const float* wv = conv_w + static_cast<size_t>(c_v) * 4u;
+        wv0 = wv[0]; wv1 = wv[1]; wv2 = wv[2]; wv3 = wv[3];
+        const float* hv_p = hist_layer + static_cast<size_t>(c_v) * 3u;
+        hv0 = hv_p[0]; hv1 = hv_p[1]; hv2 = hv_p[2];
+    }
+
+    for (uint32_t t = 0u; t < accepted; ++t) {
+        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const float* in_row = conv_in_layer + static_cast<size_t>(row) * qkv_stride;
+
+        const float vk = in_row[c_k];
+        const float k_sum = fmaf(hk0, wk0, fmaf(hk1, wk1, fmaf(hk2, wk2, vk * wk3)));
+        const float ky = k_sum * sigmoidf(k_sum);
+        hk0 = hk1; hk1 = hk2; hk2 = vk;
+        const float ksq = warp_sum(ky * ky);
+        if (c_local == 0u) smem_ksq[rg] = ksq;
+
+        if (rg == 0u) {
+            const float vv = in_row[c_v];
+            const float v_sum = fmaf(hv0, wv0, fmaf(hv1, wv1, fmaf(hv2, wv2, vv * wv3)));
+            smem_v[c_local] = v_sum * sigmoidf(v_sum);
+            hv0 = hv1; hv1 = hv2; hv2 = vv;
+        }
+        __syncthreads();
+
+        const float k_inv = rsqrtf(smem_ksq[0] + smem_ksq[1] + smem_ksq[2] + smem_ksq[3] + eps);
+        smem_k[tid] = ky * k_inv;
+        __syncthreads();
+
+        float kv_part = 0.0f;
+#pragma unroll
+        for (uint32_t r = 0; r < 32u; ++r) {
+            kv_part = fmaf(s_reg[r], smem_k[row_base + r], kv_part);
+        }
+        smem_kv[rg][c_local] = kv_part;
+        __syncthreads();
+
+        const float g_val = expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        const float b_val = beta_layer[static_cast<size_t>(row) * h_v + head];
+        const float kv_col = smem_kv[0][c_local] + smem_kv[1][c_local] + smem_kv[2][c_local] + smem_kv[3][c_local];
+        const float delta_col = (smem_v[c_local] - g_val * kv_col) * b_val;
+
+#pragma unroll
+        for (uint32_t r = 0; r < 32u; ++r) {
+            s_reg[r] = fmaf(smem_k[row_base + r], delta_col, g_val * s_reg[r]);
+        }
+        if (t + 1u < accepted) __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t r = 0; r < 32u; ++r) {
+        head_state[static_cast<size_t>(row_base + r) * S + col] = s_reg[r];
+    }
+}
+
 // ============================================================================
 // Phase 9B: 4-CTA/head Zero-Loop-Barrier Transposed FP16 GDN Recurrent State Kernels
 // State layout: S[h_v][dv=128][dk=128] stored as FP16 (__half, 10 mantissa bits).
@@ -867,6 +982,150 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
             s1[r].z = fmaf(k1.z, dr, s1[r].z * g_val);
             s1[r].w = fmaf(k1.w, dr, s1[r].w * g_val);
         }
+    }
+
+#pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+        const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+        reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+    }
+}
+
+// B6 inline-conv FP16 GDN commit: recomputes depthwise 1D conv_silu + K L2-norm directly from
+// verify_conv_in + conv_hist + conv_w_ptrs[g] on commit_stream_ (bit-exact with verify_qkv, -15 MiB VRAM!).
+__global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kernel(
+    uint16_t* __restrict__ state_base_f16,
+    uint64_t state_layer_stride_halves,
+    const float* __restrict__ verify_conv_in,
+    const float* __restrict__ conv_hist_base,
+    uint64_t conv_hist_layer_stride_floats,
+    const float* const* __restrict__ conv_w_ptrs,
+    const float* __restrict__ verify_gate,
+    const float* __restrict__ verify_beta,
+    uint32_t max_window,
+    uint32_t accepted,
+    uint32_t qkv_stride,
+    uint32_t key_dim,
+    uint32_t h_v,
+    uint32_t ratio_v_per_k,
+    float eps,
+    uint32_t branch_b_start) {
+    constexpr uint32_t S = 128u;
+    const uint32_t g = blockIdx.y;
+    const uint32_t head = blockIdx.x >> 2;
+    const uint32_t vtile = blockIdx.x & 3u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t hwid = tid >> 4;
+    const uint32_t lane = tid & 31u;
+    const uint32_t hw_base = lane & 16u;
+    const uint32_t l16 = lane & 15u;
+    const uint32_t dv0 = vtile * 32u + hwid * 4u;
+    const uint32_t dk0 = l16 * 8u;
+    const uint32_t qh = head / ratio_v_per_k;
+
+    const float* conv_in_layer = verify_conv_in + static_cast<size_t>(g) * max_window * qkv_stride;
+    const float* hist_layer = conv_hist_base + static_cast<size_t>(g) * conv_hist_layer_stride_floats;
+    const float* conv_w = conv_w_ptrs[g];
+    const float* gate_layer = verify_gate + static_cast<size_t>(g) * max_window * h_v;
+    const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
+
+    __shared__ float s_g[16];
+    __shared__ float s_b[16];
+    __shared__ alignas(16) float s_k[S];
+    __shared__ float s_v[32];
+    __shared__ float s_ksq[4];
+
+    if (tid < 16u && tid < accepted) {
+        const uint32_t row = (tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u);
+        s_g[tid] = expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        s_b[tid] = beta_layer[static_cast<size_t>(row) * h_v + head];
+    }
+
+    // Load 4-tap conv weights and pre-round conv history for K[tid] (0..127) and V[vtile*32 + tid] (0..31)
+    const uint32_t c_k = key_dim + qh * S + tid;
+    const float* wk = conv_w + static_cast<size_t>(c_k) * 4u;
+    const float wk0 = wk[0], wk1 = wk[1], wk2 = wk[2], wk3 = wk[3];
+    const float* hk_p = hist_layer + static_cast<size_t>(c_k) * 3u;
+    float hk0 = hk_p[0], hk1 = hk_p[1], hk2 = hk_p[2];
+
+    const uint32_t c_v = 2u * key_dim + head * S + vtile * 32u + tid;
+    float wv0 = 0.0f, wv1 = 0.0f, wv2 = 0.0f, wv3 = 0.0f;
+    float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
+    if (tid < 32u) {
+        const float* wv = conv_w + static_cast<size_t>(c_v) * 4u;
+        wv0 = wv[0]; wv1 = wv[1]; wv2 = wv[2]; wv3 = wv[3];
+        const float* hv_p = hist_layer + static_cast<size_t>(c_v) * 3u;
+        hv0 = hv_p[0]; hv1 = hv_p[1]; hv2 = hv_p[2];
+    }
+
+    uint16_t* row_base = state_base_f16 + static_cast<size_t>(g) * state_layer_stride_halves
+                       + (static_cast<size_t>(head) * S + dv0) * S;
+    float4 s0[4], s1[4];
+#pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint4 raw = reinterpret_cast<const uint4*>(row_base + static_cast<size_t>(r) * S)[l16];
+        s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+        s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+    }
+    __syncthreads();
+
+    for (uint32_t t = 0u; t < accepted; ++t) {
+        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const float* in_row = conv_in_layer + static_cast<size_t>(row) * qkv_stride;
+
+        const float vk = in_row[c_k];
+        const float k_sum = fmaf(hk0, wk0, fmaf(hk1, wk1, fmaf(hk2, wk2, vk * wk3)));
+        const float ky = k_sum * sigmoidf(k_sum);
+        hk0 = hk1; hk1 = hk2; hk2 = vk;
+        const float ksq = warp_sum(ky * ky);
+        if (lane == 0u) s_ksq[tid >> 5] = ksq;
+
+        if (tid < 32u) {
+            const float vv = in_row[c_v];
+            const float v_sum = fmaf(hv0, wv0, fmaf(hv1, wv1, fmaf(hv2, wv2, vv * wv3)));
+            s_v[tid] = v_sum * sigmoidf(v_sum);
+            hv0 = hv1; hv1 = hv2; hv2 = vv;
+        }
+        __syncthreads();
+
+        const float k_inv = rsqrtf(s_ksq[0] + s_ksq[1] + s_ksq[2] + s_ksq[3] + eps);
+        s_k[tid] = ky * k_inv;
+        __syncthreads();
+
+        const float4 k0 = *reinterpret_cast<const float4*>(s_k + dk0);
+        const float4 k1 = *reinterpret_cast<const float4*>(s_k + dk0 + 4u);
+        const float v_mine = s_v[hwid * 4u + (l16 >> 2)];
+        const float g_val = (t < 16u) ? s_g[t] : expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
+        const float b_val = (t < 16u) ? s_b[t] : beta_layer[static_cast<size_t>(row) * h_v + head];
+
+        float kv_p[4];
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            kv_p[r] = fmaf(s0[r].x, k0.x, fmaf(s0[r].y, k0.y, fmaf(s0[r].z, k0.z, fmaf(s0[r].w, k0.w,
+                      fmaf(s1[r].x, k1.x, fmaf(s1[r].y, k1.y, fmaf(s1[r].z, k1.z, s1[r].w * k1.w)))))));
+        }
+        const float kv_mine = reduce4_halfwarp(kv_p[0], kv_p[1], kv_p[2], kv_p[3], l16);
+        const float d_mine = (v_mine - g_val * kv_mine) * b_val;
+        float d_arr[4];
+        d_arr[0] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 0u));
+        d_arr[1] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 4u));
+        d_arr[2] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 8u));
+        d_arr[3] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 12u));
+
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const float dr = d_arr[r];
+            s0[r].x = fmaf(k0.x, dr, s0[r].x * g_val);
+            s0[r].y = fmaf(k0.y, dr, s0[r].y * g_val);
+            s0[r].z = fmaf(k0.z, dr, s0[r].z * g_val);
+            s0[r].w = fmaf(k0.w, dr, s0[r].w * g_val);
+            s1[r].x = fmaf(k1.x, dr, s1[r].x * g_val);
+            s1[r].y = fmaf(k1.y, dr, s1[r].y * g_val);
+            s1[r].z = fmaf(k1.z, dr, s1[r].z * g_val);
+            s1[r].w = fmaf(k1.w, dr, s1[r].w * g_val);
+        }
+        if (t + 1u < accepted) __syncthreads();
     }
 
 #pragma unroll
@@ -2968,6 +3227,64 @@ bool gdn_commit_all_layers_f16(uint16_t* state_base_f16_dev,
         state_base_f16_dev, state_layer_stride_halves, verify_qkv_dev, verify_gate_dev, verify_beta_dev,
         max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, branch_b_start);
     return check_launch("gdn_commit_all_layers_f16", err);
+}
+
+bool gdn_commit_all_layers_inline(float* state_base_dev,
+                                  uint64_t state_layer_stride_floats,
+                                  const float* verify_conv_in_dev,
+                                  const float* conv_hist_base_dev,
+                                  uint64_t conv_hist_layer_stride_floats,
+                                  const float* const* conv_w_ptrs_dev,
+                                  const float* verify_gate_dev,
+                                  const float* verify_beta_dev,
+                                  uint32_t num_gdn_layers,
+                                  uint32_t max_window,
+                                  uint32_t accepted,
+                                  uint32_t qkv_stride,
+                                  uint32_t key_dim,
+                                  uint32_t h_k,
+                                  uint32_t h_v,
+                                  float eps,
+                                  void* stream,
+                                  std::string& err,
+                                  uint32_t branch_b_start) {
+    if (accepted == 0u || num_gdn_layers == 0u) return true;
+    const dim3 grid(4u * h_v, num_gdn_layers);
+    const dim3 block(32u, 4u);
+    gdn_commit_all_layers_inline_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        state_base_dev, state_layer_stride_floats, verify_conv_in_dev, conv_hist_base_dev,
+        conv_hist_layer_stride_floats, conv_w_ptrs_dev, verify_gate_dev, verify_beta_dev,
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_b_start);
+    return check_launch("gdn_commit_all_layers_inline", err);
+}
+
+bool gdn_commit_all_layers_f16_inline(uint16_t* state_base_f16_dev,
+                                      uint64_t state_layer_stride_halves,
+                                      const float* verify_conv_in_dev,
+                                      const float* conv_hist_base_dev,
+                                      uint64_t conv_hist_layer_stride_floats,
+                                      const float* const* conv_w_ptrs_dev,
+                                      const float* verify_gate_dev,
+                                      const float* verify_beta_dev,
+                                      uint32_t num_gdn_layers,
+                                      uint32_t max_window,
+                                      uint32_t accepted,
+                                      uint32_t qkv_stride,
+                                      uint32_t key_dim,
+                                      uint32_t h_k,
+                                      uint32_t h_v,
+                                      float eps,
+                                      void* stream,
+                                      std::string& err,
+                                      uint32_t branch_b_start) {
+    if (accepted == 0u || num_gdn_layers == 0u) return true;
+    const dim3 grid(4u * h_v, num_gdn_layers);
+    const dim3 block(128u);
+    gdn_commit_all_layers_f16_inline_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
+        state_base_f16_dev, state_layer_stride_halves, verify_conv_in_dev, conv_hist_base_dev,
+        conv_hist_layer_stride_floats, conv_w_ptrs_dev, verify_gate_dev, verify_beta_dev,
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_b_start);
+    return check_launch("gdn_commit_all_layers_f16_inline", err);
 }
 
 bool gdn_out_norm_gate(const float* attn_dev, const float* z_dev, const float* gamma_dev,

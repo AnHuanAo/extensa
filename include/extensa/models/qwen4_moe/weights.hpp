@@ -85,7 +85,8 @@ struct LayerWeights {
     float* idx_k_ln{nullptr};       // F32 [128] (+1.0f)
 
     // Shared expert + router
-    uint16_t* router_gate{nullptr};         // BF16 [256, 2048]
+    uint16_t* router_gate{nullptr};         // BF16 [256, 2048] (nullptr when Q6_32 reclaimed under EXTENSA_VRAM_RECLAIM=1)
+    ops::Q6Matrix router_gate_q6;           // Q6_32 [256, 2048] (-24.4 MiB VRAM & 2x less decode router BW!)
     ops::MxFp8Matrix shared_gate;           // [512, 2048] Block-32 MXFP8 (E4M3 + UE8M0)
     ops::MxFp8Matrix shared_up;             // [512, 2048] Block-32 MXFP8 (E4M3 + UE8M0)
     ops::MxFp8Matrix shared_down;           // [2048, 512] Block-32 MXFP8 (E4M3 + UE8M0)

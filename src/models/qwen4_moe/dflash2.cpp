@@ -2,6 +2,7 @@
 
 #include "extensa/core/json.hpp"
 #include "extensa/core/safetensors.hpp"
+#include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
@@ -629,6 +630,9 @@ void DFlash2Drafter::release() {
     layers_.clear();
     d_ring_k_.clear();
     d_ring_v_.clear();
+    d_ring_k_sc_.clear();
+    d_ring_v_sc_.clear();
+    kv_ring_int8_ = false;
     nvfp4_all_active_ = false;
     loaded_ = false;
 }
@@ -961,19 +965,33 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     }  // staging freed!
     ar.close();
 
-    // 3. Allocate runtime VRAM (sliding-window BF16 KV ring + taps + block activations ≈ 15 MiB)
+    // 3. Allocate runtime VRAM (sliding-window INT8 or BF16 KV ring + taps + block activations)
+    //    B6: EXTENSA_DF2_KV_INT8=1 (default ON) shrinks DFlash2 KV ring by ~49% (-5.16 MiB = +3 expert slots)!
+    kv_ring_int8_ = df2_kv_int8_enabled();
     ring_cap_ = cfg_.sliding_window + 64u;
-    const uint64_t ring_plane = static_cast<uint64_t>(ring_cap_) * KV * sizeof(uint16_t);
-    const uint64_t ring_bytes = static_cast<uint64_t>(cfg_.num_hidden_layers) * 2u * align_up(ring_plane, 256);
+    const uint64_t ring_plane = kv_ring_int8_
+        ? (static_cast<uint64_t>(ring_cap_) * KV * sizeof(int8_t))
+        : (static_cast<uint64_t>(ring_cap_) * KV * sizeof(uint16_t));
+    const uint64_t scale_plane = kv_ring_int8_
+        ? (static_cast<uint64_t>(ring_cap_) * cfg_.num_key_value_heads * sizeof(uint16_t))
+        : 0ull;
+    const uint64_t ring_bytes = static_cast<uint64_t>(cfg_.num_hidden_layers) * 2u *
+                                (align_up(ring_plane, 256) + (kv_ring_int8_ ? align_up(scale_plane, 256) : 0ull));
     const uint64_t runtime_cap = ring_bytes + (3840ull << 10);
     if (!runtime_vram_.init(runtime_cap, err)) return false;
 
     d_ring_base_ = runtime_vram_.base();
     d_ring_k_.resize(cfg_.num_hidden_layers);
     d_ring_v_.resize(cfg_.num_hidden_layers);
+    d_ring_k_sc_.assign(cfg_.num_hidden_layers, nullptr);
+    d_ring_v_sc_.assign(cfg_.num_hidden_layers, nullptr);
     for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         d_ring_k_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
         d_ring_v_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(ring_plane, 256));
+        if (kv_ring_int8_) {
+            d_ring_k_sc_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(scale_plane, 256));
+            d_ring_v_sc_[l] = static_cast<uint16_t*>(runtime_vram_.alloc(scale_plane, 256));
+        }
     }
     ring_total_bytes_ = runtime_vram_.used();
 
@@ -1098,7 +1116,7 @@ bool DFlash2Drafter::commit_from_taps(const float* taps_dev, uint32_t count, int
                                                  d_ring_k_[l], d_ring_v_[l], count, pos0, ring_cap_,
                                                  0, cfg_.num_key_value_heads, cfg_.head_dim,
                                                  cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
-                                                 nullptr, 2u * KV)) {
+                                                 nullptr, 2u * KV, d_ring_k_sc_[l], d_ring_v_sc_[l])) {
             return false;
         }
     }
@@ -1278,13 +1296,14 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                          d_ring_k_[l], d_ring_v_[l], B, 0, ring_cap_,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                                                          cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
-                                                         d_anchor_pos_, 2u * KV)) {
+                                                         d_anchor_pos_, 2u * KV, d_ring_k_sc_[l], d_ring_v_sc_[l])) {
                     return false;
                 }
                 if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
-                                                         stream, err, d_anchor_pos_, d_logits_buf, swa_scratch_floats)) {
+                                                         stream, err, d_anchor_pos_, d_logits_buf, swa_scratch_floats,
+                                                         d_ring_k_sc_[l], d_ring_v_sc_[l])) {
                     return false;
                 }
                 if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;

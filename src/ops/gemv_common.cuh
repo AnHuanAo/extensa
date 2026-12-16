@@ -157,6 +157,17 @@ __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4],
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a2), "r"(a3), "r"(b1));
 #else
     constexpr uint32_t mask = 0xffffffffu;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -409,6 +420,15 @@ bool launch_hc_up_silu_mix_4sk_nvfp4(const Nvfp4Matrix& up,
                                      uint32_t batch,
                                      cudaStream_t cs,
                                      std::string& err);
+
+// B6 lossless VRAM reclamation: Q6_32 256-col block hc.up + silu(x/4) + pre_gated_mix launcher (-35.4 MiB vs FP8!).
+bool launch_hc_up_silu_mix_4sk_q6_256(const Fp8Matrix& up,
+                                      const float* partial_dev,
+                                      const float* xn_dev,
+                                      float* mixed_dev,
+                                      uint32_t batch,
+                                      cudaStream_t cs,
+                                      std::string& err);
 
 }  // namespace detail
 }  // namespace extensa::ops

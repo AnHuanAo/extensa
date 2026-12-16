@@ -154,6 +154,72 @@ inline bool should_admit_expert_swap(float cand_score,
     return cand_score >= victim_score * hyst;
 }
 
+// B7: Sublinear LRFU multiplicity weight (prevents an 8-token verify burst from over-weighting 8x vs cross-round reuse).
+inline float lrfu_sublinear_weight(uint32_t cnt) {
+    if (cnt == 0u) return 0.0f;
+    return 1.0f + 0.15f * static_cast<float>(cnt - 1u);
+}
+
+// B7: Tightened cross-round reuse filter (single-round bypass only for cnt >= 3; cross-round repeat within 32 steps).
+inline bool should_admit_expert_swap_v2(float cand_score,
+                                        float victim_score,
+                                        uint32_t miss_cnt,
+                                        uint32_t steps_since_last_miss,
+                                        bool severe_spike,
+                                        float steady_hyst = 1.15f,
+                                        float spike_hyst = 1.06f,
+                                        uint32_t max_recency_steps = 32u) {
+    if (victim_score < 0.0f) return true;
+    const bool proven_reuse =
+        (miss_cnt >= 3u) || (steps_since_last_miss > 0u && steps_since_last_miss <= max_recency_steps);
+    if (!proven_reuse) return false;
+    const float hyst = severe_spike ? spike_hyst : steady_hyst;
+    return cand_score >= victim_score * hyst;
+}
+
+// B7: Anti-thrashing victim lock — never evict a VRAM slot hit in the last `lock_rounds` (default 4) rounds.
+inline bool is_victim_slot_locked(uint32_t slot_last_hit_round,
+                                  uint32_t current_round,
+                                  uint32_t lock_rounds = 4u) {
+    return slot_last_hit_round > 0u && current_round >= slot_last_hit_round &&
+           (current_round - slot_last_hit_round) <= lock_rounds;
+}
+
+// B7: Calibrate steady-state idle-DDR5 promotion burst from PCIe link gen & width.
+inline uint32_t calibrate_pcie_base_burst(int pcie_gen, int pcie_width) {
+    if (pcie_gen <= 0 || pcie_width <= 0) return 18u;
+    const int gen_mult = (pcie_gen >= 5) ? 4 : ((pcie_gen == 4) ? 2 : 1);
+    const int score = gen_mult * pcie_width;
+    if (score >= 32) return 24u;  // Gen5 x8 / Gen4 x16+
+    if (score >= 16) return 18u;  // Gen4 x8 / Gen3 x16
+    return 12u;                   // Gen3 x8 / Gen4 x4 or slower
+}
+
+// B7: Smooth exposed-criticality multiplier (1.0 -> 1.8x) scaled by measured CPU bubble above GPU arm.
+inline double compute_exp_mult_v2(double cpu_compute_ms, double est_gpu_ms) {
+    if (cpu_compute_ms <= est_gpu_ms) return 1.0;
+    const double bubble_ms = cpu_compute_ms - est_gpu_ms;
+    const double bonus = bubble_ms * 2.0;
+    return 1.0 + (bonus > 0.80 ? 0.80 : bonus);
+}
+
+// B7: Online per-device EMA update of (gpu_base_ms, gpu_per_hit_ms) replacing hardcoded RTX 5060 constants.
+inline void update_gpu_arm_ema(double& base_ms, double& per_hit_ms, uint32_t n_hits, double measured_gpu_ms) {
+    if (!(measured_gpu_ms > 0.002 && measured_gpu_ms < 25.0)) return;
+    const double pred = base_ms + per_hit_ms * static_cast<double>(n_hits);
+    const double err = measured_gpu_ms - pred;
+    if (n_hits == 0u) {
+        base_ms += 0.08 * err;
+    } else {
+        base_ms += 0.02 * err;
+        per_hit_ms += 0.05 * (err / static_cast<double>(n_hits));
+    }
+    if (base_ms < 0.005) base_ms = 0.005;
+    if (base_ms > 1.0) base_ms = 1.0;
+    if (per_hit_ms < 0.001) per_hit_ms = 0.001;
+    if (per_hit_ms > 0.25) per_hit_ms = 0.25;
+}
+
 // Phase 4 selective multi-token PCIe miss-splitting gate for decode verification:
 // Streams a missed expert once over copy_stream_ to Blackwell when routed by >= min_cnt tokens
 // on pinned host memory and a promote-in-place victim slot or staging slot is available.
@@ -540,11 +606,18 @@ private:
     void* ev_pcie_dma_done_{nullptr};
     void* ev_commit_fork_{nullptr};
     void* ev_commit_done_{nullptr};
+    void* ev_arm_start_{nullptr};
+    void* ev_arm_end_{nullptr};
+    bool arm_probe_pending_{false};
+    uint32_t arm_probe_hits_{0u};
     bool commit_pending_{false};
     bool profile_{false};
     uint32_t spec_window_{8};
     float spec_conf_thresh_{0.18f};
     bool spec_conf_override_{false};
+    bool vram_reclaim_{true};
+    bool cache_policy_v2_{true};
+    uint32_t decode_pcie_stage_slots_{0u};
     uint32_t promo_max_burst_{72u};
     uint32_t decode_pcie_min_cnt_{4u};
     uint64_t round_decode_hits_{0};
@@ -712,7 +785,8 @@ private:
     std::array<uint8_t*, kMaxVerifyWindow - 1> d_verify_idx_tail_snaps_{};
     float* d_verify_gdn_conv_in_{nullptr};  // [30, 8, 8192] raw pre-conv QKV inputs (7.5 MiB)
     float* d_verify_ple_norm_{nullptr};     // [8, 8192] raw pre-conv PLE norm inputs (0.25 MiB)
-    float* d_verify_gdn_qkv_{nullptr};      // [30, 8, 8192]
+    float* d_verify_gdn_qkv_{nullptr};      // [30, 8, 8192] (nullptr when EXTENSA_VRAM_RECLAIM=1 -> -15 MiB!)
+    const float** d_gdn_conv_w_ptrs_{nullptr};  // [30] device pointers to lw.gdn_conv1d for inline GDN commit
     float* d_verify_gdn_gate_{nullptr};     // [30, 8, 32]
     float* d_verify_gdn_beta_{nullptr};     // [30, 16, 32]
     float* d_verify_qsa_idx_k_{nullptr};    // [10, 16, 128] raw indexer keys for exact Branch B commit (80 KB)
@@ -768,6 +842,7 @@ private:
     float* d_b_router_weights_{nullptr};   // 32 x 8
     const uint8_t** d_b_slot_ptrs_{nullptr}; // 32 x 8
     float* d_b_hit_weights_{nullptr};        // 32 x 8
+    uint8_t* d_b_q8_pkt_{nullptr};           // B7: 16 x (128 * 24B) contiguous GPU-quantized Q8_16 D2H packet (48 KB)
 
     // Persistent pinned host batch buffers (for safe async H2D/D2H during forward_batch)
     int32_t* h_b_ids_{nullptr};            // 32 x 8
@@ -789,6 +864,8 @@ private:
     int32_t* h_verify_draft_ids_{nullptr};
     float* h_b_mixed_{nullptr};            // 32 x 2048 (256 KB)
     float* h_b_cpu_out_{nullptr};          // 32 x 2048 (256 KB)
+    uint8_t* h_b_q8_pkt_{nullptr};         // B7: 16 x 3072B contiguous pinned Q8_16 activation packet (48 KB)
+    uint16_t* h_b_cpu_out_f16_{nullptr};   // B7: 16 x 2048 FP16 CPU partial output return (64 KB)
     uint16_t* h_b_emb_{nullptr};           // 32 x 2048 (128 KB)
     uint8_t* h_b_ple_fp8_{nullptr};        // 32 x 2048 (64 KB)
 
@@ -844,18 +921,41 @@ private:
     float heap_min_score() const;
     void maybe_rescale_lrfu();
 
-    // Stage 4 C5: Idle-DDR5 inter-round promotion burst (overlaps lm_head + DFlash2 draft!)
+    // Stage 4 C5 + B7: Idle-DDR5 inter-round promotion burst + off-critical-path bookkeeping + 256-entry backlog
     struct PendingPromo {
         uint32_t vram_slot{0};
         uint32_t expert_gid{0};
     };
+    static constexpr uint32_t kRoundLogMaxEntries = 128u;
+    static constexpr uint32_t kMaxPromoBacklog = 256u;
+    struct RoundLayerLog {
+        uint8_t valid{0};
+        uint8_t n_hits{0};
+        uint8_t n_misses{0};
+        uint8_t pad{0};
+        float cpu_compute_ms{0.0f};
+        uint8_t hit_exp[kRoundLogMaxEntries]{};
+        uint8_t hit_cnt[kRoundLogMaxEntries]{};
+        uint8_t miss_exp[kRoundLogMaxEntries]{};
+        uint8_t miss_cnt[kRoundLogMaxEntries]{};
+    };
+    std::array<RoundLayerLog, Qwen4A3BShape::kNumLayers> round_layer_log_{};
+    bool round_log_has_pending_{false};
+    uint32_t round_bookkeep_counter_{0u};
+    uint32_t pcie_base_burst_{18u};
+    double gpu_base_ms_{0.025};
+    double gpu_per_hit_ms_{0.0065};
+    std::vector<uint32_t> slot_last_hit_round_;
     std::vector<uint32_t> promo_queue_;
+    std::vector<uint32_t> promo_backlog_;
     std::vector<uint8_t> promo_queued_bit_;
     std::vector<uint32_t> expert_last_miss_step_;
     std::vector<PendingPromo> pending_round_promos_;
     std::vector<PendingPromo> in_place_round_promos_;
     bool promo_wait_recorded_{false};
     int32_t try_claim_inplace_victim(uint32_t layer_idx, float proj_score, float hyst);
+    void apply_deferred_round_bookkeeping();
+    void seed_promo_backlog(const std::vector<float>& prompt_hits);
     void publish_in_place_promos();
     bool drain_round_promotions(bool blocking, std::string& err);
     bool flush_round_promotions(std::string& err);

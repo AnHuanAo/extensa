@@ -1764,12 +1764,221 @@ void launch_f32_to_f16_vec(const float* src, uint16_t* dst, uint32_t n, cudaStre
 }
 }  // namespace detail
 
+// B6 lossless VRAM reclamation: Q6_32 256-col block (200 B / 256 w) GEMV & fused HC up + silu + mix kernels.
+struct Q6Block256Pod {
+    uint8_t lo[128];
+    uint8_t hi[64];
+    uint8_t gs[8];
+};
+static_assert(sizeof(Q6Block256Pod) == 200);
+
+__device__ __forceinline__ uint32_t q6_256_pair_to_f16x2_u32(uint32_t lo_byte, uint32_t hi_4bits, float gs_f) {
+    const int q0 = static_cast<int>((lo_byte & 0xFu) | ((hi_4bits & 3u) << 4)) - 32;
+    const int q1 = static_cast<int>(((lo_byte >> 4) & 0xFu) | (((hi_4bits >> 2) & 3u) << 4)) - 32;
+    const __half2 h2 = __floats2half2_rn(static_cast<float>(q0) * gs_f, static_cast<float>(q1) * gs_f);
+    return *reinterpret_cast<const uint32_t*>(&h2);
+}
+
+__global__ void gemv_q6_256_warp_kernel(const uint8_t* __restrict__ blocks,
+                                        const float* __restrict__ row_scales,
+                                        const float* __restrict__ x,
+                                        float* __restrict__ y,
+                                        uint32_t rows,
+                                        uint32_t cols) {
+    const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    const uint32_t lane = threadIdx.x;  // 0..31
+    const uint32_t nblk = cols >> 8;
+    const auto* row_blks = reinterpret_cast<const Q6Block256Pod*>(
+        blocks + static_cast<size_t>(row) * nblk * 200ull);
+    float acc = 0.0f;
+    for (uint32_t b = 0u; b < nblk; ++b) {
+        const auto& blk = row_blks[b];
+        const float* xb = x + static_cast<size_t>(b) * 256u;
+        // 8 groups of 32 weights: each lane handles element `lane` inside every group g = 0..7!
+#pragma unroll
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            const uint32_t c = g * 32u + lane;
+            const uint32_t lo4 = (blk.lo[c >> 1] >> ((c & 1u) * 4u)) & 0xFu;
+            const uint32_t hi2 = (blk.hi[c >> 2] >> ((c & 3u) * 2u)) & 3u;
+            const int q = static_cast<int>(lo4 | (hi2 << 4)) - 32;
+            const float gs = fp8_e4m3_to_f32(blk.gs[g]);
+            acc = fmaf(static_cast<float>(q) * gs, xb[c], acc);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0u) y[row] = acc * row_scales[row];
+}
+
+// 2-tile 64-block Q6_256 hc.up + silu(x/4) + pre_gated_mix (drop-in replacement for FP8 hc.up, -35.4 MiB VRAM!).
+__global__ void __launch_bounds__(128)
+hc_up_silu_mix_4sk_q6_256_tc_kernel(const uint8_t* __restrict__ up_blocks,
+                                    const float* __restrict__ up_scales,
+                                    const float* __restrict__ partial,
+                                    const float* __restrict__ xn,
+                                    float* __restrict__ mixed,
+                                    uint32_t batch) {
+    constexpr uint32_t kLo = 256u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;   // 0..3 = HC stream c
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+
+    __shared__ uint16_t s_lo[8][264];
+    for (uint32_t idx = tid; idx < 8u * kLo; idx += 128u) {
+        const uint32_t b = idx >> 8;
+        const uint32_t k = idx & 255u;
+        if (b < batch) {
+            const float sum = partial[(static_cast<size_t>(0) * batch + b) * kLo + k]
+                            + partial[(static_cast<size_t>(1) * batch + b) * kLo + k]
+                            + partial[(static_cast<size_t>(2) * batch + b) * kLo + k]
+                            + partial[(static_cast<size_t>(3) * batch + b) * kLo + k];
+            const float v = sum * 0.25f;
+            s_lo[b][k] = f32_to_f16_clamped(v / (1.0f + expf(-v)));
+        } else {
+            s_lo[b][k] = 0u;
+        }
+    }
+    __syncthreads();
+
+    __shared__ float s_mix[4][16][8];
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    auto sig = [](float x) -> float { return 1.0f / (1.0f + expf(-x)); };
+
+    for (uint32_t tile = 0; tile < 2u; ++tile) {
+        const uint32_t d_tile = (blockIdx.x * 2u + tile) * 16u;
+        const uint32_t d0 = d_tile + g;
+        const uint32_t d1 = d_tile + g + 8u;
+        const uint32_t r0 = warp * kHidden + d0;
+        const uint32_t r1 = warp * kHidden + d1;
+
+        const auto* b0 = reinterpret_cast<const Q6Block256Pod*>(up_blocks + static_cast<size_t>(r0) * 200ull);
+        const auto* b1 = reinterpret_cast<const Q6Block256Pod*>(up_blocks + static_cast<size_t>(r1) * 200ull);
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t k0 = 0; k0 < kLo; k0 += 64u) {
+            const uint32_t k_base = k0 + c * 16u;
+            const uint32_t grp = k_base >> 5;
+            const float gs0 = fp8_e4m3_to_f32(b0->gs[grp]);
+            const float gs1 = fp8_e4m3_to_f32(b1->gs[grp]);
+
+            const uint2 lo0 = *reinterpret_cast<const uint2*>(b0->lo + (k_base >> 1));
+            const uint2 lo1 = *reinterpret_cast<const uint2*>(b1->lo + (k_base >> 1));
+            const uint32_t hi0 = *reinterpret_cast<const uint32_t*>(b0->hi + (k_base >> 2));
+            const uint32_t hi1 = *reinterpret_cast<const uint32_t*>(b1->hi + (k_base >> 2));
+
+            const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_lo[g][k_base]);
+            const uint4 xv0 = sx_ptr[0];
+            const uint4 xv1 = sx_ptr[1];
+
+            // 4 MMA steps covering 4x4 = 16 elements per lane (64 elements across c=0..3)
+            mma_m16n8k16_f16(d,
+                q6_256_pair_to_f16x2_u32(lo0.x & 0xFFu, hi0 & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32(lo1.x & 0xFFu, hi1 & 0xFu, gs1),
+                q6_256_pair_to_f16x2_u32((lo0.x >> 8) & 0xFFu, (hi0 >> 4) & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32((lo1.x >> 8) & 0xFFu, (hi1 >> 4) & 0xFu, gs1),
+                xv0.x, xv0.y);
+            mma_m16n8k16_f16(d,
+                q6_256_pair_to_f16x2_u32((lo0.x >> 16) & 0xFFu, (hi0 >> 8) & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32((lo1.x >> 16) & 0xFFu, (hi1 >> 8) & 0xFu, gs1),
+                q6_256_pair_to_f16x2_u32((lo0.x >> 24) & 0xFFu, (hi0 >> 12) & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32((lo1.x >> 24) & 0xFFu, (hi1 >> 12) & 0xFu, gs1),
+                xv0.z, xv0.w);
+            mma_m16n8k16_f16(d,
+                q6_256_pair_to_f16x2_u32(lo0.y & 0xFFu, (hi0 >> 16) & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32(lo1.y & 0xFFu, (hi1 >> 16) & 0xFu, gs1),
+                q6_256_pair_to_f16x2_u32((lo0.y >> 8) & 0xFFu, (hi0 >> 20) & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32((lo1.y >> 8) & 0xFFu, (hi1 >> 20) & 0xFu, gs1),
+                xv1.x, xv1.y);
+            mma_m16n8k16_f16(d,
+                q6_256_pair_to_f16x2_u32((lo0.y >> 16) & 0xFFu, (hi0 >> 24) & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32((lo1.y >> 16) & 0xFFu, (hi1 >> 24) & 0xFu, gs1),
+                q6_256_pair_to_f16x2_u32((lo0.y >> 24) & 0xFFu, (hi0 >> 28) & 0xFu, gs0),
+                q6_256_pair_to_f16x2_u32((lo1.y >> 24) & 0xFFu, (hi1 >> 28) & 0xFu, gs1),
+                xv1.z, xv1.w);
+        }
+
+        const float sc0 = up_scales[r0];
+        const float sc1 = up_scales[r1];
+        if (col0 < batch) {
+            const size_t xbase = (static_cast<size_t>(col0) * kHc + warp) * kHidden;
+            s_mix[warp][g][col0] = xn[xbase + d0] * sig(d[0] * sc0);
+            s_mix[warp][g + 8u][col0] = xn[xbase + d1] * sig(d[2] * sc1);
+        }
+        if (col1 < batch) {
+            const size_t xbase = (static_cast<size_t>(col1) * kHc + warp) * kHidden;
+            s_mix[warp][g][col1] = xn[xbase + d0] * sig(d[1] * sc0);
+            s_mix[warp][g + 8u][col1] = xn[xbase + d1] * sig(d[3] * sc1);
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            if (col0 < batch) {
+                mixed[static_cast<size_t>(col0) * kHidden + d0] =
+                    0.25f * (s_mix[0][g][col0] + s_mix[1][g][col0] + s_mix[2][g][col0] + s_mix[3][g][col0]);
+                mixed[static_cast<size_t>(col0) * kHidden + d1] =
+                    0.25f * (s_mix[0][g + 8u][col0] + s_mix[1][g + 8u][col0] + s_mix[2][g + 8u][col0] + s_mix[3][g + 8u][col0]);
+            }
+            if (col1 < batch) {
+                mixed[static_cast<size_t>(col1) * kHidden + d0] =
+                    0.25f * (s_mix[0][g][col1] + s_mix[1][g][col1] + s_mix[2][g][col1] + s_mix[3][g][col1]);
+                mixed[static_cast<size_t>(col1) * kHidden + d1] =
+                    0.25f * (s_mix[0][g + 8u][col1] + s_mix[1][g + 8u][col1] + s_mix[2][g + 8u][col1] + s_mix[3][g + 8u][col1]);
+            }
+        }
+        if (tile == 0) __syncthreads();
+    }
+}
+
+namespace detail {
+
+bool launch_hc_up_silu_mix_4sk_q6_256(const Fp8Matrix& up,
+                                      const float* partial_dev,
+                                      const float* xn_dev,
+                                      float* mixed_dev,
+                                      uint32_t batch,
+                                      cudaStream_t cs,
+                                      std::string& err) {
+    hc_up_silu_mix_4sk_q6_256_tc_kernel<<<64u, 128u, 0, cs>>>(
+        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("hc_up_silu_mix_4sk_q6_256 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace detail
+
 bool gemv_fp8(const Fp8Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err) {
     if (w.bf16_ref != nullptr) {
         return gemv_bf16(w.bf16_ref, x_dev, y_dev, w.rows, w.cols, stream, err);
     }
     if (w.is_nvfp4()) {
         return gemv_nvfp4(w.as_nvfp4(), x_dev, y_dev, stream, err);
+    }
+    if (w.is_q6_256()) {
+        if ((w.cols & 255u) != 0u) {
+            err = "gemv_fp8(q6_256) requires cols % 256 == 0";
+            return false;
+        }
+        auto cs = static_cast<cudaStream_t>(stream);
+        const dim3 block(32u, 4u);
+        const dim3 grid((w.rows + 3u) / 4u);
+        gemv_q6_256_warp_kernel<<<grid, block, 0, cs>>>(w.data, w.row_scales, x_dev, y_dev, w.rows, w.cols);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("gemv_q6_256 launch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
     }
     if ((w.cols & 15u) != 0) {
         err = "gemv_fp8 requires cols % 16 == 0";
@@ -1814,6 +2023,14 @@ bool gemv_fp8_batch(const Fp8Matrix& w,
     }
     if (w.is_nvfp4()) {
         return gemv_nvfp4_batch(w.as_nvfp4(), x_dev, y_dev, batch, stream, err);
+    }
+    if (w.is_q6_256()) {
+        for (uint32_t b = 0u; b < batch; ++b) {
+            if (!gemv_fp8(w, x_dev + static_cast<size_t>(b) * w.cols, y_dev + static_cast<size_t>(b) * w.rows, stream, err)) {
+                return false;
+            }
+        }
+        return true;
     }
     if (batch == 1) return gemv_fp8(w, x_dev, y_dev, stream, err);
     if ((w.cols & 15u) != 0) {

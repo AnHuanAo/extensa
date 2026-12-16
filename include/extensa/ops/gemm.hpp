@@ -24,6 +24,7 @@ public:
     bool set_workspace(void* ws_dev, uint64_t bytes, std::string& err);
     void release();
     bool is_sm61() const { return is_sm61_; }
+    bool is_sm75() const { return is_sm75_; }
 
     // Y[B, rows] = X[B, cols] @ (W_fp8[rows, cols] * row_scales[rows])^T
     // Uses `w_bf16_scratch` (at least rows * cols * 2 bytes) and `x_bf16_scratch` (at least B * cols * 2 bytes)
@@ -191,6 +192,7 @@ public:
 
 private:
     bool ensure_sm61_ws(void*& ws_ptr, uint64_t& ws_cap, std::string& err);
+    bool ensure_sm75_ws(void*& ws_ptr, uint64_t& ws_cap, std::string& err);
     bool gemm_fp8_impl(const uint8_t* w_fp8_dev,
                        const float* w_row_scales_dev,
                        const uint8_t* x_fp8_dev,
@@ -208,6 +210,7 @@ private:
     void* lt_handle_{nullptr};
     void* lt_cache_{nullptr};
     bool is_sm61_{false};
+    bool is_sm75_{false};
     void* ws_dev_{nullptr};
     uint64_t ws_bytes_{0};
     void* fallback_ws_dev_{nullptr};

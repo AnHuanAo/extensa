@@ -527,6 +527,90 @@ __global__ void bf16_to_q6_32_kernel(const __nv_bfloat16* __restrict__ src,
     }
 }
 
+struct Q6Block256 {
+    uint8_t lo[128];  // lo[j] = lo4(2*j) | (lo4(2*j+1) << 4)
+    uint8_t hi[64];   // hi[j] = hi2(4*j) | (hi2(4*j+1)<<2) | (hi2(4*j+2)<<4) | (hi2(4*j+3)<<6)
+    uint8_t gs[8];    // 8 FP8-E4M3 group scales (1 per 32 weights)
+};
+static_assert(sizeof(Q6Block256) == 200);
+
+__global__ void bf16_to_q6_256_kernel(const __nv_bfloat16* __restrict__ src,
+                                      uint8_t* __restrict__ dst_blocks,
+                                      float* __restrict__ dst_rscales,
+                                      uint32_t rows,
+                                      uint32_t cols) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+
+    const __nv_bfloat16* row_in = src + static_cast<uint64_t>(row) * cols;
+    const uint32_t nblk = cols >> 8;
+    auto* row_blks = reinterpret_cast<Q6Block256*>(dst_blocks + static_cast<uint64_t>(row) * nblk * 200ull);
+
+    const uint32_t tid = threadIdx.x;  // 0..255
+    const uint32_t wid = tid >> 5;     // 0..7 (group within 256-col block)
+    const uint32_t lane = tid & 31u;   // 0..31
+
+    float max_abs = 0.0f;
+    for (uint32_t c = tid; c < cols; c += 256u) {
+        const float v = fabsf(__bfloat162float(row_in[c]));
+        if (v > max_abs) max_abs = v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        max_abs = fmaxf(max_abs, __shfl_xor_sync(0xFFFFFFFFu, max_abs, off));
+    }
+    __shared__ float warp_max[8];
+    if (lane == 0u) warp_max[wid] = max_abs;
+    __syncthreads();
+    if (wid == 0u) {
+        float v = (lane < 8u) ? warp_max[lane] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+        }
+        if (lane == 0u) warp_max[0] = v;
+    }
+    __syncthreads();
+
+    const float rmax = warp_max[0];
+    const float rscale = (rmax > 0.0f) ? fmaxf(rmax / (31.0f * 256.0f), 1e-30f) : 1.0f;
+    const float inv_rscale = (rmax > 0.0f) ? (1.0f / rscale) : 0.0f;
+    if (tid == 0u) dst_rscales[row] = rscale;
+
+    __shared__ uint8_t s_q[256];
+    for (uint32_t b = 0u; b < nblk; ++b) {
+        const float val = __bfloat162float(row_in[b * 256u + tid]) * inv_rscale;
+        float gamax = fabsf(val);
+        for (int off = 16; off > 0; off >>= 1) {
+            gamax = fmaxf(gamax, __shfl_xor_sync(0xFFFFFFFFu, gamax, off));
+        }
+        uint8_t gs_fp8 = 0u;
+        uint32_t u = 32u;
+        if (gamax > 0.0f) {
+            const float gs_raw = fminf(gamax / 31.0f, 448.0f);
+            gs_fp8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(gs_raw, __NV_SATFINITE, __NV_E4M3));
+            const float gs_exact = __half2float(fp8_e4m3_to_halfraw(gs_fp8));
+            if (gs_exact > 0.0f) {
+                const int qi = max(-31, min(31, __float2int_rn(val / gs_exact)));
+                u = static_cast<uint32_t>(qi + 32);
+            }
+        }
+        s_q[tid] = static_cast<uint8_t>(u);
+        if (lane == 0u) row_blks[b].gs[wid] = gs_fp8;
+        __syncthreads();
+
+        if (tid < 128u) {
+            row_blks[b].lo[tid] = static_cast<uint8_t>((s_q[2u * tid] & 0xFu) | ((s_q[2u * tid + 1u] & 0xFu) << 4));
+        }
+        if (tid < 64u) {
+            const uint32_t h0 = (s_q[4u * tid + 0u] >> 4) & 3u;
+            const uint32_t h1 = (s_q[4u * tid + 1u] >> 4) & 3u;
+            const uint32_t h2 = (s_q[4u * tid + 2u] >> 4) & 3u;
+            const uint32_t h3 = (s_q[4u * tid + 3u] >> 4) & 3u;
+            row_blks[b].hi[tid] = static_cast<uint8_t>(h0 | (h1 << 2) | (h2 << 4) | (h3 << 6));
+        }
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 bool quantize_bf16_to_nvfp4_46(const void* src_bf16_dev,
@@ -583,10 +667,10 @@ uint64_t g_fp8_nvfp4_gen{0};
 }  // namespace
 
 void fp8_nvfp4_register(const Fp8Matrix& w) {
-    if (w.data == nullptr || w.nvfp4_gscales == nullptr) return;
+    if (w.data == nullptr || (!w.is_nvfp4() && !w.is_q6_256())) return;
     std::lock_guard<std::mutex> lk(g_fp8_nvfp4_mu);
     const uint64_t gen = ++g_fp8_nvfp4_gen;
-    g_fp8_nvfp4_map[w.data] = Fp8Nvfp4Desc{w.data, w.nvfp4_gscales, w.rows, w.cols, gen};
+    g_fp8_nvfp4_map[w.data] = Fp8Nvfp4Desc{w.data, w.nvfp4_gscales, w.rows, w.cols, gen, w.is_q6_256()};
     g_fp8_nvfp4_nonempty.store(true, std::memory_order_release);
 }
 
@@ -649,6 +733,27 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
     const cudaError_t st = cudaGetLastError();
     if (st != cudaSuccess) {
         err = std::string("bf16_to_q6_32_kernel launch failed: ") + cudaGetErrorString(st);
+        return false;
+    }
+    return true;
+}
+
+bool quantize_bf16_to_q6_256(const void* src_bf16_dev,
+                             uint8_t* dst_blocks_dev,
+                             float* dst_row_scales_dev,
+                             uint32_t rows,
+                             uint32_t cols,
+                             std::string& err) {
+    if (rows == 0u || cols == 0u) return true;
+    if ((cols & 255u) != 0u) {
+        err = "quantize_bf16_to_q6_256 requires cols % 256 == 0";
+        return false;
+    }
+    bf16_to_q6_256_kernel<<<rows, 256u>>>(
+        static_cast<const __nv_bfloat16*>(src_bf16_dev), dst_blocks_dev, dst_row_scales_dev, rows, cols);
+    const cudaError_t st = cudaGetLastError();
+    if (st != cudaSuccess) {
+        err = std::string("bf16_to_q6_256_kernel launch failed: ") + cudaGetErrorString(st);
         return false;
     }
     return true;

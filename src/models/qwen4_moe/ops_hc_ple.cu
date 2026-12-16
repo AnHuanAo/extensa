@@ -1212,6 +1212,55 @@ __global__ void add_gated_shared_batch_f16_cpu_kernel(float* __restrict__ routed
     }
 }
 
+// B7: On-GPU interleaved Q8_16 quantizer matching cpu_nvfp4::quantize_split_q8_16_interleaved.
+// 16 threads per 16-element group, 16 groups per 256-thread CTA (< 3 us for B=8, H=2048).
+__global__ void __launch_bounds__(256)
+quantize_f32_to_q8_16_interleaved_kernel(const float* __restrict__ x,
+                                         int8_t* __restrict__ q_even,
+                                         int8_t* __restrict__ q_odd,
+                                         int32_t* __restrict__ bias12,
+                                         float* __restrict__ scales,
+                                         uint32_t hidden) {
+    const uint32_t ng = hidden >> 4;
+    const uint32_t g = blockIdx.x * 16u + (threadIdx.x >> 4);
+    if (g >= ng) return;
+    const uint32_t b = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 15u;
+
+    const float v = x[static_cast<size_t>(b) * hidden + g * 16u + lane];
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 16));
+    }
+    const bool nz = (amax > 1e-30f);
+    const float sc = nz ? (amax / 127.0f) : 0.0f;
+    const float inv = nz ? (127.0f / amax) : 0.0f;
+    const float scaled = fminf(127.0f, fmaxf(-127.0f, v * inv));
+    const int32_t q = __float2int_rn(scaled);
+
+    int32_t sum_q = q;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        sum_q += __shfl_xor_sync(0xffffffffu, sum_q, off, 16);
+    }
+
+    const size_t bg = static_cast<size_t>(b) * ng + g;
+    if ((lane & 1u) == 0u) {
+        q_even[bg * 8u + (lane >> 1)] = static_cast<int8_t>(q);
+    } else {
+        q_odd[bg * 8u + (lane >> 1)] = static_cast<int8_t>(q);
+    }
+
+    if (lane == 0u) {
+        const uint32_t base = g & ~7u;
+        const uint32_t slot = (base + 8u > ng) ? g : (base | ((g & 3u) << 1) | ((g >> 2) & 1u));
+        const size_t bs = static_cast<size_t>(b) * ng + slot;
+        bias12[bs] = sum_q * 12;
+        scales[bs] = sc * 0.5f;
+    }
+}
+
 // Single-block parallel argmax over vocab logits (256 threads).
 __global__ void argmax_f32_kernel(const float* __restrict__ logits, uint32_t n, int32_t* __restrict__ out_idx) {
     const uint32_t tid = threadIdx.x;
@@ -2239,6 +2288,25 @@ bool test_philox_u01_gpu(uint64_t seed,
     return check_launch("test_philox_u01_gpu", err);
 }
 
-
+bool quantize_f32_to_q8_16_interleaved(const float* x_dev,
+                                       int8_t* q_even_dev,
+                                       int8_t* q_odd_dev,
+                                       int32_t* bias12_dev,
+                                       float* scales_dev,
+                                       uint32_t hidden,
+                                       uint32_t batch,
+                                       void* stream,
+                                       std::string& err) {
+    if (batch == 0u || hidden == 0u) return true;
+    if ((hidden & 15u) != 0u) {
+        err = "quantize_f32_to_q8_16_interleaved requires hidden % 16 == 0";
+        return false;
+    }
+    const uint32_t ng = hidden >> 4;
+    const dim3 grid((ng + 15u) / 16u, batch);
+    quantize_f32_to_q8_16_interleaved_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
+        x_dev, q_even_dev, q_odd_dev, bias12_dev, scales_dev, hidden);
+    return check_launch("quantize_f32_to_q8_16_interleaved", err);
+}
 
 }  // namespace extensa::models::qwen4_moe::kernels

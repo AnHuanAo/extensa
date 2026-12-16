@@ -57,6 +57,7 @@ struct PendingMoeCombine {
     const Qwen4Engine* owner{nullptr};
     uint32_t has_gpu_mask{0u};
     uint32_t has_cpu_mask{0u};
+    bool cpu_out_f16{false};
     bool defer_combine{false};
     bool valid{false};
 };
@@ -99,10 +100,89 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
         }
     };
 
+    // B3: Dedicated zero-sync all_vram path for B=1 decode on 24-96 GB GPUs:
+    // 0 D2H, 0 ev_router_ syncs, 0 host grouping, 0 LRFU/heap updates!
+    const bool all_vram_1 = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
+                             d_expert_to_slot_ != nullptr && w_->expert_cache_vram.base() != nullptr);
+    if (all_vram_1) {
+        if (device_expert_map_dirty_) {
+            if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
+                                     S::kTotalExperts * sizeof(int32_t), stream_, err)) {
+                return false;
+            }
+            device_expert_map_dirty_ = false;
+        }
+        prof_start();
+        if (lw.router_gate_q6.blocks != nullptr) {
+            if (!ops::gemv_q6(lw.router_gate_q6, d_mixed_, d_router_logits_, stream_, err)) return false;
+        } else {
+            if (!ops::gemv_bf16(lw.router_gate, d_mixed_, d_router_logits_, S::kNumExperts, S::kHiddenSize, stream_, err))
+                return false;
+        }
+        if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+                d_router_logits_, d_router_ids_, d_router_weights_,
+                d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                w_->expert_cache_vram.base(), S::kExpertSlotBytes, 1u,
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
+            return false;
+        }
+        if (!ops::gemv_mxfp8(lw.shared_gate, d_mixed_, d_shared_gate_, stream_, err)) return false;
+        if (!ops::gemv_mxfp8(lw.shared_up, d_mixed_, d_shared_up_, stream_, err)) return false;
+        if (!kernels::swiglu(d_shared_gate_, d_shared_up_, d_shared_inter_, S::kSharedInter, stream_, err)) return false;
+        if (!ops::gemv_mxfp8(lw.shared_down, d_shared_inter_, d_shared_out_, stream_, err)) return false;
+        if (!ops::gemv_bf16(lw.shared_expert_gate, d_mixed_, d_shared_gate_scalar_, 1, S::kHiddenSize, stream_, err))
+            return false;
+        prof_end(stats_.prof_router_shared_ms);
+
+        prof_start();
+        const bool use_sm61_q8 = blas_.is_sm61();
+        bool ok_hits = false;
+        if (use_sm61_q8) {
+            auto* d_x_q8 = reinterpret_cast<uint8_t*>(d_x_bf16_scratch_);
+            const size_t x_q8_bytes = (static_cast<size_t>(S::kHiddenSize) + 255ull) & ~255ull;
+            auto* d_x_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_x_bf16_scratch_) + x_q8_bytes);
+            auto* d_inter_q8 = reinterpret_cast<uint8_t*>(d_b_moe_inter_);
+            const size_t inter_q8_bytes = (static_cast<size_t>(S::kTopK) * S::kMoeInter + 255ull) & ~255ull;
+            auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes);
+            ok_hits = ops::nvfp4_experts_batch_grouped_q8(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                d_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_block_out_,
+                1u, S::kHiddenSize, S::kMoeInter,
+                S::kGateDataOff, S::kGateScaleOff,
+                S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff,
+                S::kMetaOff, stream_, err, /*zero_out=*/true,
+                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+        } else {
+            ok_hits = ops::nvfp4_experts_batch_grouped(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_, S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                d_mixed_, d_b_moe_inter_, d_block_out_,
+                1u, S::kHiddenSize, S::kMoeInter,
+                S::kGateDataOff, S::kGateScaleOff,
+                S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff,
+                S::kMetaOff, stream_, err, /*zero_out=*/true,
+                /*x_f16_dev=*/d_x_bf16_scratch_,
+                /*x_f16_ready=*/false,
+                /*num_unique_dev=*/d_num_unique_hits_);
+        }
+        if (!ok_hits) return false;
+        prof_end(stats_.prof_moe_gpu_ms);
+        stats_.expert_cache_hits += S::kTopK;
+        stats_.decode_expert_hits += S::kTopK;
+        return kernels::add_gated_shared_batch(d_block_out_, d_shared_out_, d_shared_gate_scalar_, nullptr,
+                                               1u, 0u, S::kHiddenSize, 1u, stream_, err);
+    }
+
     // 1. Router logits -> top-8 IDs & weights, start async D2H of IDs, weights, and mixed[2048] (8 KB).
     //    Record ev_router_ BEFORE shared_expert so CPU wakes up while shared_expert runs on GPU!
     prof_start();
-    if (!ops::gemv_bf16(lw.router_gate, d_mixed_, d_router_logits_, S::kNumExperts, S::kHiddenSize, stream_, err)) return false;
+    if (lw.router_gate_q6.blocks != nullptr) {
+        if (!ops::gemv_q6(lw.router_gate_q6, d_mixed_, d_router_logits_, stream_, err)) return false;
+    } else {
+        if (!ops::gemv_bf16(lw.router_gate, d_mixed_, d_router_logits_, S::kNumExperts, S::kHiddenSize, stream_, err)) return false;
+    }
     if (!kernels::moe_router_top8(d_router_logits_, d_router_ids_, d_router_weights_, stream_, err)) return false;
     if (!cuda_copy_d2h_async(h_router_ids_, d_router_ids_, S::kTopK * sizeof(int32_t), stream_, err)) return false;
     if (!cuda_copy_d2h_async(h_router_weights_, d_router_weights_, S::kTopK * sizeof(float), stream_, err)) return false;
@@ -180,8 +260,8 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
     // so the CPU pool faults whole in-flight slots instead of ~430 serial 4 KiB MADV_RANDOM faults each.
     if (w_->pinned_experts.is_file_backed()) {
         for (uint32_t i = 0; i < n_miss; ++i) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(miss_gids[i]) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(miss_gids[i]) * S::kExpertSlotBytes,
+                                                       S::kExpertSlotBytes);
         }
     }
 
@@ -576,15 +656,129 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                           std::atoi(std::getenv("EXTENSA_DISABLE_DEV_PLAN")) != 0);
     static const bool force_midround = (std::getenv("EXTENSA_MIDROUND_PROMO") != nullptr &&
                                         std::atoi(std::getenv("EXTENSA_MIDROUND_PROMO")) != 0);
+    const bool fuse_v2 = decode_fuse_v2_enabled();
+
+    // B3: Dedicated zero-sync all_vram path for 24-96 GB GPUs where all 10,240 experts fit in VRAM!
+    // Uses moe_router_top8_and_plan_batch directly on d_expert_to_slot_ (identity gid -> gid) with
+    // 0 D2H copies, 0 ev_router_ syncs, 0 host grouping, and 0 LRFU/heap updates!
+    if (all_vram && !disable_dev_plan && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
+        batch <= kMaxVerifyWindow) {
+        if (device_expert_map_dirty_) {
+            if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
+                                     S::kTotalExperts * sizeof(int32_t), stream_, err)) {
+                return false;
+            }
+            device_expert_map_dirty_ = false;
+        }
+        if (lw.router_gate_q6.blocks != nullptr) {
+            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err)) return false;
+        } else {
+            if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
+                return false;
+        }
+        if (fuse_v2 && batch <= 16u) {
+            if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+                    d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
+                    d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                    cache_base, S::kExpertSlotBytes, batch,
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
+                return false;
+            }
+        } else {
+            if (!kernels::moe_router_top8(d_b_small_a_, d_b_router_ids_, d_b_router_weights_, stream_, err, batch))
+                return false;
+            if (!kernels::moe_plan_route_batch(d_b_router_ids_, d_b_router_weights_,
+                                               d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                                               cache_base, S::kExpertSlotBytes, batch,
+                                               d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                                               d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
+                return false;
+            }
+        }
+        for (uint32_t off = 0u; off < batch; off += 16u) {
+            const uint32_t b = std::min<uint32_t>(16u, batch - off);
+            if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                      lw.shared_expert_gate,
+                                                      d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                      d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                      reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                      d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                      d_b_small_b_ + off, b, stream_, err)) {
+                return false;
+            }
+        }
+        const bool use_sm61_q8 = blas_.is_sm61();
+        bool ok_hits = false;
+        if (use_sm61_q8) {
+            auto* d_x_q8 = reinterpret_cast<uint8_t*>(d_x_bf16_scratch_);
+            const size_t x_q8_bytes = ((static_cast<size_t>(batch) * S::kHiddenSize) + 255ull) & ~255ull;
+            auto* d_x_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_x_bf16_scratch_) + x_q8_bytes);
+            auto* d_inter_q8 = reinterpret_cast<uint8_t*>(d_b_moe_inter_);
+            const size_t inter_q8_bytes = ((static_cast<size_t>(batch) * S::kTopK * S::kMoeInter) + 255ull) & ~255ull;
+            auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes);
+            ok_hits = ops::nvfp4_experts_batch_grouped_q8(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_b_block_out_,
+                batch, S::kHiddenSize, S::kMoeInter,
+                S::kGateDataOff, S::kGateScaleOff,
+                S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff,
+                S::kMetaOff, stream_, err, /*zero_out=*/true,
+                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+        } else {
+            ok_hits = ops::nvfp4_experts_batch_grouped(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                batch, S::kHiddenSize, S::kMoeInter,
+                S::kGateDataOff, S::kGateScaleOff,
+                S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff,
+                S::kMetaOff, stream_, err, /*zero_out=*/true,
+                /*x_f16_dev=*/d_x_bf16_scratch_,
+                /*x_f16_ready=*/true,
+                /*num_unique_dev=*/d_num_unique_hits_);
+        }
+        if (!ok_hits) return false;
+        const uint32_t all_gpu_mask = (batch >= 32u) ? 0xFFFFFFFFu : ((1u << batch) - 1u);
+        stats_.expert_cache_hits += static_cast<uint64_t>(batch) * S::kTopK;
+        if (verify_mode) stats_.decode_expert_hits += static_cast<uint64_t>(batch) * S::kTopK;
+        if (tl_pending_moe_combine.owner == this && tl_pending_moe_combine.defer_combine) {
+            tl_pending_moe_combine.has_gpu_mask = all_gpu_mask;
+            tl_pending_moe_combine.has_cpu_mask = 0u;
+            tl_pending_moe_combine.valid = true;
+            return true;
+        }
+        return kernels::add_gated_shared_batch(d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
+                                               nullptr, all_gpu_mask, 0u, S::kHiddenSize, batch, stream_, err);
+    }
+
     const bool use_device_plan = (!disable_dev_plan && !force_midround && verify_mode && !all_vram &&
                                   batch <= kMaxVerifyWindow && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
                                   free_slot_cursor_ >= n_slots && !device_expert_map_dirty_);
-    const bool fuse_v2 = decode_fuse_v2_enabled();
     const bool fused_router_plan = (fuse_v2 && use_device_plan && batch <= 16u);
+    const bool use_gpu_q8_f16 = (cache_policy_v2_ && verify_mode && !all_vram &&
+                                 d_b_q8_pkt_ != nullptr && h_b_q8_pkt_ != nullptr && h_b_cpu_out_f16_ != nullptr &&
+                                 cpu_pool_.moe_v2_enabled() && !(igpu_enabled_ && vk_igpu_.is_ready()));
+    const uint32_t q8_ng = S::kHiddenSize >> 4;
+    const size_t q8_even_bytes = static_cast<size_t>(batch) * q8_ng * 8u;
+    const size_t q8_odd_off = q8_even_bytes;
+    const size_t q8_bias_off = q8_even_bytes * 2u;
+    const size_t q8_scale_off = q8_bias_off + static_cast<size_t>(batch) * q8_ng * sizeof(int32_t);
+    const size_t q8_total_bytes = q8_scale_off + static_cast<size_t>(batch) * q8_ng * sizeof(float);
+    const bool probe_gpu_arm = (cache_policy_v2_ && verify_mode && !all_vram && !join_prof && !arm_probe_pending_ &&
+                                ev_arm_start_ != nullptr && ev_arm_end_ != nullptr &&
+                                (layer_idx == (static_cast<uint32_t>(rounds_since_prefill_) % S::kNumLayers)));
 
     // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE D2H!
-    if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
-        return false;
+    if (lw.router_gate_q6.blocks != nullptr) {
+        if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err)) return false;
+    } else {
+        if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
+            return false;
+    }
     if (fused_router_plan) {
         if (!dflash2_kernels::moe_router_top8_and_plan_batch(
                 d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
@@ -602,9 +796,25 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
     if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
     if (!all_vram) {
-        if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+        if (use_gpu_q8_f16) {
+            if (!kernels::quantize_f32_to_q8_16_interleaved(
+                    d_b_mixed_,
+                    reinterpret_cast<int8_t*>(d_b_q8_pkt_),
+                    reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
+                    reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
+                    reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
+                    S::kHiddenSize, batch, stream_, err)) {
+                return false;
+            }
+            if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, stream_, err)) return false;
+        } else {
+            if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+        }
     }
     if (!cuda_event_record(ev_router_, stream_, err)) return false;
+    if (probe_gpu_arm) {
+        if (!cuda_event_record(ev_arm_start_, stream_, err)) return false;
+    }
 
     // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
     //    Stage 5B: When use_device_plan is active, moe_plan_route_batch (or fused router+plan above) +
@@ -671,6 +881,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (join_prof) {
             if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
         }
+        if (probe_gpu_arm) {
+            if (!cuda_event_record(ev_arm_end_, stream_, err)) return false;
+        }
     }
 
     if (!cuda_event_sync(ev_router_, err)) return false;
@@ -713,6 +926,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     // Stage 4 C1 + Phase 3: O(1) lazy global LRFU decay (stable 0.996 in steady state; gentle 0.990
     // ONLY during severe cold spikes so core hot experts are never eroded on T>0 workloads!).
     if (layer_idx == 0) {
+        if (round_log_has_pending_) {
+            apply_deferred_round_bookkeeping();
+        }
         if (verify_mode) {
             round_decode_hits_ = 0;
             round_decode_misses_ = 0;
@@ -769,11 +985,11 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         round_decode_hits_ += layer_hit_pairs;
         round_decode_misses_ += layer_miss_pairs;
     }
-    // --expert-store mmap: queue async readahead for each unique missed slot up front (overlaps with GPU hits)
-    // so CPU/PCIe consumers fault whole in-flight slots instead of serial 4 KiB MADV_RANDOM faults.
+    // --expert-store mmap: queue async readahead for cold missed slots up front (overlaps with GPU hits);
+    // B5 mincore gate skips redundant page-table walks on page-cache-hot misses.
     if (w_->pinned_experts.is_file_backed()) {
         for (uint32_t u = 0; u < num_unique_misses; ++u) {
-            w_->pinned_experts.advise_willneed(
+            w_->pinned_experts.advise_willneed_if_cold(
                 static_cast<uint64_t>(layer_idx * S::kNumExperts + active_miss_exps[u]) * S::kExpertSlotBytes,
                 S::kExpertSlotBytes);
         }
@@ -831,8 +1047,15 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (join_prof) {
             if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
         }
+        if (probe_gpu_arm) {
+            if (!cuda_event_record(ev_arm_end_, stream_, err)) return false;
+        }
     } else if (join_prof) {
         for (uint32_t u = 0; u < num_unique_hits; ++u) total_hit_pairs += hit_cnt[active_hit_exps[u]];
+    }
+    if (probe_gpu_arm) {
+        arm_probe_hits_ = num_unique_hits;
+        arm_probe_pending_ = true;
     }
 
     // 4. Phase 4 Selective Multi-Token PCIe Miss-Splitting + Promote-in-Place + Concurrent AVX-VNNI CPU!
@@ -901,7 +1124,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                         ++stats_.decode_pcie_inplace_promos;
                     }
                 }
-                if (pcie_dst == nullptr && stage_used < kDecodePcieStageSlots) {
+                if (pcie_dst == nullptr && stage_used < decode_pcie_stage_slots_) {
                     pcie_dst = d_decode_pcie_stage_ + static_cast<uint64_t>(stage_used++) * S::kExpertSlotBytes;
                 }
             }
@@ -971,6 +1194,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             if (join_prof) {
                 if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
             }
+            if (probe_gpu_arm) {
+                if (!cuda_event_record(ev_arm_end_, stream_, err)) return false;
+            }
         }
 
         // Concurrently compute remaining cnt < threshold (or unpinned) misses on AVX-VNNI CPU pool!
@@ -993,13 +1219,29 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
             const uint32_t u_cpu = u_cpu_total - u_igpu;
             if (u_cpu > 0u) {
-                cpu_pool_.run_grouped_misses(m_slots + u_igpu, m_off + u_igpu, m_cnt + u_igpu, u_cpu, m_ptok, m_pw,
-                                             h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
-                                             S::kGateDataOff, S::kGateScaleOff,
-                                             S::kUpDataOff, S::kUpScaleOff,
-                                             S::kDownDataOff, S::kDownScaleOff,
-                                             S::kMetaOff,
-                                             join_prof ? &stats_.cpu_prof : nullptr);
+                if (use_gpu_q8_f16 && !igpu_dispatched) {
+                    cpu_pool_.run_grouped_misses_q8_f16(
+                        m_slots, m_off, m_cnt, u_cpu, m_ptok, m_pw,
+                        reinterpret_cast<const int8_t*>(h_b_q8_pkt_),
+                        reinterpret_cast<const int8_t*>(h_b_q8_pkt_ + q8_odd_off),
+                        reinterpret_cast<const int32_t*>(h_b_q8_pkt_ + q8_bias_off),
+                        reinterpret_cast<const float*>(h_b_q8_pkt_ + q8_scale_off),
+                        h_b_cpu_out_, h_b_cpu_out_f16_,
+                        batch, S::kHiddenSize, S::kMoeInter,
+                        S::kGateDataOff, S::kGateScaleOff,
+                        S::kUpDataOff, S::kUpScaleOff,
+                        S::kDownDataOff, S::kDownScaleOff,
+                        S::kMetaOff,
+                        join_prof ? &stats_.cpu_prof : nullptr);
+                } else {
+                    cpu_pool_.run_grouped_misses(m_slots + u_igpu, m_off + u_igpu, m_cnt + u_igpu, u_cpu, m_ptok, m_pw,
+                                                 h_b_mixed_, h_b_cpu_out_, batch, S::kHiddenSize, S::kMoeInter,
+                                                 S::kGateDataOff, S::kGateScaleOff,
+                                                 S::kUpDataOff, S::kUpScaleOff,
+                                                 S::kDownDataOff, S::kDownScaleOff,
+                                                 S::kMetaOff,
+                                                 join_prof ? &stats_.cpu_prof : nullptr);
+                }
             }
             if (igpu_dispatched) {
                 vk_igpu_.wait_and_accum(h_b_cpu_out_, batch, S::kHiddenSize, /*overwrite=*/(u_cpu == 0u));
@@ -1010,7 +1252,13 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             if (join_prof) {
                 if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
             }
-            if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+            if (use_gpu_q8_f16 && !igpu_dispatched) {
+                if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_f16_, batch * S::kHiddenSize * sizeof(uint16_t), stream_, err))
+                    return false;
+            } else {
+                if (!cuda_copy_h2d_async(d_b_tmp8192_, h_b_cpu_out_, batch * S::kHiddenSize * sizeof(float), stream_, err))
+                    return false;
+            }
         } else if (join_prof) {
             if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
         }
@@ -1021,9 +1269,29 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
     const auto t_cpu_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    // Stage 4 C1+C3+C4: Mild exposed-criticality weighted LRFU + O(log N) exact min-heap updates!
-    // Always weight resident hits >= 1.0x so 100%-hitting layers are NEVER cannibalized by the global min-heap!
-    {
+    // Stage 4 C1+C3+C4 / B7: Under EXTENSA_CACHE_POLICY_V2=1, defer heap_update() and promo_queue_ scanning
+    // out of the per-layer join bubble into a flat L1-resident 40x128 RoundLayerLog flushed during idle-DDR5!
+    const bool defer_bookkeeping = (cache_policy_v2_ && verify_mode && !force_midround && !all_vram);
+    if (defer_bookkeeping) {
+        auto& log = round_layer_log_[layer_idx];
+        log.valid = 1u;
+        log.cpu_compute_ms = static_cast<float>(layer_cpu_compute_ms);
+        const uint32_t nh = std::min<uint32_t>(num_unique_hits, kRoundLogMaxEntries);
+        log.n_hits = static_cast<uint8_t>(nh);
+        for (uint32_t u = 0u; u < nh; ++u) {
+            const uint32_t e = active_hit_exps[u];
+            log.hit_exp[u] = static_cast<uint8_t>(e);
+            log.hit_cnt[u] = hit_cnt[e];
+        }
+        const uint32_t nm = std::min<uint32_t>(num_unique_misses, kRoundLogMaxEntries);
+        log.n_misses = static_cast<uint8_t>(nm);
+        for (uint32_t u = 0u; u < nm; ++u) {
+            const uint32_t e = active_miss_exps[u];
+            log.miss_exp[u] = static_cast<uint8_t>(e);
+            log.miss_cnt[u] = miss_cnt[e];
+        }
+        round_log_has_pending_ = true;
+    } else {
         const double est_gpu_ms = 0.023 + 0.00644 * static_cast<double>(num_unique_hits);
         const double exp_mult = (num_unique_misses > 0 && layer_cpu_compute_ms > est_gpu_ms) ? 1.25 : 1.00;
         const double scale = exp_mult * lrfu_inv_decay_;
@@ -1050,10 +1318,18 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (tok_n_hit[t] > 0 || tok_has_pcie_miss[t] != 0u) has_gpu_mask |= (1u << t);
         if (tok_has_cpu_miss[t] != 0u) has_cpu_mask |= (1u << t);
     }
+    const bool cpu_ret_f16 = (has_cpu_mask != 0u && use_gpu_q8_f16);
     if (tl_pending_moe_combine.owner == this && tl_pending_moe_combine.defer_combine) {
         tl_pending_moe_combine.has_gpu_mask = has_gpu_mask;
         tl_pending_moe_combine.has_cpu_mask = has_cpu_mask;
+        tl_pending_moe_combine.cpu_out_f16 = cpu_ret_f16;
         tl_pending_moe_combine.valid = true;
+    } else if (cpu_ret_f16) {
+        if (!kernels::add_gated_shared_batch_f16_cpu(d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
+                                                     reinterpret_cast<const uint16_t*>(d_b_tmp8192_),
+                                                     has_gpu_mask, has_cpu_mask, S::kHiddenSize, batch, stream_, err)) {
+            return false;
+        }
     } else {
         if (!kernels::add_gated_shared_batch(d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
                                              has_cpu_mask ? d_b_tmp8192_ : nullptr,
@@ -1065,6 +1341,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         if (!cuda_event_record(ev_combine_done_, stream_, err)) return false;
         if (!cuda_event_sync(ev_combine_done_, err)) return false;
         const double g_ms = static_cast<double>(cuda_event_elapsed_ms(ev_router_, ev_gpu_done_));
+        if (cache_policy_v2_) {
+            update_gpu_arm_ema(gpu_base_ms_, gpu_per_hit_ms_, num_unique_hits, g_ms);
+        }
         const double join_gpu_ms = static_cast<double>(cuda_event_elapsed_ms(ev_router_, ev_pre_h2d_));
         const double cpu_bubble_ms = std::max(0.0, static_cast<double>(cuda_event_elapsed_ms(ev_gpu_done_, ev_pre_h2d_)));
         const double ret_comb_ms = std::max(0.0, static_cast<double>(cuda_event_elapsed_ms(ev_pre_h2d_, ev_combine_done_)));
@@ -1087,9 +1366,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
 
     // 6. Phase 3 + Phase 9C Reuse-Gated Round-Boundary Expert Promotion (planned off-path after lm_head!):
-    //    Queues up to 2 qualifying misses per layer; requires proven reuse (miss_cnt >= 2 or recent repeat
-    //    within 32 steps) AND hysteresis margin over the coldest resident VRAM victim to prevent burst thrashing.
-    if (num_unique_misses > 0 && n_slots >= S::kTopK) {
+    //    Under EXTENSA_CACHE_POLICY_V2=1, deferred to apply_deferred_round_bookkeeping() in idle-DDR5 window.
+    if (!defer_bookkeeping && num_unique_misses > 0 && n_slots >= S::kTopK) {
         if (expert_last_miss_step_.size() != S::kTotalExperts) {
             expert_last_miss_step_.assign(S::kTotalExperts, 0u);
         }
@@ -1276,8 +1554,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // promo batch is still in flight on copy_stream_, never stall the next verify round waiting on it!
     if (!drain_round_promotions(/*blocking=*/verify_mode && !promo_nowait, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
-    // Stage 5B: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round!
-    if (verify_mode && free_slot_cursor_ >= active_expert_slots_ && d_expert_to_slot_ != nullptr) {
+    // Stage 5B + B3: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round (or all_vram)!
+    if ((verify_mode || free_slot_cursor_ >= S::kTotalExperts) &&
+        (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
+        d_expert_to_slot_ != nullptr) {
         bool any_ring = false;
         for (const auto& ps : promo_ring_) {
             if (ps.active) { any_ring = true; break; }
@@ -1474,7 +1754,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
             // Stage 4 R4: Immutable GDN conv history during verify_mode (pre-conv QKV saved in d_verify_gdn_conv_in_,
             // exact commit runs once after accept — eliminates 21 MiB small-state snapshot ring!)
-            float* qkv_base = verify_mode
+            float* qkv_base = (verify_mode && d_verify_gdn_qkv_ != nullptr)
                 ? (d_verify_gdn_qkv_ + static_cast<size_t>(gdn_idx) * kMaxVerifyWindow * S::kGdnQkvDim)
                 : d_b_xn_;      // [batch, 8192] free during GDN attention!
             float* gate_base = verify_mode
@@ -1696,10 +1976,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
             if (!dflash2_kernels::moe_combine_post_residual_rmsnorm(
                     d_b_R_, d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
-                    comb.has_cpu_mask ? d_b_tmp8192_ : nullptr,
+                    comb.has_cpu_mask ? static_cast<const void*>(d_b_tmp8192_) : nullptr,
                     comb.has_gpu_mask, comb.has_cpu_mask, d_b_hc_inject_,
                     next_gamma, next_gamma ? d_b_xn_ : nullptr,
-                    S::kHiddenSize, S::kHcCount, eps, batch, stream_, err)) {
+                    S::kHiddenSize, S::kHcCount, eps, batch, stream_, err, comb.cpu_out_f16)) {
                 return false;
             }
         } else if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
@@ -2853,22 +3133,50 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return false;
             if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return false;
             if (gdn_state_fp16_) {
-                if (!kernels::gdn_commit_all_layers_f16(reinterpret_cast<uint16_t*>(d_state_base_),
+                if (d_verify_gdn_qkv_ == nullptr && d_gdn_conv_w_ptrs_ != nullptr) {
+                    if (!kernels::gdn_commit_all_layers_f16_inline(
+                            reinterpret_cast<uint16_t*>(d_state_base_),
+                            gdn_state_layer_stride_elems_,
+                            d_verify_gdn_conv_in_, d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_,
+                            d_gdn_conv_w_ptrs_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                            S::kGdnQkvDim, S::kGdnKeyDim,
+                            S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps,
+                            commit_stream_, err, branch_b_commit)) {
+                        return false;
+                    }
+                } else {
+                    if (!kernels::gdn_commit_all_layers_f16(reinterpret_cast<uint16_t*>(d_state_base_),
+                                                            gdn_state_layer_stride_elems_,
+                                                            d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                                                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                                                            S::kGdnQkvDim, S::kGdnKeyDim,
+                                                            S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, branch_b_commit)) {
+                        return false;
+                    }
+                }
+            } else {
+                if (d_verify_gdn_qkv_ == nullptr && d_gdn_conv_w_ptrs_ != nullptr) {
+                    if (!kernels::gdn_commit_all_layers_inline(
+                            reinterpret_cast<float*>(d_state_base_),
+                            gdn_state_layer_stride_elems_,
+                            d_verify_gdn_conv_in_, d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_,
+                            d_gdn_conv_w_ptrs_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                            S::kNumGdnLayers, kMaxVerifyWindow, accepted,
+                            S::kGdnQkvDim, S::kGdnKeyDim,
+                            S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps,
+                            commit_stream_, err, branch_b_commit)) {
+                        return false;
+                    }
+                } else {
+                    if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_),
                                                         gdn_state_layer_stride_elems_,
                                                         d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
                                                         S::kNumGdnLayers, kMaxVerifyWindow, accepted,
                                                         S::kGdnQkvDim, S::kGdnKeyDim,
                                                         S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, branch_b_commit)) {
-                    return false;
-                }
-            } else {
-                if (!kernels::gdn_commit_all_layers(reinterpret_cast<float*>(d_state_base_),
-                                                    gdn_state_layer_stride_elems_,
-                                                    d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
-                                                    S::kNumGdnLayers, kMaxVerifyWindow, accepted,
-                                                    S::kGdnQkvDim, S::kGdnKeyDim,
-                                                    S::kGdnKeyHeads, S::kGdnValHeads, commit_stream_, err, branch_b_commit)) {
-                    return false;
+                        return false;
+                    }
                 }
             }
             if (!kernels::gdn_commit_conv_hist_all_layers(d_gdn_conv_hist_[0],

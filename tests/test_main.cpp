@@ -48,6 +48,7 @@ int main() {
     test_prefill_phase2_fp4_tc_hc_and_qsa();
     test_prefill_phase7a_fp8_dense_gemm();
     test_prefill_phase7c_dense_floor_kernels();
+    test_v08_b3_b7_vram_cache_parity();
     test_qwen4_vision_and_multimodal();
     test_qwen4_npu_vision();
     test_qwen4_lora_config_and_synthetic_merge();

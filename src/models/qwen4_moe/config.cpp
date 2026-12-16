@@ -85,16 +85,18 @@ DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf
     if (dense_bf16) return pol;
     // Keep sm_61 Pascal (and unknown cc_major == 0 synthetic plans without explicit Blackwell) safe on Q6/MXFP8/FP8.
     if (dev.cc_major > 0 && dev.cc_major < 7) return pol;
-    const bool is_blackwell = (dev.cc_major >= 10);
+    const bool default_shared_nvfp4 = (dev.cc_major >= 8);
     auto read_toggle = [](const char* env_name, bool def_val) -> bool {
         if (const char* v = std::getenv(env_name); v != nullptr && v[0] != '\0') {
             return std::atoi(v) != 0;
         }
         return def_val;
     };
-    pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", is_blackwell);
+    pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", default_shared_nvfp4);
     pol.qsa_nvfp4 = read_toggle("EXTENSA_QSA_NVFP4", false);
+    pol.qsa_qo_nvfp4 = read_toggle("EXTENSA_QSA_QO_NVFP4", false);
     pol.hc_nvfp4 = read_toggle("EXTENSA_HC_NVFP4", false);
+    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", false);
     return pol;
 }
 
@@ -127,21 +129,29 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t nvfp4_num = 9ull;
     const uint64_t nvfp4_den = 16ull;
     const uint64_t q_mult = fp8_dense ? 1 : 2;
+    const bool reclaim = fp8_dense && vram_reclaim_enabled();
     const uint64_t gdn_mat = (static_cast<uint64_t>(S::kNumGdnLayers) *
                              (S::kGdnQkvDim + S::kGdnValDim + S::kGdnValDim) * S::kHiddenSize * q6_num) / q6_den;
-    const uint64_t qsa_weights = static_cast<uint64_t>(S::kNumQsaLayers) *
-                                 (S::kQsaQProjOut + 2 * S::kQsaKvDim + S::kQsaQDim + S::kIdxProjOut) * S::kHiddenSize;
-    const uint64_t qsa_mat = nvfp4.qsa_nvfp4
-                                 ? ((qsa_weights * nvfp4_num) / nvfp4_den)
-                                 : ((qsa_weights * q6_num) / q6_den);
+    const uint64_t qsa_qo_weights = static_cast<uint64_t>(S::kNumQsaLayers) *
+                                    (S::kQsaQProjOut + S::kQsaQDim) * S::kHiddenSize;
+    const uint64_t qsa_rest_weights = static_cast<uint64_t>(S::kNumQsaLayers) *
+                                      (2 * S::kQsaKvDim + S::kIdxProjOut) * S::kHiddenSize;
+    const uint64_t qsa_qo_mat = (nvfp4.qsa_nvfp4 || nvfp4.qsa_qo_nvfp4)
+                                    ? ((qsa_qo_weights * nvfp4_num) / nvfp4_den)
+                                    : ((qsa_qo_weights * q6_num) / q6_den);
+    const uint64_t qsa_rest_mat = nvfp4.qsa_nvfp4
+                                      ? ((qsa_rest_weights * nvfp4_num) / nvfp4_den)
+                                      : ((qsa_rest_weights * q6_num) / q6_den);
+    const uint64_t qsa_mat = qsa_qo_mat + qsa_rest_mat;
     const uint64_t hc_sites = static_cast<uint64_t>(S::kNumLayers * 2 + 1);
     const uint64_t hc_one = static_cast<uint64_t>(S::kHcLowRank) * S::kHcStreamDim;
     const uint64_t hc_down_mat = nvfp4.hc_nvfp4
                                      ? ((hc_sites * hc_one * nvfp4_num) / nvfp4_den)
                                      : ((hc_sites * hc_one * q6_num) / q6_den);
-    const uint64_t hc_up_mat = nvfp4.hc_nvfp4
+    const uint64_t hc_up_mat = (nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4)
                                    ? ((hc_sites * hc_one * nvfp4_num) / nvfp4_den)
-                                   : (hc_sites * hc_one * q_mult);
+                                   : (reclaim ? ((hc_sites * hc_one * q6_num) / q6_den)
+                                              : (hc_sites * hc_one * q_mult));
     const uint64_t hc_mat = hc_down_mat + hc_up_mat;
     const uint64_t shared_weights = static_cast<uint64_t>(S::kNumLayers) *
                                     (3ull * S::kSharedInter * S::kHiddenSize);
@@ -150,9 +160,9 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
                                        static_cast<uint64_t>(S::kNumLayers) * (2ull * S::kSharedInter + S::kHiddenSize) * sizeof(float))
                                     : ((shared_weights * mxfp8_num) / mxfp8_den);
     const uint64_t lm_head_mat = (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * q6_num) / q6_den;
-    // Tightened small BF16/F32 tensors (actual used 81.00 MiB -> 82 MiB, +256 KiB alignment slack when NVFP4 split allocs active).
+    // Tightened small BF16/F32 tensors: 82 MiB baseline -> 58 MiB when router_gate is Q6_32 (-24.4 MiB = +14 slots!).
     const uint64_t nvfp4_align_slack = nvfp4.any() ? (256ull << 10) : 0ull;
-    const uint64_t small_bf16_and_scales = (fp8_dense ? (82ull << 20) : (128ull << 20)) + nvfp4_align_slack;
+    const uint64_t small_bf16_and_scales = (fp8_dense ? (reclaim ? (58ull << 20) : (82ull << 20)) : (128ull << 20)) + nvfp4_align_slack;
     p.dense_vram_bytes = gdn_mat + qsa_mat + hc_mat + shared_mat + lm_head_mat + small_bf16_and_scales;
 
     // Phase 9B GDN recurrent state: FP16 transposed (30 MiB across 30 layers) or FP32 fallback (60 MiB) + conv ring (4 MiB)
@@ -169,8 +179,10 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     // expert slots and spill seamlessly to GPU-mapped pinned host RAM past the hot VRAM KV cap.
     p.qsa_kv_vram_bytes = 2ull << 20;
 
-    // Runtime activations + scratch (with headroom for batched prefill)
-    p.workspace_vram_bytes = 48ull << 20;
+    // Runtime activations + scratch (with headroom for batched prefill).
+    // B6 VRAM reclaim drops d_verify_gdn_qkv_ (-15.0 MiB), trims d_decode_pcie_stage_ (-3.38 MiB),
+    // and shrinks DFlash2 KV ring BF16 -> INT8 (-5.16 MiB) = -23.54 MiB total.
+    p.workspace_vram_bytes = reclaim ? (24ull << 20) : (48ull << 20);
 
     const uint64_t fixed_vram = p.dense_vram_bytes + p.gdn_state_vram_bytes + p.qsa_kv_vram_bytes +
                                 p.workspace_vram_bytes + p.headroom_vram_bytes;
@@ -210,7 +222,9 @@ void print_memory_plan(const MemoryPlan& p, const DeviceInfo& dev) {
             bool first = true;
             if (p.nvfp4_policy.shared_nvfp4) { dense_tag += "sh"; first = false; }
             if (p.nvfp4_policy.qsa_nvfp4) { if (!first) dense_tag += "+"; dense_tag += "qsa"; first = false; }
+            else if (p.nvfp4_policy.qsa_qo_nvfp4) { if (!first) dense_tag += "+"; dense_tag += "qsa_qo"; first = false; }
             if (p.nvfp4_policy.hc_nvfp4) { if (!first) dense_tag += "+"; dense_tag += "hc"; }
+            else if (p.nvfp4_policy.hc_up_nvfp4) { if (!first) dense_tag += "+"; dense_tag += "hc_up"; }
             dense_tag += ")";
         }
     }

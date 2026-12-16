@@ -231,6 +231,7 @@ struct StagingUploader {
         out.rows = expected_rows;
         out.cols = expected_cols;
         out.nvfp4_gscales = nullptr;
+        out.q6_256 = false;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
             if (!h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
@@ -329,7 +330,6 @@ struct StagingUploader {
 
         out.rows = expected_rows;
         out.cols = expected_cols;
-        out.nvfp4_gscales = nullptr;
         if (dense_bf16) {
             out.bf16_ref = static_cast<uint16_t*>(vram.alloc(t->nbytes, 256));
             if (!h2d(out.bf16_ref, ptr, t->nbytes, err)) return false;
@@ -444,6 +444,7 @@ struct StagingUploader {
         out.rows = expected_rows;
         out.cols = expected_cols;
         out.bf16_ref = nullptr;
+        out.q6_256 = false;
         const uint64_t data_b = static_cast<uint64_t>(expected_rows) * (expected_cols >> 1);
         const uint64_t gs_b = static_cast<uint64_t>(expected_rows) * (expected_cols >> 4);
         const uint64_t rs_b = static_cast<uint64_t>(expected_rows) * sizeof(float);
@@ -457,9 +458,45 @@ struct StagingUploader {
         ops::fp8_nvfp4_register(out);
         return true;
     }
+
+    bool load_fp8_as_q6_256(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
+                            ops::Fp8Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
+        if (dense_bf16) {
+            return load_fp8_quant(name, expected_rows, expected_cols, out, err, ptr_override);
+        }
+        const TensorInfo* t = ar.find(name);
+        if (!t) { err = "missing tensor: " + name; return false; }
+        if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
+            static_cast<uint32_t>(t->shape[0]) != expected_rows ||
+            static_cast<uint32_t>(t->shape[1]) != expected_cols) {
+            err = "shape/dtype mismatch for " + name;
+            return false;
+        }
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
+        if (!ptr) return false;
+
+        staging.reset();
+        auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
+        if (!h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
+
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        out.bf16_ref = nullptr;
+        out.nvfp4_gscales = nullptr;
+        out.q6_256 = true;
+        out.data = static_cast<uint8_t*>(vram.alloc(out.q6_256_data_bytes(), 256));
+        out.row_scales = static_cast<float*>(vram.alloc(out.scale_bytes(), 256));
+        if (!ops::quantize_bf16_to_q6_256(tmp_dev, out.data, out.row_scales,
+                                          expected_rows, expected_cols, err)) {
+            return false;
+        }
+        ops::fp8_nvfp4_register(out);
+        return true;
+    }
 };
 
-enum class DenseKind : uint8_t { Q6, Q6Nvfp4, FP8, Fp8Nvfp4, MXFP8, MxFp8Nvfp4, BF16Raw, F32Vec };
+enum class DenseKind : uint8_t { Q6, Q6Nvfp4, FP8, Fp8Nvfp4, Fp8Q6256, MXFP8, MxFp8Nvfp4, BF16Raw, F32Vec };
 
 struct DenseLoadTask {
     DenseKind kind{DenseKind::Q6};
@@ -1177,15 +1214,22 @@ bool Qwen4Weights::load(const std::string& model_dir,
             }
             StagingUploader up{ar, dense_vram, staging, dense_bf16, lora.is_loaded() ? &lora : nullptr, nullptr};
 
+            const bool reclaim = !dense_bf16 && vram_reclaim_enabled();
             auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
                 if (nvfp4.hc_nvfp4) {
                     if (!up.load_q6_as_nvfp4(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
                         return false;
-                    if (!up.load_fp8_as_nvfp4(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
-                        return false;
                 } else {
                     if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
                         return false;
+                }
+                if (nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4) {
+                    if (!up.load_fp8_as_nvfp4(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
+                        return false;
+                } else if (reclaim) {
+                    if (!up.load_fp8_as_q6_256(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
+                        return false;
+                } else {
                     if (!up.load_fp8_quant(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
                         return false;
                 }
@@ -1217,22 +1261,29 @@ bool Qwen4Weights::load(const std::string& model_dir,
                     if (!up.load_f32_vec(ap + ".norm.weight", F32Transform::Identity, lw.gdn_norm, err)) return false;
                 } else {
                     const std::string ap = lp + ".self_attn";
-                    auto load_qsa_mat = [&](const std::string& n, uint32_t r, uint32_t c, ops::Q6Matrix& m) {
-                        return nvfp4.qsa_nvfp4 ? up.load_q6_as_nvfp4(n, r, c, m, err)
-                                               : up.load_q6_quant(n, r, c, m, err);
+                    auto load_qsa_mat = [&](const std::string& n, uint32_t r, uint32_t c, ops::Q6Matrix& m, bool is_qo) {
+                        const bool use_fp4 = nvfp4.qsa_nvfp4 || (is_qo && nvfp4.qsa_qo_nvfp4);
+                        return use_fp4 ? up.load_q6_as_nvfp4(n, r, c, m, err)
+                                       : up.load_q6_quant(n, r, c, m, err);
                     };
-                    if (!load_qsa_mat(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q)) return false;
-                    if (!load_qsa_mat(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k)) return false;
-                    if (!load_qsa_mat(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v)) return false;
-                    if (!load_qsa_mat(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o)) return false;
-                    if (!load_qsa_mat(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk)) return false;
+                    if (!load_qsa_mat(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, true)) return false;
+                    if (!load_qsa_mat(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k, false)) return false;
+                    if (!load_qsa_mat(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v, false)) return false;
+                    if (!load_qsa_mat(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, true)) return false;
+                    if (!load_qsa_mat(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk, false)) return false;
                     if (!up.load_f32_vec(ap + ".q_norm.weight", F32Transform::AddOne, lw.qsa_q_norm, err)) return false;
                     if (!up.load_f32_vec(ap + ".k_norm.weight", F32Transform::AddOne, lw.qsa_k_norm, err)) return false;
                     if (!up.load_f32_vec(ap + ".indexer.q_layernorm.weight", F32Transform::AddOne, lw.idx_q_ln, err)) return false;
                     if (!up.load_f32_vec(ap + ".indexer.k_layernorm.weight", F32Transform::AddOne, lw.idx_k_ln, err)) return false;
                 }
 
-                if (!up.load_bf16_raw(lp + ".mlp.gate.weight", lw.router_gate, err)) return false;
+                if (reclaim) {
+                    lw.router_gate = nullptr;
+                    if (!up.load_q6_quant(lp + ".mlp.gate.weight", S::kNumExperts, S::kHiddenSize, lw.router_gate_q6, err)) return false;
+                } else {
+                    lw.router_gate_q6 = {};
+                    if (!up.load_bf16_raw(lp + ".mlp.gate.weight", lw.router_gate, err)) return false;
+                }
                 auto load_sh_mat = [&](const std::string& n, uint32_t r, uint32_t c, ops::MxFp8Matrix& m) {
                     return nvfp4.shared_nvfp4 ? up.load_mxfp8_as_nvfp4(n, r, c, m, err)
                                               : up.load_mxfp8_quant(n, r, c, m, err);
@@ -1327,9 +1378,11 @@ bool Qwen4Weights::load(const std::string& model_dir,
             t.dst_q6 = &dst;
             return add_dense(std::move(t));
         };
-        auto add_fp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Fp8Matrix& dst, bool as_nvfp4 = false) -> bool {
+        const bool reclaim = !dense_bf16 && vram_reclaim_enabled();
+        auto add_fp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Fp8Matrix& dst,
+                           bool as_nvfp4 = false, bool as_q6_256 = false) -> bool {
             DenseLoadTask t;
-            t.kind = as_nvfp4 ? DenseKind::Fp8Nvfp4 : DenseKind::FP8;
+            t.kind = as_nvfp4 ? DenseKind::Fp8Nvfp4 : (as_q6_256 ? DenseKind::Fp8Q6256 : DenseKind::FP8);
             t.name = name;
             t.rows = rows;
             t.cols = cols;
@@ -1362,7 +1415,8 @@ bool Qwen4Weights::load(const std::string& model_dir,
         };
         auto add_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
             if (!add_q6(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, nvfp4.hc_nvfp4)) return false;
-            if (!add_fp8(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, nvfp4.hc_nvfp4)) return false;
+            const bool up_fp4 = nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4;
+            if (!add_fp8(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, up_fp4, !up_fp4 && reclaim)) return false;
             if (!add_f32(prefix + ".hc_norm.weight", F32Transform::AddOne, hc.hc_norm)) return false;
             if (has_inject) {
                 if (!add_bf16(prefix + ".block_inject_weight.weight", hc.block_inject)) return false;
@@ -1391,10 +1445,11 @@ bool Qwen4Weights::load(const std::string& model_dir,
                 if (!add_f32(ap + ".norm.weight", F32Transform::Identity, lw.gdn_norm)) return false;
             } else {
                 const std::string ap = lp + ".self_attn";
-                if (!add_q6(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, nvfp4.qsa_nvfp4)) return false;
+                const bool qo_fp4 = nvfp4.qsa_nvfp4 || nvfp4.qsa_qo_nvfp4;
+                if (!add_q6(ap + ".q_proj.weight", S::kQsaQProjOut, S::kHiddenSize, lw.qsa_q, qo_fp4)) return false;
                 if (!add_q6(ap + ".k_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_k, nvfp4.qsa_nvfp4)) return false;
                 if (!add_q6(ap + ".v_proj.weight", S::kQsaKvDim, S::kHiddenSize, lw.qsa_v, nvfp4.qsa_nvfp4)) return false;
-                if (!add_q6(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, nvfp4.qsa_nvfp4)) return false;
+                if (!add_q6(ap + ".o_proj.weight", S::kHiddenSize, S::kQsaQDim, lw.qsa_o, qo_fp4)) return false;
                 if (!add_q6(ap + ".indexer.index_qk_proj.weight", S::kIdxProjOut, S::kHiddenSize, lw.idx_qk, nvfp4.qsa_nvfp4)) return false;
                 if (!add_f32(ap + ".q_norm.weight", F32Transform::AddOne, lw.qsa_q_norm)) return false;
                 if (!add_f32(ap + ".k_norm.weight", F32Transform::AddOne, lw.qsa_k_norm)) return false;
@@ -1402,7 +1457,13 @@ bool Qwen4Weights::load(const std::string& model_dir,
                 if (!add_f32(ap + ".indexer.k_layernorm.weight", F32Transform::AddOne, lw.idx_k_ln)) return false;
             }
 
-            if (!add_bf16(lp + ".mlp.gate.weight", lw.router_gate)) return false;
+            if (reclaim) {
+                lw.router_gate = nullptr;
+                if (!add_q6(lp + ".mlp.gate.weight", S::kNumExperts, S::kHiddenSize, lw.router_gate_q6)) return false;
+            } else {
+                lw.router_gate_q6 = {};
+                if (!add_bf16(lp + ".mlp.gate.weight", lw.router_gate)) return false;
+            }
             if (!add_mxfp8(lp + ".mlp.shared_expert.gate_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_gate, nvfp4.shared_nvfp4)) return false;
             if (!add_mxfp8(lp + ".mlp.shared_expert.up_proj.weight", S::kSharedInter, S::kHiddenSize, lw.shared_up, nvfp4.shared_nvfp4)) return false;
             if (!add_mxfp8(lp + ".mlp.shared_expert.down_proj.weight", S::kHiddenSize, S::kSharedInter, lw.shared_down, nvfp4.shared_nvfp4)) return false;
@@ -1551,6 +1612,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
                             break;
                         case DenseKind::Fp8Nvfp4:
                             dense_ok = up.load_fp8_as_nvfp4(dt.name, dt.rows, dt.cols, *dt.dst_fp8, err, ptr_ov);
+                            break;
+                        case DenseKind::Fp8Q6256:
+                            dense_ok = up.load_fp8_as_q6_256(dt.name, dt.rows, dt.cols, *dt.dst_fp8, err, ptr_ov);
                             break;
                         case DenseKind::MXFP8:
                             dense_ok = up.load_mxfp8_quant(dt.name, dt.rows, dt.cols, *dt.dst_mxfp8, err, ptr_ov);
