@@ -1033,34 +1033,17 @@ __global__ void moe_router_top8_kernel(const float* __restrict__ logits,
     int32_t* id_out = ids + static_cast<size_t>(b) * 8u;
     float* w_out = weights + static_cast<size_t>(b) * 8u;
     const uint32_t lane = threadIdx.x;
-    float vals[8];
-    float mx = -FLT_MAX;
-#pragma unroll
-    for (uint32_t i = 0; i < 8u; ++i) {
-        vals[i] = lr[lane + i * 32u];
-        mx = fmaxf(mx, vals[i]);
-    }
-    mx = warp_max(mx);
-
-    float sum = 0.0f;
-#pragma unroll
-    for (uint32_t i = 0; i < 8u; ++i) {
-        vals[i] = expf(vals[i] - mx);
-        sum += vals[i];
-    }
-    const float inv_sum = 1.0f / warp_sum(sum);
     uint64_t keys[8];
     uint64_t lane_best = 0ull;
 #pragma unroll
     for (uint32_t i = 0; i < 8u; ++i) {
-        vals[i] *= inv_sum;
-        if (isnan(vals[i])) vals[i] = -FLT_MAX;
-        keys[i] = f32_id_order_key(vals[i], lane + i * 32u);
+        float v = lr[lane + i * 32u];
+        if (isnan(v)) v = -FLT_MAX;
+        keys[i] = f32_id_order_key(v, lane + i * 32u);
         if (keys[i] > lane_best) lane_best = keys[i];
     }
 
-    float sel_w = 0.0f;
-    float sel_sum = 0.0f;
+    float sel_logit = -FLT_MAX;
     for (uint32_t rank = 0; rank < 8u; ++rank) {
         uint64_t best_k = lane_best;
 #pragma unroll
@@ -1079,11 +1062,18 @@ __global__ void moe_router_top8_kernel(const float* __restrict__ logits,
                 if (keys[i] > lane_best) lane_best = keys[i];
             }
             id_out[rank] = best_id;
-            sel_sum += best_v;
         }
-        if (rank == lane) sel_w = best_v;
+        if (rank == lane) sel_logit = best_v;
     }
-    sel_sum = fmaxf(warp_sum(sel_sum), 6.103515625e-5f);
+    // Top-8-before-softmax: strict monotonicity of exp(x - m) / Z cancels Z across the top-8
+    // renormalization, cutting 256 expf() calls down to 8 while preserving exact expert IDs.
+    const float max_l = __shfl_sync(0xffffffffu, sel_logit, 0, 32);
+    float sel_w = (lane < 8u) ? expf(sel_logit - max_l) : 0.0f;
+    float sel_sum = sel_w;
+    sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 4, 32);
+    sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 2, 32);
+    sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 1, 32);
+    sel_sum = fmaxf(sel_sum, 6.103515625e-5f);
     if (lane < 8u) {
         w_out[lane] = sel_w / sel_sum;
     }

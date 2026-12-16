@@ -65,7 +65,7 @@ float draft_shaping_top_p() {
 bool causal_trim_enabled() {
     const char* env = std::getenv("EXTENSA_CAUSAL_TRIM");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;  // Opt-in: live 8 GB RTX 5060 A/B showed V=8 MOE_STREAM8 outperforms trimmed V
 }
 
 float causal_trim_tau(bool greedy) {

@@ -589,8 +589,22 @@ inline void run_all_prefill_moe_tests() {
     void* stream = nullptr;
     EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
     test_l2_discard_safety(stream);
+#ifndef _WIN32
+    const char* prev_2t = std::getenv("EXTENSA_MOE_PREFILL_FP4_2TERM");
+    const std::string prev_2t_s = prev_2t ? prev_2t : "";
+    const char* prev_hc = std::getenv("EXTENSA_PREFILL_HC_FP8TC");
+    const std::string prev_hc_s = prev_hc ? prev_hc : "";
+    setenv("EXTENSA_MOE_PREFILL_FP4_2TERM", "1", 1);
+    setenv("EXTENSA_PREFILL_HC_FP8TC", "1", 1);
+#endif
     test_moe_prefill_fp4_2term(stream);
     test_hc_prefill_fp8tc(stream);
+#ifndef _WIN32
+    if (prev_2t) setenv("EXTENSA_MOE_PREFILL_FP4_2TERM", prev_2t_s.c_str(), 1);
+    else unsetenv("EXTENSA_MOE_PREFILL_FP4_2TERM");
+    if (prev_hc) setenv("EXTENSA_PREFILL_HC_FP8TC", prev_hc_s.c_str(), 1);
+    else unsetenv("EXTENSA_PREFILL_HC_FP8TC");
+#endif
     cuda_stream_destroy(stream);
 }
 

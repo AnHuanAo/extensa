@@ -2016,6 +2016,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gparams.rope_delta = rope_delta_;
         if (!decode_graphs_.update_round_params(gparams, stream_, err)) return false;
 
+        const bool use_gpu_q8_f16_key = (!all_vram_g && cache_policy_v2_ && verify_mode &&
+                                         d_b_q8_pkt_ != nullptr && h_b_q8_pkt_ != nullptr &&
+                                         h_b_cpu_out_f16_ != nullptr && cpu_pool_.moe_v2_enabled() &&
+                                         !(igpu_enabled_ && vk_igpu_.is_ready()));
         gkey = DecodeGraphKey{batch,
                               q4_kv_,
                               gdn_state_fp16_,
@@ -2026,7 +2030,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                               ops::hc_1launch_enabled(),
                               blas_.is_sm61(),
                               d_idx_scores_,
-                              stream_};
+                              stream_,
+                              d_kv_page_ptrs_,
+                              d_idx_page_ptrs_,
+                              d_verify_gdn_qkv_,
+                              use_gpu_q8_f16_key,
+                              /*gdn_deferred_fold=*/false};
 
         if (all_vram_g && fuse_v2) {
             if (!ensure_ple_batch_ready()) return false;

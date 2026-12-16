@@ -632,6 +632,27 @@ bool gdn_wy_state_and_out_f16io(void* state_dev,
                                 std::string& err,
                                 bool write_state = true);
 
+// v0.8 Track D3: Unified FP16-QKV / FP16-out GDN WY prefill (dispatches Chunk-64 V4 when
+// EXTENSA_GDN_WY_V4=1 on sm_120a, falling back cleanly to Chunk-32 V3 prep+state_and_out).
+bool gdn_wy_prefill_f16io(void* state_dev,
+                          bool state_is_fp16,
+                          const uint16_t* qkv_f16_dev,
+                          const float* alpha_dev,
+                          const float* beta_in_dev,
+                          const float* dt_bias_dev,
+                          const float* a_negexp_dev,
+                          void* scratch_dev,
+                          uint16_t* out_f16_dev,
+                          uint32_t batch,
+                          uint32_t qkv_stride,
+                          uint32_t key_dim,
+                          uint32_t h_k,
+                          uint32_t h_v,
+                          float eps,
+                          void* stream,
+                          std::string& err,
+                          bool write_state = true);
+
 // End-to-end 2-pass WY GDN prefill (FP32 state [h_v, 128(K), 128(V)]):
 // gdn_wy_prep + gdn_wy_state_and_out + optional gdn_out_norm_gate.
 bool gdn_wy_prefill(float* state_dev,

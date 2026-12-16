@@ -1,5 +1,6 @@
 #include "ops_common.cuh"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
+#include "extensa/models/qwen4_moe/gdn_prefill_v4.cuh"
 
 #include <atomic>
 #include <cstdlib>
@@ -3880,6 +3881,9 @@ uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v, int force_le
     if (resolve_wy_legacy(force_legacy)) {
         return GdnWyScratchLayout::compute(batch, h_v).total_bytes;
     }
+    if (gdn_v4::gdn_wy_use_v4()) {
+        return gdn_v4::gdn_wy_v4_scratch_bytes(batch, h_v);
+    }
     return GdnWyV2ScratchLayout::compute(batch, h_v).total_bytes;
 }
 
@@ -4200,5 +4204,35 @@ bool gdn_wy_prefill_f16(uint16_t* state_f16_dev,
 }
 
 
+
+bool gdn_wy_prefill_f16io(void* state_dev,
+                          bool state_is_fp16,
+                          const uint16_t* qkv_f16_dev,
+                          const float* alpha_dev,
+                          const float* beta_in_dev,
+                          const float* dt_bias_dev,
+                          const float* a_negexp_dev,
+                          void* scratch_dev,
+                          uint16_t* out_f16_dev,
+                          uint32_t batch,
+                          uint32_t qkv_stride,
+                          uint32_t key_dim,
+                          uint32_t h_k,
+                          uint32_t h_v,
+                          float eps,
+                          void* stream,
+                          std::string& err,
+                          bool write_state) {
+    if (gdn_v4::gdn_wy_use_v4() && h_k > 0u && (h_v / h_k) <= 2u) {
+        return gdn_v4::gdn_wy_v4_prefill_f16io(
+            state_dev, state_is_fp16, qkv_f16_dev, alpha_dev, beta_in_dev,
+            dt_bias_dev, a_negexp_dev, scratch_dev, out_f16_dev,
+            batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err, write_state);
+    }
+    return gdn_wy_prep_f16in(qkv_f16_dev, alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
+                             scratch_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err) &&
+           gdn_wy_state_and_out_f16io(state_dev, state_is_fp16, scratch_dev, out_f16_dev,
+                                      batch, h_v, stream, err, write_state);
+}
 
 }  // namespace extensa::models::qwen4_moe::kernels

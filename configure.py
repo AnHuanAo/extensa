@@ -42,6 +42,12 @@ TEST_CXX = [
     "tests/test_inkling2.cpp",
 ]
 
+TEST_CU_BY_MODEL = {
+    "qwen4_moe": [
+        "tests/test_prefill_qsa.cu",
+    ],
+}
+
 MODEL_SOURCES = {
     "qwen4_moe": {
         "cxx": [
@@ -380,6 +386,11 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
         obj = f"build/obj/{src}.obj"
         test_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
+    for m in models:
+        for src in TEST_CU_BY_MODEL.get(m, []):
+            obj = f"build/obj/{src}.obj"
+            test_objs.append(obj)
+            lines.append(f"build {obj}: cu {src}")
     lines.append("")
     lines.append(f"build build/extensa.exe: link {main_obj} {' '.join(lib_objs)}")
     lines.append(f"build build/extensa-test.exe: link {' '.join(test_objs)} {' '.join(lib_objs)}")
@@ -475,6 +486,11 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines):
         obj = f"build/obj/{src}.o"
         test_objs.append(obj)
         lines.append(f"build {obj}: cxx {src}")
+    for m in models:
+        for src in TEST_CU_BY_MODEL.get(m, []):
+            obj = f"build/obj/{src}.o"
+            test_objs.append(obj)
+            lines.append(f"build {obj}: cu {src}")
     lines.append("")
     lines.append(f"build build/extensa: link {main_obj} {' '.join(lib_objs)}")
     lines.append(f"build build/extensa-test: link {' '.join(test_objs)} {' '.join(lib_objs)}")

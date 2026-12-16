@@ -8135,7 +8135,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
 
     // 5. Causal Confidence Verify Trimming (0% lookahead bias 60k-draw TVD + greedy trim checks)
     {
-        if (!std::getenv("EXTENSA_CAUSAL_TRIM")) EXTENSA_ASSERT(causal_trim_enabled());
+        if (!std::getenv("EXTENSA_CAUSAL_TRIM")) EXTENSA_ASSERT(!causal_trim_enabled());
         // Greedy trimming checks
         const float g_conf_hi[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
         EXTENSA_ASSERT(compute_causal_trim_window(g_conf_hi, g_conf_hi, 8u, true, 0.25f, 2u) == 8u);

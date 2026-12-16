@@ -1,5 +1,8 @@
 #include "test_common.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "test_prefill_moe.hpp"
+#endif
 
 namespace extensa::ops {
 void set_moe_stream8_override(int mode);
@@ -5532,6 +5535,7 @@ void test_blackwell_graph_d3_d5_parity() {
     }
 
     cuda_stream_destroy(stream);
+    extensa::test_prefill_moe::run_all_prefill_moe_tests();
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

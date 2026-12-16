@@ -1891,13 +1891,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                                   lw.gdn_conv1d, d_qkv_conv_f16, sc, S::kGdnQkvDim,
                                                                                   stream_, err))
                                 return fail();
-                            if (!kernels::gdn_wy_prep_f16in(d_qkv_conv_f16, d_in_a, d_in_b, lw.gdn_dt_bias, lw.gdn_a_negexp,
-                                                            d_wy_scratch_super, sc, S::kGdnQkvDim, S::kGdnKeyDim,
-                                                            S::kGdnKeyHeads, S::kGdnValHeads, eps, stream_, err))
-                                return fail();
-                            if (!kernels::gdn_wy_state_and_out_f16io(d_gdn_state_[gdn_idx], gdn_state_fp16_,
-                                                                     d_wy_scratch_super, d_gdn_raw_f16,
-                                                                     sc, S::kGdnValHeads, stream_, err, /*write_state=*/true))
+                            if (!kernels::gdn_wy_prefill_f16io(d_gdn_state_[gdn_idx], gdn_state_fp16_,
+                                                               d_qkv_conv_f16, d_in_a, d_in_b,
+                                                               lw.gdn_dt_bias, lw.gdn_a_negexp,
+                                                               d_wy_scratch_super, d_gdn_raw_f16,
+                                                               sc, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                               S::kGdnKeyHeads, S::kGdnValHeads,
+                                                               eps, stream_, err, /*write_state=*/true))
                                 return fail();
                             if (!kernels::gdn_out_norm_gate_f16in_bf16z_to_fp8(d_gdn_raw_f16, d_z_super_bf16, lw.gdn_norm,
                                                                                d_out_in_fp8, d_out_in_sc,

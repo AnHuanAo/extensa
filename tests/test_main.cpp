@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
     test_prefill_phase7c_dense_floor_kernels();
     test_v08_b3_b7_vram_cache_parity();
     test_blackwell_graph_d3_d5_parity();
+    test_prefill_qsa_gdn_v4();
     test_qwen4_vision_and_multimodal();
     test_qwen4_npu_vision();
     test_qwen4_lora_config_and_synthetic_merge();

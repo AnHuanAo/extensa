@@ -22,7 +22,7 @@ bool stoch_ema_enabled();      // EXTENSA_STOCH_EMA (default = stoch_calib_enabl
 bool draft_shaping_enabled();     // EXTENSA_DRAFT_SHAPING (default 1): 0.6 temp scale + 0.9 top-p on k_cand=16
 float draft_shaping_scale();      // EXTENSA_DRAFT_SCALE (default 0.6)
 float draft_shaping_top_p();      // EXTENSA_DRAFT_TOPP (default 0.9)
-bool causal_trim_enabled();       // EXTENSA_CAUSAL_TRIM (default 1): causal prefix-confidence verify trim
+bool causal_trim_enabled();       // EXTENSA_CAUSAL_TRIM (default 0, opt-in): causal prefix-confidence verify trim
 float causal_trim_tau(bool greedy);  // EXTENSA_TRIM_TAU (0.35 sampled) / EXTENSA_TRIM_TAU_GREEDY (0.25 greedy)
 uint32_t causal_trim_kmin();      // EXTENSA_TRIM_KMIN (default 2 drafts -> V>=3; kmin=1 -> V>=2)
 

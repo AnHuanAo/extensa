@@ -7517,7 +7517,7 @@ bool prefill_hc_fp8tc_enabled() {
     if (const char* env_v = std::getenv("EXTENSA_PREFILL_HC_FP8TC"); env_v && env_v[0] != '\0') {
         return std::atoi(env_v) != 0;
     }
-    return s_cc >= 100;  // Default ON on Blackwell sm_100+/sm_120a, opt-in on Ada sm_89
+    return false;  // Opt-in: live 8.4K RTX 5060 A/B showed cublasLt FP8 HC faster by ~25-36 ms
 }
 
 bool hc_up_silu_mix_quant_prefill_fp8_tc(const Fp8Matrix& up,

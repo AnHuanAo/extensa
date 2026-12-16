@@ -3867,8 +3867,9 @@ bool moe_prefill_fp4_2term_enabled() {
 #if !EXTENSA_HAVE_CUDA_FP4
     return false;
 #else
-    if (const char* env_v = std::getenv("EXTENSA_MOE_PREFILL_FP4_2TERM"); env_v && env_v[0] != '\0') {
-        if (std::atoi(env_v) == 0) return false;
+    const char* env_v = std::getenv("EXTENSA_MOE_PREFILL_FP4_2TERM");
+    if (env_v == nullptr || env_v[0] == '\0' || std::atoi(env_v) == 0) {
+        return false;  // Opt-in higher-precision 2-term NVFP4 prefill (default 1-term fp4tc already passes KLD <= 0.025)
     }
     static int s_is_blackwell = -1;
     if (s_is_blackwell < 0) {
