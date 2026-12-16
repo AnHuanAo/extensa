@@ -105,11 +105,23 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
 // Idempotent; no-op on sm_61 or bf16_ref. All gemv_q6* functions transparently dispatch bit-plane matrices.
 bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err);
 bool q6_is_bitplane(const Q6Matrix& w);
+bool q6_is_bitplane_hi4(const Q6Matrix& w);
+bool q6_is_bitplane_hi3(const Q6Matrix& w);
 void q6_unregister_bitplane(const void* blocks_ptr);
 void q6_clear_bitplane_registry();
 
 // Runtime toggle for Phase 9A bit-exact screened lm_head (EXTENSA_SCREENED_LMHEAD=1/0, default 1).
 bool screened_lmhead_enabled();
+
+// Runtime toggle for D5b exact ||r||_2 Cauchy-Schwarz 3-bit (hi3+gs / lo3) screened lm_head
+// (EXTENSA_LMHEAD_R2=1/0, default 1). Override: <0 = env/default, 0 = legacy hi4, >0 = hi3 + R_err.
+bool lmhead_r2_enabled();
+void lmhead_r2_set_override(int mode);
+
+// Runtime toggle for D5a wave-matched 1-launch fused decode HC + FP8-TC + PDL
+// (EXTENSA_HC_1LAUNCH=1/0, default 1). Override: <0 = env/default, 0 = 2-launch, >0 = 1-launch.
+bool hc_1launch_enabled();
+void hc_1launch_set_override(int mode);
 
 // Scratch bytes required for bit-exact screened Q6_32 lm_head argmax or top-K (chunked at min(max_batch, 8)).
 uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows,

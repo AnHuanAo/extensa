@@ -843,7 +843,11 @@ void PinnedArena::release() {
 }
 
 bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::string& err) {
-    return check_cuda(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(H2D)", err);
+    if (!check_cuda(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(H2D)", err)) {
+        return false;
+    }
+    // Small H2D copies (<= 64 KB) return asynchronously on stream 0 before device visibility on non-blocking streams.
+    return check_cuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(H2D)", err);
 }
 
 bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::string& err) {
@@ -956,6 +960,21 @@ bool cuda_event_record(void* event, void* stream, std::string& err) {
                       "cudaEventRecord", err);
 }
 
+bool cuda_event_record_external(void* event, void* stream, std::string& err) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap_st) == cudaSuccess &&
+        cap_st == cudaStreamCaptureStatusActive) {
+        return check_cuda(cudaEventRecordWithFlags(static_cast<cudaEvent_t>(event),
+                                                   static_cast<cudaStream_t>(stream),
+                                                   cudaEventRecordExternal),
+                          "cudaEventRecordWithFlags(External)", err);
+    }
+#endif
+    return check_cuda(cudaEventRecord(static_cast<cudaEvent_t>(event), static_cast<cudaStream_t>(stream)),
+                      "cudaEventRecord", err);
+}
+
 bool cuda_event_sync(void* event, std::string& err) {
     const auto ev = static_cast<cudaEvent_t>(event);
     if (ops::cpu_low_power_cuda_wait_enabled()) {
@@ -1006,6 +1025,188 @@ bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, st
     if (!check_cuda(st, "cudaGraphInstantiate", err)) return false;
     out_graph_exec = static_cast<void*>(exec);
     return true;
+}
+
+namespace {
+bool get_graph_leaf_nodes(cudaGraph_t graph, std::vector<cudaGraphNode_t>& out_leaves, std::string& err) {
+    out_leaves.clear();
+    size_t num_nodes = 0;
+    if (!check_cuda(cudaGraphGetNodes(graph, nullptr, &num_nodes), "cudaGraphGetNodes(count)", err)) return false;
+    if (num_nodes == 0) return true;
+    std::vector<cudaGraphNode_t> nodes(num_nodes);
+    if (!check_cuda(cudaGraphGetNodes(graph, nodes.data(), &num_nodes), "cudaGraphGetNodes", err)) return false;
+    for (size_t i = 0; i < num_nodes; ++i) {
+        size_t num_dep = 0;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+        if (!check_cuda(cudaGraphNodeGetDependentNodes(nodes[i], nullptr, nullptr, &num_dep),
+                        "cudaGraphNodeGetDependentNodes", err)) {
+            return false;
+        }
+#else
+        if (!check_cuda(cudaGraphNodeGetDependentNodes(nodes[i], nullptr, &num_dep),
+                        "cudaGraphNodeGetDependentNodes", err)) {
+            return false;
+        }
+#endif
+        if (num_dep == 0) {
+            out_leaves.push_back(nodes[i]);
+        }
+    }
+    return true;
+}
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+__global__ void cuda_graph_set_cond_from_u32_kernel(cudaGraphConditionalHandle handle,
+                                                    const uint32_t* __restrict__ flag_u32) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if (threadIdx.x == 0u && blockIdx.x == 0u) {
+        const unsigned int v = (flag_u32 != nullptr && *flag_u32 != 0u) ? 1u : 0u;
+        cudaGraphSetConditional(handle, v);
+    }
+#else
+    (void) handle;
+    (void) flag_u32;
+#endif
+}
+#endif
+}  // namespace
+
+bool cuda_graph_conditionals_supported() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    int dev = 0;
+    int cc_major = 0;
+    int drv_ver = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    if (cudaDriverGetVersion(&drv_ver) != cudaSuccess) return false;
+    return (cc_major >= 7 && drv_ver >= 12080);
+#else
+    return false;
+#endif
+}
+
+bool cuda_graph_create(void*& out_graph, std::string& err) {
+    out_graph = nullptr;
+    cudaGraph_t g = nullptr;
+    if (!check_cuda(cudaGraphCreate(&g, 0), "cudaGraphCreate", err)) return false;
+    out_graph = static_cast<void*>(g);
+    return true;
+}
+
+void cuda_graph_destroy(void* graph) {
+    if (graph != nullptr) {
+        cudaGraphDestroy(static_cast<cudaGraph_t>(graph));
+    }
+}
+
+bool cuda_graph_instantiate(void* graph, void*& out_graph_exec, std::string& err) {
+    out_graph_exec = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    if (!check_cuda(cudaGraphInstantiate(&exec, static_cast<cudaGraph_t>(graph), nullptr, nullptr, 0),
+                    "cudaGraphInstantiate", err)) {
+        return false;
+    }
+    out_graph_exec = static_cast<void*>(exec);
+    return true;
+}
+
+bool cuda_stream_begin_capture_to_graph(void* stream, void* graph, std::string& err) {
+    auto g = static_cast<cudaGraph_t>(graph);
+    std::vector<cudaGraphNode_t> leaves;
+    if (!get_graph_leaf_nodes(g, leaves, err)) return false;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+    return check_cuda(cudaStreamBeginCaptureToGraph(static_cast<cudaStream_t>(stream),
+                                                    g,
+                                                    leaves.empty() ? nullptr : leaves.data(),
+                                                    nullptr,
+                                                    leaves.size(),
+                                                    cudaStreamCaptureModeRelaxed),
+                      "cudaStreamBeginCaptureToGraph", err);
+#else
+    (void) stream;
+    (void) leaves;
+    err = "cudaStreamBeginCaptureToGraph requires CUDA >= 12.3";
+    return false;
+#endif
+}
+
+bool cuda_stream_end_capture_to_graph(void* stream, std::string& err) {
+    cudaGraph_t dummy = nullptr;
+    return check_cuda(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &dummy),
+                      "cudaStreamEndCapture(toGraph)", err);
+}
+
+bool cuda_graph_add_if_node(void* graph,
+                            const uint32_t* flag_u32_dev,
+                            bool want_else,
+                            void*& out_if_graph,
+                            void*& out_else_graph,
+                            std::string& err) {
+    out_if_graph = nullptr;
+    out_else_graph = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (!cuda_graph_conditionals_supported()) {
+        err = "CUDA conditional graph nodes not supported on this device/driver";
+        return false;
+    }
+    auto g = static_cast<cudaGraph_t>(graph);
+    std::vector<cudaGraphNode_t> leaves;
+    if (!get_graph_leaf_nodes(g, leaves, err)) return false;
+
+    cudaGraphConditionalHandle handle{};
+    if (!check_cuda(cudaGraphConditionalHandleCreate(&handle, g, 0u, cudaGraphCondAssignDefault),
+                    "cudaGraphConditionalHandleCreate", err)) {
+        return false;
+    }
+
+    const uint32_t* flag_arg = flag_u32_dev;
+    void* kparams[2] = {&handle, &flag_arg};
+    cudaKernelNodeParams kp{};
+    kp.func = reinterpret_cast<void*>(cuda_graph_set_cond_from_u32_kernel);
+    kp.gridDim = dim3(1u);
+    kp.blockDim = dim3(1u);
+    kp.sharedMemBytes = 0u;
+    kp.kernelParams = kparams;
+    kp.extra = nullptr;
+
+    cudaGraphNode_t set_node = nullptr;
+    if (!check_cuda(cudaGraphAddKernelNode(&set_node,
+                                           g,
+                                           leaves.empty() ? nullptr : leaves.data(),
+                                           leaves.size(),
+                                           &kp),
+                    "cudaGraphAddKernelNode(set_cond)", err)) {
+        return false;
+    }
+
+    cudaGraphNodeParams cnp{};
+    cnp.type = cudaGraphNodeTypeConditional;
+    cnp.conditional.handle = handle;
+    cnp.conditional.type = cudaGraphCondTypeIf;
+    cnp.conditional.size = want_else ? 2u : 1u;
+    cnp.conditional.ctx = nullptr;
+
+    cudaGraphNode_t cond_node = nullptr;
+    if (!check_cuda(cudaGraphAddNode(&cond_node, g, &set_node, nullptr, 1, &cnp),
+                    "cudaGraphAddNode(ConditionalIf)", err)) {
+        return false;
+    }
+    if (cnp.conditional.phGraph_out == nullptr) {
+        err = "cudaGraphAddNode(ConditionalIf) returned null phGraph_out";
+        return false;
+    }
+    out_if_graph = static_cast<void*>(cnp.conditional.phGraph_out[0]);
+    if (want_else) {
+        out_else_graph = static_cast<void*>(cnp.conditional.phGraph_out[1]);
+    }
+    return true;
+#else
+    (void) graph;
+    (void) flag_u32_dev;
+    (void) want_else;
+    err = "CUDA conditional graph nodes require CUDA >= 12.8";
+    return false;
+#endif
 }
 
 bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err) {

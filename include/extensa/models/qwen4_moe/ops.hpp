@@ -830,7 +830,8 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  QsaKvView kv = {},
                                  uint32_t branch_split = 0u,
                                  int32_t rope_delta = 0,
-                                 const int32_t* mrope_pos_3d_all_dev = nullptr);
+                                 const int32_t* mrope_pos_3d_all_dev = nullptr,
+                                 const int32_t* base_pos_dev = nullptr);
 
 // Phase 8A: Prefill QSA prep reading compact BF16 q_full [batch, h_q, 2, head_dim], emitting pre-quantized
 // FP8-E4M3 Q [batch, h_q, head_dim] + per-head FP32 scales [batch, h_q] and writing INT4/INT8 K/V cache!
@@ -883,7 +884,8 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  uint32_t branch_split = 0u,
                                  float* save_k_raw_dev = nullptr,
                                  int32_t rope_delta = 0,
-                                 const int32_t* mrope_pos_3d_all_dev = nullptr);
+                                 const int32_t* mrope_pos_3d_all_dev = nullptr,
+                                 const int32_t* base_pos_dev = nullptr);
 
 // Compact winning Branch B INT8 K/V + scales from physical slots [base_pos + branch_b_start + k] down to
 // [base_pos + 1 + k] (k = 0..n_move-1) for one QSA layer (1 launch, <2 us!).
@@ -926,7 +928,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                const int32_t* mrope_pos_3d_all_dev = nullptr,
                                bool scores_full_batch = false,
                                bool compact_blocks = false,
-                               void* par_radix_scratch_dev = nullptr);
+                               void* par_radix_scratch_dev = nullptr,
+                               const int32_t* base_pos_dev = nullptr);
 
 // Phase 8A: Split FP8-TC 16x64 batched indexer scorer & fast warp-aggregated radix top-k for prefill subprofiling
 // and compact block-base output (budget >> 2 int32s/token instead of expanded budget cell indices).
@@ -1001,7 +1004,8 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     QsaKvView kv = {},
                                     float* split_scratch_dev = nullptr,
                                     uint32_t branch_split = 0u,
-                                    uint32_t split_scratch_floats = 0u);
+                                    uint32_t split_scratch_floats = 0u,
+                                    const int32_t* base_pos_dev = nullptr);
 
 // Phase 8A: Prefill INT4-KV FP8-TC attention reading pre-quantized FP8 Q + compact BF16 gate + optional compact
 // block list (stride budget >> 2), writing BF16 gated output directly (4Q/CTA dense, pipelined 2Q/CTA sparse).

@@ -155,7 +155,12 @@ void Qwen4Engine::release() {
         std::string ignore_err;
         (void) cuda_stream_sync(commit_stream_, ignore_err);
     }
+    if (stream_) {
+        std::string ignore_err;
+        (void) cuda_stream_sync(stream_, ignore_err);
+    }
     commit_pending_ = false;
+    decode_graphs_.release();
     vision_.release();
     cpu_pool_.shutdown();
     blas_.release();
@@ -270,6 +275,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_event_create_disable_timing(ev_commit_fork_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_done_, err)) return false;
     commit_pending_ = false;
+    if (!decode_graphs_.init(err)) return false;
     if (!blas_.init(stream_, err)) return false;
     for (auto& ps : promo_ring_) {
         if (!cuda_event_create(ps.ev_wait, err)) return false;
@@ -1576,8 +1582,11 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
                              static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err)) {
         return false;
     }
-    return cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
-                               static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err);
+    if (!cuda_copy_h2d_async(d_kv_page_ptrs_, h_kv_page_ptrs_,
+                             static_cast<uint64_t>(allocated_kv_pages_) * sizeof(uint8_t*), stream_, err)) {
+        return false;
+    }
+    return cuda_stream_sync(stream_, err);
 }
 
 bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
