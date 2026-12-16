@@ -1,4 +1,6 @@
 #include "gemv_common.cuh"
+#include "extensa/ops/gemm.hpp"
+#include "extensa/ops/l2.cuh"
 
 #include <atomic>
 #include <mutex>
@@ -7120,6 +7122,464 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                  up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, batch);
 }
 
+// =============================================================================
+// Track D1: Fused FP8-TC Hyper-Connection Prefill (hc.up + silu + gated mix)
+// =============================================================================
+// Eliminates materializing d_t_hc_gate_bf16 (21+ GB R/W at 8.4K prefill) and fuses
+// silu_scale_quant + hc.up FP8-TC GEMM + gr_pre_gated_mix into ONE single kernel launch!
+// Respects exact native FP8 weight format (!up.is_nvfp4() && !up.is_q6_256() && !up.bf16_ref).
+namespace {
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+
+__device__ __forceinline__ unsigned hcpf_smem_addr(const void* ptr) {
+    return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void hcpf_ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3,
+                                                 unsigned addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void hcpf_ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(addr));
+}
+
+__device__ __forceinline__ void hcpf_cp_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int Groups>
+__device__ __forceinline__ void hcpf_cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups) : "memory");
+}
+
+__device__ __forceinline__ void hcpf_mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3,
+                                                  unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                                  unsigned b0, unsigned b1) {
+#if __CUDA_ARCH__ >= 1200
+    asm volatile("mma.sync.aligned.kind::f8f6f4.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ int hcpf_swz128(int row, int seg16) {
+    return row * 128 + ((seg16 ^ (row & 7)) << 4);
+}
+
+__device__ __forceinline__ int hcpf_swz256(int row, int seg16) {
+    return row * 256 + ((seg16 ^ (row & 7)) << 4);
+}
+
+__device__ __forceinline__ uint32_t hcpf_pack_fp8x4(float a, float b, float c, float d) {
+    const uint16_t lo = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));
+    const uint16_t hi = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3));
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+#endif  // __CUDA_ARCH__ >= 890
+
+// Track D1 Fused FP8-TC HC Prefill Kernel V3 (Blackwell sm_120a + Ada sm_89):
+// Fuses silu(hc_lo/4) + FP8 quantize + W_up[8192,256] FP8-TC GEMM + gr_pre_gated_mix
+// (0.25 * sum_{c=0..3} xn_bf16[t,c,d] * sigmoid(gate[t,c,d])) into ONE launch!
+// Tile: BT=64 tokens x BD=64 hidden dims x BK=128 (ONLY 2 K-steps/c, 8 total steps across c=0..3!),
+// 8 warps = 4M (16 tokens/warp) x 2N (32 hidden/warp = 4 x n8), 256 CTAs @ B=512 (98.5% wave efficiency on 26 SMs!).
+// - Overlaps 128B-coalesced cp.async16 of xn_bf16[c] directly behind ks=0 FP8-TC MMA (ZERO extra barriers!).
+// - Computes C = lo_fp8[64,256] @ W_up[c,64,256]^T so BF16x2 SMEM reads of xn are 32-bit aligned, 0 bank conflict!
+// - SMEM: lo_fp8 (16 KiB) + W[2][64x128] (16 KiB) + xn[64][72] (9 KiB) + lo_sc (256 B) = 41.25 KiB -> 2 CTAs/SM!
+// - Epilogue: 128B-coalesced float4 (mixed_f32) and uint2 (mixed_bf16) stores!
+template <bool DiscardXnL2>
+__global__ void __launch_bounds__(256, 2)
+hc_up_silu_mix_prefill_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
+                                     const float* __restrict__ up_scales,
+                                     const float* __restrict__ hc_lo_f32,
+                                     const uint16_t* __restrict__ xn_bf16,
+                                     float* __restrict__ mixed_f32,
+                                     uint16_t* __restrict__ mixed_bf16,
+                                     uint32_t batch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kLo = 256u;
+
+    const uint32_t d0 = blockIdx.x * 64u;
+    const uint32_t b0 = blockIdx.y * 64u;
+    if (b0 >= batch) return;
+    const uint32_t tc = (batch - b0 < 64u) ? (batch - b0) : 64u;
+
+    struct PipeSmem {
+        alignas(128) uint8_t lo_fp8[64 * 256];  // 16384 B
+        alignas(128) uint8_t w[2][64 * 128];    // 16384 B
+        alignas(16) uint16_t xn[64][72];        //  9216 B (144 B/row -> 16B-aligned for cp.async16!)
+        alignas(16) float lo_sc[64];            //   256 B
+    };
+    struct EpiSmem {
+        float out[64][68];                      // 17408 B <= 42240 B
+    };
+    static_assert(sizeof(EpiSmem) <= sizeof(PipeSmem), "HC prefill epilogue fits inside pipeline SMEM");
+    __shared__ union {
+        PipeSmem pipe;
+        EpiSmem epi;
+    } smem;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int mg = lane >> 2;
+    const int mc = lane & 3;
+    const int wm = warp >> 1;  // 0..3 -> 16 tokens/warp
+    const int wn = warp & 1;   // 0..1 -> 32 hidden/warp (4 x n8)
+    const int wm_base = wm * 16;
+    const int wn_base = wn * 32;
+
+    // Async weight + xn_bf16 stagers:
+    // 256 threads = 32 rows x 8 segs of 16B (exact 128B row!), each thread loads 2 rows (r and r+32)!
+    const int lr = tid >> 3;  // 0..31
+    const int lc = tid & 7;   // 0..7 (8 contiguous lanes = exact 128B cacheline!)
+    const uint64_t pol_norm = l2::policy<l2::Evict::normal>();
+    const uint64_t pol_first = l2::policy<l2::Evict::first>();
+
+    auto stage_w_nocommit = [&](int stage, int step) {
+        const uint32_t c_s = static_cast<uint32_t>(step >> 1);
+        const uint32_t ks_s = static_cast<uint32_t>(step & 1);
+        const size_t base_r0 = static_cast<size_t>(c_s * kHidden + d0 + static_cast<uint32_t>(lr)) * kLo
+                             + static_cast<size_t>(ks_s) * 128u + static_cast<size_t>(lc) * 16u;
+        const size_t base_r1 = base_r0 + static_cast<size_t>(32u) * kLo;
+        l2::cp_async16<l2::Evict::normal>(smem.pipe.w[stage] + hcpf_swz128(lr, lc), up_data + base_r0, pol_norm);
+        l2::cp_async16<l2::Evict::normal>(smem.pipe.w[stage] + hcpf_swz128(lr + 32, lc), up_data + base_r1, pol_norm);
+    };
+    auto stage_xn_nocommit = [&](uint32_t c_s) {
+        const int r0 = lr;
+        const int r1 = lr + 32;
+        const uint16_t* p0 = xn_bf16 + (static_cast<size_t>(b0 + static_cast<uint32_t>(r0)) * 4u + c_s) * kHidden + d0 + lc * 8;
+        const uint16_t* p1 = xn_bf16 + (static_cast<size_t>(b0 + static_cast<uint32_t>(r1)) * 4u + c_s) * kHidden + d0 + lc * 8;
+        l2::cp_async16_z<l2::Evict::first>(&smem.pipe.xn[r0][lc * 8], p0, (static_cast<uint32_t>(r0) < tc) ? 16 : 0, pol_first);
+        l2::cp_async16_z<l2::Evict::first>(&smem.pipe.xn[r1][lc * 8], p1, (static_cast<uint32_t>(r1) < tc) ? 16 : 0, pol_first);
+    };
+
+    // Kick off W[c=0, ks=0] and W[c=0, ks=1]+xn[c=0] immediately so they overlap with Phase 1 silu+quant!
+    stage_w_nocommit(0, 0);
+    hcpf_cp_commit();
+    stage_w_nocommit(1, 1);
+    stage_xn_nocommit(0u);
+    hcpf_cp_commit();
+
+    // Phase 1: Fused silu(hc_lo / 4) + rowwise FP8-E4M3 quantize into swizzled SMEM (8 tokens/warp).
+    {
+        const int seg = lane >> 1;   // 0..15
+        const int half = lane & 1;   // 0..1
+#pragma unroll
+        for (int ti = 0; ti < 8; ++ti) {
+            const int t = warp * 8 + ti;
+            uint8_t* dst_ptr = smem.pipe.lo_fp8 + hcpf_swz256(t, seg) + (half << 3);
+            if (static_cast<uint32_t>(t) < tc) {
+                const float* row_in = hc_lo_f32 + static_cast<size_t>(b0 + static_cast<uint32_t>(t)) * kLo + lane * 8;
+                const float4 f0 = *reinterpret_cast<const float4*>(row_in);
+                const float4 f1 = *reinterpret_cast<const float4*>(row_in + 4);
+                auto silu4 = [](float v) -> float {
+                    const float x = v * 0.25f;
+                    return x / (1.0f + expf(-x));
+                };
+                const float s0 = silu4(f0.x), s1 = silu4(f0.y), s2 = silu4(f0.z), s3 = silu4(f0.w);
+                const float s4 = silu4(f1.x), s5 = silu4(f1.y), s6 = silu4(f1.z), s7 = silu4(f1.w);
+                float amax = fmaxf(fmaxf(fabsf(s0), fabsf(s1)), fmaxf(fabsf(s2), fabsf(s3)));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(s4), fabsf(s5)), fmaxf(fabsf(s6), fabsf(s7))));
+                amax = warp_max(amax);
+                const float sc = (amax > 0.0f) ? fmaxf(amax * (1.0f / 448.0f), 1e-30f) : 1.0f;
+                const float inv = (amax > 0.0f) ? (1.0f / sc) : 0.0f;
+                if (lane == 0) smem.pipe.lo_sc[t] = sc;
+                const uint2 packed = make_uint2(hcpf_pack_fp8x4(s0 * inv, s1 * inv, s2 * inv, s3 * inv),
+                                                hcpf_pack_fp8x4(s4 * inv, s5 * inv, s6 * inv, s7 * inv));
+                *reinterpret_cast<uint2*>(dst_ptr) = packed;
+            } else {
+                if (lane == 0) smem.pipe.lo_sc[t] = 0.0f;
+                *reinterpret_cast<uint2*>(dst_ptr) = make_uint2(0u, 0u);
+            }
+        }
+    }
+
+    const int t0 = wm_base + mg;
+    const int t1 = t0 + 8;
+    const bool warp_active = (static_cast<uint32_t>(wm_base) < tc);
+    const bool t0_valid = (static_cast<uint32_t>(t0) < tc);
+    const bool t1_valid = (static_cast<uint32_t>(t1) < tc);
+
+    float mix_acc[4][4] = {};
+
+    // Phase 2: Stream over c = 0..3 (ONLY 2 BK=128 steps per c -> 16 barriers total, xn 100% hidden behind ks=0 MMA!)
+#pragma unroll 1
+    for (uint32_t c = 0u; c < 4u; ++c) {
+        float g_acc[4][4] = {};
+
+        // --- ks = 0 (K = 0..127, stage = 0) ---
+        hcpf_cp_wait<1>();
+        __syncthreads();
+        const float sc0 = t0_valid ? smem.pipe.lo_sc[t0] : 0.0f;
+        const float sc1 = t1_valid ? smem.pipe.lo_sc[t1] : 0.0f;
+        if (warp_active) {
+            const uint8_t* ws_p = smem.pipe.w[0];
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                unsigned a0, a1, a2, a3;
+                const int ar = wm_base + (lane & 15);
+                const int aseg = kk * 2 + (lane >> 4);
+                hcpf_ldmatrix_x4(a0, a1, a2, a3, hcpf_smem_addr(smem.pipe.lo_fp8 + hcpf_swz256(ar, aseg)));
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int br = wn_base + nt * 8 + (lane & 7);
+                    const int bseg = kk * 2 + ((lane >> 3) & 1);
+                    unsigned b0_r, b1_r;
+                    hcpf_ldmatrix_x2(b0_r, b1_r, hcpf_smem_addr(ws_p + hcpf_swz128(br, bseg)));
+                    hcpf_mma_fp8_e4m3(g_acc[nt][0], g_acc[nt][1], g_acc[nt][2], g_acc[nt][3],
+                                      a0, a1, a2, a3, b0_r, b1_r);
+                }
+            }
+        }
+        __syncthreads();
+        if (c + 1u < 4u) {
+            stage_w_nocommit(0, static_cast<int>((c + 1u) * 2u));
+            hcpf_cp_commit();
+        }
+
+        // --- ks = 1 (K = 128..255, stage = 1; xn[c] arrived in this SAME cp.async group!) ---
+        if (c + 1u < 4u) hcpf_cp_wait<1>();
+        else hcpf_cp_wait<0>();
+        __syncthreads();
+        if constexpr (DiscardXnL2) {
+            // xn[c] cp.async reads are guaranteed complete! Discard the 64 exact 128B cachelines from L2!
+            if (lc == 0) {
+                if (static_cast<uint32_t>(lr) < tc) {
+                    l2::discard_l2_128B(xn_bf16 + (static_cast<size_t>(b0 + static_cast<uint32_t>(lr)) * 4u + c) * kHidden + d0);
+                }
+                if (static_cast<uint32_t>(lr + 32) < tc) {
+                    l2::discard_l2_128B(xn_bf16 + (static_cast<size_t>(b0 + static_cast<uint32_t>(lr + 32)) * 4u + c) * kHidden + d0);
+                }
+            }
+        }
+        if (warp_active) {
+            const uint8_t* ws_p = smem.pipe.w[1];
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                unsigned a0, a1, a2, a3;
+                const int ar = wm_base + (lane & 15);
+                const int aseg = 8 + kk * 2 + (lane >> 4);
+                hcpf_ldmatrix_x4(a0, a1, a2, a3, hcpf_smem_addr(smem.pipe.lo_fp8 + hcpf_swz256(ar, aseg)));
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int br = wn_base + nt * 8 + (lane & 7);
+                    const int bseg = kk * 2 + ((lane >> 3) & 1);
+                    unsigned b0_r, b1_r;
+                    hcpf_ldmatrix_x2(b0_r, b1_r, hcpf_smem_addr(ws_p + hcpf_swz128(br, bseg)));
+                    hcpf_mma_fp8_e4m3(g_acc[nt][0], g_acc[nt][1], g_acc[nt][2], g_acc[nt][3],
+                                      a0, a1, a2, a3, b0_r, b1_r);
+                }
+            }
+
+            // Fuse xn_bf16[c] * sigmoid(gate) directly from SMEM (32-bit aligned BF16x2 loads, 0 bank conflicts!)
+            const float* ws_c = up_scales + c * kHidden + d0 + wn_base + mc * 2;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int d_col = wn_base + nt * 8 + mc * 2;
+                const float2 ws = *reinterpret_cast<const float2*>(ws_c + nt * 8);
+                if (t0_valid) {
+                    const uint32_t xb0 = *reinterpret_cast<const uint32_t*>(&smem.pipe.xn[t0][d_col]);
+                    const float2 xf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb0));
+                    mix_acc[nt][0] = fmaf(xf0.x, 1.0f / (1.0f + expf(-(g_acc[nt][0] * ws.x * sc0))), mix_acc[nt][0]);
+                    mix_acc[nt][1] = fmaf(xf0.y, 1.0f / (1.0f + expf(-(g_acc[nt][1] * ws.y * sc0))), mix_acc[nt][1]);
+                }
+                if (t1_valid) {
+                    const uint32_t xb1 = *reinterpret_cast<const uint32_t*>(&smem.pipe.xn[t1][d_col]);
+                    const float2 xf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xb1));
+                    mix_acc[nt][2] = fmaf(xf1.x, 1.0f / (1.0f + expf(-(g_acc[nt][2] * ws.x * sc1))), mix_acc[nt][2]);
+                    mix_acc[nt][3] = fmaf(xf1.y, 1.0f / (1.0f + expf(-(g_acc[nt][3] * ws.y * sc1))), mix_acc[nt][3]);
+                }
+            }
+        }
+        __syncthreads();
+        if (c + 1u < 4u) {
+            stage_w_nocommit(1, static_cast<int>((c + 1u) * 2u + 1u));
+            stage_xn_nocommit(c + 1u);
+            hcpf_cp_commit();
+        }
+    }
+
+    // Phase 3: 128B-coalesced epilogue write of 0.25f * mix_acc via dead pipeline SMEM!
+    if (warp_active) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int d_col = wn_base + nt * 8 + mc * 2;
+            if (t0_valid) {
+                smem.epi.out[t0][d_col] = mix_acc[nt][0] * 0.25f;
+                smem.epi.out[t0][d_col + 1] = mix_acc[nt][1] * 0.25f;
+            }
+            if (t1_valid) {
+                smem.epi.out[t1][d_col] = mix_acc[nt][2] * 0.25f;
+                smem.epi.out[t1][d_col + 1] = mix_acc[nt][3] * 0.25f;
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t t_base = static_cast<uint32_t>(tid) >> 4;  // 0..15
+    const uint32_t vec4 = static_cast<uint32_t>(tid) & 15u;   // 0..15 (16 x float4 = 64 floats = 256B coalesced!)
+    for (uint32_t t = t_base; t < tc; t += 16u) {
+        const float4 v = *reinterpret_cast<const float4*>(&smem.epi.out[t][vec4 * 4u]);
+        const size_t out_off = static_cast<size_t>(b0 + t) * kHidden + d0 + vec4 * 4u;
+        if (mixed_f32 != nullptr) {
+            *reinterpret_cast<float4*>(mixed_f32 + out_off) = v;
+        }
+        if (mixed_bf16 != nullptr) {
+            const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
+            const __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
+            *reinterpret_cast<uint2*>(mixed_bf16 + out_off) =
+                make_uint2(*reinterpret_cast<const uint32_t*>(&b01), *reinterpret_cast<const uint32_t*>(&b23));
+        }
+    }
+#else
+    (void) up_data; (void) up_scales; (void) hc_lo_f32; (void) xn_bf16;
+    (void) mixed_f32; (void) mixed_bf16; (void) batch;
+    __trap();
+#endif
+}
+
+// L2-hot single-pass BF16 [batch, 2048] -> rowwise FP8-E4M3 + scale quantizer (with optional L2 discard of temp BF16).
+template <bool DiscardSrcL2>
+__global__ void __launch_bounds__(256, 4)
+hc_quant_bf16_2048_to_fp8_l2_kernel(const uint16_t* __restrict__ src_bf16,
+                                    uint8_t* __restrict__ dst_fp8,
+                                    float* __restrict__ dst_scales) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;  // 0..255, each owns 8 contiguous BF16 (16B); 8 lanes = 128B line!
+    const uint16_t* in_ptr = src_bf16 + static_cast<size_t>(row) * 2048u + tid * 8u;
+    const uint4 raw = *reinterpret_cast<const uint4*>(in_ptr);
+    if constexpr (DiscardSrcL2) {
+        __syncwarp();
+        if ((tid & 7u) == 0u) {
+            l2::discard_l2_128B(in_ptr);
+        }
+    }
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w));
+
+    float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+    amax = warp_max(amax);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = amax;
+    __syncthreads();
+    if (tid < 32u) {
+        float m = warp_max((tid < 8u) ? sm[tid] : 0.0f);
+        if (tid == 0u) sm[0] = m;
+    }
+    __syncthreads();
+    const float rmax = sm[0];
+    const float sc = (rmax > 0.0f) ? fmaxf(rmax * (1.0f / 448.0f), 1e-30f) : 1.0f;
+    const float inv = (rmax > 0.0f) ? (1.0f / sc) : 0.0f;
+    if (tid == 0u) dst_scales[row] = sc;
+
+    const uint2 packed = make_uint2(hcpf_pack_fp8x4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv),
+                                    hcpf_pack_fp8x4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv));
+    *reinterpret_cast<uint2*>(dst_fp8 + static_cast<size_t>(row) * 2048u + tid * 8u) = packed;
+#else
+    (void) src_bf16; (void) dst_fp8; (void) dst_scales;
+    __trap();
+#endif
+}
+
+}  // namespace
+
+bool prefill_hc_fp8tc_enabled() {
+    static int s_cc = -1;
+    if (s_cc < 0) {
+        int dev = 0, major = 0, minor = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            s_cc = major * 10 + minor;
+        } else {
+            s_cc = 0;
+        }
+    }
+    if (s_cc < 89) return false;
+    if (const char* env_v = std::getenv("EXTENSA_PREFILL_HC_FP8TC"); env_v && env_v[0] != '\0') {
+        return std::atoi(env_v) != 0;
+    }
+    return s_cc >= 100;  // Default ON on Blackwell sm_100+/sm_120a, opt-in on Ada sm_89
+}
+
+bool hc_up_silu_mix_quant_prefill_fp8_tc(const Fp8Matrix& up,
+                                         const float* hc_lo_f32_dev,
+                                         const uint16_t* xn_bf16_dev,
+                                         float* mixed_f32_dev,
+                                         uint16_t* mixed_bf16_dev,
+                                         uint8_t* mixed_fp8_dev,
+                                         float* mixed_scales_dev,
+                                         uint16_t* tmp_mixed_bf16_dev,
+                                         uint32_t batch,
+                                         uint32_t hidden,
+                                         uint32_t hc_count,
+                                         void* stream,
+                                         std::string& err,
+                                         bool discard_xn_l2) {
+    if (batch == 0u) return true;
+    if (hidden != 2048u || hc_count != 4u || up.rows != 8192u || up.cols != 256u) {
+        err = "hc_up_silu_mix_quant_prefill_fp8_tc: requires hidden=2048, hc=4, up=[8192,256]";
+        return false;
+    }
+    if (up.is_nvfp4() || up.is_q6_256() || up.bf16_ref != nullptr) {
+        err = "hc_up_silu_mix_quant_prefill_fp8_tc: requires native FP8 up weights";
+        return false;
+    }
+    const bool want_fp8 = (mixed_fp8_dev != nullptr && mixed_scales_dev != nullptr);
+    const bool using_tmp_bf16 = want_fp8 && (mixed_bf16_dev == nullptr);
+    uint16_t* bf16_dst = using_tmp_bf16 ? tmp_mixed_bf16_dev : mixed_bf16_dev;
+    if (want_fp8 && bf16_dst == nullptr) {
+        err = "hc_up_silu_mix_quant_prefill_fp8_tc: tmp_mixed_bf16_dev required when mixed_fp8_dev is set without mixed_bf16_dev";
+        return false;
+    }
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    const dim3 grid(32u, (batch + 63u) / 64u);
+    const bool do_discard = discard_xn_l2 && prefill_l2_discard_enabled();
+    if (do_discard) {
+        hc_up_silu_mix_prefill_fp8_tc_kernel<true><<<grid, 256u, 0, cs>>>(
+            up.data, up.row_scales, hc_lo_f32_dev, xn_bf16_dev, mixed_f32_dev, bf16_dst, batch);
+    } else {
+        hc_up_silu_mix_prefill_fp8_tc_kernel<false><<<grid, 256u, 0, cs>>>(
+            up.data, up.row_scales, hc_lo_f32_dev, xn_bf16_dev, mixed_f32_dev, bf16_dst, batch);
+    }
+    cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("hc_up_silu_mix_prefill_fp8_tc_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+
+    if (want_fp8) {
+        if (using_tmp_bf16 && do_discard) {
+            hc_quant_bf16_2048_to_fp8_l2_kernel<true><<<batch, 256u, 0, cs>>>(bf16_dst, mixed_fp8_dev, mixed_scales_dev);
+        } else {
+            hc_quant_bf16_2048_to_fp8_l2_kernel<false><<<batch, 256u, 0, cs>>>(bf16_dst, mixed_fp8_dev, mixed_scales_dev);
+        }
+        ce = cudaGetLastError();
+        if (ce != cudaSuccess) {
+            err = std::string("hc_quant_bf16_2048_to_fp8_l2_kernel: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    return true;
+}
 
 }  // namespace extensa::ops
