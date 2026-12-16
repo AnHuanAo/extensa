@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
@@ -24,12 +25,58 @@
 namespace extensa {
 
 namespace {
+std::atomic<int> g_fatal_cuda_err{0};
+
+bool is_fatal_cuda_error(cudaError_t st) {
+    switch (st) {
+        case cudaErrorIllegalAddress:
+        case cudaErrorIllegalInstruction:
+        case cudaErrorMisalignedAddress:
+        case cudaErrorInvalidAddressSpace:
+        case cudaErrorInvalidPc:
+        case cudaErrorLaunchFailure:
+        case cudaErrorAssert:
+        case cudaErrorHardwareStackError:
+        case cudaErrorECCUncorrectable:
+        case cudaErrorDevicesUnavailable:
+        case cudaErrorUnknown:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint64_t cuda_wait_timeout_ms() {
+    static const uint64_t kTimeoutMs = []() -> uint64_t {
+        if (const char* env = std::getenv("EXTENSA_CUDA_SYNC_TIMEOUT_MS"); env && env[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(env, &end, 10);
+            if (end != env && *end == '\0') return static_cast<uint64_t>(v);
+        }
+        return 120000ull;  // 120s default WaitPkg GPU-hang guard (0 disables)
+    }();
+    return kTimeoutMs;
+}
+
 bool check_cuda(cudaError_t st, const char* op, std::string& err) {
     if (st == cudaSuccess) return true;
+    if (is_fatal_cuda_error(st)) {
+        g_fatal_cuda_err.store(static_cast<int>(st), std::memory_order_release);
+    }
     err = std::string(op) + " failed: " + cudaGetErrorString(st);
     return false;
 }
 }  // namespace
+
+bool cuda_is_healthy() {
+    return g_fatal_cuda_err.load(std::memory_order_acquire) == 0;
+}
+
+std::string cuda_fatal_error_message() {
+    const int code = g_fatal_cuda_err.load(std::memory_order_acquire);
+    if (code == 0) return {};
+    return std::string("sticky fatal CUDA error: ") + cudaGetErrorString(static_cast<cudaError_t>(code));
+}
 
 bool query_device_info(int device_id, DeviceInfo& out, std::string& err) {
     int count = 0;
@@ -897,12 +944,24 @@ void cuda_stream_destroy(void* stream) {
 bool cuda_stream_sync(void* stream, std::string& err) {
     const auto s = static_cast<cudaStream_t>(stream);
     if (ops::cpu_low_power_cuda_wait_enabled()) {
+        const uint64_t timeout_ms = cuda_wait_timeout_ms();
+        const auto t0 = (timeout_ms > 0u) ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
         uint32_t poll_iter = 0u;
         while (true) {
             const cudaError_t st = cudaStreamQuery(s);
             if (st == cudaSuccess) return true;
             if (st != cudaErrorNotReady) {
                 return check_cuda(st, "cudaStreamQuery", err);
+            }
+            if (timeout_ms > 0u && (poll_iter & 1023u) == 1023u) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (static_cast<uint64_t>(elapsed) >= timeout_ms) {
+                    g_fatal_cuda_err.store(static_cast<int>(cudaErrorLaunchTimeout), std::memory_order_release);
+                    err = "cudaStreamQuery WaitPkg sync timed out after " + std::to_string(timeout_ms) + " ms";
+                    return false;
+                }
             }
             ops::cpu_low_power_cuda_wait_step(poll_iter++);
         }
@@ -959,12 +1018,24 @@ bool cuda_event_record(void* event, void* stream, std::string& err) {
 bool cuda_event_sync(void* event, std::string& err) {
     const auto ev = static_cast<cudaEvent_t>(event);
     if (ops::cpu_low_power_cuda_wait_enabled()) {
+        const uint64_t timeout_ms = cuda_wait_timeout_ms();
+        const auto t0 = (timeout_ms > 0u) ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
         uint32_t poll_iter = 0u;
         while (true) {
             const cudaError_t st = cudaEventQuery(ev);
             if (st == cudaSuccess) return true;
             if (st != cudaErrorNotReady) {
                 return check_cuda(st, "cudaEventQuery", err);
+            }
+            if (timeout_ms > 0u && (poll_iter & 1023u) == 1023u) {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (static_cast<uint64_t>(elapsed) >= timeout_ms) {
+                    g_fatal_cuda_err.store(static_cast<int>(cudaErrorLaunchTimeout), std::memory_order_release);
+                    err = "cudaEventQuery WaitPkg sync timed out after " + std::to_string(timeout_ms) + " ms";
+                    return false;
+                }
             }
             ops::cpu_low_power_cuda_wait_step(poll_iter++);
         }

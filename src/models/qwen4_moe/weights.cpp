@@ -199,6 +199,11 @@ struct StagingUploader {
         const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
         if (!ptr) return false;
         const size_t n = static_cast<size_t>(t->numel());
+        const uint64_t expected_bytes = static_cast<uint64_t>(n) * (t->dtype == DType::BF16 ? 2ull : sizeof(float));
+        if (t->nbytes != expected_bytes) {
+            err = "tensor byte size mismatch for " + name;
+            return false;
+        }
         std::vector<float> host(n);
         if (t->dtype == DType::BF16) {
             const auto* src = reinterpret_cast<const uint16_t*>(ptr);

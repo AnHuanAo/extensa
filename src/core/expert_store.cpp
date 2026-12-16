@@ -230,7 +230,7 @@ bool expert_store_fingerprint(const ExpertStoreSpec& spec, uint64_t& out, std::s
 
 bool expert_store_is_valid(const std::string& path, const ExpertStoreSpec& spec, uint64_t fingerprint, std::string& why) {
     if (!check_spec(spec, why)) return false;
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         why = "not found";
         return false;
@@ -311,8 +311,10 @@ bool expert_store_build(const std::string& path, const ExpertStoreSpec& spec, ui
     FdCloser shard_fds;
     if (!open_shards(spec, shard_fds, err)) return false;
 
-    const std::string tmp = path + ".tmp." + std::to_string(::getpid());
-    const int out = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    static std::atomic<uint64_t> s_build_seq{0};
+    const std::string tmp =
+        path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(++s_build_seq);
+    const int out = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (out < 0) {
         err = "cannot create " + tmp + ": " + errno_str() + " (use --expert-store-path on a writable drive)";
         return false;

@@ -56,3 +56,9 @@ jobs:
         run: |
           ninja
           dir build\extensa.exe build\extensa-test.exe
+
+      - name: Run CPU-only unit, adversarial and loopback HTTP tests
+        shell: cmd
+        run: |
+          set PATH=%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}\bin;%PATH%
+          build\extensa-test.exe --cpu-only

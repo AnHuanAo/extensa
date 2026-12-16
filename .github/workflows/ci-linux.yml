@@ -1,0 +1,51 @@
+name: Linux Build & Sanitizer CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            cxx: g++
+            extra_flags: ""
+            env_asan: ""
+          - name: gcc-asan-ubsan
+            cxx: g++
+            extra_flags: "--asan --ubsan"
+            env_asan: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (Ninja, liburing, PCRE2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build liburing-dev libpcre2-dev
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: '12.8.0'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+
+      - name: Configure Ninja build (${{ matrix.name }})
+        run: |
+          python3 configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=89 --portable --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
+
+      - name: Build extensa and extensa-test
+        run: |
+          ninja
+
+      - name: Run CPU-only unit, adversarial and loopback HTTP tests
+        env:
+          ASAN_OPTIONS: ${{ matrix.env_asan }}
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ./build/extensa-test --cpu-only

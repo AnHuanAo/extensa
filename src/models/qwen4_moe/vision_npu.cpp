@@ -19,6 +19,10 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace extensa::models::qwen4_moe {
 namespace {
@@ -851,7 +855,7 @@ std::string default_npu_vision_cache_dir() {
     if (const char* home = compat::user_home_dir(); home != nullptr) {
         return std::string(home) + "/.cache/extensa/npu-vision";
     }
-    return "/tmp/extensa-npu-vision";
+    return "/tmp/extensa-npu-vision-" + std::to_string(::geteuid());
 #endif
 }
 
@@ -1030,10 +1034,30 @@ struct Qwen4NpuVisionBackend::Impl {
             err = "NPU create_infer_request failed: " + ov.last_error("unknown");
             return false;
         }
+        const uint64_t B = static_cast<uint64_t>(cb.bucket);
+        const uint64_t ms2 = static_cast<uint64_t>(cfg.spatial_merge_size) * cfg.spatial_merge_size;
+        const std::array<size_t, 5> expected_in_bytes = {
+            static_cast<size_t>(B * cfg.patch_input_dim() * sizeof(uint16_t)),
+            static_cast<size_t>(B * cfg.hidden_size * sizeof(uint16_t)),
+            static_cast<size_t>(B * (cfg.head_dim / 2u) * sizeof(uint16_t)),
+            static_cast<size_t>(B * (cfg.head_dim / 2u) * sizeof(uint16_t)),
+            static_cast<size_t>(B * sizeof(uint16_t)),
+        };
+        const size_t expected_out_bytes =
+            static_cast<size_t>((B / ms2) * cfg.out_hidden_size * sizeof(uint16_t));
+
         for (size_t i = 0; i < 5u; ++i) {
             if (ov.infer_request_get_input_tensor_by_index(cb.req, i, &cb.in_tensors[i]) != kOvOk ||
                 cb.in_tensors[i] == nullptr) {
                 err = "NPU get_input_tensor failed at index " + std::to_string(i);
+                return false;
+            }
+            size_t actual_bytes = 0;
+            if (ov.tensor_get_byte_size(cb.in_tensors[i], &actual_bytes) != kOvOk ||
+                actual_bytes < expected_in_bytes[i]) {
+                err = "NPU input tensor byte size mismatch at index " + std::to_string(i) +
+                      " (got " + std::to_string(actual_bytes) + ", need " +
+                      std::to_string(expected_in_bytes[i]) + ")";
                 return false;
             }
             void* p = nullptr;
@@ -1046,6 +1070,13 @@ struct Qwen4NpuVisionBackend::Impl {
         if (ov.infer_request_get_output_tensor_by_index(cb.req, 0u, &cb.out_tensor) != kOvOk ||
             cb.out_tensor == nullptr) {
             err = "NPU get_output_tensor failed";
+            return false;
+        }
+        size_t out_bytes = 0;
+        if (ov.tensor_get_byte_size(cb.out_tensor, &out_bytes) != kOvOk ||
+            out_bytes < expected_out_bytes) {
+            err = "NPU output tensor byte size mismatch (got " + std::to_string(out_bytes) +
+                  ", need " + std::to_string(expected_out_bytes) + ")";
             return false;
         }
         void* op = nullptr;
@@ -1089,7 +1120,15 @@ struct Qwen4NpuVisionBackend::Impl {
         // 2. Disk .blob cache hit (fast import, skips reading 893 MB vision safetensors!)
         {
             std::error_code ec;
-            if (std::filesystem::is_regular_file(bpath, ec) && !ec) {
+            bool safe_dir = true;
+#ifndef _WIN32
+            struct stat dst{};
+            if (::lstat(cache_dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != ::geteuid()) {
+                safe_dir = false;
+            }
+#endif
+            if (safe_dir && !std::filesystem::is_symlink(bpath, ec) && !ec &&
+                std::filesystem::is_regular_file(bpath, ec) && !ec) {
                 std::ifstream ifs(bpath, std::ios::binary | std::ios::ate);
                 const std::streamoff sz = ifs ? static_cast<std::streamoff>(ifs.tellg()) : std::streamoff{0};
                 if (sz > 0) {
@@ -1165,12 +1204,26 @@ struct Qwen4NpuVisionBackend::Impl {
             std::error_code ec;
             std::filesystem::create_directories(cache_dir, ec);
             if (!ec) {
-                const std::string tmp_path = bpath + ".tmp." + std::to_string(compat::current_pid());
-                if (ov.compiled_model_export_model(cb.compiled, tmp_path.c_str()) == kOvOk) {
-                    std::filesystem::rename(tmp_path, bpath, ec);
-                    if (ec) std::filesystem::remove(tmp_path, ec);
+                bool safe_dir = true;
+#ifndef _WIN32
+                struct stat dst{};
+                if (::lstat(cache_dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != ::geteuid()) {
+                    safe_dir = false;
                 } else {
-                    std::filesystem::remove(tmp_path, ec);
+                    (void) ::chmod(cache_dir.c_str(), 0700);
+                }
+#endif
+                if (safe_dir) {
+                    const std::string tmp_path = bpath + ".tmp." + std::to_string(compat::current_pid());
+                    if (ov.compiled_model_export_model(cb.compiled, tmp_path.c_str()) == kOvOk) {
+#ifndef _WIN32
+                        (void) ::chmod(tmp_path.c_str(), 0600);
+#endif
+                        std::filesystem::rename(tmp_path, bpath, ec);
+                        if (ec) std::filesystem::remove(tmp_path, ec);
+                    } else {
+                        std::filesystem::remove(tmp_path, ec);
+                    }
                 }
             }
         }

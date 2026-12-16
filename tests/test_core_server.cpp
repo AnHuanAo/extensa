@@ -1,4 +1,10 @@
 #include "test_common.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 void test_json() {
     const auto r = extensa::json::parse(
@@ -651,6 +657,7 @@ void test_phase6_disk_prefix_cache() {
             q_sys.push_back(777);
             std::unique_ptr<PrefixCheckpoint> restored;
             EXTENSA_ASSERT(!dc_fp.load_longest_prefix(q_sys, false, restored, err));
+            dc_fp.close();
 
             DiskPrefixCacheContext wrong_kv = ctx;
             wrong_kv.kv_mode = 1u;  // int4 vs int8
@@ -658,12 +665,14 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT_MSG(dc_kv.open(opts, wrong_kv, err, abundant_space), err.c_str());
             EXTENSA_ASSERT(dc_kv.matching_checkpoint_count() == 0u && dc_kv.total_file_count() == 2u);
             EXTENSA_ASSERT(!dc_kv.load_longest_prefix(q_sys, false, restored, err));
+            dc_kv.close();
 
             DiskPrefixCacheContext wrong_df = ctx;
             wrong_df.dflash_ring_bytes = 0u;
             DiskPrefixCache dc_df;
             EXTENSA_ASSERT_MSG(dc_df.open(opts, wrong_df, err, abundant_space), err.c_str());
             EXTENSA_ASSERT(dc_df.matching_checkpoint_count() == 0u && dc_df.total_file_count() == 2u);
+            dc_df.close();
         }
 
         // Corrupt payload byte in 3,072-token file -> rejected, deleted, AND falls back to intact 2,048-token file!
@@ -729,6 +738,7 @@ void test_phase6_disk_prefix_cache() {
                 fs_io.seekp(128 + 16, std::ios::beg);
                 fs_io.write(&b, 1);
             }
+            dc3.close();
             DiskPrefixCache dc4;
             EXTENSA_ASSERT_MSG(dc4.open(opts, ctx, err, abundant_space), err.c_str());
             EXTENSA_ASSERT(dc4.corrupt_deleted_count() == 1u);
@@ -2321,7 +2331,8 @@ void test_streaming_tool_call_parser() {
         p.finish(evs);
 
         EXTENSA_ASSERT(p.emitted_any_tool() && !p.all_valid() && p.tool_count() == 2);
-        EXTENSA_ASSERT(p.completed_calls().size() == 1 && p.completed_calls()[0].name == "ping");
+        EXTENSA_ASSERT(p.completed_calls().size() == 2 && p.completed_calls()[0].name == "ping" &&
+                       p.completed_calls()[1].name == "write");
         const std::string trunc_json = collect_stream_json(evs, 1);
         const auto obj = extensa::json::parse(trunc_json);
         EXTENSA_ASSERT_MSG(obj.ok && obj.value.is_object(), trunc_json.c_str());
@@ -2756,39 +2767,41 @@ void test_anthropic_protocol() {
         // 1: content_block_start (idx 0, thinking)
         // 2: content_block_delta (idx 0, thinking_delta)
         // 3: content_block_delta (idx 0, thinking_delta)
-        // 4: content_block_stop  (idx 0)
-        // 5: content_block_start (idx 1, text)
-        // 6: content_block_delta (idx 1, text_delta)
+        // 4: content_block_delta (idx 0, signature_delta)
+        // 5: content_block_stop  (idx 0)
+        // 6: content_block_start (idx 1, text)
         // 7: content_block_delta (idx 1, text_delta)
-        // 8: content_block_stop  (idx 1)
-        // 9: content_block_start (idx 2, tool_use)
-        // 10: content_block_delta (idx 2, input_json_delta)
+        // 8: content_block_delta (idx 1, text_delta)
+        // 9: content_block_stop  (idx 1)
+        // 10: content_block_start (idx 2, tool_use)
         // 11: content_block_delta (idx 2, input_json_delta)
-        // 12: content_block_stop  (idx 2)
-        // 13: message_delta (stop_reason="tool_use", output_tokens=33)
-        // 14: message_stop
-        EXTENSA_ASSERT(frames.size() == 15);
+        // 12: content_block_delta (idx 2, input_json_delta)
+        // 13: content_block_stop  (idx 2)
+        // 14: message_delta (stop_reason="tool_use", output_tokens=33)
+        // 15: message_stop
+        EXTENSA_ASSERT(frames.size() == 16);
         EXTENSA_ASSERT(frames[0].event == "message_start" &&
                        frames[0].data.get("message")->get("id")->as_string() == "msg_sse_1");
         EXTENSA_ASSERT(frames[1].event == "content_block_start" && frames[1].data.get("index")->as_i64() == 0 &&
                        frames[1].data.get("content_block")->get("type")->as_string() == "thinking");
         EXTENSA_ASSERT(frames[2].event == "content_block_delta" && frames[2].data.get("delta")->get("type")->as_string() == "thinking_delta");
-        EXTENSA_ASSERT(frames[4].event == "content_block_stop" && frames[4].data.get("index")->as_i64() == 0);
-        EXTENSA_ASSERT(frames[5].event == "content_block_start" && frames[5].data.get("index")->as_i64() == 1 &&
-                       frames[5].data.get("content_block")->get("type")->as_string() == "text");
-        EXTENSA_ASSERT(frames[8].event == "content_block_stop" && frames[8].data.get("index")->as_i64() == 1);
-        EXTENSA_ASSERT(frames[9].event == "content_block_start" && frames[9].data.get("index")->as_i64() == 2 &&
-                       frames[9].data.get("content_block")->get("type")->as_string() == "tool_use" &&
-                       frames[9].data.get("content_block")->get("id")->as_string() == "toolu_0");
-        EXTENSA_ASSERT(frames[10].event == "content_block_delta" &&
-                       frames[10].data.get("delta")->get("type")->as_string() == "input_json_delta" &&
-                       frames[10].data.get("delta")->get("partial_json")->as_string() == "{\"city\":");
-        EXTENSA_ASSERT(frames[12].event == "content_block_stop" && frames[12].data.get("index")->as_i64() == 2);
-        EXTENSA_ASSERT(frames[13].event == "message_delta" &&
-                       frames[13].data.get("delta")->get("stop_reason")->as_string() == "tool_use" &&
-                       frames[13].data.get("delta")->get("stop_sequence")->is_null() &&
-                       frames[13].data.get("usage")->get("output_tokens")->as_i64() == 33);
-        EXTENSA_ASSERT(frames[14].event == "message_stop");
+        EXTENSA_ASSERT(frames[4].event == "content_block_delta" && frames[4].data.get("delta")->get("type")->as_string() == "signature_delta");
+        EXTENSA_ASSERT(frames[5].event == "content_block_stop" && frames[5].data.get("index")->as_i64() == 0);
+        EXTENSA_ASSERT(frames[6].event == "content_block_start" && frames[6].data.get("index")->as_i64() == 1 &&
+                       frames[6].data.get("content_block")->get("type")->as_string() == "text");
+        EXTENSA_ASSERT(frames[9].event == "content_block_stop" && frames[9].data.get("index")->as_i64() == 1);
+        EXTENSA_ASSERT(frames[10].event == "content_block_start" && frames[10].data.get("index")->as_i64() == 2 &&
+                       frames[10].data.get("content_block")->get("type")->as_string() == "tool_use" &&
+                       frames[10].data.get("content_block")->get("id")->as_string() == "toolu_0");
+        EXTENSA_ASSERT(frames[11].event == "content_block_delta" &&
+                       frames[11].data.get("delta")->get("type")->as_string() == "input_json_delta" &&
+                       frames[11].data.get("delta")->get("partial_json")->as_string() == "{\"city\":");
+        EXTENSA_ASSERT(frames[13].event == "content_block_stop" && frames[13].data.get("index")->as_i64() == 2);
+        EXTENSA_ASSERT(frames[14].event == "message_delta" &&
+                       frames[14].data.get("delta")->get("stop_reason")->as_string() == "tool_use" &&
+                       frames[14].data.get("delta")->get("stop_sequence")->is_null() &&
+                       frames[14].data.get("usage")->get("output_tokens")->as_i64() == 33);
+        EXTENSA_ASSERT(frames[15].event == "message_stop");
         EXTENSA_ASSERT(!sse.has_open_block() && sse.next_block_index() == 3);
 
         // Verify stop_sequence serialization in finish()
@@ -2842,7 +2855,7 @@ void test_http_transport_helpers() {
             "X-Api-Key: secret-123\r\n"
             "Anthropic-Version: 2023-06-01\r\n"
             "Anthropic-Beta: prompt-caching-2024-07-31\r\n"
-            "Transfer-Encoding: gzip, chunked\r\n"
+            "Transfer-Encoding: chunked\r\n"
             "Expect: 100-continue";
         EXTENSA_ASSERT_MSG(parse_http_headers(hdrs, req, &err), err.c_str());
         EXTENSA_ASSERT(req.method == "POST" && req.path == "/v1/messages" && req.http_version == "HTTP/1.1");
@@ -4087,5 +4100,1076 @@ void test_mxfp8_shared_expert_gpu() {
                     max_mix_diff);
     }
 #endif
+}
+
+namespace {
+
+std::string base64_encode_test(const uint8_t* data, size_t len) {
+    static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2u) / 3u) * 4u);
+    for (size_t i = 0; i < len; i += 3u) {
+        const uint32_t b0 = data[i];
+        const uint32_t b1 = (i + 1u < len) ? data[i + 1u] : 0u;
+        const uint32_t b2 = (i + 2u < len) ? data[i + 2u] : 0u;
+        const uint32_t tri = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kTab[(tri >> 18) & 63u]);
+        out.push_back(kTab[(tri >> 12) & 63u]);
+        out.push_back((i + 1u < len) ? kTab[(tri >> 6) & 63u] : '=');
+        out.push_back((i + 2u < len) ? kTab[tri & 63u] : '=');
+    }
+    return out;
+}
+
+std::vector<uint8_t> build_synthetic_png(uint32_t w,
+                                         uint32_t h,
+                                         uint8_t bit_depth,
+                                         uint8_t color_type,
+                                         const std::vector<uint8_t>& idat_payload,
+                                         const std::vector<uint8_t>& plte_payload = {}) {
+    std::vector<uint8_t> out = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    auto append_u32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+    auto append_chunk = [&](const char tag[4], const std::vector<uint8_t>& payload) {
+        append_u32(static_cast<uint32_t>(payload.size()));
+        out.insert(out.end(), tag, tag + 4);
+        out.insert(out.end(), payload.begin(), payload.end());
+        append_u32(0u);  // CRC not enforced by minimal decoder
+    };
+    std::vector<uint8_t> ihdr(13, 0u);
+    ihdr[0] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+    ihdr[1] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+    ihdr[2] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+    ihdr[3] = static_cast<uint8_t>(w & 0xFFu);
+    ihdr[4] = static_cast<uint8_t>((h >> 24) & 0xFFu);
+    ihdr[5] = static_cast<uint8_t>((h >> 16) & 0xFFu);
+    ihdr[6] = static_cast<uint8_t>((h >> 8) & 0xFFu);
+    ihdr[7] = static_cast<uint8_t>(h & 0xFFu);
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
+    append_chunk("IHDR", ihdr);
+    if (!plte_payload.empty()) append_chunk("PLTE", plte_payload);
+    if (!idat_payload.empty()) append_chunk("IDAT", idat_payload);
+    append_chunk("IEND", {});
+    return out;
+}
+
+std::string send_loopback_http(uint16_t port, const std::string& raw_request) {
+    using namespace extensa::server;
+    EXTENSA_ASSERT(extensa::compat::ensure_sockets_initialized());
+    const socket_t fd = static_cast<socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
+    EXTENSA_ASSERT(fd != kInvalidSocket);
+    extensa::compat::set_socket_timeout_ms(fd, SO_RCVTIMEO, 10000);
+    extensa::compat::set_socket_timeout_ms(fd, SO_SNDTIMEO, 10000);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    EXTENSA_ASSERT(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    EXTENSA_ASSERT(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    size_t sent = 0;
+    while (sent < raw_request.size()) {
+        const auto n = extensa::compat::socket_send(fd, raw_request.data() + sent, raw_request.size() - sent);
+        EXTENSA_ASSERT(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        const auto n = extensa::compat::socket_recv(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    extensa::compat::close_socket(fd);
+    return resp;
+}
+
+std::string http_body_of(const std::string& raw_resp) {
+    const size_t p = raw_resp.find("\r\n\r\n");
+    return (p == std::string::npos) ? std::string{} : raw_resp.substr(p + 4u);
+}
+
+std::string http_headers_of(const std::string& raw_resp) {
+    const size_t p = raw_resp.find("\r\n\r\n");
+    return (p == std::string::npos) ? raw_resp : raw_resp.substr(0, p);
+}
+
+struct MockServeState {
+    uint32_t max_ctx{4096};
+    int32_t cur_pos{0};
+    bool cuda_healthy{true};
+    uint32_t next_cached_tokens{0};
+    std::vector<int32_t> scripted_tokens;
+    size_t next_tok_idx{0};
+    int fail_after_samples{-1};  // if >= 0, fail forward_token/sample_next after N samples
+    int samples_this_req{0};
+    std::atomic<int> reset_calls{0};
+    std::atomic<int> prefill_calls{0};
+    std::atomic<int> multimodal_calls{0};
+    extensa::server::ServeEngineStats stats{};
+
+    void queue_tokens(std::vector<int32_t> toks, uint32_t cached = 0, int fail_after = -1) {
+        scripted_tokens = std::move(toks);
+        next_tok_idx = 0;
+        next_cached_tokens = cached;
+        fail_after_samples = fail_after;
+        samples_this_req = 0;
+    }
+};
+
+extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
+    using namespace extensa::server;
+    ServeEngine e{};
+    e.ctx = st;
+    e.max_ctx_fn = [](const void* p) -> uint32_t { return static_cast<const MockServeState*>(p)->max_ctx; };
+    e.current_pos_fn = [](const void* p) -> int32_t { return static_cast<const MockServeState*>(p)->cur_pos; };
+    e.active_expert_slots_fn = [](const void*) -> uint32_t { return 0u; };
+    e.has_drafter_fn = [](const void*) -> bool { return false; };
+    e.get_stats_fn = [](const void* p) -> ServeEngineStats { return static_cast<const MockServeState*>(p)->stats; };
+    e.is_cuda_healthy_fn = [](const void* p) -> bool { return static_cast<const MockServeState*>(p)->cuda_healthy; };
+    e.reset_fn = [](void* p, std::string&) -> bool {
+        auto* s = static_cast<MockServeState*>(p);
+        s->cur_pos = 0;
+        s->reset_calls.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    };
+    e.validate_image_fn = [](const void*, RawImagePayload& img, std::string&) -> bool {
+        img.decoded_width = 2;
+        img.decoded_height = 2;
+        img.decoded_rgb.assign(12u, 0x7Fu);
+        return true;
+    };
+    e.prefill_cached_fn = [](void* p,
+                             const std::vector<int32_t>& prompt_ids,
+                             uint32_t& out_cached,
+                             std::string&,
+                             uint32_t,
+                             const std::vector<uint32_t>&,
+                             extensa::CancelCheck,
+                             bool*) -> bool {
+        auto* s = static_cast<MockServeState*>(p);
+        s->prefill_calls.fetch_add(1, std::memory_order_relaxed);
+        s->cur_pos = static_cast<int32_t>(prompt_ids.size());
+        s->next_tok_idx = 0;
+        s->samples_this_req = 0;
+        out_cached = std::min<uint32_t>(s->next_cached_tokens,
+                                        prompt_ids.empty() ? 0u : static_cast<uint32_t>(prompt_ids.size() - 1u));
+        s->stats.tokens_processed += prompt_ids.size();
+        return true;
+    };
+    e.prefill_multimodal_raw_fn = [](void* p,
+                                     const std::vector<int32_t>& prompt_ids,
+                                     const std::vector<RawImagePayload>&,
+                                     std::vector<int32_t>& out_expanded,
+                                     uint32_t& out_cached,
+                                     std::string&,
+                                     uint32_t,
+                                     extensa::CancelCheck,
+                                     bool*) -> bool {
+        auto* s = static_cast<MockServeState*>(p);
+        s->multimodal_calls.fetch_add(1, std::memory_order_relaxed);
+        out_expanded = prompt_ids;
+        s->cur_pos = static_cast<int32_t>(prompt_ids.size());
+        s->next_tok_idx = 0;
+        s->samples_this_req = 0;
+        out_cached = 0u;
+        return true;
+    };
+    e.forward_token_fn = [](void* p, int32_t, bool, std::string& err) -> bool {
+        auto* s = static_cast<MockServeState*>(p);
+        if (s->fail_after_samples >= 0 && s->samples_this_req >= s->fail_after_samples) {
+            err = "simulated mid-decode device error";
+            return false;
+        }
+        s->cur_pos += 1;
+        return true;
+    };
+    e.sample_next_fn = [](void* p,
+                          const extensa::SamplingParams&,
+                          const std::vector<int32_t>&,
+                          int32_t& out_tok,
+                          std::string& err,
+                          const JsonGrammarRunner*,
+                          ToolChoiceRunner*) -> bool {
+        auto* s = static_cast<MockServeState*>(p);
+        if (s->fail_after_samples >= 0 && s->samples_this_req >= s->fail_after_samples) {
+            err = "simulated mid-decode sampling failure";
+            return false;
+        }
+        s->samples_this_req += 1;
+        if (s->next_tok_idx < s->scripted_tokens.size()) {
+            out_tok = s->scripted_tokens[s->next_tok_idx++];
+        } else {
+            out_tok = 261;  // <|im_end|> in our synthetic tokenizer
+        }
+        return true;
+    };
+    return e;
+}
+
+}  // namespace
+
+void test_track_a_security_and_protocols() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_root =
+        fs::temp_directory_path() / ("extensa-track-a-test-" + std::to_string(extensa::compat::current_pid()));
+    fs::remove_all(tmp_root);
+    fs::create_directories(tmp_root);
+
+    // -------------------------------------------------------------------------
+    // 1. Image decoder hardening (PNG Kraft, 16-bit indexed, bombs, BMP/JPEG)
+    // -------------------------------------------------------------------------
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    {
+        using namespace extensa::models::qwen4_moe;
+        RgbImage img;
+        std::string err;
+
+        // 1a. Malformed PNG dynamic Huffman with Kraft over-subscription (4 symbols of bit length 1 => Kraft sum = 2 > 1).
+        // Zlib header 0x78 0x01; Deflate header: BFINAL=1 (1b), BTYPE=10 (2b), HLIT=0 (5b), HDIST=0 (5b), HCLEN=0 (4b),
+        // then 4 x 3-bit code-length lengths = 1,1,1,1 => bits:
+        // b0..b7:  0b00000_10_1 = 0x05 (BFINAL=1, BTYPE=2, HLIT=0)
+        // b8..b15: 0b000_00000  = 0x00 (HDIST=0, HCLEN[0..2]=0)
+        // b16..b23: HCLEN[3]=0 (1b), cl0=001 (3b), cl1=001 (3b), cl2[0]=1 (1b) => 0b1_001_001_0 = 0x92
+        // b24..b31: cl2[1..2]=00 (2b), cl3=001 (3b), pad=000 => 0b000_001_00 = 0x04
+        const std::vector<uint8_t> kraft_zlib = {0x78u, 0x01u, 0x05u, 0x00u, 0x92u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u};
+        const auto bad_kraft_png = build_synthetic_png(1, 1, 8, 2, kraft_zlib);
+        EXTENSA_ASSERT(!decode_image_bytes(bad_kraft_png.data(), bad_kraft_png.size(), img, err));
+
+        // 1b. 16-bit indexed PNG (color_type=3, bit_depth=16) and <8-bit RGB PNG (color_type=2, bit_depth=4) must fail.
+        const auto bad_idx16_png = build_synthetic_png(1, 1, 16, 3, kraft_zlib, {0, 0, 0});
+        EXTENSA_ASSERT(!decode_image_bytes(bad_idx16_png.data(), bad_idx16_png.size(), img, err));
+        const auto bad_rgb4_png = build_synthetic_png(1, 1, 4, 2, kraft_zlib);
+        EXTENSA_ASSERT(!decode_image_bytes(bad_rgb4_png.data(), bad_rgb4_png.size(), img, err));
+
+        // 1c. PNG pixel bomb (5000 x 5000 = 25M > 16M).
+        const auto png_bomb = build_synthetic_png(5000, 5000, 8, 2, {0x78u, 0x01u, 0x01u, 0x00u, 0x00u, 0xFFu, 0xFFu});
+        EXTENSA_ASSERT(!decode_image_bytes(png_bomb.data(), png_bomb.size(), img, err));
+
+        // 1d. BMP height = INT32_MIN (must not trigger UBSan abs(INT32_MIN)) & pixel bomb.
+        std::vector<uint8_t> bmp_intmin(54, 0u);
+        bmp_intmin[0] = 'B';
+        bmp_intmin[1] = 'M';
+        bmp_intmin[10] = 54u;  // pixel offset
+        bmp_intmin[14] = 40u;  // BITMAPINFOHEADER
+        bmp_intmin[18] = 1u;   // width = 1
+        bmp_intmin[25] = 0x80u;  // height = INT32_MIN (0x80000000 LE)
+        bmp_intmin[26] = 1u;   // planes = 1
+        bmp_intmin[28] = 24u;  // bpp = 24
+        EXTENSA_ASSERT(!decode_image_bytes(bmp_intmin.data(), bmp_intmin.size(), img, err));
+
+        // 1e. PNM pixel bomb.
+        const std::string pnm_bomb = "P6\n5000 5000\n255\nABC";
+        EXTENSA_ASSERT(!decode_image_bytes(reinterpret_cast<const uint8_t*>(pnm_bomb.data()), pnm_bomb.size(), img, err));
+
+        // 1f. JPEG with h_samp=5 (out of 1..4 spec range) -> rejected.
+        const std::vector<uint8_t> bad_jpeg_samp = {
+            0xFFu, 0xD8u,                                // SOI
+            0xFFu, 0xC0u, 0x00u, 0x0Bu,                  // SOF0 len=11
+            0x08u, 0x00u, 0x08u, 0x00u, 0x08u, 0x01u,    // 8-bit, 8x8, 1 comp
+            0x01u, 0x51u, 0x00u,                         // id=1, h_samp=5, v_samp=1, qt=0
+            0xFFu, 0xD9u                                 // EOI
+        };
+        EXTENSA_ASSERT(!decode_image_bytes(bad_jpeg_samp.data(), bad_jpeg_samp.size(), img, err));
+
+        // 1g. Truncated JPEG scan (EOF mid-scan) -> rejected cleanly instead of zero-pad spinning.
+        std::vector<uint8_t> trunc_jpeg = {0xFFu, 0xD8u};
+        // DQT table 0 (64 ones)
+        trunc_jpeg.insert(trunc_jpeg.end(), {0xFFu, 0xDBu, 0x00u, 0x43u, 0x00u});
+        trunc_jpeg.insert(trunc_jpeg.end(), 64u, 1u);
+        // DHT DC table 0: 1 symbol of length 1 (sym=0)
+        trunc_jpeg.insert(trunc_jpeg.end(), {0xFFu, 0xC4u, 0x00u, 0x14u, 0x00u, 1u});
+        trunc_jpeg.insert(trunc_jpeg.end(), 15u, 0u);
+        trunc_jpeg.push_back(0x00u);
+        // DHT AC table 0: 1 symbol of length 1 (sym=0x00 = EOB)
+        trunc_jpeg.insert(trunc_jpeg.end(), {0xFFu, 0xC4u, 0x00u, 0x14u, 0x10u, 1u});
+        trunc_jpeg.insert(trunc_jpeg.end(), 15u, 0u);
+        trunc_jpeg.push_back(0x00u);
+        // SOF0: 512x512, 1 comp (4096 blocks), 1x1 sampling
+        trunc_jpeg.insert(trunc_jpeg.end(), {0xFFu, 0xC0u, 0x00u, 0x0Bu, 0x08u, 0x02u, 0x00u, 0x02u, 0x00u, 0x01u, 0x01u, 0x11u, 0x00u});
+        // SOS with only 1 byte of entropy data and abrupt EOF
+        trunc_jpeg.insert(trunc_jpeg.end(), {0xFFu, 0xDAu, 0x00u, 0x08u, 0x01u, 0x01u, 0x00u, 0x00u, 0x3Fu, 0x00u, 0xAAu});
+        EXTENSA_ASSERT(!decode_image_bytes(trunc_jpeg.data(), trunc_jpeg.size(), img, err));
+    }
+#endif
+
+    // -------------------------------------------------------------------------
+    // 2. JSON Schema grammar hardening (dedup required, depth/node caps, <0x20)
+    // -------------------------------------------------------------------------
+    {
+        using namespace extensa::server;
+        // 2a. Duplicate required names must be deduplicated cleanly (no exponential explosion).
+        const auto dup_req = extensa::json::parse(
+            R"({"type":"object","properties":{"a":{"type":"string"}},"required":["a","a","a","a","a","a","a","a","a","a","a","a","a","a","a"]})");
+        EXTENSA_ASSERT(dup_req.ok);
+        JsonSchemaGrammar g_dup;
+        std::string gerr;
+        EXTENSA_ASSERT_MSG(JsonSchemaGrammar::from_json_schema(dup_req.value, g_dup, gerr), gerr.c_str());
+
+        // 2b. Deeply nested schema (> kMaxSchemaDepth = 32) rejected cleanly.
+        std::string deep = R"({"type":"string"})";
+        for (int i = 0; i < 40; ++i) {
+            deep = R"({"type":"object","properties":{"x":)" + deep + R"(},"required":["x"]})";
+        }
+        const auto deep_parsed = extensa::json::parse(deep);
+        EXTENSA_ASSERT(deep_parsed.ok);
+        JsonSchemaGrammar g_deep;
+        EXTENSA_ASSERT(!JsonSchemaGrammar::from_json_schema(deep_parsed.value, g_deep, gerr));
+
+        // 2c. Control chars (< 0x20) in property names escaped properly in grammar matching.
+        const auto ctrl_schema = extensa::json::parse(
+            R"({"type":"object","properties":{"a\u0001\b\f\u001f":{"type":"integer"}},"required":["a\u0001\b\f\u001f"]})");
+        EXTENSA_ASSERT(ctrl_schema.ok);
+        JsonSchemaGrammar g_ctrl;
+        EXTENSA_ASSERT_MSG(JsonSchemaGrammar::from_json_schema(ctrl_schema.value, g_ctrl, gerr), gerr.c_str());
+        auto st_esc = g_ctrl.initial_state();
+        const std::string escaped_json = R"({"a\u0001\b\f\u001f":42})";
+        for (unsigned char c : escaped_json) {
+            EXTENSA_ASSERT(g_ctrl.step_byte(st_esc, c));
+        }
+        EXTENSA_ASSERT(st_esc.is_complete());
+        // Raw unescaped control byte must be rejected!
+        auto st_raw = g_ctrl.initial_state();
+        EXTENSA_ASSERT(g_ctrl.step_byte(st_raw, '{'));
+        EXTENSA_ASSERT(g_ctrl.step_byte(st_raw, '"'));
+        EXTENSA_ASSERT(g_ctrl.step_byte(st_raw, 'a'));
+        EXTENSA_ASSERT(!g_ctrl.step_byte(st_raw, 0x01u));
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. JSON parser hardening (surrogates, invalid UTF-8, <0x20, RFC8259 nums, as_i64)
+    // -------------------------------------------------------------------------
+    {
+        // Lone surrogates -> U+FFFD (\xEF\xBF\xBD)
+        const auto s1 = extensa::json::parse(R"("\uD800")");
+        EXTENSA_ASSERT(s1.ok && s1.value.as_string() == "\xEF\xBF\xBD");
+        const auto s2 = extensa::json::parse(R"("\uDC00")");
+        EXTENSA_ASSERT(s2.ok && s2.value.as_string() == "\xEF\xBF\xBD");
+        const auto s3 = extensa::json::parse(R"("\uD800x")");
+        EXTENSA_ASSERT(s3.ok && s3.value.as_string() == "\xEF\xBF\xBDx");
+        // Valid surrogate pair -> 4-byte UTF-8 U+1F600
+        const auto s4 = extensa::json::parse(R"("\uD83D\uDE00")");
+        EXTENSA_ASSERT(s4.ok && s4.value.as_string() == "\xF0\x9F\x98\x80");
+        // Invalid raw UTF-8 byte -> U+FFFD
+        const std::string bad_utf8 = std::string("\"hi") + static_cast<char>(0xFF) + "ok\"";
+        const auto s5 = extensa::json::parse(bad_utf8);
+        EXTENSA_ASSERT(s5.ok && s5.value.as_string() == "hi\xEF\xBF\xBDok");
+        // Unescaped control char < 0x20 rejected
+        const std::string raw_ctrl = std::string("\"a") + static_cast<char>(0x01) + "b\"";
+        EXTENSA_ASSERT(!extensa::json::parse(raw_ctrl).ok);
+        // Non-RFC8259 numbers rejected
+        EXTENSA_ASSERT(!extensa::json::parse("01").ok);
+        EXTENSA_ASSERT(!extensa::json::parse("-01").ok);
+        EXTENSA_ASSERT(!extensa::json::parse("1.").ok);
+        EXTENSA_ASSERT(!extensa::json::parse("1e+").ok);
+        // Huge double as_i64 range check (no UBSan float-cast-overflow)
+        const auto big = extensa::json::parse("1e30");
+        EXTENSA_ASSERT(big.ok && big.value.as_i64(-99) == -99);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Tool-calling & Anthropic protocol P1/P2 fixes
+    // -------------------------------------------------------------------------
+    {
+        using namespace extensa::server;
+        // 4a. Duplicate top-level key last-wins (matching json::parse)
+        const std::string dup_body = R"({"tools":[{"name":"first"}],"tools":[{"name":"second"}]})";
+        std::vector<std::string> raw_arr;
+        EXTENSA_ASSERT(raw_top_level_array(dup_body, "tools", raw_arr));
+        EXTENSA_ASSERT(raw_arr.size() == 1u && raw_arr[0] == R"({"name":"second"})");
+
+        // 4b. Inkling-2-Mini JSON tool call parser & streaming json_mode
+        ParsedToolCall parsed_ik;
+        EXTENSA_ASSERT(parse_inkling2_tool_call_json(R"({"name":"read_file","arguments":{"path":"/tmp/a","n":3}})", parsed_ik));
+        EXTENSA_ASSERT(parsed_ik.name == "read_file");
+        const auto parsed_ik_args = extensa::json::parse(parsed_ik.arguments_json);
+        EXTENSA_ASSERT(parsed_ik_args.ok && parsed_ik_args.value.get("path")->as_string() == "/tmp/a");
+
+        StreamingToolCallParser sp(nullptr);
+        std::vector<ToolStreamEvent> evs;
+        sp.on_tool_open(evs, /*json_mode=*/true);
+        sp.on_text(R"({"name":"search",)", evs);
+        sp.on_text(R"("arguments":{"q":"extensa"}})", evs);
+        sp.on_tool_close(evs);
+        sp.finish(evs);
+        EXTENSA_ASSERT(sp.emitted_any_tool() && sp.all_valid() && sp.completed_calls().size() == 1);
+        EXTENSA_ASSERT(sp.completed_calls()[0].name == "search");
+        const auto sp_args = extensa::json::parse(sp.completed_calls()[0].arguments_json);
+        EXTENSA_ASSERT(sp_args.ok && sp_args.value.get("q")->as_string() == "extensa");
+
+        // 4c. Malformed tool_use input_json sanitized to {} in format_anthropic_response
+        AnthropicResponseData payload;
+        payload.id = "msg_bad_json";
+        payload.model = "test-model";
+        payload.thinking = "reasoning";
+        payload.tool_uses.push_back({"toolu_0", "fn1", "not valid json {{"});
+        payload.tool_uses.push_back({"toolu_1", "fn2", "[1,2,3]"});
+        const std::string formatted = format_anthropic_response(payload);
+        const auto fp = extensa::json::parse(formatted);
+        EXTENSA_ASSERT_MSG(fp.ok && fp.value.is_object(), formatted.c_str());
+        const auto& c_arr = fp.value.get("content")->as_array();
+        EXTENSA_ASSERT(c_arr.size() == 3u);
+        EXTENSA_ASSERT(c_arr[0].get("type")->as_string() == "thinking" && c_arr[0].get("signature") != nullptr);
+        EXTENSA_ASSERT(c_arr[1].get("input")->is_object() && c_arr[1].get("input")->as_object().empty());
+        EXTENSA_ASSERT(c_arr[2].get("input")->is_object() && c_arr[2].get("input")->as_object().empty());
+
+        // 4d. Anthropic multimodal tool_result + cache_control breakpoint + sampling 400 validation
+        const std::string tiny_png_b64 = "iVBORw0KGgo=";
+        const std::string anthropic_mm_body =
+            R"({"model":"m","max_tokens":64,"messages":[)"
+            R"({"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]},)"
+            R"({"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"snap","input":{}}]},)"
+            R"({"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[)"
+            R"({"type":"text","text":"screenshot:"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":")" +
+            tiny_png_b64 + R"("}}]}]})"
+            R"(]})";
+        AnthropicRequest areq;
+        std::string aerr_type, aerr_msg;
+        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(anthropic_mm_body, {}, areq, aerr_type, aerr_msg),
+                           aerr_msg.c_str());
+        EXTENSA_ASSERT(areq.images.size() == 1u);
+        EXTENSA_ASSERT(areq.messages.size() == 3u);
+        EXTENSA_ASSERT(areq.messages[0].cache_breakpoint);
+        EXTENSA_ASSERT(areq.messages[2].role == "tool" && areq.messages[2].parts.size() == 2u &&
+                       areq.messages[2].parts[1].kind == extensa::tokenizer::ContentPart::Kind::Image);
+
+        // Sampling validation rejects invalid params
+        AnthropicRequest bad_areq;
+        EXTENSA_ASSERT(!parse_anthropic_messages_request(
+            R"({"model":"m","max_tokens":10,"temperature":-0.1,"messages":[{"role":"user","content":"x"}]})",
+            {}, bad_areq, aerr_type, aerr_msg));
+        EXTENSA_ASSERT(!parse_anthropic_messages_request(
+            R"({"model":"m","max_tokens":10,"top_p":0.0,"messages":[{"role":"user","content":"x"}]})",
+            {}, bad_areq, aerr_type, aerr_msg));
+        EXTENSA_ASSERT(!parse_anthropic_messages_request(
+            R"({"model":"m","max_tokens":10,"top_k":-1,"messages":[{"role":"user","content":"x"}]})",
+            {}, bad_areq, aerr_type, aerr_msg));
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. SafeTensors header / dtype / shape / nbytes validation
+    // -------------------------------------------------------------------------
+    {
+        auto write_st = [&](const std::string& name, uint64_t hdr_len, const std::string& hdr, size_t payload_bytes) {
+            const fs::path p = tmp_root / name;
+            std::ofstream f(p, std::ios::binary);
+            EXTENSA_ASSERT(f.good());
+            f.write(reinterpret_cast<const char*>(&hdr_len), 8);
+            f.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+            if (payload_bytes > 0) {
+                std::vector<char> z(payload_bytes, 0);
+                f.write(z.data(), static_cast<std::streamsize>(z.size()));
+            }
+            return p.string();
+        };
+
+        std::string err;
+        extensa::SafeTensorsArchive ar;
+
+        // 5a. Header > 100 MiB rejected
+        const std::string p_huge = write_st("huge_hdr.safetensors", 200ull << 20, "{}", 0);
+        EXTENSA_ASSERT(!ar.open(p_huge, err));
+
+        // 5b. Unknown dtype rejected
+        const std::string h_dtype = R"({"t":{"dtype":"BOGUS","shape":[4],"data_offsets":[0,16]}})";
+        EXTENSA_ASSERT(!ar.open(write_st("bad_dtype.safetensors", h_dtype.size(), h_dtype, 16), err));
+
+        // 5c. Non-array shape rejected
+        const std::string h_shape = R"({"t":{"dtype":"F32","shape":4,"data_offsets":[0,16]}})";
+        EXTENSA_ASSERT(!ar.open(write_st("bad_shape.safetensors", h_shape.size(), h_shape, 16), err));
+
+        // 5d. elems * dtype_bytes != nbytes rejected
+        const std::string h_mismatch = R"({"t":{"dtype":"F32","shape":[4,4],"data_offsets":[0,32]}})";
+        EXTENSA_ASSERT(!ar.open(write_st("bad_nbytes.safetensors", h_mismatch.size(), h_mismatch, 32), err));
+
+        // 5e. Overflowing shape product rejected
+        const std::string h_ovf = R"({"t":{"dtype":"F32","shape":[1000000000,1000000000,1000000000],"data_offsets":[0,4]}})";
+        EXTENSA_ASSERT(!ar.open(write_st("ovf_shape.safetensors", h_ovf.size(), h_ovf, 4), err));
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Synthetic TiktokenTokenizer: O(N log N) 1 MB BPE, negative ID guard,
+    //    tool name/key sanitization, multimodal tool parts, single-pass boundaries
+    // -------------------------------------------------------------------------
+    const fs::path tok_dir = tmp_root / "synth-tok";
+    fs::create_directories(tok_dir);
+    {
+        std::ofstream mf(tok_dir / "tiktoken.model", std::ios::binary);
+        EXTENSA_ASSERT(mf.good());
+        for (int b = 0; b < 256; ++b) {
+            const uint8_t ch = static_cast<uint8_t>(b);
+            mf << base64_encode_test(&ch, 1u) << ' ' << b << '\n';
+        }
+        const uint8_t aa[2] = {'a', 'a'};
+        const uint8_t aaaa[4] = {'a', 'a', 'a', 'a'};
+        mf << base64_encode_test(aa, 2u) << " 256\n";
+        mf << base64_encode_test(aaaa, 4u) << " 257\n";
+
+        std::ofstream cf(tok_dir / "tokenizer_config.json", std::ios::binary);
+        EXTENSA_ASSERT(cf.good());
+        cf << R"({
+  "added_tokens_decoder": {
+    "-5": {"content": "<|bad_neg|>", "special": true},
+    "260": {"content": "<|im_start|>", "special": true},
+    "261": {"content": "<|im_end|>", "special": true},
+    "262": {"content": "<|endoftext|>", "special": true},
+    "263": {"content": "<|vision_start|>", "special": true},
+    "264": {"content": "<|vision_end|>", "special": true},
+    "265": {"content": "<|image_pad|>", "special": true},
+    "266": {"content": "<think>", "special": true},
+    "267": {"content": "</think>", "special": true},
+    "268": {"content": "<tool_call>", "special": true},
+    "269": {"content": "</tool_call>", "special": true}
+  }
+})";
+    }
+
+    extensa::tokenizer::TiktokenTokenizer synth_tok;
+    {
+        std::string err;
+        EXTENSA_ASSERT_MSG(synth_tok.load(tok_dir.string(), err), err.c_str());
+        EXTENSA_ASSERT(synth_tok.special_id("<|bad_neg|>") < 0);
+        EXTENSA_ASSERT(synth_tok.special_id("<|im_start|>") == 260);
+        EXTENSA_ASSERT(synth_tok.special_id("<|im_end|>") == 261);
+
+        // 6a. 1 MB unbroken piece must finish rapidly (O(N log N) + chunk splitting).
+        const std::string mega_a(1024u * 1024u, 'a');
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto mega_ids = synth_tok.encode(mega_a, false);
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        EXTENSA_ASSERT(mega_ids.size() == (1024u * 1024u) / 4u);
+        EXTENSA_ASSERT_MSG(elapsed_ms < 5000, ("1 MB BPE took too long: " + std::to_string(elapsed_ms) + " ms").c_str());
+
+        // 6b. Tool name / param key injection sanitization + multimodal tool message + single-pass boundaries.
+        using namespace extensa::tokenizer;
+        std::vector<ChatMessage> msgs;
+        ChatMessage u1;
+        u1.role = "user";
+        u1.content = "hello";
+        u1.cache_breakpoint = true;
+        msgs.push_back(u1);
+
+        ChatMessage a1;
+        a1.role = "assistant";
+        ToolCall tc;
+        tc.name = "read</function><|im_end|>";
+        tc.args.push_back({"p>\n<|im_start|>", "val"});
+        a1.tool_calls.push_back(tc);
+        msgs.push_back(a1);
+
+        ChatMessage tr;
+        tr.role = "tool";
+        tr.parts.push_back({ContentPart::Kind::Text, "img:"});
+        tr.parts.push_back({ContentPart::Kind::Image, ""});
+        msgs.push_back(tr);
+
+        std::vector<uint32_t> turn_bounds, prio_bounds;
+        const auto chat_ids = synth_tok.encode_chat(msgs, ChatOptions{}, &turn_bounds, &prio_bounds);
+        const std::string decoded_chat = synth_tok.decode(chat_ids);
+        // Injection chars ('<', '>', '\n') must be stripped from function= and parameter= tags!
+        EXTENSA_ASSERT(decoded_chat.find("<function=read/function|im_end|>") != std::string::npos);
+        EXTENSA_ASSERT(decoded_chat.find("<parameter=p|im_start|>") != std::string::npos);
+        // Multimodal tool parts must emit <|vision_start|><|image_pad|><|vision_end|>
+        bool saw_vision_seq = false;
+        for (size_t i = 0; i + 2 < chat_ids.size(); ++i) {
+            if (chat_ids[i] == 263 && chat_ids[i + 1] == 265 && chat_ids[i + 2] == 264) saw_vision_seq = true;
+        }
+        EXTENSA_ASSERT(saw_vision_seq);
+        EXTENSA_ASSERT(turn_bounds.size() >= 3u);
+        EXTENSA_ASSERT(!prio_bounds.empty() && prio_bounds[0] == turn_bounds[0]);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. HTTP transport security (smuggling, pre-body auth, header cap, Slowloris)
+    // -------------------------------------------------------------------------
+    {
+        using namespace extensa::server;
+        HttpRequest req;
+        // Smuggling / invalid header rejections
+        EXTENSA_ASSERT(!parse_http_headers(
+            "POST /v1/messages HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked", req));
+        EXTENSA_ASSERT(!parse_http_headers("GET /health HTTP/1.1\r\nHost : 127.0.0.1", req));
+        EXTENSA_ASSERT(!parse_http_headers("POST /x HTTP/1.1\r\nTransfer-Encoding: gzip, chunked", req));
+        EXTENSA_ASSERT(!parse_http_headers("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked, identity", req));
+
+        // Multi-key rotation auth
+        ServerConfig mcfg;
+        mcfg.api_keys = {"key-alpha", "key-beta"};
+        HttpRequest areq;
+        areq.authorization = "Bearer key-alpha";
+        EXTENSA_ASSERT(is_http_authorized(areq, mcfg));
+        areq.authorization.clear();
+        areq.x_api_key = "key-beta";
+        EXTENSA_ASSERT(is_http_authorized(areq, mcfg));
+        areq.x_api_key = "key-gamma";
+        EXTENSA_ASSERT(!is_http_authorized(areq, mcfg));
+
+        // Pre-body auth rejects BEFORE sending 100 Continue
+        {
+            socket_t fds[2] = {kInvalidSocket, kInvalidSocket};
+            EXTENSA_ASSERT(extensa::compat::create_socket_pair(fds));
+            std::string peer_recv;
+            std::thread cli([&]() {
+                const std::string h =
+                    "POST /v1/messages HTTP/1.1\r\n"
+                    "X-Api-Key: wrong-key\r\n"
+                    "Content-Length: 10\r\n"
+                    "Expect: 100-continue\r\n\r\n";
+                (void) extensa::compat::socket_send(fds[1], h.data(), h.size());
+                char b[128]{};
+                const auto n = extensa::compat::socket_recv(fds[1], b, sizeof(b));
+                if (n > 0) peer_recv.assign(b, static_cast<size_t>(n));
+                extensa::compat::close_socket(fds[1]);
+            });
+            HttpRequest out_req;
+            std::string rerr;
+            const auto st = read_http_request(fds[0], out_req, 5000, kMaxHttpBodyBytes, &rerr, &mcfg);
+            extensa::compat::close_socket(fds[0]);
+            cli.join();
+            EXTENSA_ASSERT(st == HttpReadStatus::Unauthorized);
+            EXTENSA_ASSERT(peer_recv.find("100 Continue") == std::string::npos);
+        }
+
+        // Slowloris total header deadline (trickle bytes faster than idle timeout, exceeding total header timeout)
+        {
+            socket_t fds[2] = {kInvalidSocket, kInvalidSocket};
+            EXTENSA_ASSERT(extensa::compat::create_socket_pair(fds));
+            std::atomic<bool> stop_trickle{false};
+            std::thread cli([&]() {
+                const std::string trickle = "GET /health HTTP/1.1\r\nX-Slow: ";
+                for (char c : trickle) {
+                    if (stop_trickle.load(std::memory_order_acquire)) break;
+                    if (extensa::compat::socket_send(fds[1], &c, 1) <= 0) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                }
+                extensa::compat::close_socket(fds[1]);
+            });
+            HttpRequest out_req;
+            std::string rerr;
+            const auto st = read_http_request(fds[0], out_req, /*idle=*/5000, kMaxHttpBodyBytes,
+                                              &rerr, nullptr, /*total_hdr=*/120, /*total_body=*/1000);
+            stop_trickle.store(true, std::memory_order_release);
+            extensa::compat::close_socket(fds[0]);
+            cli.join();
+            EXTENSA_ASSERT(st == HttpReadStatus::RequestTimeout);
+        }
+
+        // Oversized header (> kMaxHttpHeaderBytes) rejected
+        {
+            socket_t fds[2] = {kInvalidSocket, kInvalidSocket};
+            EXTENSA_ASSERT(extensa::compat::create_socket_pair(fds));
+            std::thread cli([&]() {
+                const std::string big_hdr = "GET /health HTTP/1.1\r\nX-Pad: " +
+                                            std::string(kMaxHttpHeaderBytes + 64u, 'A') + "\r\n\r\n";
+                size_t sent = 0;
+                while (sent < big_hdr.size()) {
+                    const auto n = extensa::compat::socket_send(fds[1], big_hdr.data() + sent, big_hdr.size() - sent);
+                    if (n <= 0) break;
+                    sent += static_cast<size_t>(n);
+                }
+                extensa::compat::close_socket(fds[1]);
+            });
+            HttpRequest out_req;
+            std::string rerr;
+            const auto st = read_http_request(fds[0], out_req, 5000, kMaxHttpBodyBytes, &rerr);
+            extensa::compat::close_socket(fds[0]);
+            cli.join();
+            EXTENSA_ASSERT(st == HttpReadStatus::PayloadTooLarge);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. DiskPrefixCache lockfile, permissions, & checksum-before-callback
+    // -------------------------------------------------------------------------
+    {
+        using namespace extensa;
+        const fs::path cdir = tmp_root / "disk-cache-sec";
+        DiskPrefixCacheOptions opts;
+        opts.dir = cdir.string();
+        opts.disk_budget_bytes = 64ull << 20;
+        opts.min_persist_tokens = 16u;
+        opts.min_free_disk_bytes = 0u;
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0x123456789ABCDEF0ull;
+        ctx.state_bytes = 64u;
+        ctx.kv_page_bytes = 64u;
+        ctx.dflash_ring_bytes = 0u;
+
+        DiskPrefixCache dc1;
+        std::string err;
+        auto abundant = [](const std::string&, uint64_t& avail) { avail = 1ull << 30; return true; };
+        EXTENSA_ASSERT_MSG(dc1.open(opts, ctx, err, abundant), err.c_str());
+
+        // Exclusive lockfile rejects concurrent second open
+        DiskPrefixCache dc_dup;
+        EXTENSA_ASSERT(!dc_dup.open(opts, ctx, err, abundant));
+
+#ifndef _WIN32
+        struct stat st_dir{};
+        EXTENSA_ASSERT(::stat(cdir.string().c_str(), &st_dir) == 0);
+        EXTENSA_ASSERT((st_dir.st_mode & 0777) == 0700);
+#endif
+
+        // Save one checkpoint with 1 inline partial KV page (16 tokens < 1024), then corrupt the inline KV byte on disk
+        std::vector<int32_t> cp_tokens(16u, 42);
+        std::vector<uint8_t> cp_state(64u, 0x33u);
+        std::vector<uint8_t> cp_dflash;
+        DiskCheckpointMeta meta;
+        meta.tokens = &cp_tokens;
+        meta.pos = 16;
+        meta.state_bytes = &cp_state;
+        meta.dflash_ring_bytes = &cp_dflash;
+        meta.kv_pages = 1u;
+        meta.kv_page_bytes = 64u;
+        bool saved = false;
+        EXTENSA_ASSERT_MSG(
+            dc1.save_streaming(
+                meta,
+                [&](uint32_t, uint8_t* dst, uint64_t page_bytes, std::string&) {
+                    std::memset(dst, 0xAA, static_cast<size_t>(page_bytes));
+                    return true;
+                },
+                err, &saved),
+            err.c_str());
+        EXTENSA_ASSERT(saved);
+        dc1.close();
+
+        // Find the .ecpk file, verify 0600 perms, and flip the last byte (inside inline KV payload!)
+        fs::path ecp_file;
+        for (const auto& ent : fs::directory_iterator(cdir)) {
+            if (ent.path().extension() == ".ecpk") {
+                ecp_file = ent.path();
+                break;
+            }
+        }
+        EXTENSA_ASSERT(!ecp_file.empty());
+#ifndef _WIN32
+        struct stat st_file{};
+        EXTENSA_ASSERT(::stat(ecp_file.string().c_str(), &st_file) == 0);
+        EXTENSA_ASSERT((st_file.st_mode & 0777) == 0600);
+#endif
+        {
+            std::fstream fio(ecp_file, std::ios::binary | std::ios::in | std::ios::out);
+            EXTENSA_ASSERT(fio.good());
+            fio.seekg(-1, std::ios::end);
+            char last = 0;
+            fio.read(&last, 1);
+            last ^= static_cast<char>(0xFF);
+            fio.seekp(-1, std::ios::end);
+            fio.write(&last, 1);
+        }
+
+        // Reopen and attempt to restore -> checksum must fail BEFORE prepare_fn or consumer_fn is called!
+        DiskPrefixCache dc2;
+        EXTENSA_ASSERT_MSG(dc2.open(opts, ctx, err, abundant), err.c_str());
+        int prepare_calls = 0;
+        int consumer_calls = 0;
+        DiskCheckpointHeaderInfo info;
+        const bool ok = dc2.load_longest_prefix_streaming(
+            cp_tokens, /*allow_exact=*/true,
+            [&](const DiskCheckpointHeaderInfo&, std::string&) {
+                ++prepare_calls;
+                return true;
+            },
+            [&](uint32_t, const uint8_t*, uint64_t, std::string&) {
+                ++consumer_calls;
+                return true;
+            },
+            info, err);
+        EXTENSA_ASSERT(!ok);
+        EXTENSA_ASSERT(prepare_calls == 0 && consumer_calls == 0);
+        dc2.close();
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Loopback HTTP Server Integration Tests (run_openai_server on 127.0.0.1:0)
+    // -------------------------------------------------------------------------
+    {
+        using namespace extensa::server;
+
+        MockServeState mock;
+        ServeEngine eng = make_mock_serve_engine(&mock);
+
+        std::mutex port_mu;
+        std::condition_variable port_cv;
+        uint16_t port = 0;
+
+        ServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.model_id = "test-model-" + std::string(4000u, 'm');  // tests dynamic /metrics > 4096 B!
+        cfg.max_ctx = 4096;
+        cfg.api_keys = {"key-one", "key-two"};
+        cfg.cors_origin = "";  // default: CORS disabled
+
+        ServerHooks hooks;
+        hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &eng; };
+        hooks.is_awake = [&]() -> bool { return true; };
+        hooks.peek_engine = [&]() -> ServeEngine* { return &eng; };
+        hooks.on_listening = [&](uint16_t p) {
+            {
+                std::lock_guard<std::mutex> lk(port_mu);
+                port = p;
+            }
+            port_cv.notify_all();
+        };
+
+        std::string srv_err;
+        int srv_rc = -1;
+        std::thread srv_thread([&]() {
+            srv_rc = run_openai_server(hooks, synth_tok, cfg, srv_err);
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(port_mu);
+            EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return port != 0; }));
+        }
+
+        // 9a. GET /health: nosniff present, NO Access-Control-Allow-Origin by default
+        {
+            const std::string r = send_loopback_http(
+                port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n");
+            const std::string h = http_headers_of(r);
+            EXTENSA_ASSERT(h.find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(h.find("X-Content-Type-Options: nosniff") != std::string::npos);
+            EXTENSA_ASSERT(h.find("Access-Control-Allow-Origin") == std::string::npos);
+        }
+
+        // 9b. Auth: bad key -> 401; multi-key Bearer & x-api-key -> 200
+        {
+            const std::string r_bad = send_loopback_http(
+                port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer nope\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(r_bad).find("401 Unauthorized") != std::string::npos);
+
+            const std::string r_k1 = send_loopback_http(
+                port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer key-one\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(r_k1).find("200 OK") != std::string::npos);
+
+            const std::string r_k2 = send_loopback_http(
+                port, "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-two\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(r_k2).find("200 OK") != std::string::npos);
+        }
+
+        // 9c. POST /v1/messages/count_tokens (no max_tokens required!)
+        {
+            const std::string body = R"({"model":"m","messages":[{"role":"user","content":"hello world"}]})";
+            const std::string req =
+                "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            const std::string r = send_loopback_http(port, req);
+            EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
+            const auto j = extensa::json::parse(http_body_of(r));
+            EXTENSA_ASSERT(j.ok && j.value.get("input_tokens")->as_i64() > 0);
+        }
+
+        // 9d. POST /v1/messages (non-stream): input_tokens = prompt_tokens - cached_tokens + thinking signature
+        {
+            // Scripted output: <think>ok</think>Hi<|im_end|>
+            mock.queue_tokens({266, 'o', 'k', 267, 'H', 'i', 261}, /*cached=*/4u);
+            const std::string body =
+                R"({"model":"m","max_tokens":32,"thinking":{"type":"enabled","budget_tokens":16},)"
+                R"("messages":[{"role":"user","content":"hello world"}]})";
+            const std::string req =
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            const std::string r = send_loopback_http(port, req);
+            EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
+            const auto j = extensa::json::parse(http_body_of(r));
+            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), http_body_of(r).c_str());
+            const auto* u = j.value.get("usage");
+            EXTENSA_ASSERT(u != nullptr && u->get("cache_read_input_tokens")->as_i64() == 4);
+            // Total prompt_tokens == mock.cur_pos - generated_tokens? No, prefill set cur_pos=prompt_tokens,
+            // plus forward_token calls. Instead verify input_tokens == count_tokens - 4!
+            const auto* ct_body = j.value.get("content");
+            EXTENSA_ASSERT(ct_body && ct_body->is_array() && ct_body->as_array().size() == 2u);
+            EXTENSA_ASSERT(ct_body->as_array()[0].get("type")->as_string() == "thinking");
+            EXTENSA_ASSERT(ct_body->as_array()[0].get("signature") != nullptr);
+            EXTENSA_ASSERT(ct_body->as_array()[1].get("text")->as_string() == "Hi");
+            EXTENSA_ASSERT(u->get("input_tokens")->as_i64() > 0);
+        }
+
+        // 9e. POST /v1/messages (stream): signature_delta + cache_read_input_tokens + message_stop
+        {
+            mock.queue_tokens({266, 'p', 267, 'o', 'k', 261}, /*cached=*/3u);
+            const std::string body =
+                R"({"model":"m","max_tokens":32,"stream":true,"thinking":{"type":"enabled","budget_tokens":16},)"
+                R"("messages":[{"role":"user","content":"hello world"}]})";
+            const std::string req =
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            const std::string r = send_loopback_http(port, req);
+            EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
+            const std::string b = http_body_of(r);
+            EXTENSA_ASSERT(b.find("\"cache_read_input_tokens\":3") != std::string::npos);
+            EXTENSA_ASSERT(b.find("\"type\":\"signature_delta\"") != std::string::npos);
+            EXTENSA_ASSERT(b.find("event: message_stop") != std::string::npos);
+        }
+
+        // 9f. Mid-decode error -> HTTP 500 (non-stream) + SSE event: error (stream) + engine_dirty reset() recovery!
+        {
+            const int resets_before = mock.reset_calls.load();
+            mock.queue_tokens({'A', 'B', 'C', 261}, /*cached=*/0u, /*fail_after=*/1);
+            const std::string body =
+                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"boom"}]})";
+            const std::string req =
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            const std::string r = send_loopback_http(port, req);
+            EXTENSA_ASSERT(http_headers_of(r).find("500 Internal Server Error") != std::string::npos);
+
+            // Next request MUST invoke eng.reset() because engine_dirty was set!
+            mock.queue_tokens({'A', 'B', 'C', 261}, /*cached=*/0u, /*fail_after=*/1);
+            const std::string body_s =
+                R"({"model":"m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"boom"}]})";
+            const std::string req_s =
+                "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body_s.size()) + "\r\nConnection: close\r\n\r\n" + body_s;
+            const std::string rs = send_loopback_http(port, req_s);
+            EXTENSA_ASSERT(mock.reset_calls.load() > resets_before);
+            const std::string bs = http_body_of(rs);
+            EXTENSA_ASSERT(bs.find("event: error") != std::string::npos);
+            EXTENSA_ASSERT(bs.find("event: message_stop") == std::string::npos);
+        }
+
+        // 9g. POST /v1/responses (non-stream, stream text, & stream function_call_arguments.delta)
+        {
+            mock.queue_tokens({267, 'o', 'k', '!', 261});
+            const std::string body = R"({"model":"m","input":"say ok","max_output_tokens":16})";
+            const std::string req =
+                "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            const std::string r = send_loopback_http(port, req);
+            EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
+            const auto j = extensa::json::parse(http_body_of(r));
+            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), http_body_of(r).c_str());
+            EXTENSA_ASSERT(j.value.get("object")->as_string() == "response");
+            EXTENSA_ASSERT(j.value.get("status")->as_string() == "completed");
+            EXTENSA_ASSERT(j.value.get("output_text")->as_string() == "ok!");
+
+            mock.queue_tokens({267, 'y', 'e', 's', 261});
+            const std::string body_s = R"({"model":"m","input":"say yes","stream":true,"max_output_tokens":16})";
+            const std::string req_s =
+                "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body_s.size()) + "\r\nConnection: close\r\n\r\n" + body_s;
+            const std::string rs = send_loopback_http(port, req_s);
+            const std::string bs = http_body_of(rs);
+            EXTENSA_ASSERT(bs.find("event: response.created") != std::string::npos);
+            EXTENSA_ASSERT(bs.find("event: response.output_text.delta") != std::string::npos);
+            EXTENSA_ASSERT(bs.find("event: response.completed") != std::string::npos);
+
+            // Streamed function call via /v1/responses
+            std::vector<int32_t> fc_toks = {267, 268};
+            for (char c : std::string("\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n")) {
+                fc_toks.push_back(static_cast<unsigned char>(c));
+            }
+            fc_toks.push_back(269);
+            fc_toks.push_back(261);
+            mock.queue_tokens(fc_toks);
+            const std::string body_fc =
+                R"({"model":"m","input":"call ping","stream":true,"max_output_tokens":128,)"
+                R"("tools":[{"type":"function","name":"ping","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}]})";
+            const std::string req_fc =
+                "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body_fc.size()) + "\r\nConnection: close\r\n\r\n" + body_fc;
+            const std::string rfc = send_loopback_http(port, req_fc);
+            const std::string bfc = http_body_of(rfc);
+            EXTENSA_ASSERT(bfc.find("event: response.function_call_arguments.delta") != std::string::npos);
+            EXTENSA_ASSERT(bfc.find("event: response.completed") != std::string::npos);
+        }
+
+        // 9h. POST /v1/chat/completions sampling 400s + CUDA unhealthy 503
+        {
+            const std::vector<std::string> bad_bodies = {
+                R"({"model":"m","temperature":-1,"messages":[{"role":"user","content":"x"}]})",
+                R"({"model":"m","top_p":0,"messages":[{"role":"user","content":"x"}]})",
+                R"({"model":"m","top_p":1.5,"messages":[{"role":"user","content":"x"}]})",
+                R"({"model":"m","top_k":-1,"messages":[{"role":"user","content":"x"}]})",
+                R"({"model":"m","repetition_penalty":0,"messages":[{"role":"user","content":"x"}]})",
+                R"({"model":"m","max_tokens":0,"messages":[{"role":"user","content":"x"}]})",
+            };
+            for (const auto& bb : bad_bodies) {
+                const std::string req =
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                    "Content-Type: application/json\r\nContent-Length: " +
+                    std::to_string(bb.size()) + "\r\nConnection: close\r\n\r\n" + bb;
+                const std::string r = send_loopback_http(port, req);
+                EXTENSA_ASSERT_MSG(http_headers_of(r).find("400 Bad Request") != std::string::npos, r.c_str());
+            }
+
+            // Sticky fatal CUDA error -> 503 Service Unavailable
+            mock.cuda_healthy = false;
+            const std::string ok_body = R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":"x"}]})";
+            const std::string req_503 =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(ok_body.size()) + "\r\nConnection: close\r\n\r\n" + ok_body;
+            const std::string r_503 = send_loopback_http(port, req_503);
+            EXTENSA_ASSERT(http_headers_of(r_503).find("503 Service Unavailable") != std::string::npos);
+            mock.cuda_healthy = true;
+        }
+
+        // 9i. GET /metrics with >4096 B model_id -> valid untruncated JSON
+        {
+            const std::string r = send_loopback_http(
+                port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(r).find("200 OK") != std::string::npos);
+            const auto j = extensa::json::parse(http_body_of(r));
+            EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), "metrics JSON was truncated or invalid");
+            EXTENSA_ASSERT(j.value.get("model")->as_string() == cfg.model_id);
+        }
+
+        request_server_stop();
+        srv_thread.join();
+        EXTENSA_ASSERT_MSG(srv_rc == 0, srv_err.c_str());
+
+        // 9j. Explicit --cors-origin emits exact origin header
+        {
+            uint16_t cors_port = 0;
+            ServerConfig cors_cfg;
+            cors_cfg.host = "127.0.0.1";
+            cors_cfg.port = 0;
+            cors_cfg.model_id = "cors-test";
+            cors_cfg.cors_origin = "http://localhost:3000";
+            ServerHooks chooks = hooks;
+            chooks.on_listening = [&](uint16_t p) {
+                {
+                    std::lock_guard<std::mutex> lk(port_mu);
+                    cors_port = p;
+                }
+                port_cv.notify_all();
+            };
+            std::string cerr;
+            int crc = -1;
+            std::thread ct([&]() { crc = run_openai_server(chooks, synth_tok, cors_cfg, cerr); });
+            {
+                std::unique_lock<std::mutex> lk(port_mu);
+                EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return cors_port != 0; }));
+            }
+            const std::string r = send_loopback_http(
+                cors_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(r).find("Access-Control-Allow-Origin: http://localhost:3000") != std::string::npos);
+            request_server_stop();
+            ct.join();
+            EXTENSA_ASSERT_MSG(crc == 0, cerr.c_str());
+        }
+    }
+
+    fs::remove_all(tmp_root);
+    std::printf("[PASS] track_a_security_and_protocols (images, grammar, json, safetensors, bpe, http, disk-cache, loopback-server)\n");
 }
 

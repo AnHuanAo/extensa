@@ -764,11 +764,14 @@ bool Inkling2Engine::sample_next(const SamplingParams& params,
     if (!copy_logits_to_host(h_logits_, err)) return false;
     const uint32_t V = S::kVocabUnpadded;
 
-    if (params.repetition_penalty != 1.0f && !recent_tokens.empty()) {
+    if (params.repetition_penalty != 1.0f && params.repetition_penalty > 0.0f &&
+        std::isfinite(params.repetition_penalty) && !recent_tokens.empty()) {
         for (int32_t tid : recent_tokens) {
             if (tid >= 0 && static_cast<uint32_t>(tid) < V) {
                 float& v = h_logits_[static_cast<size_t>(tid)];
-                v = (v > 0.0f) ? (v / params.repetition_penalty) : (v * params.repetition_penalty);
+                if (std::isfinite(v)) {
+                    v = (v > 0.0f) ? (v / params.repetition_penalty) : (v * params.repetition_penalty);
+                }
             }
         }
     }
@@ -790,50 +793,68 @@ bool Inkling2Engine::sample_next(const SamplingParams& params,
         }
     }
 
-    if (params.temperature <= 0.0f) {
+    if (params.temperature <= 0.0f || !std::isfinite(params.temperature)) {
         uint32_t best = 0;
         float best_v = -std::numeric_limits<float>::infinity();
+        bool found_finite = false;
         for (uint32_t i = 0; i < V; ++i) {
-            if (h_logits_[i] > best_v) {
+            if (std::isfinite(h_logits_[i]) && (!found_finite || h_logits_[i] > best_v)) {
                 best_v = h_logits_[i];
                 best = i;
+                found_finite = true;
             }
         }
-        out_token = static_cast<int32_t>(best);
+        out_token = found_finite ? static_cast<int32_t>(best) : 200006;
         return true;
     }
 
     const uint32_t top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < V)
                                ? static_cast<uint32_t>(params.top_k)
                                : std::min<uint32_t>(V, 256u);
+    // Sanitize NaNs to -inf so partial_sort maintains strict weak ordering.
+    for (uint32_t i = 0; i < V; ++i) {
+        if (std::isnan(h_logits_[i])) h_logits_[i] = -std::numeric_limits<float>::infinity();
+    }
     std::iota(sample_idx_.begin(), sample_idx_.end(), 0u);
     std::partial_sort(sample_idx_.begin(), sample_idx_.begin() + top_k, sample_idx_.end(),
                       [&](uint32_t a, uint32_t b) { return h_logits_[a] > h_logits_[b]; });
 
-    const float inv_t = 1.0f / params.temperature;
     const float max_l = h_logits_[sample_idx_[0]];
+    if (!std::isfinite(max_l)) {
+        out_token = 200006;  // All tokens masked or non-finite; emit EOS cleanly instead of NaN UB
+        return true;
+    }
+    const float inv_t = 1.0f / params.temperature;
     double sum = 0.0;
     for (uint32_t i = 0; i < top_k; ++i) {
-        const float p = std::exp((h_logits_[sample_idx_[i]] - max_l) * inv_t);
-        sample_probs_[i] = p;
-        sum += p;
+        const float lv = h_logits_[sample_idx_[i]];
+        const float p = std::isfinite(lv) ? std::exp((lv - max_l) * inv_t) : 0.0f;
+        sample_probs_[i] = std::isfinite(p) ? p : 0.0f;
+        sum += sample_probs_[i];
     }
-    if (sum <= 0.0) {
+    if (!std::isfinite(sum) || sum <= 0.0) {
         out_token = static_cast<int32_t>(sample_idx_[0]);
         return true;
     }
+    const double top_p = (std::isfinite(params.top_p) && params.top_p > 0.0f && params.top_p <= 1.0f)
+                             ? static_cast<double>(params.top_p)
+                             : 1.0;
     double cum = 0.0;
     uint32_t cutoff = top_k;
     for (uint32_t i = 0; i < top_k; ++i) {
         sample_probs_[i] = static_cast<float>(sample_probs_[i] / sum);
         cum += sample_probs_[i];
-        if (cum >= params.top_p) {
+        if (cum >= top_p) {
             cutoff = i + 1u;
             break;
         }
     }
     double renorm = 0.0;
     for (uint32_t i = 0; i < cutoff; ++i) renorm += sample_probs_[i];
+    if (!std::isfinite(renorm) || renorm <= 0.0) {
+        out_token = static_cast<int32_t>(sample_idx_[0]);
+        return true;
+    }
     std::uniform_real_distribution<double> dist(0.0, renorm);
     double r = dist(rng_);
     for (uint32_t i = 0; i < cutoff; ++i) {

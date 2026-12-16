@@ -52,16 +52,18 @@ struct AnthropicRequest {
     int32_t top_k{40};
     std::vector<std::string> stop_sequences;
     bool stream{false};
+    bool has_tools_cache_control{false};
 };
 
-// Parses and validates an Anthropic POST /v1/messages JSON request body into Qwen4 chat messages,
-// tool schemas, tool choice, thinking/effort config, and sampling parameters.
+// Parses and validates an Anthropic POST /v1/messages (or /v1/messages/count_tokens when require_max_tokens=false)
+// JSON request body into Qwen4 chat messages, tool schemas, tool choice, thinking/effort config, and sampling parameters.
 // Returns false with `err_type` (e.g. "invalid_request_error") and `err_msg` on validation error.
 bool parse_anthropic_messages_request(std::string_view body,
                                       const AnthropicDefaults& defaults,
                                       AnthropicRequest& out,
                                       std::string& err_type,
-                                      std::string& err_msg);
+                                      std::string& err_msg,
+                                      bool require_max_tokens = true);
 
 struct AnthropicUsage {
     uint32_t input_tokens{0};
@@ -80,6 +82,7 @@ struct AnthropicResponseData {
     std::string id;
     std::string model;
     std::string thinking;
+    std::string thinking_signature;  // defaults to "extensa-thinking-v1" when thinking is non-empty
     std::string text;
     std::vector<AnthropicToolUseBlock> tool_uses;
     std::string stop_reason;    // "end_turn" | "max_tokens" | "stop_sequence" | "tool_use"

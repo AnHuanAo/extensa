@@ -56,6 +56,11 @@ bool parse_tool_call_body(std::string_view inner,
                           ParsedToolCall& out,
                           const ToolParamSchemas* schemas = nullptr);
 
+// Parses an Inkling-2-Mini `<|content_invoke_tool_json|>` JSON payload: `{"name":"...","args":{...}}`.
+bool parse_inkling2_tool_call_json(std::string_view json_payload,
+                                   ParsedToolCall& out,
+                                   const ToolParamSchemas* schemas = nullptr);
+
 // Parses text containing only <tool_call>...</tool_call> blocks (with optional whitespace).
 // Returns false when any block is malformed or non-whitespace text appears outside blocks,
 // so the caller can fall back to plain content.
@@ -77,8 +82,8 @@ class StreamingToolCallParser {
 public:
     explicit StreamingToolCallParser(const ToolParamSchemas* schemas = nullptr);
 
-    // Called on <tool_call> control token.
-    void on_tool_open(std::vector<ToolStreamEvent>& out);
+    // Called on <tool_call> control token (or Inkling-2-Mini <|content_invoke_tool_json|> when json_mode=true).
+    void on_tool_open(std::vector<ToolStreamEvent>& out, bool json_mode = false);
 
     // Called on decoded valid UTF-8 text inside or between tool blocks.
     void on_text(std::string_view utf8_chunk, std::vector<ToolStreamEvent>& out);
@@ -105,6 +110,7 @@ private:
         InStringParam,
         InBufferedParam,
         AfterFunctionEnd,
+        InJsonTool,
         BlockInvalid,
     };
 

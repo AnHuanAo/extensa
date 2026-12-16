@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <unordered_set>
 
 namespace extensa::server {
 namespace {
@@ -22,14 +23,25 @@ bool is_hex(uint8_t c) {
 std::string json_escape_key(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 4);
+    static constexpr char kHex[] = "0123456789abcdef";
     for (unsigned char c : s) {
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default: out.push_back(static_cast<char>(c)); break;
+            default:
+                if (c < 0x20u) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0x0Fu]);
+                    out.push_back(kHex[c & 0x0Fu]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
         }
     }
     return out;
@@ -51,7 +63,15 @@ JsonSchemaGrammar JsonSchemaGrammar::make_json_object() {
     return g;
 }
 
-int32_t JsonSchemaGrammar::compile_node(const json::Value& v, std::string& err) {
+int32_t JsonSchemaGrammar::compile_node(const json::Value& v, std::string& err, int depth) {
+    if (depth > kMaxSchemaDepth) {
+        err = "JSON schema nesting depth exceeds limit (" + std::to_string(kMaxSchemaDepth) + ")";
+        return -1;
+    }
+    if (nodes_.size() >= kMaxGrammarNodes) {
+        err = "JSON schema exceeds maximum compiled node limit (" + std::to_string(kMaxGrammarNodes) + ")";
+        return -1;
+    }
     if (!v.is_object()) {
         return 0;  // AnyValue
     }
@@ -101,7 +121,7 @@ int32_t JsonSchemaGrammar::compile_node(const json::Value& v, std::string& err) 
             }
         }
         if (non_null_cnt == 1u && non_null != nullptr) {
-            const int32_t sub = compile_node(*non_null, err);
+            const int32_t sub = compile_node(*non_null, err, depth + 1);
             if (sub < 0) return -1;
             if (has_null && sub > 0) nodes_[static_cast<size_t>(sub)].nullable = true;
             return sub;
@@ -149,7 +169,7 @@ int32_t JsonSchemaGrammar::compile_node(const json::Value& v, std::string& err) 
         nodes_.push_back(std::move(node));
         int32_t item_id = 0;
         if (const auto* iv = v.get("items"); iv && iv->is_object()) {
-            item_id = compile_node(*iv, err);
+            item_id = compile_node(*iv, err, depth + 1);
             if (item_id < 0) return -1;
         }
         nodes_[static_cast<size_t>(id)].item_schema = item_id;
@@ -160,13 +180,16 @@ int32_t JsonSchemaGrammar::compile_node(const json::Value& v, std::string& err) 
         nodes_.push_back(std::move(node));
 
         std::vector<std::string> req_names;
+        std::unordered_set<std::string> req_set;
         if (const auto* rv = v.get("required"); rv && rv->is_array()) {
             for (const auto& r : rv->as_array()) {
-                if (r.is_string()) req_names.push_back(r.as_string());
+                if (r.is_string() && req_set.insert(r.as_string()).second) {
+                    req_names.push_back(r.as_string());
+                }
             }
         }
         auto is_req = [&](const std::string& k) {
-            return std::find(req_names.begin(), req_names.end(), k) != req_names.end();
+            return req_set.find(k) != req_set.end();
         };
 
         std::vector<PropSpec> compiled_props;
@@ -174,14 +197,14 @@ int32_t JsonSchemaGrammar::compile_node(const json::Value& v, std::string& err) 
             // Preserve required keys first (deterministic order!), then optional keys.
             for (const auto& rname : req_names) {
                 if (const auto* sub_v = pv->get(rname)) {
-                    const int32_t sid = compile_node(*sub_v, err);
+                    const int32_t sid = compile_node(*sub_v, err, depth + 1);
                     if (sid < 0) return -1;
                     compiled_props.push_back(PropSpec{rname, sid, true});
                 }
             }
             for (const auto& [k, sub_v] : pv->as_object()) {
                 if (is_req(k)) continue;
-                const int32_t sid = compile_node(sub_v, err);
+                const int32_t sid = compile_node(sub_v, err, depth + 1);
                 if (sid < 0) return -1;
                 compiled_props.push_back(PropSpec{k, sid, false});
             }
@@ -208,7 +231,7 @@ bool JsonSchemaGrammar::from_json_schema(const json::Value& schema_val, JsonSche
     any_n.kind = Kind::AnyValue;
     out.nodes_.push_back(any_n);  // idx 0 = AnyValue
 
-    const int32_t root = out.compile_node(schema_val, err);
+    const int32_t root = out.compile_node(schema_val, err, 0);
     if (root < 0) return false;
     out.root_idx_ = root;
     return true;

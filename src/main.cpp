@@ -27,18 +27,22 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -114,7 +118,7 @@ void print_usage() {
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N]\n"
-        "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--idle-sleep SEC]\n"
+        "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "\n"
@@ -131,21 +135,76 @@ void print_usage() {
         mods.c_str());
 }
 
-bool load_api_key_file(const std::string& path, std::string& out_key, std::string& err) {
+bool parse_u32_cli(std::string_view s, uint32_t& out, uint32_t min_v = 0u, uint32_t max_v = UINT32_MAX) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || v < min_v || v > max_v) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool parse_u64_cli(std::string_view s, uint64_t& out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (res.ec != std::errc{} || res.ptr != s.data() + s.size()) return false;
+    out = v;
+    return true;
+}
+
+bool parse_i32_cli(std::string_view s, int32_t& out, int32_t min_v = INT32_MIN, int32_t max_v = INT32_MAX) {
+    if (s.empty()) return false;
+    int64_t v = 0;
+    const auto res = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || v < min_v || v > max_v) return false;
+    out = static_cast<int32_t>(v);
+    return true;
+}
+
+bool parse_f32_cli(std::string_view s, float& out) {
+    if (s.empty()) return false;
+    std::string tmp(s);
+    char* end = nullptr;
+    errno = 0;
+    const float v = std::strtof(tmp.c_str(), &end);
+    if (errno == ERANGE || end != tmp.c_str() + tmp.size() || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool load_api_key_file(const std::string& path, std::vector<std::string>& out_keys, std::string& err) {
+    out_keys.clear();
+#ifndef _WIN32
+    struct stat st{};
+    if (::stat(path.c_str(), &st) == 0 && (st.st_mode & 0077) != 0) {
+        std::fprintf(stderr,
+                     "[extensa] WARNING: api-key file '%s' has permissions %04o (group/other accessible); "
+                     "recommend: chmod 600 %s\n",
+                     path.c_str(), static_cast<unsigned>(st.st_mode & 0777), path.c_str());
+    }
+#endif
     std::ifstream ifs(path);
     if (!ifs.is_open()) {
         err = "cannot open api-key file: " + path;
         return false;
     }
     std::string line;
-    std::getline(ifs, line);
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
-        line.pop_back();
+    while (std::getline(ifs, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        size_t start = 0;
+        while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+        std::string key = line.substr(start);
+        extensa::server::secure_wipe_string(line);
+        if (key.empty() || key[0] == '#') {
+            extensa::server::secure_wipe_string(key);
+            continue;
+        }
+        out_keys.push_back(std::move(key));
     }
-    size_t start = 0;
-    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
-    out_key = line.substr(start);
-    if (out_key.empty()) {
+    if (out_keys.empty()) {
         err = "api-key file is empty: " + path;
         return false;
     }
@@ -852,6 +911,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     uint16_t port,
                     const std::string& model_name,
                     const std::string& api_key_file,
+                    const std::string& cors_origin,
                     uint32_t idle_sleep_sec,
                     float default_temp,
                     float default_top_p,
@@ -898,9 +958,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
         prefetch_dflash_async(dflash_dir);
     }
 
-    std::string api_key;
+    std::vector<std::string> api_keys;
     if (!api_key_file.empty()) {
-        if (!load_api_key_file(api_key_file, api_key, err)) {
+        if (!load_api_key_file(api_key_file, api_keys, err)) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
             return 1;
         }
@@ -1014,9 +1074,21 @@ int cmd_serve_qwen4(const std::string& model_dir,
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
-        facade.validate_image_fn = [](const void*, const server::RawImagePayload& img, std::string& derr) -> bool {
+        facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
+            if (img.decoded_width > 0 && img.decoded_height > 0 &&
+                img.decoded_rgb.size() == static_cast<size_t>(img.decoded_width) * img.decoded_height * 3u) {
+                return true;
+            }
             RgbImage decoded;
-            return decode_image_bytes(img.bytes.data(), img.bytes.size(), decoded, derr);
+            if (!decode_image_bytes(img.bytes.data(), img.bytes.size(), decoded, derr)) {
+                return false;
+            }
+            img.decoded_width = decoded.width;
+            img.decoded_height = decoded.height;
+            img.decoded_rgb = std::move(decoded.pixels);
+            img.bytes.clear();
+            img.bytes.shrink_to_fit();
+            return true;
         };
         facade.prefill_multimodal_raw_fn = [](void* p,
                                               const std::vector<int32_t>& ids,
@@ -1031,7 +1103,12 @@ int cmd_serve_qwen4(const std::string& model_dir,
             decoded.reserve(raw_imgs.size());
             for (const auto& r : raw_imgs) {
                 RgbImage img;
-                if (!decode_image_bytes(r.bytes.data(), r.bytes.size(), img, perr)) {
+                if (r.decoded_width > 0 && r.decoded_height > 0 &&
+                    r.decoded_rgb.size() == static_cast<size_t>(r.decoded_width) * r.decoded_height * 3u) {
+                    img.width = r.decoded_width;
+                    img.height = r.decoded_height;
+                    img.pixels = r.decoded_rgb;
+                } else if (!decode_image_bytes(r.bytes.data(), r.bytes.size(), img, perr)) {
                     return false;
                 }
                 decoded.push_back(std::move(img));
@@ -1085,7 +1162,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
     scfg.default_temperature = default_temp;
     scfg.default_top_p = default_top_p;
     scfg.default_top_k = default_top_k;
-    scfg.api_key = std::move(api_key);
+    scfg.api_keys = std::move(api_keys);
+    scfg.cors_origin = cors_origin;
 
     server::ServerHooks hooks;
     hooks.ensure_awake = wake_up;
@@ -1094,6 +1172,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
     hooks.peek_engine = [&]() -> server::ServeEngine* { return engine ? &facade : nullptr; };
 
     const int rc = server::run_openai_server(hooks, tok, scfg, err);
+    server::secure_wipe_string(scfg.api_key);
+    for (auto& k : scfg.api_keys) server::secure_wipe_string(k);
+    scfg.api_keys.clear();
     if (rc != 0 && !err.empty()) {
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
@@ -1419,6 +1500,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
                        uint16_t port,
                        const std::string& model_name,
                        const std::string& api_key_file,
+                       const std::string& cors_origin,
                        uint32_t idle_sleep_sec,
                        float default_temp,
                        float default_top_p,
@@ -1430,9 +1512,9 @@ int cmd_serve_inkling2(const std::string& model_dir,
     using namespace extensa::models::inkling2_mini;
 
     std::string err;
-    std::string api_key;
+    std::vector<std::string> api_keys;
     if (!api_key_file.empty()) {
-        if (!load_api_key_file(api_key_file, api_key, err)) {
+        if (!load_api_key_file(api_key_file, api_keys, err)) {
             std::fprintf(stderr, "error: %s\n", err.c_str());
             return 1;
         }
@@ -1499,7 +1581,8 @@ int cmd_serve_inkling2(const std::string& model_dir,
     scfg.default_temperature = default_temp;
     scfg.default_top_p = default_top_p;
     scfg.default_top_k = default_top_k;
-    scfg.api_key = std::move(api_key);
+    scfg.api_keys = std::move(api_keys);
+    scfg.cors_origin = cors_origin;
 
     server::ServerHooks hooks;
     hooks.ensure_awake = wake_up;
@@ -1508,6 +1591,9 @@ int cmd_serve_inkling2(const std::string& model_dir,
     hooks.peek_engine = [&]() -> server::ServeEngine* { return engine ? &facade : nullptr; };
 
     const int rc = server::run_openai_server(hooks, tok, scfg, err);
+    server::secure_wipe_string(scfg.api_key);
+    for (auto& k : scfg.api_keys) server::secure_wipe_string(k);
+    scfg.api_keys.clear();
     if (rc != 0 && !err.empty()) {
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
@@ -1551,6 +1637,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8087;
     std::string model_name;
     std::string api_key_file;
+    std::string cors_origin;
     uint32_t idle_sleep_sec = 0;
     bool direct_ple = true;
     bool q4_kv = false;
@@ -1570,7 +1657,10 @@ int main(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--ctx" && i + 1 < argc) {
-            ctx_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+            if (!parse_u32_cli(argv[++i], ctx_tokens, 1u, 1048576u)) {
+                std::fprintf(stderr, "invalid --ctx (expected integer in 1..1048576)\n");
+                return 2;
+            }
         } else if (a == "--prompt" && i + 1 < argc) {
             prompt = argv[++i];
         } else if (a == "--prompt-file" && i + 1 < argc) {
@@ -1584,48 +1674,85 @@ int main(int argc, char** argv) {
         } else if (a == "--lora" && i + 1 < argc) {
             lora_dir = argv[++i];
         } else if (a == "--lora-scale" && i + 1 < argc) {
-            lora_scale = std::stof(argv[++i]);
-            if (!std::isfinite(lora_scale)) {
+            if (!parse_f32_cli(argv[++i], lora_scale)) {
                 std::fprintf(stderr, "invalid --lora-scale (must be finite)\n");
                 return 2;
             }
         } else if (a == "--dflash" && i + 1 < argc) {
             dflash_dir = argv[++i];
         } else if (a == "--spec-window" && i + 1 < argc) {
-            spec_window = static_cast<uint32_t>(std::stoul(argv[++i]));
+            if (!parse_u32_cli(argv[++i], spec_window, 1u, 64u)) {
+                std::fprintf(stderr, "invalid --spec-window (expected integer in 1..64)\n");
+                return 2;
+            }
         } else if (a == "--expert-profile" && i + 1 < argc) {
             expert_profile = argv[++i];
         } else if (a == "--effort" && i + 1 < argc) {
             effort = argv[++i];
         } else if (a == "--max-tokens" && i + 1 < argc) {
-            max_tokens = static_cast<uint32_t>(std::stoul(argv[++i]));
+            if (!parse_u32_cli(argv[++i], max_tokens, 1u, UINT32_MAX)) {
+                std::fprintf(stderr, "invalid --max-tokens (expected positive integer)\n");
+                return 2;
+            }
         } else if (a == "--temp" && i + 1 < argc) {
-            temperature = std::stof(argv[++i]);
+            if (!parse_f32_cli(argv[++i], temperature) || temperature < 0.0f) {
+                std::fprintf(stderr, "invalid --temp (expected finite number >= 0)\n");
+                return 2;
+            }
             temp_set = true;
         } else if (a == "--top-p" && i + 1 < argc) {
-            top_p = std::stof(argv[++i]);
+            if (!parse_f32_cli(argv[++i], top_p) || top_p <= 0.0f || top_p > 1.0f) {
+                std::fprintf(stderr, "invalid --top-p (expected finite number in (0, 1])\n");
+                return 2;
+            }
         } else if (a == "--top-k" && i + 1 < argc) {
-            top_k = static_cast<int32_t>(std::stol(argv[++i]));
+            if (!parse_i32_cli(argv[++i], top_k, 0, INT32_MAX)) {
+                std::fprintf(stderr, "invalid --top-k (expected non-negative integer)\n");
+                return 2;
+            }
         } else if (a == "--rep-penalty" && i + 1 < argc) {
-            rep_penalty = std::stof(argv[++i]);
+            if (!parse_f32_cli(argv[++i], rep_penalty) || rep_penalty <= 0.0f) {
+                std::fprintf(stderr, "invalid --rep-penalty (expected finite number > 0)\n");
+                return 2;
+            }
         } else if (a == "--seed" && i + 1 < argc) {
-            seed = static_cast<uint64_t>(std::stoull(argv[++i]));
+            if (!parse_u64_cli(argv[++i], seed)) {
+                std::fprintf(stderr, "invalid --seed (expected unsigned integer)\n");
+                return 2;
+            }
         } else if (a == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (a == "--port" && i + 1 < argc) {
-            port = static_cast<uint16_t>(std::stoul(argv[++i]));
+            uint32_t p32 = 0;
+            if (!parse_u32_cli(argv[++i], p32, 0u, 65535u)) {
+                std::fprintf(stderr, "invalid --port (expected integer in 0..65535)\n");
+                return 2;
+            }
+            port = static_cast<uint16_t>(p32);
         } else if (a == "--model-name" && i + 1 < argc) {
             model_name = argv[++i];
         } else if (a == "--api-key-file" && i + 1 < argc) {
             api_key_file = argv[++i];
+        } else if (a == "--cors-origin" && i + 1 < argc) {
+            cors_origin = argv[++i];
         } else if (a == "--idle-sleep" && i + 1 < argc) {
-            idle_sleep_sec = static_cast<uint32_t>(std::stoul(argv[++i]));
+            if (!parse_u32_cli(argv[++i], idle_sleep_sec, 0u, UINT32_MAX)) {
+                std::fprintf(stderr, "invalid --idle-sleep (expected unsigned integer seconds)\n");
+                return 2;
+            }
         } else if (a == "--vram-headroom" && i + 1 < argc) {
-            vram_headroom_mib = static_cast<uint64_t>(std::stoull(argv[++i]));
+            if (!parse_u64_cli(argv[++i], vram_headroom_mib)) {
+                std::fprintf(stderr, "invalid --vram-headroom (expected unsigned integer MiB)\n");
+                return 2;
+            }
             headroom_set = true;
         } else if (a == "--ple-cache-mb" && i + 1 < argc) {
-            const unsigned long v = std::stoul(argv[++i]);
-            ple_cache_mb = static_cast<uint32_t>(std::clamp<unsigned long>(v, 1ul, 256ul));
+            uint32_t v = 0;
+            if (!parse_u32_cli(argv[++i], v, 1u, UINT32_MAX)) {
+                std::fprintf(stderr, "invalid --ple-cache-mb (expected positive integer)\n");
+                return 2;
+            }
+            ple_cache_mb = std::clamp<uint32_t>(v, 1u, 256u);
         } else if (a == "--expert-store" && i + 1 < argc) {
             expert_store_mode = argv[++i];
         } else if (a == "--expert-store-path" && i + 1 < argc) {
@@ -1694,7 +1821,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "malformed token ID in --prompt-ids-file at byte %zu\n", pos);
                 return 2;
             }
-            pretokenized_ids.push_back(static_cast<int32_t>(std::stol(txt.substr(pos, end - pos))));
+            int32_t tid = -1;
+            if (!parse_i32_cli(std::string_view(txt).substr(pos, end - pos), tid, 0, INT32_MAX)) {
+                std::fprintf(stderr, "invalid/out-of-range token ID in --prompt-ids-file at byte %zu\n", pos);
+                return 2;
+            }
+            pretokenized_ids.push_back(tid);
             pos = end;
         }
     }
@@ -1778,9 +1910,9 @@ int main(int argc, char** argv) {
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
             return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, host, port,
-                                   eff_name, api_key_file, idle_sleep_sec, serve_temp, top_p, top_k, effort, ctx_tokens,
-                                   q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb, expert_store,
-                                   prefix_cache_opts, prefix_cache_explicit);
+                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, serve_temp, top_p, top_k, effort,
+                                   ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
+                                   expert_store, prefix_cache_opts, prefix_cache_explicit);
         }
 #else
         std::fprintf(stderr,
@@ -1833,7 +1965,7 @@ int main(int argc, char** argv) {
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_inkling2(model_dir, host, port, eff_name, api_key_file, idle_sleep_sec,
+            return cmd_serve_inkling2(model_dir, host, port, eff_name, api_key_file, cors_origin, idle_sleep_sec,
                                       serve_temp, top_p, top_k, effort, ctx_tokens, eff_headroom);
         }
 #else

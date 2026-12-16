@@ -107,7 +107,10 @@ public:
     std::string forced_literal(const State& st) const;
 
 private:
-    int32_t compile_node(const json::Value& v, std::string& err);
+    static constexpr int kMaxSchemaDepth = 32;
+    static constexpr size_t kMaxGrammarNodes = 4096;
+
+    int32_t compile_node(const json::Value& v, std::string& err, int depth = 0);
     bool finish_value(State& st) const;
     bool step_byte_impl(State& st, uint8_t ch) const;
 

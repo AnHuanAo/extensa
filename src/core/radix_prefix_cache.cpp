@@ -15,10 +15,12 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 #else
+#include "extensa/core/win_compat.hpp"
 #include <process.h>
 #endif
 
@@ -684,6 +686,18 @@ uint64_t compute_model_fingerprint(const std::string& arch,
 }
 
 void DiskPrefixCache::close() {
+#ifdef _WIN32
+    if (lock_handle_ != nullptr) {
+        ::CloseHandle(static_cast<HANDLE>(lock_handle_));
+        lock_handle_ = nullptr;
+    }
+#else
+    if (lock_fd_ >= 0) {
+        (void) ::flock(lock_fd_, LOCK_UN);
+        ::close(lock_fd_);
+        lock_fd_ = -1;
+    }
+#endif
     enabled_ = false;
     opts_ = {};
     ctx_ = {};
@@ -779,7 +793,7 @@ bool DiskPrefixCache::write_page_file_atomic(const PageKey& key, const uint8_t* 
         target_path + ".tmp." + std::to_string(current_pid()) + "." + std::to_string(++tmp_seq_);
 
 #ifndef _WIN32
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = "cannot create " + tmp_path + ": " + errno_str();
         return false;
@@ -808,17 +822,26 @@ bool DiskPrefixCache::write_page_file_atomic(const PageKey& key, const uint8_t* 
     }
 #else
     {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            err = "cannot create " + tmp_path;
+        HANDLE h = ::CreateFileA(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = "cannot create " + tmp_path + ": " + compat::win32_error_string(::GetLastError());
             return false;
         }
-        if (key.bytes > 0) {
-            ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(key.bytes));
+        bool ok = true;
+        uint64_t written = 0;
+        while (written < key.bytes) {
+            const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(key.bytes - written, 1ull << 30));
+            DWORD got = 0;
+            if (!::WriteFile(h, data + written, chunk, &got, nullptr) || got == 0) {
+                ok = false;
+                break;
+            }
+            written += got;
         }
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
+        if (ok) (void) ::FlushFileBuffers(h);
+        ::CloseHandle(h);
+        if (!ok) {
             std::error_code rec;
             std::filesystem::remove(tmp_path, rec);
             err = "kvpg write failed on " + tmp_path;
@@ -902,6 +925,43 @@ bool DiskPrefixCache::open(const DiskPrefixCacheOptions& opts,
         err = "cannot create prefix cache pages directory '" + pdir + "': " + ec.message();
         return false;
     }
+#ifndef _WIN32
+    {
+        struct stat dst{};
+        if (::lstat(opts_.dir.c_str(), &dst) != 0 || !S_ISDIR(dst.st_mode) || dst.st_uid != ::geteuid()) {
+            err = "prefix cache directory '" + opts_.dir + "' must be a directory owned by current user";
+            return false;
+        }
+        (void) ::chmod(opts_.dir.c_str(), 0700);
+        (void) ::chmod(pdir.c_str(), 0700);
+        const std::string lock_path = (fs::path(opts_.dir) / ".extensa-cache.lock").string();
+        const int lfd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (lfd < 0) {
+            err = "cannot open prefix cache lockfile '" + lock_path + "': " + errno_str();
+            return false;
+        }
+        if (::flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+            const int e = errno;
+            ::close(lfd);
+            err = "prefix cache directory '" + opts_.dir + "' is already locked by another extensa process (" +
+                  std::strerror(e) + ")";
+            return false;
+        }
+        lock_fd_ = lfd;
+    }
+#else
+    {
+        const std::string lock_path = (fs::path(opts_.dir) / ".extensa-cache.lock").string();
+        HANDLE lh = ::CreateFileA(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0 /* exclusive */, nullptr,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (lh == INVALID_HANDLE_VALUE) {
+            err = "prefix cache directory '" + opts_.dir + "' is already locked by another extensa process (" +
+                  compat::win32_error_string(::GetLastError()) + ")";
+            return false;
+        }
+        lock_handle_ = static_cast<void*>(lh);
+    }
+#endif
 
     remove_stale_tmp_files_in_dir(opts_.dir);
     remove_stale_tmp_files_in_dir(pdir);
@@ -1438,7 +1498,7 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
         target_path + ".tmp." + std::to_string(current_pid()) + "." + std::to_string(++tmp_seq_);
 
 #ifndef _WIN32
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = "cannot create " + tmp_path + ": " + errno_str();
         return false;
@@ -1493,32 +1553,34 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
     fsync_directory(opts_.dir);
 #else
     {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!ofs.is_open()) {
-            err = "cannot create " + tmp_path;
+        HANDLE h = ::CreateFileA(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = "cannot create " + tmp_path + ": " + compat::win32_error_string(::GetLastError());
             return false;
         }
-        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-        ofs.write(reinterpret_cast<const char*>(cp.tokens.data()), static_cast<std::streamsize>(tok_bytes));
-        if (!cp.state_bytes.empty()) {
-            ofs.write(reinterpret_cast<const char*>(cp.state_bytes.data()),
-                      static_cast<std::streamsize>(cp.state_bytes.size()));
+        auto win_write_all = [&](const void* buf, uint64_t n) -> bool {
+            const auto* p = static_cast<const uint8_t*>(buf);
+            uint64_t done = 0;
+            while (done < n) {
+                const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(n - done, 1ull << 30));
+                DWORD got = 0;
+                if (!::WriteFile(h, p + done, chunk, &got, nullptr) || got == 0) return false;
+                done += got;
+            }
+            return true;
+        };
+        bool ok = win_write_all(&hdr, sizeof(hdr)) &&
+                  win_write_all(cp.tokens.data(), tok_bytes) &&
+                  (cp.state_bytes.empty() || win_write_all(cp.state_bytes.data(), cp.state_bytes.size())) &&
+                  (cp.dflash_ring_bytes.empty() || win_write_all(cp.dflash_ring_bytes.data(), cp.dflash_ring_bytes.size())) &&
+                  (page_hashes.empty() || win_write_all(page_hashes.data(), hash_table_bytes));
+        for (uint32_t p = external_pages; ok && p < cp.kv_pages; ++p) {
+            ok = win_write_all(cp.kv_page_data[p]->data(), page_bytes);
         }
-        if (!cp.dflash_ring_bytes.empty()) {
-            ofs.write(reinterpret_cast<const char*>(cp.dflash_ring_bytes.data()),
-                      static_cast<std::streamsize>(cp.dflash_ring_bytes.size()));
-        }
-        if (!page_hashes.empty()) {
-            ofs.write(reinterpret_cast<const char*>(page_hashes.data()),
-                      static_cast<std::streamsize>(hash_table_bytes));
-        }
-        for (uint32_t p = external_pages; p < cp.kv_pages; ++p) {
-            ofs.write(reinterpret_cast<const char*>(cp.kv_page_data[p]->data()),
-                      static_cast<std::streamsize>(page_bytes));
-        }
-        ofs.flush();
-        if (!ofs.good()) {
-            ofs.close();
+        if (ok) (void) ::FlushFileBuffers(h);
+        ::CloseHandle(h);
+        if (!ok) {
             std::error_code rec;
             std::filesystem::remove(tmp_path, rec);
             err = "write failed on " + tmp_path;
@@ -1787,7 +1849,7 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
     if (!page_hashes.empty()) ph.update(page_hashes.data(), static_cast<size_t>(hash_table_bytes));
 
 #ifndef _WIN32
-    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         err = "cannot create " + tmp_path + ": " + errno_str();
         return false;
@@ -2324,8 +2386,27 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
     if (!info.dflash_ring_bytes.empty()) ph.update(info.dflash_ring_bytes.data(), info.dflash_ring_bytes.size());
     if (!ext_hashes.empty()) ph.update(ext_hashes.data(), ext_hashes.size() * sizeof(uint64_t));
 
-    // When there are no inline pages, verify manifest payload checksum BEFORE touching live engine state!
-    if (h.inline_kv_pages == 0 && ph.finish() != h.payload_checksum) {
+    // Verify full manifest payload checksum (including any inline KV pages) BEFORE calling prepare_fn/consumer_fn!
+    std::vector<uint8_t> page_buf;
+    if (h.kv_pages > 0) {
+        page_buf.resize(static_cast<size_t>(h.kv_page_bytes));
+    }
+    const uint64_t inline_start_off = off;
+    std::vector<uint8_t> single_inline_buf;
+    if (h.inline_kv_pages > 0) {
+        for (uint32_t i = 0; i < h.inline_kv_pages; ++i) {
+            if (!pread_full(fd, page_buf.data(), h.kv_page_bytes, off)) {
+                close_fd();
+                return fail_corrupt("inline kv page read failed");
+            }
+            off += h.kv_page_bytes;
+            ph.update(page_buf.data(), static_cast<size_t>(h.kv_page_bytes));
+            if (h.inline_kv_pages == 1u) {
+                single_inline_buf = page_buf;
+            }
+        }
+    }
+    if (ph.finish() != h.payload_checksum) {
         close_fd();
         return fail_corrupt("payload checksum mismatch");
     }
@@ -2342,10 +2423,6 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
         return false;
     }
 
-    std::vector<uint8_t> page_buf;
-    if (h.kv_pages > 0) {
-        page_buf.resize(static_cast<size_t>(h.kv_page_bytes));
-    }
     for (uint32_t p = 0; p < h.external_kv_pages; ++p) {
         const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], h.kv_page_bytes);
         std::string pwhy;
@@ -2363,16 +2440,23 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
             return false;
         }
     }
-    for (uint32_t i = 0; i < h.inline_kv_pages; ++i) {
-        if (!pread_full(fd, page_buf.data(), h.kv_page_bytes, off)) {
-            close_fd();
-            return fail_corrupt("inline kv page read failed");
-        }
-        off += h.kv_page_bytes;
-        ph.update(page_buf.data(), static_cast<size_t>(h.kv_page_bytes));
-        if (consumer_fn && !consumer_fn(h.external_kv_pages + i, page_buf.data(), h.kv_page_bytes, err)) {
+    if (h.inline_kv_pages == 1u) {
+        if (consumer_fn && !consumer_fn(h.external_kv_pages, single_inline_buf.data(), h.kv_page_bytes, err)) {
             close_fd();
             return false;
+        }
+    } else if (h.inline_kv_pages > 1u) {
+        uint64_t ioff = inline_start_off;
+        for (uint32_t i = 0; i < h.inline_kv_pages; ++i) {
+            if (!pread_full(fd, page_buf.data(), h.kv_page_bytes, ioff)) {
+                close_fd();
+                return fail_corrupt("inline kv page read failed");
+            }
+            ioff += h.kv_page_bytes;
+            if (consumer_fn && !consumer_fn(h.external_kv_pages + i, page_buf.data(), h.kv_page_bytes, err)) {
+                close_fd();
+                return false;
+            }
         }
     }
     close_fd();
@@ -2447,7 +2531,27 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
     if (!info.dflash_ring_bytes.empty()) ph.update(info.dflash_ring_bytes.data(), info.dflash_ring_bytes.size());
     if (!ext_hashes.empty()) ph.update(ext_hashes.data(), ext_hashes.size() * sizeof(uint64_t));
 
-    if (h.inline_kv_pages == 0 && ph.finish() != h.payload_checksum) {
+    // Verify full manifest payload checksum (including any inline KV pages) BEFORE calling prepare_fn/consumer_fn!
+    std::vector<uint8_t> page_buf;
+    if (h.kv_pages > 0) {
+        page_buf.resize(static_cast<size_t>(h.kv_page_bytes));
+    }
+    const std::streampos inline_start_pos = ifs.tellg();
+    std::vector<uint8_t> single_inline_buf;
+    if (h.inline_kv_pages > 0) {
+        for (uint32_t i = 0; i < h.inline_kv_pages; ++i) {
+            ifs.read(reinterpret_cast<char*>(page_buf.data()), static_cast<std::streamsize>(h.kv_page_bytes));
+            if (!ifs) {
+                ifs.close();
+                return fail_corrupt("inline kv page read failed");
+            }
+            ph.update(page_buf.data(), static_cast<size_t>(h.kv_page_bytes));
+            if (h.inline_kv_pages == 1u) {
+                single_inline_buf = page_buf;
+            }
+        }
+    }
+    if (ph.finish() != h.payload_checksum) {
         ifs.close();
         return fail_corrupt("payload checksum mismatch");
     }
@@ -2464,10 +2568,6 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
         return false;
     }
 
-    std::vector<uint8_t> page_buf;
-    if (h.kv_pages > 0) {
-        page_buf.resize(static_cast<size_t>(h.kv_page_bytes));
-    }
     for (uint32_t p = 0; p < h.external_kv_pages; ++p) {
         const std::string pg_path = format_kvpg_path(pdir, ext_hashes[p], h.kv_page_bytes);
         std::string pwhy;
@@ -2485,24 +2585,27 @@ bool DiskPrefixCache::load_file_streaming(const std::string& path,
             return false;
         }
     }
-    for (uint32_t i = 0; i < h.inline_kv_pages; ++i) {
-        ifs.read(reinterpret_cast<char*>(page_buf.data()), static_cast<std::streamsize>(h.kv_page_bytes));
-        if (!ifs) {
-            ifs.close();
-            return fail_corrupt("inline kv page read failed");
-        }
-        ph.update(page_buf.data(), static_cast<size_t>(h.kv_page_bytes));
-        if (consumer_fn && !consumer_fn(h.external_kv_pages + i, page_buf.data(), h.kv_page_bytes, err)) {
+    if (h.inline_kv_pages == 1u) {
+        if (consumer_fn && !consumer_fn(h.external_kv_pages, single_inline_buf.data(), h.kv_page_bytes, err)) {
             ifs.close();
             return false;
+        }
+    } else if (h.inline_kv_pages > 1u) {
+        ifs.seekg(inline_start_pos);
+        for (uint32_t i = 0; i < h.inline_kv_pages; ++i) {
+            ifs.read(reinterpret_cast<char*>(page_buf.data()), static_cast<std::streamsize>(h.kv_page_bytes));
+            if (!ifs) {
+                ifs.close();
+                return fail_corrupt("inline kv page read failed");
+            }
+            if (consumer_fn && !consumer_fn(h.external_kv_pages + i, page_buf.data(), h.kv_page_bytes, err)) {
+                ifs.close();
+                return false;
+            }
         }
     }
     ifs.close();
 #endif
-
-    if (h.inline_kv_pages > 0 && ph.finish() != h.payload_checksum) {
-        return fail_corrupt("payload checksum mismatch");
-    }
 
     out_info = std::move(info);
     return true;

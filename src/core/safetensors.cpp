@@ -20,6 +20,8 @@ namespace extensa {
 
 namespace fs = std::filesystem;
 
+constexpr uint64_t kMaxSafeTensorsHeaderBytes = 100ull * 1024ull * 1024ull;  // 100 MiB header cap
+
 #ifdef _WIN32
 namespace {
 bool win32_pread_exact(HANDLE h, void* dst, uint64_t nbytes, uint64_t offset, std::string& err) {
@@ -169,8 +171,8 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
             close();
             return false;
         }
-        if (file_sz < 8 || hdr_len == 0 || hdr_len > file_sz - 8ull) {
-            err = "corrupt safetensors header length in " + files[si];
+        if (file_sz < 8 || hdr_len == 0 || hdr_len > kMaxSafeTensorsHeaderBytes || hdr_len > file_sz - 8ull) {
+            err = "corrupt or oversized safetensors header length in " + files[si];
             ::CloseHandle(h);
             close();
             return false;
@@ -183,7 +185,7 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
             return false;
         }
 #else
-        const int fd = ::open(files[si].c_str(), O_RDONLY);
+        const int fd = ::open(files[si].c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
             err = "open(" + files[si] + ") failed: " + std::strerror(errno);
             close();
@@ -197,14 +199,29 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
             return false;
         }
         file_sz = static_cast<uint64_t>(st.st_size);
-        if (::pread(fd, &hdr_len, sizeof(hdr_len), 0) != static_cast<ssize_t>(sizeof(hdr_len))) {
-            err = "failed to read safetensors header length in " + files[si];
-            ::close(fd);
-            close();
-            return false;
+        {
+            uint8_t* hp = reinterpret_cast<uint8_t*>(&hdr_len);
+            size_t got_len = 0;
+            while (got_len < sizeof(hdr_len)) {
+                const ssize_t n = ::pread(fd, hp + got_len, sizeof(hdr_len) - got_len, static_cast<off_t>(got_len));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    err = "failed to read safetensors header length in " + files[si];
+                    ::close(fd);
+                    close();
+                    return false;
+                }
+                if (n == 0) {
+                    err = "short read on safetensors header length in " + files[si];
+                    ::close(fd);
+                    close();
+                    return false;
+                }
+                got_len += static_cast<size_t>(n);
+            }
         }
-        if (st.st_size < 8 || hdr_len == 0 || hdr_len > file_sz - 8ull) {
-            err = "corrupt safetensors header length in " + files[si];
+        if (st.st_size < 8 || hdr_len == 0 || hdr_len > kMaxSafeTensorsHeaderBytes || hdr_len > file_sz - 8ull) {
+            err = "corrupt or oversized safetensors header length in " + files[si];
             ::close(fd);
             close();
             return false;
@@ -213,7 +230,14 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
         size_t got = 0;
         while (got < hdr_len) {
             const ssize_t n = ::pread(fd, hdr_str.data() + got, hdr_len - got, static_cast<off_t>(8 + got));
-            if (n <= 0) {
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                err = "pread failed on safetensors header in " + files[si] + ": " + std::strerror(errno);
+                ::close(fd);
+                close();
+                return false;
+            }
+            if (n == 0) {
                 err = "short read on safetensors header in " + files[si];
                 ::close(fd);
                 close();
@@ -270,23 +294,37 @@ bool SafeTensorsArchive::open(const std::string& model_dir, std::string& err) {
             TensorInfo ti;
             ti.name = name;
             ti.dtype = parse_dtype(dt_v->as_string_or(""));
-            if (sh_v->is_array()) {
-                ti.shape.reserve(sh_v->as_array().size());
-                uint64_t elems = 1;
-                for (const auto& d : sh_v->as_array()) {
-                    const int64_t dim = d.as_i64(-1);
-                    if (dim < 0 || (dim > 0 && elems > (UINT64_MAX / static_cast<uint64_t>(dim)))) {
-                        err = "invalid/overflow tensor shape for '" + name + "' in " + files[si];
-                        close();
-                        return false;
-                    }
-                    elems *= static_cast<uint64_t>(dim);
-                    ti.shape.push_back(dim);
+            if (ti.dtype == DType::UNKNOWN) {
+                err = "unknown tensor dtype for '" + name + "' in " + files[si];
+                close();
+                return false;
+            }
+            if (!sh_v->is_array()) {
+                err = "non-array tensor shape for '" + name + "' in " + files[si];
+                close();
+                return false;
+            }
+            ti.shape.reserve(sh_v->as_array().size());
+            uint64_t elems = 1;
+            for (const auto& d : sh_v->as_array()) {
+                const int64_t dim = d.as_i64(-1);
+                if (dim < 0 || (dim > 0 && elems > (UINT64_MAX / static_cast<uint64_t>(dim)))) {
+                    err = "invalid/overflow tensor shape for '" + name + "' in " + files[si];
+                    close();
+                    return false;
                 }
+                elems *= static_cast<uint64_t>(dim);
+                ti.shape.push_back(dim);
             }
             ti.shard_index = si;
             ti.file_offset = base + o0;
             ti.nbytes = o1 - o0;
+            const size_t db = dtype_bytes(ti.dtype);
+            if (db == 0 || elems > (UINT64_MAX / db) || elems * db != ti.nbytes) {
+                err = "tensor byte size mismatch (elems * dtype_bytes != nbytes) for '" + name + "' in " + files[si];
+                close();
+                return false;
+            }
             total_tensor_bytes_ += ti.nbytes;
             tensors_.push_back(std::move(ti));
         }
@@ -429,8 +467,13 @@ bool SafeTensorsArchive::read_tensor(const TensorInfo& t, void* dst, std::string
     uint64_t done = 0;
     while (done < t.nbytes) {
         const ssize_t n = ::pread(fd, out + done, t.nbytes - done, static_cast<off_t>(t.file_offset + done));
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
             err = "pread failed on tensor " + t.name + ": " + std::strerror(errno);
+            return false;
+        }
+        if (n == 0) {
+            err = "short pread on tensor " + t.name;
             return false;
         }
         done += static_cast<uint64_t>(n);

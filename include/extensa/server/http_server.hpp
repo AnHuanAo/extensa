@@ -12,6 +12,7 @@
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace extensa::server {
 
@@ -37,7 +38,9 @@ struct ServerConfig {
     float default_temperature{0.7f};
     float default_top_p{0.95f};
     int32_t default_top_k{40};
-    std::string api_key;              // empty = no Bearer/x-api-key auth required
+    std::string api_key;              // empty = no Bearer/x-api-key auth required (single-key legacy)
+    std::vector<std::string> api_keys;  // optional multi-key list (rotation); combined with api_key if non-empty
+    std::string cors_origin;          // empty = CORS disabled (no wildcard Access-Control-Allow-Origin)
 };
 
 struct ServerHooks {
@@ -49,6 +52,8 @@ struct ServerHooks {
     std::function<bool()> is_awake;
     // Returns active engine pointer if currently awake, or nullptr if sleeping (never wakes).
     std::function<ServeEngine*()> peek_engine;
+    // Optional callback invoked once listening socket is bound (receives actual port, useful for port=0 tests).
+    std::function<void(uint16_t bound_port)> on_listening;
 };
 
 struct HttpRequest {
@@ -72,6 +77,8 @@ enum class HttpReadStatus : uint8_t {
     Incomplete,
     BadRequest,
     PayloadTooLarge,
+    Unauthorized,
+    RequestTimeout,
     IoError,
 };
 
@@ -88,12 +95,22 @@ HttpReadStatus decode_chunked_body(std::string_view raw,
                                    std::string* err = nullptr);
 
 // Reads an HTTP/1.1 request from a socket, handling Content-Length, Transfer-Encoding: chunked,
-// Expect: 100-continue, and 32 MiB max body size (PayloadTooLarge).
+// Expect: 100-continue, pre-body auth check (when auth_cfg != nullptr), total header/body deadlines,
+// and 32 MiB max body size (PayloadTooLarge).
 HttpReadStatus read_http_request(socket_t fd,
                                  HttpRequest& req,
                                  int idle_timeout_ms = 30000,
                                  size_t max_body_bytes = kMaxHttpBodyBytes,
-                                 std::string* err = nullptr);
+                                 std::string* err = nullptr,
+                                 const ServerConfig* auth_cfg = nullptr,
+                                 int total_header_timeout_ms = 10000,
+                                 int total_body_timeout_ms = 60000);
+
+// Securely wipes secret key buffers in memory (explicit_bzero / SecureZeroMemory).
+void secure_wipe_string(std::string& s);
+
+// Request clean shutdown of a running run_openai_server() instance (useful for tests/embedding).
+void request_server_stop();
 
 // Constant-time auth check accepting `Authorization: Bearer <key>` or `x-api-key: <key>`.
 bool is_http_authorized(const HttpRequest& req, const ServerConfig& cfg);

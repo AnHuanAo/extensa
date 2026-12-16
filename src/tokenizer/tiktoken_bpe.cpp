@@ -6,11 +6,13 @@
 #include <pcre2.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <queue>
 #include <sstream>
 
 namespace extensa::tokenizer {
@@ -159,6 +161,34 @@ inline size_t valid_utf8_char_len(uint8_t lead, size_t remaining) {
     return std::min(len, remaining);
 }
 
+std::string sanitize_tool_ident(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == '<' || c == '>' || c == '\r' || c == '\n') {
+            continue;
+        }
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+bool parse_nonneg_token_id(std::string_view sv, int32_t& out) {
+    // Trim leading/trailing ASCII whitespace / CR
+    size_t a = 0;
+    while (a < sv.size() && (sv[a] == ' ' || sv[a] == '\t' || sv[a] == '\r' || sv[a] == '\n')) ++a;
+    size_t b = sv.size();
+    while (b > a && (sv[b - 1] == ' ' || sv[b - 1] == '\t' || sv[b - 1] == '\r' || sv[b - 1] == '\n')) --b;
+    if (a >= b) return false;
+    int32_t val = -1;
+    const auto res = std::from_chars(sv.data() + a, sv.data() + b, val);
+    if (res.ec != std::errc{} || res.ptr != sv.data() + b || val < 0 || val > 10'000'000) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
 std::string format_inkling_effort(const std::string& effort) {
     std::string k = trim_ws(effort);
     for (char& c : k) {
@@ -244,8 +274,8 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
             err = "invalid base64 in " + tiktoken_path;
             return false;
         }
-        const int32_t rank = std::stoi(line.substr(sp + 1));
-        if (rank < 0) continue;
+        int32_t rank = -1;
+        if (!parse_nonneg_token_id(std::string_view(line).substr(sp + 1), rank)) continue;
         if (static_cast<size_t>(rank) >= id_to_bytes_.size()) {
             id_to_bytes_.resize(static_cast<size_t>(rank) + 1);
         }
@@ -264,7 +294,8 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
     }
     if (const auto* atd = cfg.value.get("added_tokens_decoder"); atd && atd->is_object()) {
         for (const auto& [id_str, obj] : atd->as_object()) {
-            const int32_t id = std::stoi(id_str);
+            int32_t id = -1;
+            if (!parse_nonneg_token_id(id_str, id)) continue;
             const auto* cv = obj.get("content");
             if (!cv || !cv->is_string()) continue;
             const std::string& content = cv->as_string();
@@ -286,6 +317,8 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
                 specials_sorted_.emplace_back(name, static_cast<int32_t>(id));
             }
         }
+        if (const int32_t eos = special_id("<|im_end|>"); eos >= 0) eos_token_id_ = eos;
+        if (const int32_t eot = special_id("<|endoftext|>"); eot >= 0) eot_token_id_ = eot;
     } else {
         if (const int32_t eos = special_id("<|content_model_end_sampling|>"); eos >= 0) eos_token_id_ = eos;
         if (const int32_t eot = special_id("<|endoftext|>"); eot >= 0) eot_token_id_ = eot;
@@ -312,69 +345,149 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
 }
 
 int32_t TiktokenTokenizer::special_id(std::string_view tok) const {
-    auto it = special_to_id_.find(std::string(tok));
+    auto it = special_to_id_.find(tok);
     return it == special_to_id_.end() ? -1 : it->second;
 }
 
-void TiktokenTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const {
+void TiktokenTokenizer::bpe_encode_piece_chunk(std::string_view piece, std::vector<int32_t>& out) const {
     if (piece.empty()) return;
-    {
-        auto it = bytes_to_id_.find(std::string(piece));
-        if (it != bytes_to_id_.end()) {
-            out.push_back(it->second);
-            return;
+    if (auto it = bytes_to_id_.find(piece); it != bytes_to_id_.end()) {
+        out.push_back(it->second);
+        return;
+    }
+
+    const int n = static_cast<int>(piece.size());
+    if (n == 1) {
+        if (auto bit = bytes_to_id_.find(piece); bit != bytes_to_id_.end()) {
+            out.push_back(bit->second);
+        }
+        return;
+    }
+
+    // O(N log N) BPE merge using doubly-linked list + versioned min-heap.
+    // Ties on equal rank are broken by leftmost start position, preserving exact bit-identical order.
+    struct Node {
+        uint32_t start;
+        uint32_t end;
+        int32_t prev;
+        int32_t next;
+        uint32_t ver;
+        uint8_t alive;
+    };
+    std::vector<Node> nodes(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        nodes[static_cast<size_t>(i)] = Node{
+            static_cast<uint32_t>(i),
+            static_cast<uint32_t>(i + 1),
+            i - 1,
+            (i + 1 < n) ? (i + 1) : -1,
+            0u,
+            1u,
+        };
+    }
+
+    auto lookup_pair = [&](int a, int b) -> int32_t {
+        const auto sub = piece.substr(nodes[static_cast<size_t>(a)].start,
+                                      nodes[static_cast<size_t>(b)].end - nodes[static_cast<size_t>(a)].start);
+        auto it = bytes_to_id_.find(sub);
+        return (it == bytes_to_id_.end()) ? std::numeric_limits<int32_t>::max() : it->second;
+    };
+
+    struct MergeCand {
+        int32_t rank;
+        uint32_t start_pos;
+        int32_t left;
+        int32_t right;
+        uint32_t left_ver;
+        uint32_t right_ver;
+        bool operator>(const MergeCand& o) const noexcept {
+            if (rank != o.rank) return rank > o.rank;
+            return start_pos > o.start_pos;
+        }
+    };
+
+    std::vector<MergeCand> heap_storage;
+    heap_storage.reserve(static_cast<size_t>(n) * 2u);
+    std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq(
+        std::greater<MergeCand>{}, std::move(heap_storage));
+
+    for (int i = 0; i + 1 < n; ++i) {
+        const int32_t r = lookup_pair(i, i + 1);
+        if (r != std::numeric_limits<int32_t>::max()) {
+            pq.push(MergeCand{r, static_cast<uint32_t>(i), i, i + 1, 0u, 0u});
         }
     }
 
-    struct Part {
-        size_t start;
-        int32_t rank;
-    };
-    const size_t n = piece.size();
-    std::vector<Part> parts;
-    parts.reserve(n + 1);
-    for (size_t i = 0; i <= n; ++i) {
-        parts.push_back({i, std::numeric_limits<int32_t>::max()});
-    }
-
-    auto pair_rank = [&](size_t idx) -> int32_t {
-        if (idx + 2 >= parts.size()) return std::numeric_limits<int32_t>::max();
-        const std::string sub(piece.substr(parts[idx].start, parts[idx + 2].start - parts[idx].start));
-        auto it = bytes_to_id_.find(sub);
-        return it == bytes_to_id_.end() ? std::numeric_limits<int32_t>::max() : it->second;
-    };
-
-    for (size_t i = 0; i + 2 < parts.size(); ++i) {
-        parts[i].rank = pair_rank(i);
-    }
-
-    while (parts.size() > 2) {
-        int32_t min_rank = std::numeric_limits<int32_t>::max();
-        size_t min_idx = std::numeric_limits<size_t>::max();
-        for (size_t i = 0; i + 2 < parts.size(); ++i) {
-            if (parts[i].rank < min_rank) {
-                min_rank = parts[i].rank;
-                min_idx = i;
+    while (!pq.empty()) {
+        const MergeCand c = pq.top();
+        pq.pop();
+        Node& nl = nodes[static_cast<size_t>(c.left)];
+        Node& nr = nodes[static_cast<size_t>(c.right)];
+        if (!nl.alive || !nr.alive || nl.next != c.right ||
+            nl.ver != c.left_ver || nr.ver != c.right_ver) {
+            continue;
+        }
+        nl.end = nr.end;
+        ++nl.ver;
+        nr.alive = 0u;
+        ++nr.ver;
+        const int32_t after = nr.next;
+        nl.next = after;
+        if (after != -1) {
+            nodes[static_cast<size_t>(after)].prev = c.left;
+        }
+        if (nl.prev != -1) {
+            const int32_t r_prev = lookup_pair(nl.prev, c.left);
+            if (r_prev != std::numeric_limits<int32_t>::max()) {
+                pq.push(MergeCand{r_prev, nodes[static_cast<size_t>(nl.prev)].start, nl.prev, c.left,
+                                  nodes[static_cast<size_t>(nl.prev)].ver, nl.ver});
             }
         }
-        if (min_rank == std::numeric_limits<int32_t>::max()) break;
-        parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(min_idx + 1));
-        parts[min_idx].rank = pair_rank(min_idx);
-        if (min_idx > 0) parts[min_idx - 1].rank = pair_rank(min_idx - 1);
+        if (after != -1) {
+            const int32_t r_next = lookup_pair(c.left, after);
+            if (r_next != std::numeric_limits<int32_t>::max()) {
+                pq.push(MergeCand{r_next, nl.start, c.left, after, nl.ver,
+                                  nodes[static_cast<size_t>(after)].ver});
+            }
+        }
     }
 
-    for (size_t i = 0; i + 1 < parts.size(); ++i) {
-        const std::string tok(piece.substr(parts[i].start, parts[i + 1].start - parts[i].start));
+    for (int32_t i = 0; i != -1; i = nodes[static_cast<size_t>(i)].next) {
+        const auto& nd = nodes[static_cast<size_t>(i)];
+        const std::string_view tok = piece.substr(nd.start, nd.end - nd.start);
         auto it = bytes_to_id_.find(tok);
         if (it != bytes_to_id_.end()) {
             out.push_back(it->second);
         } else {
-            for (unsigned char b : tok) {
-                const std::string s(1, static_cast<char>(b));
-                auto bit = bytes_to_id_.find(s);
+            for (size_t k = 0; k < tok.size(); ++k) {
+                auto bit = bytes_to_id_.find(tok.substr(k, 1u));
                 if (bit != bytes_to_id_.end()) out.push_back(bit->second);
             }
         }
+    }
+}
+
+void TiktokenTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const {
+    if (piece.empty()) return;
+    constexpr size_t kMaxBpePieceBytes = 4096u;
+    if (piece.size() <= kMaxBpePieceBytes) {
+        bpe_encode_piece_chunk(piece, out);
+        return;
+    }
+    size_t pos = 0;
+    while (pos < piece.size()) {
+        size_t end = std::min(piece.size(), pos + kMaxBpePieceBytes);
+        if (end < piece.size()) {
+            // Back up to a UTF-8 codepoint start (at most 3 continuation bytes).
+            size_t back = 0;
+            while (back < 3u && end > pos && (static_cast<uint8_t>(piece[end]) & 0xC0u) == 0x80u) {
+                --end;
+                ++back;
+            }
+            if (end == pos) end = std::min(piece.size(), pos + kMaxBpePieceBytes);
+        }
+        bpe_encode_piece_chunk(piece.substr(pos, end - pos), out);
+        pos = end;
     }
 }
 
@@ -382,6 +495,11 @@ void TiktokenTokenizer::encode_ordinary(std::string_view text, std::vector<int32
     if (text.empty()) return;
     auto* re = static_cast<pcre2_code*>(pcre2_code_);
     pcre2_match_data* md = pcre2_match_data_create_from_pattern(re, nullptr);
+    pcre2_match_context* mctx = pcre2_match_context_create(nullptr);
+    if (mctx != nullptr) {
+        pcre2_set_match_limit(mctx, 100000u);
+        pcre2_set_depth_limit(mctx, 1000u);
+    }
     out.reserve(out.size() + text.size() / 4u + 16u);
 
     // Phase 13A: Validate UTF-8 ONCE per valid span in linear O(N) time and pass PCRE2_NO_UTF_CHECK
@@ -399,10 +517,28 @@ void TiktokenTokenizer::encode_ordinary(std::string_view text, std::vector<int32
             PCRE2_SIZE offset = 0;
             while (offset < slen) {
                 int rc = pcre2_jit_ok_
-                             ? pcre2_jit_match(re, sptr, slen, offset, PCRE2_NO_UTF_CHECK, md, nullptr)
-                             : pcre2_match(re, sptr, slen, offset, PCRE2_NO_UTF_CHECK, md, nullptr);
+                             ? pcre2_jit_match(re, sptr, slen, offset, PCRE2_NO_UTF_CHECK, md, mctx)
+                             : pcre2_match(re, sptr, slen, offset, PCRE2_NO_UTF_CHECK, md, mctx);
                 if (rc == PCRE2_ERROR_JIT_STACKLIMIT) {
-                    rc = pcre2_match(re, sptr, slen, offset, PCRE2_NO_UTF_CHECK, md, nullptr);
+                    rc = pcre2_match(re, sptr, slen, offset, PCRE2_NO_UTF_CHECK, md, mctx);
+                }
+                if (rc == PCRE2_ERROR_MATCHLIMIT || rc == PCRE2_ERROR_DEPTHLIMIT) {
+                    // ReDoS protection fallback: consume a bounded chunk on UTF-8 boundary directly via BPE.
+                    size_t end = std::min<size_t>(slen, offset + 256u);
+                    if (end < slen) {
+                        size_t back = 0;
+                        while (back < 3u && end > offset &&
+                               (static_cast<uint8_t>(slice[end]) & 0xC0u) == 0x80u) {
+                            --end;
+                            ++back;
+                        }
+                        if (end == offset) {
+                            end = offset + valid_utf8_char_len(static_cast<uint8_t>(slice[offset]), slen - offset);
+                        }
+                    }
+                    bpe_encode_piece(slice.substr(offset, end - offset), out);
+                    offset = end;
+                    continue;
                 }
                 if (rc <= 0) {
                     const size_t step = valid_utf8_char_len(static_cast<uint8_t>(slice[offset]), slen - offset);
@@ -433,6 +569,7 @@ void TiktokenTokenizer::encode_ordinary(std::string_view text, std::vector<int32
             ++pos;
         }
     }
+    if (mctx != nullptr) pcre2_match_context_free(mctx);
     pcre2_match_data_free(md);
 }
 
@@ -471,15 +608,21 @@ std::vector<int32_t> TiktokenTokenizer::encode(std::string_view text, bool allow
 }
 
 std::vector<int32_t> TiktokenTokenizer::encode_chat(const std::vector<ChatMessage>& messages,
-                                                    const ChatOptions& opts) const {
+                                                    const ChatOptions& opts,
+                                                    std::vector<uint32_t>* out_turn_boundaries,
+                                                    std::vector<uint32_t>* out_priority_boundaries) const {
+    if (out_turn_boundaries) out_turn_boundaries->clear();
+    if (out_priority_boundaries) out_priority_boundaries->clear();
     if (chat_format_ == ChatFormat::Inkling2) {
-        return encode_chat_inkling2(messages, opts);
+        return encode_chat_inkling2(messages, opts, out_turn_boundaries, out_priority_boundaries);
     }
-    return encode_chat_qwen4(messages, opts);
+    return encode_chat_qwen4(messages, opts, out_turn_boundaries, out_priority_boundaries);
 }
 
 std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<ChatMessage>& messages,
-                                                          const ChatOptions& opts) const {
+                                                          const ChatOptions& opts,
+                                                          std::vector<uint32_t>* out_turn_boundaries,
+                                                          std::vector<uint32_t>* out_priority_boundaries) const {
     std::vector<int32_t> ids;
     const int32_t im_start = special_id("<|im_start|>");
     const int32_t im_end = special_id("<|im_end|>");
@@ -495,6 +638,17 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
     auto push_ctrl = [&](int32_t id, std::string_view fallback) {
         if (id >= 0) ids.push_back(id);
         else push_ord(fallback);
+    };
+    auto record_boundary = [&](bool priority) {
+        const uint32_t pos = static_cast<uint32_t>(ids.size());
+        if (pos == 0u) return;
+        if (out_turn_boundaries && (out_turn_boundaries->empty() || out_turn_boundaries->back() != pos)) {
+            out_turn_boundaries->push_back(pos);
+        }
+        if (priority && out_priority_boundaries &&
+            (out_priority_boundaries->empty() || out_priority_boundaries->back() != pos)) {
+            out_priority_boundaries->push_back(pos);
+        }
     };
     auto push_message_content = [&](const ChatMessage& m) {
         if (m.parts.empty()) {
@@ -512,7 +666,7 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
         }
     };
 
-    ids.push_back(im_start);
+    push_ctrl(im_start, "<|im_start|>");
     push_ord("system\nReasoning effort is set to " + opts.reasoning_effort + ".");
     if (!opts.tools.empty()) {
         push_ord("\n\n");
@@ -536,8 +690,11 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
             "</function>\n");
         push_ctrl(tool_call_c, "</tool_call>");
     }
-    ids.push_back(im_end);
+    push_ctrl(im_end, "<|im_end|>");
     push_ord("\n");
+    if (!opts.tools.empty()) {
+        record_boundary(/*priority=*/false);
+    }
 
     std::vector<size_t> order;
     order.reserve(messages.size());
@@ -597,59 +754,64 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
         const auto& m = messages[order[i]];
         const std::string role = (m.role == "developer") ? "system" : m.role;
         if (role == "system" || role == "user") {
-            ids.push_back(im_start);
+            push_ctrl(im_start, "<|im_start|>");
             push_ord(role);
             push_ord("\n");
             push_message_content(m);
-            ids.push_back(im_end);
+            push_ctrl(im_end, "<|im_end|>");
             push_ord("\n");
+            record_boundary(m.cache_breakpoint);
         } else if (role == "assistant") {
             const std::string rc = (!opts.preserve_thinking && i < last_user)
                                        ? std::string{}
                                        : trim_ws(m.reasoning_content);
             const std::string body = trim_ws(m.content);
-            ids.push_back(im_start);
+            push_ctrl(im_start, "<|im_start|>");
             push_ord("assistant\n");
-            ids.push_back(think_o);
+            push_ctrl(think_o, "<think>");
             push_ord(rc);
-            ids.push_back(think_c);
+            push_ctrl(think_c, "</think>");
             push_ord(body);
             for (const auto& tc : m.tool_calls) {
                 push_ctrl(tool_call_o, "<tool_call>");
                 push_ord("\n");
-                std::string call_body = "<function=" + tc.name + ">\n";
+                std::string call_body = "<function=" + sanitize_tool_ident(tc.name) + ">\n";
                 for (const auto& [k, v] : tc.args) {
-                    call_body += "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+                    call_body += "<parameter=" + sanitize_tool_ident(k) + ">\n" + v + "\n</parameter>\n";
                 }
                 call_body += "</function>\n";
                 push_ord(call_body);
                 push_ctrl(tool_call_c, "</tool_call>");
             }
-            ids.push_back(im_end);
+            push_ctrl(im_end, "<|im_end|>");
             push_ord("\n");
+            record_boundary(m.cache_breakpoint);
         } else if (role == "tool") {
-            ids.push_back(im_start);
+            push_ctrl(im_start, "<|im_start|>");
             push_ord("tool\n");
-            push_ord(m.content);
+            push_message_content(m);
             push_ord("\n");
-            ids.push_back(im_end);
+            push_ctrl(im_end, "<|im_end|>");
             push_ord("\n");
+            record_boundary(m.cache_breakpoint);
         }
     }
 
     if (opts.add_generation_prompt) {
-        ids.push_back(im_start);
+        push_ctrl(im_start, "<|im_start|>");
         push_ord("assistant\n");
-        ids.push_back(think_o);
+        push_ctrl(think_o, "<think>");
         if (opts.reasoning_effort == "off") {
-            ids.push_back(think_c);
+            push_ctrl(think_c, "</think>");
         }
     }
     return ids;
 }
 
 std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<ChatMessage>& messages,
-                                                             const ChatOptions& opts) const {
+                                                             const ChatOptions& opts,
+                                                             std::vector<uint32_t>* out_turn_boundaries,
+                                                             std::vector<uint32_t>* out_priority_boundaries) const {
     std::vector<int32_t> ids;
     const int32_t msg_sys = special_id("<|message_system|>");
     const int32_t msg_usr = special_id("<|message_user|>");
@@ -665,6 +827,26 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<C
     auto push_ord = [&](std::string_view s) { encode_ordinary(s, ids); };
     auto push_tok = [&](int32_t id) {
         if (id >= 0) ids.push_back(id);
+    };
+    auto record_boundary = [&](bool priority) {
+        const uint32_t pos = static_cast<uint32_t>(ids.size());
+        if (pos == 0u) return;
+        if (out_turn_boundaries && (out_turn_boundaries->empty() || out_turn_boundaries->back() != pos)) {
+            out_turn_boundaries->push_back(pos);
+        }
+        if (priority && out_priority_boundaries &&
+            (out_priority_boundaries->empty() || out_priority_boundaries->back() != pos)) {
+            out_priority_boundaries->push_back(pos);
+        }
+    };
+    auto push_text_or_parts = [&](const ChatMessage& m) {
+        if (m.parts.empty()) {
+            push_ord(m.content);
+            return;
+        }
+        for (const auto& p : m.parts) {
+            if (p.kind == ContentPart::Kind::Text) push_ord(p.text);
+        }
     };
 
     auto emit_effort = [&]() {
@@ -687,6 +869,7 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<C
         specs.push_back(']');
         push_ord(specs);
         push_tok(end_msg);
+        record_boundary(/*priority=*/false);
     }
 
     // Build tool_call_id -> function name map for tool response headers
@@ -695,7 +878,7 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<C
         if (m.role == "assistant") {
             for (const auto& tc : m.tool_calls) {
                 if (tc.has_id && !tc.id.empty() && !tc.name.empty()) {
-                    tool_id_to_name[tc.id] = tc.name;
+                    tool_id_to_name[tc.id] = sanitize_tool_ident(tc.name);
                 }
             }
         }
@@ -711,13 +894,15 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<C
         if (role == "system") {
             push_tok(msg_sys);
             push_tok(cnt_txt);
-            push_ord(m.content);
+            push_text_or_parts(m);
             push_tok(end_msg);
+            record_boundary(m.cache_breakpoint);
         } else if (role == "user") {
             push_tok(msg_usr);
             push_tok(cnt_txt);
-            push_ord(m.content);
+            push_text_or_parts(m);
             push_tok(end_msg);
+            record_boundary(m.cache_breakpoint);
         } else if (role == "assistant") {
             if (!m.reasoning_content.empty()) {
                 push_tok(msg_mdl);
@@ -732,19 +917,21 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<C
                 push_tok(end_msg);
             }
             for (const auto& tc : m.tool_calls) {
+                const std::string safe_name = sanitize_tool_ident(tc.name);
                 push_tok(msg_mdl);
-                push_ord(tc.name);
+                push_ord(safe_name);
                 push_tok(cnt_tool_json);
-                std::string payload = "{\"name\":" + json_quote(tc.name) + ",\"args\":{";
+                std::string payload = "{\"name\":" + json_quote(safe_name) + ",\"args\":{";
                 for (size_t j = 0; j < tc.args.size(); ++j) {
                     if (j > 0) payload.push_back(',');
-                    payload += json_quote(tc.args[j].first) + ":" + json_quote(tc.args[j].second);
+                    payload += json_quote(sanitize_tool_ident(tc.args[j].first)) + ":" + json_quote(tc.args[j].second);
                 }
                 payload += "}}";
                 push_ord(payload);
                 push_tok(end_msg);
             }
             push_tok(end_samp);
+            record_boundary(m.cache_breakpoint);
         } else if (role == "tool") {
             push_tok(msg_tool);
             if (m.has_tool_call_id) {
@@ -752,8 +939,9 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<C
                 if (it != tool_id_to_name.end()) push_ord(it->second);
             }
             push_tok(cnt_txt);
-            push_ord(m.content);
+            push_text_or_parts(m);
             push_tok(end_msg);
+            record_boundary(m.cache_breakpoint);
         }
     }
     if (!effort_emitted) {

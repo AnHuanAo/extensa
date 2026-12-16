@@ -204,6 +204,9 @@ void cuda_graph_exec_destroy(void* graph_exec);
 bool cuda_get_device(int& out_device, std::string& err);
 bool cuda_set_device(int device, std::string& err);
 void cuda_device_reset();
+// Sticky fatal CUDA error state (true = healthy; false = unrecoverable device/context error).
+bool cuda_is_healthy();
+std::string cuda_fatal_error_message();
 
 // Programmatic Dependent Launch (PDL) runtime guard for Hopper/Blackwell (cc >= 9.0, CUDA 12.x/13.x).
 // Controlled by EXTENSA_PDL=1/0 (default 1 on cc >= 9.0) or pdl_set_override(<0=env/default, 0=off, >0=on).

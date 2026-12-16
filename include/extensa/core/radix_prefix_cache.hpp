@@ -488,6 +488,9 @@ public:
     using PageConsumerFn = std::function<bool(uint32_t page_idx, const uint8_t* src, uint64_t page_bytes, std::string& err)>;
 
     DiskPrefixCache() = default;
+    ~DiskPrefixCache() { close(); }
+    DiskPrefixCache(const DiskPrefixCache&) = delete;
+    DiskPrefixCache& operator=(const DiskPrefixCache&) = delete;
 
     bool open(const DiskPrefixCacheOptions& opts,
               const DiskPrefixCacheContext& ctx,
@@ -641,6 +644,11 @@ private:
     uint64_t pages_written_{0};
     uint64_t bytes_written_{0};
     uint64_t pages_gc_deleted_{0};
+#ifdef _WIN32
+    void* lock_handle_{nullptr};
+#else
+    int lock_fd_{-1};
+#endif
 };
 
 // Flush all leaf (deepest, non-superseded) RAM checkpoints in `radix` meeting `disk.min_persist_tokens()`

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <unordered_set>
@@ -75,8 +76,43 @@ bool find_raw_member(std::string_view obj_raw, std::string_view key, std::string
     return found;
 }
 
-bool extract_tool_result_content(const json::Value* content, std::string& out, std::string& err_msg) {
+bool decode_anthropic_base64(std::string_view b64, std::vector<uint8_t>& out, std::string& err_msg);
+
+bool parse_anthropic_image_block(const json::Value& blk, AnthropicImageBlock& out_img, std::string& err_msg) {
+    const auto* src = blk.get("source");
+    if (!src || !src->is_object()) {
+        err_msg = "image block requires object source";
+        return false;
+    }
+    const auto* st = src->get("type");
+    if (!st || !st->is_string() || st->as_string() != "base64") {
+        err_msg = "image.source.type must be \"base64\"";
+        return false;
+    }
+    const auto* mt_v = src->get("media_type");
+    if (!mt_v || !mt_v->is_string() || mt_v->as_string().empty()) {
+        err_msg = "image.source.media_type must be a non-empty string";
+        return false;
+    }
+    const auto* dv = src->get("data");
+    if (!dv || !dv->is_string() || dv->as_string().empty()) {
+        err_msg = "image.source.data must be a non-empty base64 string";
+        return false;
+    }
+    out_img.media_type = mt_v->as_string();
+    return decode_anthropic_base64(dv->as_string(), out_img.bytes, err_msg);
+}
+
+bool extract_tool_result_content(const json::Value* content,
+                                 std::string& out,
+                                 std::vector<tokenizer::ContentPart>& out_parts,
+                                 std::vector<AnthropicImageBlock>& out_images,
+                                 bool& out_has_image,
+                                 bool& out_cache_bp,
+                                 std::string& err_msg) {
     out.clear();
+    out_parts.clear();
+    out_has_image = false;
     if (!content || content->is_null()) return true;
     if (content->is_string()) {
         out = content->as_string();
@@ -88,22 +124,35 @@ bool extract_tool_result_content(const json::Value* content, std::string& out, s
                 err_msg = "tool_result.content array items must be objects";
                 return false;
             }
+            if (const auto* cc = item.get("cache_control"); cc && cc->is_object()) {
+                out_cache_bp = true;
+            }
             const auto* ty = item.get("type");
             if (!ty || !ty->is_string()) {
                 err_msg = "tool_result.content block requires string type";
                 return false;
             }
-            if (ty->as_string() != "text") {
+            if (ty->as_string() == "text") {
+                const auto* txt = item.get("text");
+                if (!txt || !txt->is_string()) {
+                    err_msg = "tool_result.content text block requires string text";
+                    return false;
+                }
+                if (!out.empty() && !txt->as_string().empty()) out.push_back('\n');
+                out += txt->as_string();
+                out_parts.push_back({tokenizer::ContentPart::Kind::Text, txt->as_string()});
+            } else if (ty->as_string() == "image") {
+                AnthropicImageBlock ib;
+                if (!parse_anthropic_image_block(item, ib, err_msg)) {
+                    return false;
+                }
+                out_images.push_back(std::move(ib));
+                out_parts.push_back({tokenizer::ContentPart::Kind::Image, ""});
+                out_has_image = true;
+            } else {
                 err_msg = "unsupported tool_result.content block type: " + ty->as_string();
                 return false;
             }
-            const auto* txt = item.get("text");
-            if (!txt || !txt->is_string()) {
-                err_msg = "tool_result.content text block requires string text";
-                return false;
-            }
-            if (!out.empty() && !txt->as_string().empty()) out.push_back('\n');
-            out += txt->as_string();
         }
         return true;
     }
@@ -171,7 +220,8 @@ bool parse_anthropic_messages_request(std::string_view body,
                                       const AnthropicDefaults& defaults,
                                       AnthropicRequest& out,
                                       std::string& err_type,
-                                      std::string& err_msg) {
+                                      std::string& err_msg,
+                                      bool require_max_tokens) {
     out = AnthropicRequest{};
     err_type.clear();
     err_msg.clear();
@@ -182,14 +232,21 @@ bool parse_anthropic_messages_request(std::string_view body,
     }
     const auto& root = parsed.value;
 
-    // 1. Validate required `max_tokens` (positive integer).
+    // 1. Validate `max_tokens` (required positive integer for /v1/messages; optional for /v1/messages/count_tokens).
     const auto* mt = root.get("max_tokens");
-    if (!mt || !mt->is_int() || mt->as_i64() <= 0) {
-        return fail(err_type, err_msg, "max_tokens is required and must be a positive integer");
+    if (require_max_tokens) {
+        if (!mt || !mt->is_int() || mt->as_i64() <= 0) {
+            return fail(err_type, err_msg, "max_tokens is required and must be a positive integer");
+        }
     }
-    const int64_t mt_i64 = mt->as_i64();
-    out.max_tokens = static_cast<uint32_t>(
-        std::min<int64_t>(mt_i64, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+    if (mt && !mt->is_null()) {
+        if (!mt->is_int() || mt->as_i64() <= 0) {
+            return fail(err_type, err_msg, "max_tokens must be a positive integer");
+        }
+        const int64_t mt_i64 = mt->as_i64();
+        out.max_tokens = static_cast<uint32_t>(
+            std::min<int64_t>(mt_i64, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
+    }
 
     // 2. Model name (fallback to configured server model_id if omitted/empty).
     out.model = defaults.model_id;
@@ -202,21 +259,33 @@ bool parse_anthropic_messages_request(std::string_view body,
         }
     }
 
-    // 3. Sampling parameters & stream flag.
+    // 3. Sampling parameters & stream flag (strictly validated).
     out.temperature = defaults.temperature;
     out.top_p = defaults.top_p;
     out.top_k = defaults.top_k;
     if (const auto* tv = root.get("temperature"); tv && !tv->is_null()) {
         if (!tv->is_number()) return fail(err_type, err_msg, "temperature must be a number");
-        out.temperature = static_cast<float>(tv->as_f64(out.temperature));
+        const double t = tv->as_f64(-1.0);
+        if (!std::isfinite(t) || t < 0.0) {
+            return fail(err_type, err_msg, "temperature must be a finite number >= 0");
+        }
+        out.temperature = static_cast<float>(t);
     }
     if (const auto* tpv = root.get("top_p"); tpv && !tpv->is_null()) {
         if (!tpv->is_number()) return fail(err_type, err_msg, "top_p must be a number");
-        out.top_p = static_cast<float>(tpv->as_f64(out.top_p));
+        const double tp = tpv->as_f64(-1.0);
+        if (!std::isfinite(tp) || tp <= 0.0 || tp > 1.0) {
+            return fail(err_type, err_msg, "top_p must be a finite number in (0, 1]");
+        }
+        out.top_p = static_cast<float>(tp);
     }
     if (const auto* tkv = root.get("top_k"); tkv && !tkv->is_null()) {
         if (!tkv->is_number()) return fail(err_type, err_msg, "top_k must be a number");
-        out.top_k = static_cast<int32_t>(tkv->as_i64(out.top_k));
+        const int64_t tk = tkv->as_i64(-1);
+        if (tk < 0 || tk > std::numeric_limits<int32_t>::max()) {
+            return fail(err_type, err_msg, "top_k must be a non-negative integer");
+        }
+        out.top_k = static_cast<int32_t>(tk);
     }
     if (const auto* sv = root.get("stream"); sv && !sv->is_null()) {
         if (!sv->is_bool()) return fail(err_type, err_msg, "stream must be a boolean");
@@ -279,11 +348,15 @@ bool parse_anthropic_messages_request(std::string_view body,
     // 5. System prompt (optional string or array of {type:"text", text:...} blocks).
     if (const auto* sys_v = root.get("system"); sys_v && !sys_v->is_null()) {
         std::string sys_text;
+        bool sys_cache_bp = false;
         if (sys_v->is_string()) {
             sys_text = sys_v->as_string();
         } else if (sys_v->is_array()) {
             for (const auto& blk : sys_v->as_array()) {
                 if (!blk.is_object()) return fail(err_type, err_msg, "system array entries must be objects");
+                if (const auto* cc = blk.get("cache_control"); cc && cc->is_object()) {
+                    sys_cache_bp = true;
+                }
                 const auto* ty = blk.get("type");
                 if (!ty || !ty->is_string() || ty->as_string() != "text") {
                     return fail(err_type, err_msg, "system blocks must have type \"text\"");
@@ -302,6 +375,7 @@ bool parse_anthropic_messages_request(std::string_view body,
             tokenizer::ChatMessage sm;
             sm.role = "system";
             sm.content = std::move(sys_text);
+            sm.cache_breakpoint = sys_cache_bp;
             out.messages.push_back(std::move(sm));
         }
     }
@@ -351,6 +425,9 @@ bool parse_anthropic_messages_request(std::string_view body,
             for (size_t bi = 0; bi < cv->as_array().size(); ++bi) {
                 const auto& blk = cv->as_array()[bi];
                 if (!blk.is_object()) return fail(err_type, err_msg, "content block must be an object");
+                if (const auto* cc = blk.get("cache_control"); cc && cc->is_object()) {
+                    cm.cache_breakpoint = true;
+                }
                 const auto* btv = blk.get("type");
                 if (!btv || !btv->is_string()) return fail(err_type, err_msg, "content block requires string type");
                 const std::string& btype = btv->as_string();
@@ -409,12 +486,16 @@ bool parse_anthropic_messages_request(std::string_view body,
             // Emit role="tool" messages first (preserving consecutive run for tool_call_id matching),
             // followed by any user text/image message.
             std::vector<tokenizer::ChatMessage> tool_msgs;
+            std::vector<AnthropicImageBlock> tool_images;
+            std::vector<AnthropicImageBlock> user_images;
             std::string user_text;
             std::vector<tokenizer::ContentPart> user_parts;
             bool has_user_text = false;
             bool has_user_image = false;
+            bool user_cache_bp = false;
             for (const auto& blk : cv->as_array()) {
                 if (!blk.is_object()) return fail(err_type, err_msg, "content block must be an object");
+                const bool blk_cache_bp = (blk.get("cache_control") && blk.get("cache_control")->is_object());
                 const auto* btv = blk.get("type");
                 if (!btv || !btv->is_string()) return fail(err_type, err_msg, "content block requires string type");
                 const std::string& btype = btv->as_string();
@@ -428,14 +509,22 @@ bool parse_anthropic_messages_request(std::string_view body,
                     tm.role = "tool";
                     tm.tool_call_id = tuid->as_string();
                     tm.has_tool_call_id = true;
+                    tm.cache_breakpoint = blk_cache_bp;
+                    std::vector<tokenizer::ContentPart> tr_parts;
+                    bool tr_has_img = false;
                     std::string tr_err;
-                    if (!extract_tool_result_content(blk.get("content"), tm.content, tr_err)) {
+                    if (!extract_tool_result_content(blk.get("content"), tm.content, tr_parts, tool_images,
+                                                     tr_has_img, tm.cache_breakpoint, tr_err)) {
                         return fail(err_type, err_msg, tr_err);
+                    }
+                    if (tr_has_img) {
+                        tm.parts = std::move(tr_parts);
                     }
                     tool_msgs.push_back(std::move(tm));
                 } else if (btype == "text") {
                     const auto* tv = blk.get("text");
                     if (!tv || !tv->is_string()) return fail(err_type, err_msg, "text block requires string text");
+                    if (blk_cache_bp) user_cache_bp = true;
                     if (has_user_text && !user_text.empty() && !tv->as_string().empty()) {
                         user_text.push_back('\n');
                     }
@@ -443,35 +532,21 @@ bool parse_anthropic_messages_request(std::string_view body,
                     has_user_text = true;
                     user_parts.push_back({tokenizer::ContentPart::Kind::Text, tv->as_string()});
                 } else if (btype == "image") {
-                    const auto* src = blk.get("source");
-                    if (!src || !src->is_object()) {
-                        return fail(err_type, err_msg, "image block requires object source");
-                    }
-                    const auto* st = src->get("type");
-                    if (!st || !st->is_string() || st->as_string() != "base64") {
-                        return fail(err_type, err_msg, "image.source.type must be \"base64\"");
-                    }
-                    const auto* mt_v = src->get("media_type");
-                    if (!mt_v || !mt_v->is_string() || mt_v->as_string().empty()) {
-                        return fail(err_type, err_msg, "image.source.media_type must be a non-empty string");
-                    }
-                    const auto* dv = src->get("data");
-                    if (!dv || !dv->is_string() || dv->as_string().empty()) {
-                        return fail(err_type, err_msg, "image.source.data must be a non-empty base64 string");
-                    }
+                    if (blk_cache_bp) user_cache_bp = true;
                     AnthropicImageBlock ib;
-                    ib.media_type = mt_v->as_string();
-                    std::string b64_err;
-                    if (!decode_anthropic_base64(dv->as_string(), ib.bytes, b64_err)) {
-                        return fail(err_type, err_msg, b64_err);
+                    std::string img_err;
+                    if (!parse_anthropic_image_block(blk, ib, img_err)) {
+                        return fail(err_type, err_msg, img_err);
                     }
-                    out.images.push_back(std::move(ib));
+                    user_images.push_back(std::move(ib));
                     user_parts.push_back({tokenizer::ContentPart::Kind::Image, ""});
                     has_user_image = true;
                 } else {
                     return fail(err_type, err_msg, "unsupported user content block type: " + btype);
                 }
             }
+            for (auto& img : tool_images) out.images.push_back(std::move(img));
+            for (auto& img : user_images) out.images.push_back(std::move(img));
             for (auto& tm : tool_msgs) {
                 out.messages.push_back(std::move(tm));
             }
@@ -479,6 +554,7 @@ bool parse_anthropic_messages_request(std::string_view body,
                 tokenizer::ChatMessage um;
                 um.role = "user";
                 um.content = std::move(user_text);
+                um.cache_breakpoint = user_cache_bp;
                 if (has_user_image) {
                     um.parts = std::move(user_parts);
                 }
@@ -506,6 +582,9 @@ bool parse_anthropic_messages_request(std::string_view body,
                 const auto& t = tl->as_array()[i];
                 if (!t.is_object()) {
                     return fail(err_type, err_msg, "each tools entry must be an object");
+                }
+                if (const auto* cc = t.get("cache_control"); cc && cc->is_object()) {
+                    out.has_tools_cache_control = true;
                 }
                 const auto* nv = t.get("name");
                 if (!nv || !nv->is_string() || nv->as_string().empty()) {
@@ -617,8 +696,12 @@ std::string format_anthropic_response(const AnthropicResponseData& resp) {
 
     if (!resp.thinking.empty()) {
         push_comma();
+        const std::string_view sig =
+            resp.thinking_signature.empty() ? std::string_view{"extensa-thinking-v1"} : std::string_view{resp.thinking_signature};
         out += "{\"type\":\"thinking\",\"thinking\":";
         out += json_quote(resp.thinking);
+        out += ",\"signature\":";
+        out += json_quote(sig);
         out.push_back('}');
     }
     if (!resp.text.empty()) {
@@ -634,7 +717,14 @@ std::string format_anthropic_response(const AnthropicResponseData& resp) {
         out += ",\"name\":";
         out += json_quote(tu.name);
         out += ",\"input\":";
-        out += tu.input_json.empty() ? std::string_view{"{}"} : std::string_view{tu.input_json};
+        std::string_view safe_input = "{}";
+        if (!tu.input_json.empty()) {
+            const auto jp = json::parse(tu.input_json);
+            if (jp.ok && jp.value.is_object()) {
+                safe_input = tu.input_json;
+            }
+        }
+        out += safe_input;
         out.push_back('}');
     }
 
@@ -676,9 +766,17 @@ std::string AnthropicSseFormatter::message_start(std::string_view msg_id,
 std::string AnthropicSseFormatter::close_current_block() {
     if (open_kind_ == BlockKind::None) return {};
     const size_t idx = current_index_;
+    const BlockKind closed_kind = open_kind_;
     open_kind_ = BlockKind::None;
-    return sse_frame("content_block_stop",
+    std::string out;
+    if (closed_kind == BlockKind::Thinking) {
+        out += sse_frame("content_block_delta",
+                         "{\"type\":\"content_block_delta\",\"index\":" + std::to_string(idx) +
+                             ",\"delta\":{\"type\":\"signature_delta\",\"signature\":\"extensa-thinking-v1\"}}");
+    }
+    out += sse_frame("content_block_stop",
                      "{\"type\":\"content_block_stop\",\"index\":" + std::to_string(idx) + "}");
+    return out;
 }
 
 std::string AnthropicSseFormatter::thinking_delta(std::string_view delta) {

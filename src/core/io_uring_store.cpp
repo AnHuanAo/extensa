@@ -813,7 +813,7 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
         }
     }
 
-    int flags = O_RDONLY | (use_direct_io ? O_DIRECT : 0);
+    int flags = O_RDONLY | O_CLOEXEC | (use_direct_io ? O_DIRECT : 0);
     fds_.reserve(paths.size());
     bool actual_direct = use_direct_io;
     for (const auto& p : paths) {
@@ -821,7 +821,7 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
         if (fd < 0 && use_direct_io && (errno == EINVAL || errno == EPERM)) {
             // Filesystem (e.g. tmpfs) rejected O_DIRECT; fall back cleanly to buffered io_uring.
             actual_direct = false;
-            flags = O_RDONLY;
+            flags = O_RDONLY | O_CLOEXEC;
             fd = ::open(p.c_str(), flags);
         }
         if (fd < 0) {
@@ -1014,6 +1014,16 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
         }
     }
 
+    auto teardown_ring = [&]() {
+        if (ring_ != nullptr) {
+            io_uring_queue_exit(ring_);
+            delete ring_;
+            ring_ = nullptr;
+        }
+        fallback_to_pread_ = true;
+        ++pread_fallback_events_;
+    };
+
     size_t offset = 0;
     while (offset < count) {
         const size_t batch = std::min(count - offset, static_cast<size_t>(queue_depth_));
@@ -1038,6 +1048,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
                     io_uring_sqe* sqe = io_uring_get_sqe(ring_);
                     if (!sqe) {
                         err = "io_uring_get_sqe returned null";
+                        teardown_ring();
                         return false;
                     }
                     io_uring_prep_read(sqe, fds_[r.file_index], slot, read_len, aligned_off);
@@ -1049,6 +1060,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
                     io_uring_sqe* sqe = io_uring_get_sqe(ring_);
                     if (!sqe) {
                         err = "io_uring_get_sqe returned null";
+                        teardown_ring();
                         return false;
                     }
                     io_uring_prep_read(sqe, fds_[r.file_index], r.dst, r.nbytes, r.file_offset);
@@ -1057,15 +1069,29 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
             }
         }
 
+        size_t submitted = 0;
         if (timeout_ms_ > 0u) {
-            const int sub = io_uring_submit(ring_);
-            if (sub < 0) {
-                err = std::string("io_uring_submit failed: ") + std::strerror(-sub);
-                return false;
+            while (submitted < batch) {
+                const int sub = io_uring_submit(ring_);
+                if (sub < 0) {
+                    if (sub == -EINTR) continue;
+                    err = std::string("io_uring_submit failed: ") + std::strerror(-sub);
+                    teardown_ring();
+                    return false;
+                }
+                if (sub == 0) {
+                    err = "io_uring_submit returned 0 with pending SQEs";
+                    teardown_ring();
+                    return false;
+                }
+                submitted += static_cast<size_t>(sub);
             }
         }
 
-        for (size_t done = 0; done < batch; ++done) {
+        bool batch_ok = true;
+        std::string batch_err;
+        const size_t expected_cqes = (timeout_ms_ > 0u) ? submitted : batch;
+        for (size_t done = 0; done < expected_cqes; ++done) {
             io_uring_cqe* cqe = nullptr;
             int rc = io_uring_peek_cqe(ring_, &cqe);
             if (rc == -EAGAIN) {
@@ -1098,12 +1124,12 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
 
             if (rc == -ETIME) {
                 // Tear down the stalled ring before pread() so kernel async SQEs are cancelled first
-                // and stale CQEs can never corrupt future batches.
-                io_uring_queue_exit(ring_);
-                delete ring_;
-                ring_ = nullptr;
-                fallback_to_pread_ = true;
-                ++pread_fallback_events_;
+                // and stale CQEs can never corrupt future batches or freed caller buffers.
+                teardown_ring();
+                if (!batch_ok) {
+                    err = batch_err;
+                    return false;
+                }
                 std::fprintf(stderr,
                              "[extensa] io_uring wait timed out after %u ms (%zu/%zu CQEs done); "
                              "falling back to pread()\n",
@@ -1117,7 +1143,9 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
             }
 
             if (rc < 0) {
-                err = std::string("io_uring_wait_cqe_timeout failed: ") + std::strerror(-rc);
+                // Tear down ring before returning so any remaining in-flight kernel DMA is cancelled.
+                teardown_ring();
+                err = batch_ok ? (std::string("io_uring_wait_cqe_timeout failed: ") + std::strerror(-rc)) : batch_err;
                 return false;
             }
             const uint64_t slot_idx = io_uring_cqe_get_data64(cqe);
@@ -1125,26 +1153,44 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
             io_uring_cqe_seen(ring_, cqe);
 
             if (res < 0) {
-                err = std::string("io_uring read failed: ") + std::strerror(-res);
-                return false;
+                if (batch_ok) {
+                    batch_ok = false;
+                    batch_err = std::string("io_uring read failed: ") + std::strerror(-res);
+                }
+                continue;
             }
             if (slot_idx >= batch) {
-                err = "io_uring returned out-of-range CQE slot index";
-                return false;
+                if (batch_ok) {
+                    batch_ok = false;
+                    batch_err = "io_uring returned out-of-range CQE slot index";
+                }
+                continue;
             }
             const auto& p = pending_[slot_idx];
             const auto& r = reqs[p.req_idx];
             if (direct_io_) {
                 if (static_cast<uint64_t>(res) < p.head_skip + r.nbytes) {
-                    err = "short O_DIRECT io_uring read";
-                    return false;
+                    if (batch_ok) {
+                        batch_ok = false;
+                        batch_err = "short O_DIRECT io_uring read";
+                    }
+                    continue;
                 }
-                std::memcpy(r.dst, p.bounce_ptr + p.head_skip, r.nbytes);
+                if (batch_ok) {
+                    std::memcpy(r.dst, p.bounce_ptr + p.head_skip, r.nbytes);
+                }
             } else if (static_cast<uint32_t>(res) != r.nbytes) {
-                err = "short buffered io_uring read";
-                return false;
+                if (batch_ok) {
+                    batch_ok = false;
+                    batch_err = "short buffered io_uring read";
+                }
+                continue;
             }
             completed_[slot_idx] = 1u;
+        }
+        if (!batch_ok) {
+            err = batch_err;
+            return false;
         }
         offset += batch;
     }

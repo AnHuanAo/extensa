@@ -18,6 +18,9 @@ namespace extensa::models::qwen4_moe {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr uint64_t kMaxImagePixels = 16ull * 1024ull * 1024ull;     // 16M pixels cap
+constexpr size_t kMaxPngRawBytes = 128ull * 1024ull * 1024ull;      // 128 MiB raw/IDAT cap
+constexpr size_t kMaxImageFileBytes = 64ull * 1024ull * 1024ull;    // 64 MiB compressed file cap
 
 inline uint16_t read_be16(const uint8_t* p) {
     return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
@@ -57,8 +60,8 @@ bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::st
         return false;
     }
     const std::streamoff sz = ifs.tellg();
-    if (sz <= 0) {
-        err = "empty or unreadable file: " + path;
+    if (sz <= 0 || static_cast<uint64_t>(sz) > kMaxImageFileBytes) {
+        err = "empty, unreadable, or oversized image file: " + path;
         return false;
     }
     ifs.seekg(0, std::ios::beg);
@@ -124,13 +127,19 @@ struct DeflateHuff {
     std::vector<uint16_t> symbols;
 
     bool build(const uint8_t* lengths, int num_syms) {
+        if (num_syms < 0) return false;
         count.fill(0);
         for (int i = 0; i < num_syms; ++i) {
             if (lengths[i] > kMaxBits) return false;
             if (lengths[i] > 0) count[lengths[i]]++;
         }
         int total = 0;
-        for (int b = 1; b <= kMaxBits; ++b) total += count[b];
+        int left = 1;
+        for (int b = 1; b <= kMaxBits; ++b) {
+            total += count[b];
+            left = (left << 1) - count[b];
+            if (left < 0) return false;  // Over-subscribed Kraft inequality
+        }
         symbols.assign(static_cast<size_t>(total), 0);
         std::array<int, kMaxBits + 1> offs{};
         int off = 0;
@@ -156,7 +165,9 @@ struct DeflateHuff {
             code = (code << 1) | static_cast<int>(bit);
             const int cnt = count[len];
             if (code - cnt < first) {
-                sym = symbols[static_cast<size_t>(index + (code - first))];
+                const int idx = index + (code - first);
+                if (idx < 0 || static_cast<size_t>(idx) >= symbols.size()) return false;
+                sym = symbols[static_cast<size_t>(idx)];
                 return true;
             }
             index += cnt;
@@ -413,12 +424,12 @@ bool decode_png(const uint8_t* data, size_t size, RgbImage& out, std::string& er
         const uint32_t len = read_be32(data + pos);
         const uint8_t* type = data + pos + 4;
         pos += 8;
-        if (pos + len + 4 > size) {
+        if (static_cast<uint64_t>(len) + 4u > size - pos) {
             err = "PNG truncated chunk";
             return false;
         }
         const uint8_t* payload = data + pos;
-        pos += len + 4;  // skip data + CRC
+        pos += static_cast<size_t>(len) + 4u;  // skip data + CRC
 
         if (std::memcmp(type, "IHDR", 4) == 0) {
             if (len != 13) { err = "PNG invalid IHDR length"; return false; }
@@ -429,8 +440,9 @@ bool decode_png(const uint8_t* data, size_t size, RgbImage& out, std::string& er
             const uint8_t comp = payload[10];
             const uint8_t filt = payload[11];
             interlace = payload[12];
-            if (width == 0 || height == 0 || width > 16384 || height > 16384) {
-                err = "PNG dimensions out of range";
+            if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+                static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels) {
+                err = "PNG dimensions exceed limit (max 16M pixels)";
                 return false;
             }
             if (comp != 0 || filt != 0 || interlace > 1) {
@@ -439,8 +451,16 @@ bool decode_png(const uint8_t* data, size_t size, RgbImage& out, std::string& er
             }
             have_ihdr = true;
         } else if (std::memcmp(type, "PLTE", 4) == 0) {
+            if (len > 768u || (len % 3u) != 0u) {
+                err = "PNG invalid PLTE length";
+                return false;
+            }
             palette.assign(payload, payload + len);
         } else if (std::memcmp(type, "IDAT", 4) == 0) {
+            if (idat.size() + static_cast<size_t>(len) > kMaxPngRawBytes) {
+                err = "PNG IDAT payload exceeds limit";
+                return false;
+            }
             idat.insert(idat.end(), payload, payload + len);
         } else if (std::memcmp(type, "IEND", 4) == 0) {
             break;
@@ -466,6 +486,14 @@ bool decode_png(const uint8_t* data, size_t size, RgbImage& out, std::string& er
         err = "PNG unsupported bit depth";
         return false;
     }
+    if (color_type == 3 && bit_depth == 16) {
+        err = "PNG indexed color type does not allow 16-bit depth";
+        return false;
+    }
+    if (bit_depth < 8 && color_type != 0 && color_type != 3) {
+        err = "PNG bit depth < 8 only allowed for grayscale or indexed color types";
+        return false;
+    }
     if (color_type == 3 && palette.size() < 3) {
         err = "PNG indexed image missing PLTE";
         return false;
@@ -473,7 +501,9 @@ bool decode_png(const uint8_t* data, size_t size, RgbImage& out, std::string& er
 
     const uint32_t bpp_bits = channels * bit_depth;
     const uint32_t filter_bpp = std::max<uint32_t>(1u, (bpp_bits + 7u) / 8u);
-    const size_t max_raw = static_cast<size_t>(height) * (static_cast<size_t>(width) * filter_bpp + 1u) * 2u + 4096u;
+    const uint64_t est_raw =
+        static_cast<uint64_t>(height) * (static_cast<uint64_t>(width) * filter_bpp + 1u) * 2u + 4096u;
+    const size_t max_raw = static_cast<size_t>(std::min<uint64_t>(est_raw, kMaxPngRawBytes));
     std::vector<uint8_t> raw;
     if (!zlib_inflate(idat.data(), idat.size(), raw, max_raw, err)) return false;
 
@@ -593,7 +623,13 @@ struct JpegHuff {
     std::array<int, 17> val_ptr{};
     std::vector<uint8_t> huff_val;
 
-    void build(const uint8_t bits[16], const uint8_t* vals, int total) {
+    bool build(const uint8_t bits[16], const uint8_t* vals, int total) {
+        if (total < 0 || total > 256) return false;
+        int left = 1;
+        for (int i = 0; i < 16; ++i) {
+            left = (left << 1) - static_cast<int>(bits[i]);
+            if (left < 0) return false;  // Over-subscribed JPEG Huffman table
+        }
         huff_val.assign(vals, vals + total);
         int code = 0;
         int k = 0;
@@ -612,6 +648,7 @@ struct JpegHuff {
             code <<= 1;
         }
         valid = true;
+        return true;
     }
 };
 
@@ -622,18 +659,26 @@ struct JpegBitStream {
     uint32_t bit_buf{0};
     int bit_cnt{0};
     bool hit_marker{false};
+    int pad_bytes{0};
+    bool exhausted{false};
 
     void reset_bits() {
         bit_buf = 0;
         bit_cnt = 0;
         hit_marker = false;
+        pad_bytes = 0;
+        exhausted = false;
     }
 
     bool fill(int need) {
         while (bit_cnt < need) {
-            if (pos >= size) {
+            if (hit_marker || pos >= size) {
                 bit_buf <<= 8;
                 bit_cnt += 8;
+                if (++pad_bytes > 4) {
+                    exhausted = true;
+                    return false;
+                }
                 continue;
             }
             uint8_t b = data[pos++];
@@ -643,6 +688,10 @@ struct JpegBitStream {
                     hit_marker = true;
                     bit_buf <<= 8;
                     bit_cnt += 8;
+                    if (++pad_bytes > 4) {
+                        exhausted = true;
+                        return false;
+                    }
                     continue;
                 }
                 const uint8_t nxt = data[pos];
@@ -654,6 +703,10 @@ struct JpegBitStream {
                     hit_marker = true;
                     bit_buf <<= 8;
                     bit_cnt += 8;
+                    if (++pad_bytes > 4) {
+                        exhausted = true;
+                        return false;
+                    }
                     continue;
                 }
             }
@@ -664,16 +717,18 @@ struct JpegBitStream {
     }
 
     int get_bits(int n) {
-        if (n == 0) return 0;
-        fill(n);
+        if (n <= 0 || n > 24) return 0;
+        if (!fill(n)) return 0;
         bit_cnt -= n;
         return static_cast<int>((bit_buf >> bit_cnt) & ((1u << n) - 1u));
     }
 
     int decode_huff(const JpegHuff& h) {
+        if (exhausted) return -1;
         int code = 0;
         for (int len = 1; len <= 16; ++len) {
             code = (code << 1) | get_bits(1);
+            if (exhausted) return -1;
             if (code <= h.max_code[len]) {
                 const int idx = h.val_ptr[len] + (code - h.min_code[len]);
                 if (idx < 0 || static_cast<size_t>(idx) >= h.huff_val.size()) return -1;
@@ -684,10 +739,10 @@ struct JpegBitStream {
     }
 
     int receive_extend(int ssss) {
-        if (ssss == 0) return 0;
+        if (ssss <= 0 || ssss > 15) return 0;
         int v = get_bits(ssss);
-        if (v < (1 << (ssss - 1))) {
-            v += (-1 << ssss) + 1;
+        if (v < static_cast<int>(1u << static_cast<unsigned>(ssss - 1))) {
+            v += static_cast<int>(~0u << static_cast<unsigned>(ssss)) + 1;
         }
         return v;
     }
@@ -771,6 +826,7 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
     uint8_t ncomp = 0;
     bool progressive = false;
     bool have_sof = false;
+    bool have_sos = false;
     uint8_t max_h = 1, max_v = 1;
     uint32_t mcu_w = 0, mcu_h = 0;
     Comp comps[4]{};
@@ -828,8 +884,12 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                     err = "JPEG truncated DHT values";
                     return false;
                 }
-                if (tc == 0u) huff_dc[th].build(bits, mp + hpos, total);
-                else huff_ac[th].build(bits, mp + hpos, total);
+                const bool ok_h = (tc == 0u) ? huff_dc[th].build(bits, mp + hpos, total)
+                                             : huff_ac[th].build(bits, mp + hpos, total);
+                if (!ok_h) {
+                    err = "JPEG over-subscribed or invalid DHT";
+                    return false;
+                }
                 hpos += static_cast<size_t>(total);
             }
         } else if (marker == 0xDDu) {
@@ -844,8 +904,9 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
             ncomp = mp[5];
             progressive = (marker == 0xC2u);
             if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+                static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > kMaxImagePixels ||
                 (ncomp != 1 && ncomp != 3 && ncomp != 4)) {
-                err = "JPEG unsupported dimensions or component count";
+                err = "JPEG unsupported dimensions (>16M px) or component count";
                 return false;
             }
             if (payload_len < 6u + static_cast<size_t>(ncomp) * 3u) {
@@ -859,7 +920,8 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                 comps[c].h_samp = mp[6 + c * 3 + 1] >> 4;
                 comps[c].v_samp = mp[6 + c * 3 + 1] & 0x0Fu;
                 comps[c].q_id = mp[6 + c * 3 + 2];
-                if (comps[c].h_samp == 0 || comps[c].v_samp == 0 || comps[c].q_id >= 4u) {
+                if (comps[c].h_samp == 0 || comps[c].v_samp == 0 ||
+                    comps[c].h_samp > 4u || comps[c].v_samp > 4u || comps[c].q_id >= 4u) {
                     err = "JPEG invalid component sampling or quant id";
                     return false;
                 }
@@ -868,9 +930,18 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
             }
             mcu_w = (width + max_h * 8u - 1u) / (max_h * 8u);
             mcu_h = (height + max_v * 8u - 1u) / (max_v * 8u);
+            uint64_t total_coeff_bytes = 0;
             for (uint8_t c = 0; c < ncomp; ++c) {
                 comps[c].blocks_w = mcu_w * comps[c].h_samp;
                 comps[c].blocks_h = mcu_h * comps[c].v_samp;
+                const uint64_t cnt = static_cast<uint64_t>(comps[c].blocks_w) * comps[c].blocks_h * 64u;
+                total_coeff_bytes += cnt * sizeof(int16_t);
+            }
+            if (total_coeff_bytes > kMaxPngRawBytes) {
+                err = "JPEG decoded coefficient buffer exceeds limit";
+                return false;
+            }
+            for (uint8_t c = 0; c < ncomp; ++c) {
                 comps[c].coeffs.assign(static_cast<size_t>(comps[c].blocks_w) * comps[c].blocks_h * 64u, 0);
             }
             have_sof = true;
@@ -900,9 +971,13 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
             const uint8_t se = mp[1 + ns * 2 + 1];
             const uint8_t ah = mp[1 + ns * 2 + 2] >> 4;
             const uint8_t al = mp[1 + ns * 2 + 2] & 0x0Fu;
-            if (ss > 63 || se > 63 || ss > se) { err = "JPEG invalid spectral selection"; return false; }
+            if (ss > 63 || se > 63 || ss > se || al > 13u || ah > 13u) {
+                err = "JPEG invalid spectral selection or successive approximation";
+                return false;
+            }
+            have_sos = true;
 
-            JpegBitStream bs{data, size, pos, 0, 0, false};
+            JpegBitStream bs{data, size, pos, 0, 0, false, 0, false};
             for (uint8_t c = 0; c < ncomp; ++c) comps[c].dc_pred = 0;
             int eob_run = 0;
             uint32_t mcu_todo = restart_interval;
@@ -936,6 +1011,7 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                     if (rs < 0) { err = "JPEG invalid AC Huffman symbol"; return false; }
                     const int r = rs >> 4;
                     const int s = rs & 0x0F;
+                    if (s > 11) { err = "JPEG invalid AC magnitude category"; return false; }
                     if (s == 0) {
                         if (r == 15) { k += 16; continue; }
                         break;  // EOB
@@ -943,26 +1019,34 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                     k += r;
                     if (k >= 64) break;
                     blk[k++] = static_cast<int16_t>(bs.receive_extend(s));
+                    if (bs.exhausted) { err = "JPEG truncated entropy scan"; return false; }
                 }
+                if (bs.exhausted) { err = "JPEG truncated entropy scan"; return false; }
                 return true;
             };
 
             auto decode_prog_block = [&](Comp& comp, int16_t* blk) -> bool {
+                if (bs.exhausted) { err = "JPEG truncated progressive scan"; return false; }
                 if (ss == 0 && se == 0) {
                     if (ah == 0) {
                         if (comp.dc_id >= 4 || !huff_dc[comp.dc_id].valid) { err = "JPEG missing DC table"; return false; }
                         const int t = bs.decode_huff(huff_dc[comp.dc_id]);
                         if (t < 0 || t > 11) { err = "JPEG invalid prog DC symbol"; return false; }
                         comp.dc_pred += bs.receive_extend(t);
-                        blk[0] = static_cast<int16_t>(comp.dc_pred << al);
+                        if (bs.exhausted) { err = "JPEG truncated progressive scan"; return false; }
+                        blk[0] = static_cast<int16_t>(static_cast<uint32_t>(comp.dc_pred) << al);
                     } else {
-                        if (bs.get_bits(1)) blk[0] = static_cast<int16_t>(blk[0] | (1 << al));
+                        if (bs.get_bits(1)) {
+                            blk[0] = static_cast<int16_t>(static_cast<uint16_t>(blk[0]) |
+                                                          static_cast<uint16_t>(1u << al));
+                        }
+                        if (bs.exhausted) { err = "JPEG truncated progressive scan"; return false; }
                     }
                     return true;
                 }
                 if (comp.ac_id >= 4 || !huff_ac[comp.ac_id].valid) { err = "JPEG missing AC table"; return false; }
-                const int p1 = 1 << al;
-                const int m1 = -1 << al;
+                const int p1 = static_cast<int>(1u << al);
+                const int m1 = -p1;
                 if (ah == 0) {
                     if (eob_run > 0) {
                         --eob_run;
@@ -974,20 +1058,22 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                         if (rs < 0) { err = "JPEG invalid prog AC symbol"; return false; }
                         const int r = rs >> 4;
                         const int s = rs & 0x0F;
+                        if (s > 11) { err = "JPEG invalid prog AC magnitude"; return false; }
                         if (s == 0) {
                             if (r == 15) {
                                 k += 16;
                             } else {
-                                eob_run = (1 << r) + bs.get_bits(r) - 1;
+                                eob_run = static_cast<int>(1u << r) + bs.get_bits(r) - 1;
                                 break;
                             }
                         } else {
                             k += r;
                             if (k > se) break;
-                            blk[k++] = static_cast<int16_t>(bs.receive_extend(s) << al);
+                            blk[k++] = static_cast<int16_t>(static_cast<uint32_t>(bs.receive_extend(s)) << al);
                         }
+                        if (bs.exhausted) { err = "JPEG truncated progressive scan"; return false; }
                     }
-                    return true;
+                    return !bs.exhausted;
                 } else {
                     int k = ss;
                     if (eob_run > 0) {
@@ -996,6 +1082,7 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                                 blk[k] = static_cast<int16_t>(blk[k] + (blk[k] > 0 ? p1 : m1));
                             }
                         }
+                        if (bs.exhausted) { err = "JPEG truncated progressive scan"; return false; }
                         --eob_run;
                         return true;
                     }
@@ -1008,12 +1095,13 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                         if (s != 0) {
                             val = bs.get_bits(1) ? p1 : m1;
                         } else if (r != 15) {
-                            eob_run = (1 << r) + bs.get_bits(r);
+                            eob_run = static_cast<int>(1u << r) + bs.get_bits(r);
                             for (; k <= se; ++k) {
                                 if (blk[k] != 0 && bs.get_bits(1)) {
                                     blk[k] = static_cast<int16_t>(blk[k] + (blk[k] > 0 ? p1 : m1));
                                 }
                             }
+                            if (bs.exhausted) { err = "JPEG truncated progressive scan"; return false; }
                             --eob_run;
                             break;
                         }
@@ -1032,8 +1120,9 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
                             }
                             ++k;
                         }
+                        if (bs.exhausted) { err = "JPEG truncated progressive scan"; return false; }
                     }
-                    return true;
+                    return !bs.exhausted;
                 }
             };
 
@@ -1072,8 +1161,8 @@ bool decode_jpeg(const uint8_t* data, size_t size, RgbImage& out, std::string& e
         }
     }
 
-    if (!have_sof) {
-        err = "JPEG missing SOF marker";
+    if (!have_sof || !have_sos) {
+        err = "JPEG missing SOF or SOS marker";
         return false;
     }
 
@@ -1175,13 +1264,14 @@ bool decode_pnm(const uint8_t* data, size_t size, RgbImage& out, std::string& er
         err = "malformed PNM header";
         return false;
     }
-    if (w == 0 || h == 0 || w > 16384 || h > 16384 || maxv != 255u) {
+    if (w == 0 || h == 0 || w > 16384 || h > 16384 ||
+        static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > kMaxImagePixels || maxv != 255u) {
         err = "unsupported PNM dimensions or maxval";
         return false;
     }
     ++pos;  // single whitespace byte separating header from binary raster
     const size_t need = static_cast<size_t>(w) * h * (is_rgb ? 3u : 1u);
-    if (pos + need > size) {
+    if (need > size - pos) {
         err = "PNM pixel payload truncated";
         return false;
     }
@@ -1211,16 +1301,19 @@ bool decode_bmp(const uint8_t* data, size_t size, RgbImage& out, std::string& er
     const int32_t h_s = read_le32s(data + 22);
     const uint16_t bpp = read_le16(data + 28);
     const uint32_t comp = read_le32(data + 30);
-    if (w_s <= 0 || h_s == 0 || w_s > 16384 || std::abs(h_s) > 16384 || comp != 0 || (bpp != 24 && bpp != 32)) {
-        err = "unsupported BMP format (need uncompressed 24/32-bit)";
+    const int64_t h_abs = std::llabs(static_cast<int64_t>(h_s));
+    if (w_s <= 0 || h_abs == 0 || w_s > 16384 || h_abs > 16384 ||
+        static_cast<uint64_t>(w_s) * static_cast<uint64_t>(h_abs) > kMaxImagePixels ||
+        comp != 0 || (bpp != 24 && bpp != 32)) {
+        err = "unsupported BMP format (need uncompressed 24/32-bit, <=16M px)";
         return false;
     }
     const uint32_t w = static_cast<uint32_t>(w_s);
-    const uint32_t h = static_cast<uint32_t>(std::abs(h_s));
+    const uint32_t h = static_cast<uint32_t>(h_abs);
     const bool top_down = (h_s < 0);
     const uint32_t ch = bpp / 8u;
     const size_t row_stride = ((static_cast<size_t>(w) * ch + 3u) & ~3u);
-    if (data_off + row_stride * h > size) {
+    if (data_off > size || static_cast<uint64_t>(row_stride) * h > size - data_off) {
         err = "BMP pixel payload truncated";
         return false;
     }

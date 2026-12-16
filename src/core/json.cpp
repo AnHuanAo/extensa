@@ -26,6 +26,7 @@ public:
 
 private:
     static constexpr int kMaxDepth = 128;
+    static constexpr size_t kMaxJsonNodes = 2000000;
 
     void skip_ws() {
         while (pos_ < s_.size()) {
@@ -41,6 +42,10 @@ private:
     bool parse_value(Value& out, std::string& err, int depth) {
         if (depth > kMaxDepth) {
             err = "JSON nesting depth exceeded";
+            return false;
+        }
+        if (++node_count_ > kMaxJsonNodes) {
+            err = "JSON total node count exceeded limit";
             return false;
         }
         skip_ws();
@@ -189,10 +194,50 @@ private:
         ++pos_;  // '"'
         out.clear();
         while (pos_ < s_.size()) {
-            const char c = s_[pos_++];
-            if (c == '"') return true;
-            if (c != '\\') {
-                out.push_back(c);
+            const unsigned char uc = static_cast<unsigned char>(s_[pos_++]);
+            if (uc == '"') return true;
+            if (uc < 0x20u) {
+                err = "unescaped control character in JSON string at offset " + std::to_string(pos_ - 1);
+                return false;
+            }
+            if (uc != '\\') {
+                if (uc < 0x80u) {
+                    out.push_back(static_cast<char>(uc));
+                } else {
+                    // Validate raw UTF-8 multibyte sequence; replace invalid bytes with U+FFFD.
+                    size_t seq_len = 0;
+                    uint32_t cp = 0;
+                    uint32_t min_cp = 0;
+                    if ((uc & 0xE0u) == 0xC0u) {
+                        seq_len = 2; cp = uc & 0x1Fu; min_cp = 0x80u;
+                    } else if ((uc & 0xF0u) == 0xE0u) {
+                        seq_len = 3; cp = uc & 0x0Fu; min_cp = 0x800u;
+                    } else if ((uc & 0xF8u) == 0xF0u) {
+                        seq_len = 4; cp = uc & 0x07u; min_cp = 0x10000u;
+                    }
+                    bool valid = (seq_len >= 2u && pos_ + (seq_len - 1u) <= s_.size());
+                    if (valid) {
+                        for (size_t k = 0; k < seq_len - 1u; ++k) {
+                            const unsigned char cb = static_cast<unsigned char>(s_[pos_ + k]);
+                            if ((cb & 0xC0u) != 0x80u) {
+                                valid = false;
+                                break;
+                            }
+                            cp = (cp << 6) | (cb & 0x3Fu);
+                        }
+                        if (valid && (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))) {
+                            valid = false;
+                        }
+                    }
+                    if (valid) {
+                        out.push_back(static_cast<char>(uc));
+                        for (size_t k = 0; k < seq_len - 1u; ++k) {
+                            out.push_back(s_[pos_++]);
+                        }
+                    } else {
+                        append_utf8(out, 0xFFFDu);
+                    }
+                }
                 continue;
             }
             if (pos_ >= s_.size()) {
@@ -215,15 +260,24 @@ private:
                         err = "invalid \\u escape at offset " + std::to_string(pos_);
                         return false;
                     }
-                    if (cp >= 0xD800 && cp <= 0xDBFF && pos_ + 2 <= s_.size() &&
-                        s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
-                        pos_ += 2;
-                        uint32_t low = 0;
-                        if (!parse_hex4(low) || low < 0xDC00 || low > 0xDFFF) {
-                            err = "invalid UTF-16 surrogate pair";
-                            return false;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        bool paired = false;
+                        if (pos_ + 6u <= s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                            const size_t saved = pos_;
+                            pos_ += 2;
+                            uint32_t low = 0;
+                            if (parse_hex4(low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                                paired = true;
+                            } else {
+                                pos_ = saved;
+                            }
                         }
-                        cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
+                        if (!paired) {
+                            cp = 0xFFFDu;  // Replace lone high surrogate with U+FFFD
+                        }
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        cp = 0xFFFDu;  // Replace lone low surrogate with U+FFFD
                     }
                     append_utf8(out, cp);
                     break;
@@ -240,17 +294,37 @@ private:
     bool parse_number(Value& out, std::string& err) {
         const size_t start = pos_;
         if (s_[pos_] == '-') ++pos_;
+        if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+            err = "invalid JSON number at offset " + std::to_string(start);
+            return false;
+        }
+        if (s_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
+                err = "leading zeros not allowed in JSON number at offset " + std::to_string(start);
+                return false;
+            }
+        } else {
+            while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
+        }
         bool is_float = false;
-        while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
         if (pos_ < s_.size() && s_[pos_] == '.') {
             is_float = true;
             ++pos_;
+            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+                err = "expected digit after decimal point in JSON number at offset " + std::to_string(start);
+                return false;
+            }
             while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
         }
         if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
             is_float = true;
             ++pos_;
             if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+            if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+                err = "expected digit in exponent of JSON number at offset " + std::to_string(start);
+                return false;
+            }
             while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') ++pos_;
         }
         const std::string_view tok = s_.substr(start, pos_ - start);
@@ -275,6 +349,7 @@ private:
 
     std::string_view s_;
     size_t pos_{0};
+    size_t node_count_{0};
 };
 
 }  // namespace

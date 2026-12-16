@@ -36,6 +36,7 @@ struct ChatMessage {
     std::string tool_call_id{};     // tool turns only: matches assistant tool_calls[].id
     bool has_tool_call_id{false};
     std::vector<ContentPart> parts{};    // optional ordered multimodal parts (overrides `content` when non-empty)
+    bool cache_breakpoint{false};   // optional Anthropic cache_control breakpoint hint
 };
 
 struct ChatOptions {
@@ -64,8 +65,12 @@ public:
     std::vector<int32_t> encode(std::string_view text, bool allow_special = false) const;
 
     // Exact model-specific chat framing (Qwen4 or Inkling-2-Mini).
+    // If `out_turn_boundaries` is non-null, appends token offsets after system/tools and each turn in a single O(T) pass.
+    // If `out_priority_boundaries` is non-null, appends token offsets for explicit cache_control breakpoints.
     std::vector<int32_t> encode_chat(const std::vector<ChatMessage>& messages,
-                                     const ChatOptions& opts = {}) const;
+                                     const ChatOptions& opts = {},
+                                     std::vector<uint32_t>* out_turn_boundaries = nullptr,
+                                     std::vector<uint32_t>* out_priority_boundaries = nullptr) const;
 
     std::string decode_token(int32_t id) const;
     std::string decode(const std::vector<int32_t>& ids) const;
@@ -77,19 +82,34 @@ public:
     int32_t eot_token_id() const { return eot_token_id_; }
 
 private:
+    struct TransparentStrHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+        size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
+    };
+    struct TransparentStrEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+
+    void bpe_encode_piece_chunk(std::string_view piece, std::vector<int32_t>& out) const;
     void bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const;
     void encode_ordinary(std::string_view text, std::vector<int32_t>& out) const;
     std::vector<int32_t> encode_chat_qwen4(const std::vector<ChatMessage>& messages,
-                                           const ChatOptions& opts) const;
+                                           const ChatOptions& opts,
+                                           std::vector<uint32_t>* out_turn_boundaries,
+                                           std::vector<uint32_t>* out_priority_boundaries) const;
     std::vector<int32_t> encode_chat_inkling2(const std::vector<ChatMessage>& messages,
-                                              const ChatOptions& opts) const;
+                                              const ChatOptions& opts,
+                                              std::vector<uint32_t>* out_turn_boundaries,
+                                              std::vector<uint32_t>* out_priority_boundaries) const;
 
     ChatFormat chat_format_{ChatFormat::Qwen4};
     int32_t eos_token_id_{248046};
     int32_t eot_token_id_{248044};
     std::vector<std::string> id_to_bytes_;
-    std::unordered_map<std::string, int32_t> bytes_to_id_;
-    std::unordered_map<std::string, int32_t> special_to_id_;
+    std::unordered_map<std::string, int32_t, TransparentStrHash, TransparentStrEq> bytes_to_id_;
+    std::unordered_map<std::string, int32_t, TransparentStrHash, TransparentStrEq> special_to_id_;
     std::vector<std::pair<std::string, int32_t>> specials_sorted_;  // longest-first
     void* pcre2_code_{nullptr};  // pcre2_code* (kept opaque in header)
     bool pcre2_jit_ok_{false};

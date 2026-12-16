@@ -3757,6 +3757,10 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
     auto* d_pos3d = reinterpret_cast<int32_t*>(mrope_arena.base());
     if (!cuda_copy_h2d_async(d_pos3d, flat_pos3d.data(), pos_bytes, stream_, err)) return false;
 
+    // Mark multimodal history BEFORE mutating any KV/GDN state so even a cancelled or failed
+    // multimodal prefill can never be parked into the text-only radix_cache_ by a later request.
+    has_multimodal_history_ = true;
+
     if (drafter_) {
         drafter_->add_supplement_tokens(token_ids, count);
     }

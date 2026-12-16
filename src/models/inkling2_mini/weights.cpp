@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -169,6 +170,11 @@ bool Inkling2Weights::load(const std::string& model_dir,
             err = "missing model.llm.unembed.weight";
             return false;
         }
+        const uint64_t un_exp_bytes = static_cast<uint64_t>(S::kVocabPadded) * S::kHiddenSize * sizeof(uint16_t);
+        if (un_t->nbytes != un_exp_bytes) {
+            err = "unexpected model.llm.unembed.weight size";
+            return false;
+        }
         const uint8_t* un_ptr = ar.tensor_ptr(*un_t, err);
         if (!un_ptr) return false;
         if (!quantize_bf16_tensor_to_nvfp4(un_ptr, S::kVocabPadded, S::kHiddenSize, dense_vram, stage_ptr, kStageBytes, unembed, err)) {
@@ -234,10 +240,15 @@ bool Inkling2Weights::load(const std::string& model_dir,
                 err = "missing tensor: " + pfx + qrgs_names[q];
                 return false;
             }
+            const uint64_t exp_q = static_cast<uint64_t>(qrgs_rows[q]) * S::kHiddenSize * sizeof(uint16_t);
+            if (qt->nbytes != exp_q) {
+                err = "tensor size mismatch for " + pfx + qrgs_names[q];
+                return false;
+            }
             const uint8_t* qp = ar.tensor_ptr(*qt, err);
             if (!qp) return false;
             std::memcpy(qrgs_host.data() + static_cast<size_t>(row_off) * S::kHiddenSize,
-                        qp, static_cast<size_t>(qrgs_rows[q]) * S::kHiddenSize * sizeof(uint16_t));
+                        qp, static_cast<size_t>(exp_q));
             row_off += qrgs_rows[q];
         }
         if (!quantize_bf16_tensor_to_nvfp4(reinterpret_cast<const uint8_t*>(qrgs_host.data()),
@@ -251,6 +262,11 @@ bool Inkling2Weights::load(const std::string& model_dir,
             const TensorInfo* ti = ar.find(tname);
             if (!ti) {
                 err = "missing tensor: " + tname;
+                return false;
+            }
+            const uint64_t exp_b = static_cast<uint64_t>(rows) * cols * sizeof(uint16_t);
+            if (ti->nbytes != exp_b) {
+                err = "tensor size mismatch for " + tname;
                 return false;
             }
             const uint8_t* tp = ar.tensor_ptr(*ti, err);
@@ -309,6 +325,17 @@ bool Inkling2Weights::load(const std::string& model_dir,
             err = "missing NVFP4 expert tensors on layer " + std::to_string(l);
             return false;
         }
+        if (t_w13->nbytes != static_cast<uint64_t>(S::kNumExperts) * kW13DataExp ||
+            t_w13s->nbytes != static_cast<uint64_t>(S::kNumExperts) * kW13ScaleExp ||
+            t_w13a->nbytes != static_cast<uint64_t>(S::kNumExperts) * sizeof(float) ||
+            t_w13d->nbytes < sizeof(float) ||
+            t_w2->nbytes != static_cast<uint64_t>(S::kNumExperts) * kW2DataExp ||
+            t_w2s->nbytes != static_cast<uint64_t>(S::kNumExperts) * kW2ScaleExp ||
+            t_w2a->nbytes != static_cast<uint64_t>(S::kNumExperts) * sizeof(float) ||
+            t_w2d->nbytes < sizeof(float)) {
+            err = "NVFP4 expert tensor size mismatch on layer " + std::to_string(l);
+            return false;
+        }
         const uint8_t* p_w13 = ar.tensor_ptr(*t_w13, err);
         const uint8_t* p_w13s = ar.tensor_ptr(*t_w13s, err);
         const auto* p_w13a = reinterpret_cast<const float*>(ar.tensor_ptr(*t_w13a, err));
@@ -318,6 +345,10 @@ bool Inkling2Weights::load(const std::string& model_dir,
         const auto* p_w2a = reinterpret_cast<const float*>(ar.tensor_ptr(*t_w2a, err));
         const auto* p_w2d = reinterpret_cast<const float*>(ar.tensor_ptr(*t_w2d, err));
         if (!p_w13 || !p_w13s || !p_w13a || !p_w13d || !p_w2 || !p_w2s || !p_w2a || !p_w2d) return false;
+        if (!std::isfinite(p_w13d[0]) || p_w13d[0] == 0.0f || !std::isfinite(p_w2d[0]) || p_w2d[0] == 0.0f) {
+            err = "invalid NVFP4 expert outer scale denominator on layer " + std::to_string(l);
+            return false;
+        }
 
         const float inv_d13 = 1.0f / p_w13d[0];
         const float inv_d2 = 1.0f / p_w2d[0];
@@ -389,6 +420,13 @@ bool Inkling2Weights::load(const std::string& model_dir,
             const uint64_t mx13_s_e = static_cast<uint64_t>(2u * S::kMoeInter) * (S::kHiddenSize / 32u);
             const uint64_t mx2_w_e = static_cast<uint64_t>(S::kHiddenSize) * S::kMoeInter;
             const uint64_t mx2_s_e = static_cast<uint64_t>(S::kHiddenSize) * (S::kMoeInter / 32u);
+            if (t_w13->nbytes != static_cast<uint64_t>(S::kNumExperts) * mx13_w_e ||
+                t_w13s->nbytes != static_cast<uint64_t>(S::kNumExperts) * mx13_s_e ||
+                t_w2->nbytes != static_cast<uint64_t>(S::kNumExperts) * mx2_w_e ||
+                t_w2s->nbytes != static_cast<uint64_t>(S::kNumExperts) * mx2_s_e) {
+                err = "MXFP8 expert tensor size mismatch on layer " + std::to_string(l);
+                return false;
+            }
 
             for (uint32_t e0 = 0; e0 < S::kNumExperts; e0 += kBatchE) {
                 // Convert w13 batch

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -29,7 +30,13 @@ struct Value {
     bool as_bool(bool def = false) const { return is_bool() ? std::get<bool>(data) : def; }
     int64_t as_i64(int64_t def = 0) const {
         if (is_int()) return std::get<int64_t>(data);
-        if (is_double()) return static_cast<int64_t>(std::get<double>(data));
+        if (is_double()) {
+            const double d = std::get<double>(data);
+            if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+                return def;
+            }
+            return static_cast<int64_t>(d);
+        }
         return def;
     }
     double as_f64(double def = 0.0) const {

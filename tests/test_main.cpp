@@ -1,6 +1,16 @@
 #include "test_common.hpp"
 
-int main() {
+#include <cstring>
+
+int main(int argc, char** argv) {
+    bool cpu_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--cpu-only") == 0) {
+            cpu_only = true;
+        }
+    }
+
+    // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
     test_json();
     test_platform_compat_and_async_store();
     test_tool_calling();
@@ -14,14 +24,21 @@ int main() {
     test_p1_ple_cache_layout();
 #endif
     test_stop_sequence_filter_and_host_mem();
+    test_top3_radix_prefix_cache();
+    test_phase6_disk_prefix_cache();
+    test_top3_json_schema_grammar();
+    test_track_a_security_and_protocols();
+
+    if (cpu_only) {
+        std::printf("ALL EXTENSA CPU-ONLY UNIT TESTS PASSED!\n");
+        return 0;
+    }
+
     test_fp8_quant_gpu();
     test_mxfp8_shared_expert_gpu();
     test_expert_store_file_backed_arena();
     test_stage1_fixes();
-    test_top3_radix_prefix_cache();
-    test_phase6_disk_prefix_cache();
     test_phase11_auto_config();
-    test_top3_json_schema_grammar();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_stage2_stochastic_gpu_and_block_verify();
     test_stage3_serial_gpu_kernels();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/sampling.hpp"
 
@@ -15,6 +16,10 @@ class ToolChoiceRunner;
 struct RawImagePayload {
     std::string media_type;
     std::vector<uint8_t> bytes;
+    // Cached decoded RGB8 image populated during validation to avoid decoding every HTTP image twice.
+    uint32_t decoded_width{0};
+    uint32_t decoded_height{0};
+    std::vector<uint8_t> decoded_rgb;
 };
 
 struct ServeEngineStats {
@@ -48,7 +53,9 @@ struct ServeEngine {
                               const std::vector<uint32_t>&,
                               CancelCheck,
                               bool*){nullptr};
-    bool (*validate_image_fn)(const void*, const RawImagePayload&, std::string&){nullptr};
+    bool (*reset_fn)(void*, std::string&){nullptr};
+    bool (*is_cuda_healthy_fn)(const void*){nullptr};
+    bool (*validate_image_fn)(const void*, RawImagePayload&, std::string&){nullptr};
     bool (*prefill_multimodal_raw_fn)(void*,
                                       const std::vector<int32_t>&,
                                       const std::vector<RawImagePayload>&,
@@ -82,9 +89,11 @@ struct ServeEngine {
     uint32_t active_expert_slots() const { return active_expert_slots_fn(ctx); }
     bool has_drafter() const { return has_drafter_fn && has_drafter_fn(ctx); }
     bool supports_vision() const { return prefill_multimodal_raw_fn != nullptr; }
+    bool is_cuda_healthy() const { return is_cuda_healthy_fn ? is_cuda_healthy_fn(ctx) : true; }
+    bool reset(std::string& err) { return reset_fn ? reset_fn(ctx, err) : true; }
     ServeEngineStats stats() const { return get_stats_fn(ctx); }
 
-    bool validate_image(const RawImagePayload& img, std::string& err) const {
+    bool validate_image(RawImagePayload& img, std::string& err) const {
         if (!validate_image_fn) {
             err = "active model backend does not support image inputs";
             return false;
@@ -158,6 +167,8 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
     se.current_pos_fn = [](const void* p) { return static_cast<const EngineT*>(p)->current_pos(); };
     se.active_expert_slots_fn = [](const void* p) { return static_cast<const EngineT*>(p)->active_expert_slots(); };
     se.has_drafter_fn = [](const void* p) { return static_cast<const EngineT*>(p)->has_drafter(); };
+    se.reset_fn = [](void* p, std::string& err) { return static_cast<EngineT*>(p)->reset(err); };
+    se.is_cuda_healthy_fn = [](const void*) { return extensa::cuda_is_healthy(); };
     se.get_stats_fn = [](const void* p) -> ServeEngineStats {
         const auto* e = static_cast<const EngineT*>(p);
         const auto& s = e->stats();
