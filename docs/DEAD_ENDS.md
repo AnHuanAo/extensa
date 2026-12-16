@@ -53,6 +53,41 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
   - **Zero-VRAM async static-weight Vision ViT** (`W8A8` hits **`5.15–7.60 TOPS`** = 58% silicon peak, **`40.9 ms`** at `N=256` / **`141.2 ms`** at `N=1024` for all 27 blocks with **0 MiB VRAM borrowed and 0 expert evictions**, easily hidden behind text/PLE prefill or concurrent server decode) and other static-weight sidecars (embeddings, rerankers, VAD/ASR).
   - **Concurrent CPU + NPU aggregate DDR5 headroom:** Running the SoC-tile NPU alongside compute-tile AVX-VNNI CPU threads does *not* cannibalize bandwidth — it unlocks **`+16.3%`** (`16T`: `102.35 → 119.00 GB/s`) to **`+48.1%`** (`12T`: `78.34 → 115.99 GB/s`) higher aggregate DDR5 throughput (`+90.3%` at `6T`).
 
+## 7. Causal Verify-Window Trimming (`EXTENSA_CAUSAL_TRIM=1`) Stacked with 8-CTA Streaming NVFP4 MoE on 8 GB GPUs
+
+- **Idea:** Trim speculative verification batch size `V` dynamically (`V=2..8`) before the target forward pass based on prefix draft confidence (`EXTENSA_TRIM_TAU=0.25..0.45`) to reduce per-round CPU MoE misses (`v0.7.3` / `v08/spec-qw2`).
+- **Observed Result:** **`-31.5 tok/s` regression** on RTX 5060 8 GB (`T=0.7`, 3 prompts, `MOE_STREAM8=1 + DRAFT_SHAPING=1`: **`183.72 tok/s`** with `CAUSAL_TRIM=0` vs **`152.27 tok/s`** at `tau=0.35`, `162.46 tok/s` at `tau=0.25`, `150.34 tok/s` at `tau=0.45`).
+- **Root Cause:** Once `EXTENSA_MOE_STREAM8=1` executes 8-token GPU MoE hits via 8-CTA/SM Tensor Core MMA, dense layer weights (`Q6_32` GDN/QSA/HC/`lm_head`, ~8.3 ms/round fixed GDDR7 read floor) and GPU-resident MoE experts are already amortized across all `V=8` tokens at near-zero marginal GPU cost. Trimming `V` down to `2..4` still pays the full dense weight read floor while capping accepted tokens/round.
+- **Rule:** Keep `EXTENSA_CAUSAL_TRIM=0` (opt-in) by default on 8 GB Blackwell GPUs; only consider enabling on CPU-bound regimes with much lower VRAM cache hit rates.
+
+## 8. Enabling Per-Layer Pre-MoE CUDA Graphs (`EXTENSA_DECODE_GRAPH=1`) by Default on 8 GB GPUs
+
+- **Idea:** Replay captured per-layer pre-MoE CUDA Graphs (`DecodeGraphManager`) during hybrid decode on 8 GB GPUs (`v0.7.3` / `v08/moe-decode`).
+- **Observed Result:** At default 8 GB headroom (`--vram-headroom 64`, `vram_cache=3,247` slots), `cudaGraphInstantiate` hits **VRAM OOM** (`cudaGraphInstantiate failed: out of memory`). Raising `--vram-headroom 320` avoids OOM but regresses **`-10.5 tok/s`** (`178.09 → 167.59 tok/s` on 3-prompt `T=0.7`).
+- **Root Cause:** On 8 GB VRAM, Extensa sizes the MoE expert cache right up to the headroom floor; reserving extra VRAM for CUDA graph driver metadata steals ~100+ hot MoE expert slots, increasing CPU misses far more than graph replay saves in CPU launch latency (which is already hidden behind GPU MoE / CPU join).
+- **Rule:** Keep `EXTENSA_DECODE_GRAPH=0` by default on 8 GB GPUs; reserve `EXTENSA_DECODE_GRAPH=1` as opt-in for 16–96 GB GPUs (especially `all_vram` 24 GB+ where zero CPU misses expose kernel launch overhead).
+
+## 9. Multi-Branch Stochastic Speculation Trees (`EXTENSA_STOCH_TREE=1`) at `V <= 8` on 8 GB GPUs
+
+- **Idea:** Replace linear `V=8` DFlash2 verification with compact multi-branch trees (`T2`/`T3`, SpecTr-GBV) at `T=0.7` (`v0.7.3` / `v08/spec-qw2`, after fixing the 4-bit nibble inline GDN commit packing).
+- **Observed Result:** **`-14%` net decode regression** on RTX 5060 8 GB (`128.74 → 110.61 tok/s`, `2.90 → 2.37 tok/round`, despite slightly lower per-round latency `22.55 → 21.44 ms/round`).
+- **Root Cause:** With a tight `V <= 8` verification budget, spending slots on width (sibling branches) caps maximum tree depth to 2–4 tokens, cutting peak accepted length on medium/low-entropy spans while also disabling multi-token PCIe miss-splitting (`pcie_split=0.0/r`). Combined with `0.6/0.9` lossless draft shaping (`EXTENSA_DRAFT_SHAPING=1`), linear `V=8` strictly dominates at `T=0.7`.
+- **Rule:** Keep `EXTENSA_STOCH_TREE=0` by default for `V <= 8` DFlash2 decode.
+
+## 10. Fused Custom FP8-TC `hc` Prefill (`EXTENSA_PREFILL_HC_FP8TC=1`) vs `cublasLt` FP8 GEMM on 8.4K Prefill
+
+- **Idea:** Replace `cublasLt` FP8 `hc.up` + separate SiLU/mix/quant prefill stages with a custom fused `BT=64, BD=64, BK=128` FP8-TC kernel (`v0.7.3` / `v08/prefill-moe`) to save `d_t_hc_gate_bf16` traffic.
+- **Observed Result:** Standalone `B=512` L2-hot microbenchmark showed `1.20×` (`0.090 → 0.075 ms`), but live 8.4K 35B prefill regressed **`+25.5 to +36.3 ms`** (`hc: 338.9 → 375.2 ms` alone; `346.4 → 371.9 ms` stacked).
+- **Root Cause:** On live 8.4K streaming prefill under 115W power limits and cold L2 across 40 layers, `cublasLt`'s Blackwell FP8 Tensor Core GEMM schedule outperforms the custom `BT=64` kernel's lower arithmetic intensity and register/SMEM footprint.
+- **Rule:** Keep `EXTENSA_PREFILL_HC_FP8TC=0` (opt-in) by default; always validate standalone L2-hot microbenchmark wins on full 40-layer 8.4K prefill via interleaved A/B/B/A.
+
+## 11. 2-Term Residual NVFP4 MoE Prefill (`EXTENSA_MOE_PREFILL_FP4_2TERM=1`) as Default on Blackwell
+
+- **Idea:** Replace 1-term W4A4 NVFP4 prefill MoE (`fp4tc`) with 2-term residual activation quantization (`fp4_2term`, `10.6×` tighter standalone RMS vs W4A16) by default (`v0.7.3` / `v08/prefill-moe`).
+- **Observed Result:** Live 8.4K 35B prefill regressed **`+55.2 to +61.6 ms`** (`moe: 419.5 → 481.1 ms` alone; `420.3 → 475.5 ms` stacked) while moving live 35B sparse KLD only `0.0226 → 0.0224` (existing 1-term `fp4tc` already beats the `0.025` KLD gate cleanly).
+- **Root Cause:** Computing two NVFP4 activation terms doubles FP4 MMA instructions and activation quantization traffic across all 40 layers' routed MoE waves for negligible end-to-end KLD benefit when 1-term `fp4tc` is already well under `0.025`.
+- **Rule:** Keep `EXTENSA_MOE_PREFILL_FP4_2TERM=0` by default (available as an opt-in high-precision prefill mode via `EXTENSA_MOE_PREFILL_FP4_2TERM=1`).
+
 ---
 
 ## Logging Future Dead Ends
