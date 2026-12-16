@@ -28,4 +28,5 @@
 
 ## Releases & Git Hygiene
 - **Cut GitHub releases at milestones:** After a meaningful batch of user-facing features, platform ports, or major performance/architecture milestones lands on `main` (with green CI), create an annotated semver tag (`vX.Y.Z`) and publish a GitHub Release (`gh release create`) summarizing the changes since the previous tag.
+- **Keep README & benchmark assets in sync:** Whenever a release or user-visible performance/feature milestone lands on `main` (unless the user explicitly asks to skip docs/assets), update `README.md` and regenerate `assets/benchmark-5060.{svg,png,gif}` in the approved Omarchy Last Horizon style (keeping verified numbers current and omitting CPU temperature references). Visually inspect the rendered `assets/benchmark-5060.png` before committing.
 - **No AI co-author trailers:** Do not add `Co-Authored-By:` or session trailers for AI agents/models to commit messages, and strip them when merging external PRs if present.

@@ -30,7 +30,7 @@
   <text x="84" y="43" text-anchor="middle" class="mono bar-dim">2</text>
   <text x="110" y="43" text-anchor="middle" class="mono bar-dim">3</text>
   <text x="136" y="43" text-anchor="middle" class="mono bar-dim">4</text>
-  <text x="600" y="43.5" text-anchor="middle" class="mono bar-txt">extensa v0.7.1 · Qwen4-35B-A3B</text>
+  <text x="600" y="43.5" text-anchor="middle" class="mono bar-txt">extensa v0.7.2 · Qwen4-35B-A3B</text>
   <text x="1146" y="43" text-anchor="end" class="mono bar-hi">36 GB MODEL → 8 GB LAPTOP GPU</text>
   <line x1="36" y1="55.5" x2="720" y2="55.5" stroke="#b59790" stroke-width="1.2"/>
 
@@ -42,7 +42,7 @@
 
   <text x="66" y="162" class="sans" font-size="44" font-weight="700" fill="#b59790" letter-spacing="-1.8">137–166 <tspan font-size="18" font-weight="300" fill="#cfd3cd" letter-spacing="0">tok/s interactive</tspan></text>
   <text x="592" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#c4d8e2">11–13× VS LLAMA.CPP</text>
-  <text x="592" y="172" text-anchor="end" class="mono row-sub">342 peak edits · lossless DFlash2</text>
+  <text x="592" y="172" text-anchor="end" class="mono row-sub">342 edits · +23.6% @ 8.4K</text>
   <g transform="translate(0, 198)">
     <text x="68" y="0" class="mono row-name-dim">LLAMA.CPP (Q4_K_XL · 4-BIT)</text>
     <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#8a8184">10–15 tok/s</text>
@@ -113,7 +113,7 @@
 
   <text x="66" y="502" class="sans" font-size="46" font-weight="700" fill="#FAFCFB" letter-spacing="-1.8">1M <tspan font-size="18" font-weight="300" fill="#87a9b0" letter-spacing="0">tokens</tspan></text>
   <text x="592" y="494" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#c4d8e2">0 SLOTS LOST VS 128K</text>
-  <text x="592" y="512" text-anchor="end" class="mono row-sub">3,233 VRAM slots · 0 MiB static KV</text>
+  <text x="592" y="512" text-anchor="end" class="mono row-sub">3,248 VRAM slots · 0 MiB static KV</text>
 
   <g transform="translate(68, 554)">
     <text x="0" y="0" class="mono fid-k">LONG-CTX RECALL</text>
@@ -133,7 +133,7 @@
 
   <text x="666" y="502" class="sans" font-size="46" font-weight="700" fill="#87a9b0" letter-spacing="-1.8">0.0233 <tspan font-size="20" font-weight="300" fill="#cfd3cd" letter-spacing="0">KLD decode</tspan></text>
   <text x="1132" y="494" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#c38b7b">0.0213 DENSE KLD</text>
-  <text x="1132" y="512" text-anchor="end" class="mono row-sub">0.0204 sparse · 127/127 PASS</text>
+  <text x="1132" y="512" text-anchor="end" class="mono row-sub">0.0204 sparse · ASan + TVD</text>
 
   <g transform="translate(668, 554)">
     <text x="0" y="0" class="mono fid-k">EXPERTS &amp; DENSE</text>
