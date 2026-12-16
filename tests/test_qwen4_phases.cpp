@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include <thread>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/weights.hpp"
@@ -8044,8 +8045,325 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                 al_hi_lin, al_hi_t3, 100.0 * (al_hi_t3 - al_hi_lin) / al_hi_lin);
     EXTENSA_ASSERT(al_hi_t3 > al_hi_lin + 0.15);
 
-    std::printf("[PASS] track_bc_stoch_tree_tvd_cpu (6 templates, MoE DP, 60k x 6 regimes 0%% TVD bias, "
-                "T3 GBV %.3f > Seq %.3f, High-H %.3f -> %.3f)\n",
+    // 4. Per-Slot Draft Shaping (0.6/0.9 on k_cand=16) 60,000-draw Monte-Carlo 0% TVD test
+    {
+        if (!std::getenv("EXTENSA_DRAFT_SHAPING")) EXTENSA_ASSERT(draft_shaping_enabled());
+        if (!std::getenv("EXTENSA_DRAFT_SCALE")) EXTENSA_ASSERT(std::fabs(draft_shaping_scale() - 0.6f) < 1e-6f);
+        if (!std::getenv("EXTENSA_DRAFT_TOPP")) EXTENSA_ASSERT(std::fabs(draft_shaping_top_p() - 0.9f) < 1e-6f);
+        if (!std::getenv("EXTENSA_STOCH_KCAND32")) EXTENSA_ASSERT(!stoch_kcand32_enabled());
+        if (!std::getenv("EXTENSA_STOCH_TREE")) EXTENSA_ASSERT(!stoch_tree_enabled());
+
+        constexpr uint32_t kC = 16u;
+        constexpr uint32_t kNShape = 60000u;
+        const float target_logits0[kC] = {3.2f, 2.7f, 2.3f, 1.9f, 1.5f, 1.2f, 0.9f, 0.7f,
+                                          0.4f, 0.2f, 0.0f, -0.3f, -0.6f, -0.9f, -1.2f, -1.5f};
+        const float draft_logits0[kC] = {3.0f, 2.8f, 2.1f, 2.0f, 1.4f, 1.0f, 0.8f, 0.6f,
+                                         0.5f, 0.3f, 0.1f, -0.2f, -0.5f, -0.8f, -1.1f, -1.4f};
+        auto softmax_topp = [](const float* lg, uint32_t k, float temp, float top_p, double* out_p, uint32_t& out_cut) {
+            float ml = lg[0];
+            for (uint32_t i = 1u; i < k; ++i) ml = std::max(ml, lg[i]);
+            double s = 0.0;
+            for (uint32_t i = 0u; i < k; ++i) {
+                out_p[i] = std::exp(static_cast<double>(lg[i] - ml) / static_cast<double>(temp));
+                s += out_p[i];
+            }
+            for (uint32_t i = 0u; i < k; ++i) out_p[i] /= s;
+            uint32_t cut = k;
+            if (top_p < 1.0f) {
+                double cum = 0.0;
+                for (uint32_t i = 0u; i < k; ++i) {
+                    cum += out_p[i];
+                    if (cum >= static_cast<double>(top_p)) { cut = i + 1u; break; }
+                }
+                double ns = 0.0;
+                for (uint32_t i = 0u; i < cut; ++i) ns += out_p[i];
+                for (uint32_t i = 0u; i < cut; ++i) out_p[i] /= ns;
+                for (uint32_t i = cut; i < k; ++i) out_p[i] = 0.0;
+            }
+            out_cut = cut;
+        };
+        double P_ref[kC]{}, Q_shaped[kC]{};
+        uint32_t p_cut = 0u, q_cut = 0u;
+        softmax_topp(target_logits0, kC, 0.7f, 0.95f, P_ref, p_cut);
+        softmax_topp(draft_logits0, kC, 0.7f * 0.6f, 0.9f, Q_shaped, q_cut);
+        EXTENSA_ASSERT(q_cut < kC);  // 0.9 top-p actually truncates tail on 16 candidates
+
+        DraftPosDist qdist{};
+        qdist.count = q_cut;
+        for (uint32_t i = 0u; i < q_cut; ++i) {
+            qdist.ids[i] = static_cast<int32_t>(i);
+            qdist.probs[i] = static_cast<float>(Q_shaped[i]);
+        }
+        int32_t tids[2 * kC]{};
+        float tprobs[2 * kC]{};
+        uint32_t tcnts[2] = {p_cut, p_cut};
+        for (uint32_t r = 0u; r < 2u; ++r) {
+            for (uint32_t i = 0u; i < p_cut; ++i) {
+                tids[r * kC + i] = static_cast<int32_t>(i);
+                tprobs[r * kC + i] = static_cast<float>(P_ref[i]);
+            }
+        }
+        const TreeSpecDesc lin2 = TreeSpecDesc::make_linear(2u);
+        uint32_t cnts[kC]{};
+        for (uint32_t d = 0u; d < kNShape; ++d) {
+            const double ud = static_cast<double>(ops::philox_u01(424242ull + d, 1u, ops::kPhiloxDraft, 0u));
+            const uint32_t tok = sample_cat(Q_shaped, q_cut, ud);
+            int32_t node_tok[8] = {0, static_cast<int32_t>(tok)};
+            DraftPosDist dd[8]{};
+            dd[0] = qdist;
+            const auto res = verify_tree_spectr_gbv_host(lin2, node_tok, tids, tprobs, tcnts, kC, dd,
+                                                         true, 515151ull + d, 7, 99, 98);
+            const uint32_t x1 = (res.matched_drafts >= 1u) ? static_cast<uint32_t>(res.win_tokens[0])
+                                                           : static_cast<uint32_t>(res.bonus_tok);
+            EXTENSA_ASSERT(x1 < kC);
+            ++cnts[x1];
+        }
+        double tvd = 0.0, max_z = 0.0;
+        for (uint32_t i = 0u; i < kC; ++i) {
+            const double emp = static_cast<double>(cnts[i]) / static_cast<double>(kNShape);
+            const double ref = P_ref[i];
+            tvd += 0.5 * std::fabs(emp - ref);
+            if (ref > 1e-6) {
+                const double se = std::sqrt(ref * (1.0 - ref) / static_cast<double>(kNShape));
+                max_z = std::max(max_z, std::fabs(emp - ref) / se);
+            }
+        }
+        std::printf("  [TVD DraftShaping 0.6/0.9] N=%u TVD=%.5f max_z=%.2f q_cut=%u/%u\n",
+                    kNShape, tvd, max_z, q_cut, kC);
+        EXTENSA_ASSERT(tvd < 0.010 && max_z < 4.0);
+    }
+
+    // 5. Causal Confidence Verify Trimming (0% lookahead bias 60k-draw TVD + greedy trim checks)
+    {
+        if (!std::getenv("EXTENSA_CAUSAL_TRIM")) EXTENSA_ASSERT(causal_trim_enabled());
+        // Greedy trimming checks
+        const float g_conf_hi[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
+        EXTENSA_ASSERT(compute_causal_trim_window(g_conf_hi, g_conf_hi, 8u, true, 0.25f, 2u) == 8u);
+        const float g_conf_lo[7] = {0.20f, 0.15f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
+        EXTENSA_ASSERT(compute_causal_trim_window(g_conf_lo, g_conf_lo, 8u, true, 0.25f, 2u) == 3u);
+        EXTENSA_ASSERT(compute_causal_trim_window(g_conf_lo, g_conf_lo, 8u, true, 0.25f, 1u) == 2u);
+        // Causal independence check: changing conf[j] (slot j's drawn probability) must NOT change whether slot j is kept!
+        const float c_a[7] = {0.80f, 0.80f, 0.10f, 0.90f, 0.90f, 0.90f, 0.90f};
+        const float c_b[7] = {0.80f, 0.80f, 0.95f, 0.90f, 0.90f, 0.90f, 0.90f};
+        const float ce_same[7] = {0.70f, 0.70f, 0.70f, 0.10f, 0.10f, 0.10f, 0.10f};
+        // Slot 2 sees prefix 0.8*0.8*0.7=0.448>=0.35 (kept regardless of c[2]); slot 3 sees ce[3]=0.10 (<0.35, cut for both!)
+        EXTENSA_ASSERT(compute_causal_trim_window(c_a, ce_same, 8u, false, 0.35f, 2u) == 4u);
+        EXTENSA_ASSERT(compute_causal_trim_window(c_b, ce_same, 8u, false, 0.35f, 2u) == 4u);
+
+        // 60,000-draw Monte-Carlo joint-2 TVD test with dynamic causal trimming V in [3..8]
+        constexpr uint32_t kNTrim = 60000u;
+        uint32_t counts_trim[kVocab * kVocab]{};
+        uint32_t v_hist[9]{};
+        for (uint32_t d = 0u; d < kNTrim; ++d) {
+            int32_t draft_tok[7]{};
+            DraftPosDist dd[8]{};
+            float conf[7]{}, conf_exp[7]{};
+            for (uint32_t j = 0u; j < 7u; ++j) {
+                double qv[kVocab]{};
+                if (j == 0u) {
+                    for (uint32_t k = 0u; k < kVocab; ++k) qv[k] = Q0[k];
+                } else if (j == 1u) {
+                    for (uint32_t k = 0u; k < kVocab; ++k) qv[k] = Q1[draft_tok[0]][k];
+                } else {
+                    get_Q2(static_cast<uint32_t>(draft_tok[j - 2u]), static_cast<uint32_t>(draft_tok[j - 1u]), qv);
+                }
+                double c2 = 0.0;
+                dd[j].count = kVocab;
+                for (uint32_t k = 0u; k < kVocab; ++k) {
+                    dd[j].ids[k] = static_cast<int32_t>(k);
+                    dd[j].probs[k] = static_cast<float>(qv[k]);
+                    c2 += qv[k] * qv[k];
+                }
+                const double ud = static_cast<double>(ops::philox_u01(737373ull + d, 200u + j, ops::kPhiloxDraft, 0u));
+                const uint32_t pick = sample_cat(qv, kVocab, ud);
+                draft_tok[j] = static_cast<int32_t>(pick);
+                conf[j] = static_cast<float>(qv[pick]);
+                conf_exp[j] = static_cast<float>(c2);
+            }
+            const uint32_t dyn_V = compute_causal_trim_window(conf, conf_exp, 8u, false, 0.012f, 1u);
+            EXTENSA_ASSERT(dyn_V >= 2u && dyn_V <= 8u);
+            ++v_hist[dyn_V];
+
+            const TreeSpecDesc tr = TreeSpecDesc::make_linear(dyn_V);
+            int32_t node_tok[8]{};
+            for (uint32_t j = 1u; j < dyn_V; ++j) node_tok[j] = draft_tok[j - 1u];
+            int32_t tids[8 * kVocab]{};
+            float tprobs[8 * kVocab]{};
+            uint32_t tcnts[8]{};
+            for (uint32_t v = 0u; v < dyn_V; ++v) {
+                double pv[kVocab]{};
+                if (v == 0u) {
+                    for (uint32_t k = 0u; k < kVocab; ++k) pv[k] = P0[k];
+                } else if (v == 1u) {
+                    for (uint32_t k = 0u; k < kVocab; ++k) pv[k] = P1[node_tok[1]][k];
+                } else {
+                    get_P2(static_cast<uint32_t>(node_tok[v - 1u]), static_cast<uint32_t>(node_tok[v]), pv);
+                }
+                tcnts[v] = kVocab;
+                for (uint32_t k = 0u; k < kVocab; ++k) {
+                    tids[v * kVocab + k] = static_cast<int32_t>(k);
+                    tprobs[v * kVocab + k] = static_cast<float>(pv[k]);
+                }
+            }
+            const auto res = verify_tree_spectr_gbv_host(tr, node_tok, tids, tprobs, tcnts, kVocab, dd,
+                                                         true, 818181ull + d, 10, 99, 98);
+            uint32_t x1 = 0u, x2 = 0u;
+            if (res.matched_drafts == 0u) {
+                x1 = static_cast<uint32_t>(res.bonus_tok);
+                x2 = sample_cat(P1[x1], kVocab, static_cast<double>(ops::philox_u01(919191ull + d, 1u, 11u, 0u)));
+            } else if (res.matched_drafts == 1u) {
+                x1 = static_cast<uint32_t>(res.win_tokens[0]);
+                x2 = static_cast<uint32_t>(res.bonus_tok);
+            } else {
+                x1 = static_cast<uint32_t>(res.win_tokens[0]);
+                x2 = static_cast<uint32_t>(res.win_tokens[1]);
+            }
+            ++counts_trim[x1 * kVocab + x2];
+        }
+        double tvd_t = 0.0, max_zt = 0.0;
+        for (uint32_t i = 0u; i < kVocab * kVocab; ++i) {
+            const double emp = static_cast<double>(counts_trim[i]) / static_cast<double>(kNTrim);
+            const double ref = exact_joint2[i];
+            tvd_t += 0.5 * std::fabs(emp - ref);
+            const double se = std::sqrt(std::max(ref * (1.0 - ref), 1e-9) / static_cast<double>(kNTrim));
+            max_zt = std::max(max_zt, std::fabs(emp - ref) / se);
+        }
+        std::printf("  [TVD CausalTrim dyn V=2..8] N=%u joint36_TVD=%.5f max_z=%.2f (V2=%u V3=%u V4+=%u)\n",
+                    kNTrim, tvd_t, max_zt, v_hist[2], v_hist[3], v_hist[4] + v_hist[5] + v_hist[6] + v_hist[7] + v_hist[8]);
+        EXTENSA_ASSERT(v_hist[2] > 0u && v_hist[3] > 0u && (v_hist[4] + v_hist[5] + v_hist[6] + v_hist[7] + v_hist[8]) > 0u);
+        EXTENSA_ASSERT(tvd_t < 0.010 && max_zt < 4.0);
+    }
+
+    // 6. Cross-Request Suffix Cache: windows 8/4, sentinel isolation, ring wrap, thread-safety, lossless T>0 TVD
+    {
+        CrossRequestSuffixCache sc;
+        sc.set_enabled_override(1);
+        const std::vector<int32_t> req1 = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+        const std::vector<int32_t> req2 = {200, 201, 202, 203, 204, 205, 206, 207};
+        sc.record_output(req1);
+        sc.record_output(req2);
+
+        // Window-8 exact match from req1
+        int32_t out[16]{};
+        const int32_t q8[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+        const auto p8 = sc.propose(q8, 8u, out, 8u);
+        EXTENSA_ASSERT(p8.count == 4u && p8.match_len == 8u && p8.window_idx == 0);
+        EXTENSA_ASSERT(out[0] == 90 && out[1] == 100 && out[2] == 110 && out[3] == 120);
+        sc.observe(out, 4u);
+        EXTENSA_ASSERT(sc.total_accepted() == 4ull);
+
+        // Sentinel isolation: suffix at end of req1 must NEVER bleed into req2!
+        const int32_t q_end[4] = {90, 100, 110, 120};
+        const auto p_end = sc.propose(q_end, 4u, out, 8u);
+        EXTENSA_ASSERT(p_end.count == 0u);
+
+        // Window-4 match from req2
+        const int32_t q4[4] = {200, 201, 202, 203};
+        const auto p4 = sc.propose(q4, 4u, out, 8u);
+        EXTENSA_ASSERT(p4.count == 4u && p4.match_len == 4u && p4.window_idx == 1);
+        EXTENSA_ASSERT(out[0] == 204 && out[3] == 207);
+
+        // Ring wrap-around safety (> 65536 tokens recorded)
+        std::vector<int32_t> big(2048u);
+        for (uint32_t b = 0u; b < 36u; ++b) {
+            for (uint32_t i = 0u; i < 2048u; ++i) big[i] = static_cast<int32_t>(1000u + b * 2048u + i);
+            sc.record_output(big);
+        }
+        // Stale req1 entry was evicted (> 65536 tokens ago); latest chunk still hits cleanly
+        EXTENSA_ASSERT(sc.propose(q8, 8u, out, 8u).count == 0u);
+        const auto p_wrap = sc.propose(big.data(), 8u, out, 4u);
+        EXTENSA_ASSERT(p_wrap.count == 4u && out[0] == big[8] && out[3] == big[11]);
+
+        // Thread-safety stress test (4 concurrent threads)
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 4; ++t) {
+            ths.emplace_back([&sc, t]() {
+                std::vector<int32_t> seq(64u);
+                int32_t local_out[8]{};
+                for (int it = 0; it < 50; ++it) {
+                    for (uint32_t i = 0u; i < 64u; ++i) seq[i] = t * 10000 + it * 100 + static_cast<int32_t>(i);
+                    sc.record_output(seq);
+                    const auto pr = sc.propose(seq.data(), 8u, local_out, 4u);
+                    if (pr.count > 0u) sc.observe(local_out, pr.count);
+                }
+            });
+        }
+        for (auto& th : ths) th.join();
+
+        // 60,000-draw Lossless T>0 TVD test for deterministic suffix-cache proposal (q(d) = 1.0)
+        constexpr uint32_t kNSuf = 60000u;
+        uint32_t counts_suf[kVocab * kVocab]{};
+        TreeSpecDesc det_lin = TreeSpecDesc::make_linear(3u);
+        det_lin.det_mask = static_cast<uint8_t>((1u << 1u) | (1u << 2u));
+        int32_t det_tok[8] = {0, 2, 1};
+        DraftPosDist det_d[8]{};
+        det_d[0].count = 1u; det_d[0].ids[0] = 2; det_d[0].probs[0] = 1.0f;
+        det_d[1].count = 1u; det_d[1].ids[0] = 1; det_d[1].probs[0] = 1.0f;
+        int32_t tids[3 * kVocab]{};
+        float tprobs[3 * kVocab]{};
+        uint32_t tcnts[3] = {kVocab, kVocab, kVocab};
+        double p2_ref[kVocab]{};
+        get_P2(2u, 1u, p2_ref);
+        for (uint32_t k = 0u; k < kVocab; ++k) {
+            tids[0 * kVocab + k] = static_cast<int32_t>(k); tprobs[0 * kVocab + k] = static_cast<float>(P0[k]);
+            tids[1 * kVocab + k] = static_cast<int32_t>(k); tprobs[1 * kVocab + k] = static_cast<float>(P1[2][k]);
+            tids[2 * kVocab + k] = static_cast<int32_t>(k); tprobs[2 * kVocab + k] = static_cast<float>(p2_ref[k]);
+        }
+        for (uint32_t d = 0u; d < kNSuf; ++d) {
+            const auto res = verify_tree_spectr_gbv_host(det_lin, det_tok, tids, tprobs, tcnts, kVocab, det_d,
+                                                         false, 626262ull + d, 10, 99, 98);
+            uint32_t x1 = 0u, x2 = 0u;
+            if (res.matched_drafts == 0u) {
+                x1 = static_cast<uint32_t>(res.bonus_tok);
+                x2 = sample_cat(P1[x1], kVocab, static_cast<double>(ops::philox_u01(636363ull + d, 1u, 11u, 0u)));
+            } else if (res.matched_drafts == 1u) {
+                x1 = static_cast<uint32_t>(res.win_tokens[0]);
+                x2 = static_cast<uint32_t>(res.bonus_tok);
+            } else {
+                x1 = static_cast<uint32_t>(res.win_tokens[0]);
+                x2 = static_cast<uint32_t>(res.win_tokens[1]);
+            }
+            ++counts_suf[x1 * kVocab + x2];
+        }
+        double tvd_s = 0.0, max_zs = 0.0;
+        for (uint32_t i = 0u; i < kVocab * kVocab; ++i) {
+            const double emp = static_cast<double>(counts_suf[i]) / static_cast<double>(kNSuf);
+            const double ref = exact_joint2[i];
+            tvd_s += 0.5 * std::fabs(emp - ref);
+            const double se = std::sqrt(std::max(ref * (1.0 - ref), 1e-9) / static_cast<double>(kNSuf));
+            max_zs = std::max(max_zs, std::fabs(emp - ref) / se);
+        }
+        std::printf("  [TVD SuffixCache det T>0]  N=%u joint36_TVD=%.5f max_z=%.2f\n", kNSuf, tvd_s, max_zs);
+        EXTENSA_ASSERT(tvd_s < 0.010 && max_zs < 4.0);
+    }
+
+    // 7. --spec-relaxed parser & OFF-by-default check + TreeSpecDesc::pack_path_nibbles check
+    {
+        if (!std::getenv("EXTENSA_SPEC_RELAXED")) {
+            EXTENSA_ASSERT(!spec_relaxed_from_env().enabled());
+        }
+        SpecRelaxedConfig rc{};
+        EXTENSA_ASSERT(parse_spec_relaxed_spec("0", rc) && !rc.enabled());
+        EXTENSA_ASSERT(parse_spec_relaxed_spec("off", rc) && !rc.enabled());
+        EXTENSA_ASSERT(parse_spec_relaxed_spec("1", rc) && rc.enabled() && std::fabs(rc.tau - 0.5f) < 1e-6f);
+        EXTENSA_ASSERT(parse_spec_relaxed_spec("0.6/1.4", rc) && std::fabs(rc.tau - 0.6f) < 1e-6f &&
+                       std::fabs(rc.min_entropy - 1.4f) < 1e-6f);
+        EXTENSA_ASSERT(!parse_spec_relaxed_spec("-0.5", rc));
+        EXTENSA_ASSERT(!parse_spec_relaxed_spec("0.5/", rc));
+        EXTENSA_ASSERT(!parse_spec_relaxed_spec("9.9", rc));
+        EXTENSA_ASSERT(!parse_spec_relaxed_spec("abc", rc));
+
+        // Verify pack_path_nibbles converts 8-bit byte path to 4-bit nibble path cleanly for T3 leaves
+        const uint64_t pp6 = t_t3.pack_path_to(6u);  // [0, 5, 6] -> 0x060500
+        EXTENSA_ASSERT(pp6 == 0x060500ull);
+        EXTENSA_ASSERT(TreeSpecDesc::pack_path_nibbles(pp6, 3u) == 0x650ull);
+        const uint64_t pp4 = t_t3.pack_path_to(4u);  // [0, 1, 4] -> 0x040100
+        EXTENSA_ASSERT(pp4 == 0x040100ull);
+        EXTENSA_ASSERT(TreeSpecDesc::pack_path_nibbles(pp4, 3u) == 0x410ull);
+    }
+
+    std::printf("[PASS] track_bc_stoch_tree_tvd_cpu (6 templates, MoE DP, 60k x 9 regimes 0%% TVD bias incl. "
+                "0.6/0.9 shaping + causal trim + suffix cache, T3 GBV %.3f > Seq %.3f, High-H %.3f -> %.3f)\n",
                 al_gbv, al_seq, al_hi_lin, al_hi_t3);
 }
 
@@ -8407,6 +8725,9 @@ void test_track_bc_stoch_tree_gpu_parity() {
         auto* d_out16_t = static_cast<float*>(arena.alloc(kV * kVD * 4u, 256));
         auto* d_out16_r = static_cast<float*>(arena.alloc(kV * kVD * 4u, 256));
         auto* d_scr = static_cast<float*>(arena.alloc(kV * kVD * 4u, 256));
+        auto* d_cw_ptrs = static_cast<const float**>(arena.alloc(sizeof(const float*), 256));
+        const float* h_cw_ptr = d_cw;
+        EXTENSA_ASSERT(cuda_copy_h2d(d_cw_ptrs, &h_cw_ptr, sizeof(const float*), err));
 
         auto f32_to_f16_bits = [](float x) -> uint16_t {
             uint32_t b = 0u;
@@ -8481,7 +8802,7 @@ void test_track_bc_stoch_tree_gpu_parity() {
                                                        plen, kQKV, kKD, kHK, kHV, nullptr, err,
                                                        nullptr, nullptr, 1e-6f, true, d_scr, 0u));
 
-            // Also verify path_packed commits!
+            // Also verify path_packed commits — INCLUDING gdn_commit_all_layers[_f16]_inline (STOCH_TREE live bug regression!)
             EXTENSA_ASSERT(cuda_copy_h2d(d_st_t, h_st0.data(), h_st0.size() * 4u, err));
             EXTENSA_ASSERT(cuda_copy_h2d(d_st16_t, h_st16_0.data(), h_st16_0.size() * 2u, err));
             EXTENSA_ASSERT(cuda_copy_h2d(d_ch_t, h_ch0.data(), h_ch0.size() * 4u, err));
@@ -8495,10 +8816,12 @@ void test_track_bc_stoch_tree_gpu_parity() {
 
             std::vector<float> h_or(plen * kVD), h_o16r(plen * kVD), h_st_tc(h_st0.size()), h_st_rc(h_st0.size());
             std::vector<float> h_ch_tc(h_ch0.size()), h_ch_rc(h_ch0.size());
+            std::vector<uint16_t> h_st16_tc(h_st0.size()), h_st16_rc(h_st0.size());
             EXTENSA_ASSERT(cuda_copy_d2h(h_or.data(), d_out_r, h_or.size() * 4u, err));
             EXTENSA_ASSERT(cuda_copy_d2h(h_o16r.data(), d_out16_r, h_o16r.size() * 4u, err));
             EXTENSA_ASSERT(cuda_copy_d2h(h_st_tc.data(), d_st_t, h_st_tc.size() * 4u, err));
             EXTENSA_ASSERT(cuda_copy_d2h(h_st_rc.data(), d_st_r, h_st_rc.size() * 4u, err));
+            EXTENSA_ASSERT(cuda_copy_d2h(h_st16_rc.data(), d_st16_r, h_st16_rc.size() * 2u, err));
             EXTENSA_ASSERT(cuda_copy_d2h(h_ch_tc.data(), d_ch_t, h_ch_tc.size() * 4u, err));
             EXTENSA_ASSERT(cuda_copy_d2h(h_ch_rc.data(), d_ch_r, h_ch_rc.size() * 4u, err));
             for (uint32_t k = 0u; k < plen; ++k) {
@@ -8513,6 +8836,39 @@ void test_track_bc_stoch_tree_gpu_parity() {
             }
             for (size_t i = 0u; i < h_ch_tc.size(); ++i) {
                 max_f32_err = std::max(max_f32_err, std::fabs(h_ch_tc[i] - h_ch_rc[i]));
+            }
+
+            // STOCH_TREE live bug regression: verify BOTH inline GDN commit kernels (default on 8 GB VRAM!)
+            // with nibble-packed path match sequential reference across ALL 4 leaves of T3!
+            const uint64_t pp_nib = (pp != 0ull) ? TreeSpecDesc::pack_path_nibbles(pp, plen) : 0ull;
+            EXTENSA_ASSERT(cuda_copy_h2d(d_st_t, h_st0.data(), h_st0.size() * 4u, err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_st16_t, h_st16_0.data(), h_st16_0.size() * 2u, err));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_ch_t, h_ch0.data(), h_ch0.size() * 4u, err));
+            EXTENSA_ASSERT(K::gdn_commit_all_layers_inline(
+                d_st_t, h_st0.size(), d_cin, d_ch_t, h_ch0.size(), d_cw_ptrs, d_gate_t, d_beta_t,
+                1u, kV, plen, kQKV, kKD, kHK, kHV, 1e-6f, nullptr, err, 0u, pp_nib));
+            EXTENSA_ASSERT(K::gdn_commit_all_layers_f16_inline(
+                d_st16_t, h_st0.size(), d_cin, d_ch_t, h_ch0.size(), d_cw_ptrs, d_gate_t, d_beta_t,
+                1u, kV, plen, kQKV, kKD, kHK, kHV, 1e-6f, nullptr, err, 0u, pp_nib));
+            EXTENSA_ASSERT(cuda_copy_d2h(h_st_tc.data(), d_st_t, h_st_tc.size() * 4u, err));
+            EXTENSA_ASSERT(cuda_copy_d2h(h_st16_tc.data(), d_st16_t, h_st16_tc.size() * 2u, err));
+            for (size_t i = 0u; i < h_st_tc.size(); ++i) {
+                max_f32_err = std::max(max_f32_err, std::fabs(h_st_tc[i] - h_st_rc[i]));
+            }
+            auto f16_bits_to_f32 = [](uint16_t h) -> float {
+                const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16;
+                const uint32_t e = (h >> 10) & 0x1Fu;
+                const uint32_t m = h & 0x3FFu;
+                uint32_t f = 0u;
+                if (e == 0u) f = s;
+                else if (e == 31u) f = s | 0x7F800000u | (m << 13);
+                else f = s | ((e + 112u) << 23) | (m << 13);
+                float out = 0.0f;
+                std::memcpy(&out, &f, 4u);
+                return out;
+            };
+            for (size_t i = 0u; i < h_st16_tc.size(); ++i) {
+                max_f16_err = std::max(max_f16_err, std::fabs(f16_bits_to_f32(h_st16_tc[i]) - f16_bits_to_f32(h_st16_rc[i])));
             }
         }
         EXTENSA_ASSERT(max_f32_err < 1e-5f);
@@ -8679,8 +9035,123 @@ void test_track_bc_stoch_tree_gpu_parity() {
         }
     }
 
+    // 7. qwengine 2.0 (9500cf1) threshold-bounded top-20 shfl_up fast path + >256 tie fallback GPU parity
+    {
+        auto check_topk_case = [&](uint32_t batch, uint32_t vocab, uint32_t top_k, bool force_ties) {
+            std::vector<float> h_lg(static_cast<size_t>(batch) * vocab);
+            for (uint32_t r = 0u; r < batch; ++r) {
+                for (uint32_t i = 0u; i < vocab; ++i) {
+                    h_lg[static_cast<size_t>(r) * vocab + i] = force_ties ? 1.0f : (nd(rng) * 3.0f);
+                }
+                if (force_ties) {
+                    // Plant 500 identical high ties in tile 0 (exceeds kFastCandCap=256 -> exercises exact fallback!)
+                    for (uint32_t i = 0u; i < std::min(vocab, 500u); ++i) {
+                        h_lg[static_cast<size_t>(r) * vocab + i] = 9.5f;
+                    }
+                    h_lg[static_cast<size_t>(r) * vocab + 17u] = 12.0f;
+                    h_lg[static_cast<size_t>(r) * vocab + 333u] = 11.0f;
+                }
+            }
+            VramArena tk_arena;
+            EXTENSA_ASSERT(tk_arena.init(16ull << 20, err));
+            auto* d_lg = static_cast<float*>(tk_arena.alloc(h_lg.size() * 4u, 256));
+            auto* d_scr = tk_arena.alloc(static_cast<size_t>(batch) * 64u * 64u * 8u, 256);
+            auto* d_ids = static_cast<int32_t*>(tk_arena.alloc(static_cast<size_t>(batch) * top_k * 4u, 256));
+            auto* d_vals = static_cast<float*>(tk_arena.alloc(static_cast<size_t>(batch) * top_k * 4u, 256));
+            EXTENSA_ASSERT(cuda_copy_h2d(d_lg, h_lg.data(), h_lg.size() * 4u, err));
+            EXTENSA_ASSERT_MSG(K::topk_batch_f32(d_lg, batch, vocab, top_k, d_scr, d_ids, d_vals, nullptr, err),
+                               err.c_str());
+            std::vector<int32_t> g_ids(static_cast<size_t>(batch) * top_k);
+            std::vector<float> g_vals(static_cast<size_t>(batch) * top_k);
+            EXTENSA_ASSERT(cuda_copy_d2h(g_ids.data(), d_ids, g_ids.size() * 4u, err));
+            EXTENSA_ASSERT(cuda_copy_d2h(g_vals.data(), d_vals, g_vals.size() * 4u, err));
+            for (uint32_t r = 0u; r < batch; ++r) {
+                std::vector<std::pair<float, int32_t>> ref(vocab);
+                for (uint32_t i = 0u; i < vocab; ++i) {
+                    ref[i] = {h_lg[static_cast<size_t>(r) * vocab + i], static_cast<int32_t>(i)};
+                }
+                std::partial_sort(ref.begin(), ref.begin() + top_k, ref.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                                  });
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    EXTENSA_ASSERT(g_ids[r * top_k + k] == ref[k].second);
+                    EXTENSA_ASSERT(g_vals[r * top_k + k] == ref[k].first);
+                }
+            }
+        };
+        check_topk_case(4u, 65536u, 1u, false);
+        check_topk_case(4u, 65536u, 5u, false);
+        check_topk_case(4u, 65536u, 16u, false);
+        check_topk_case(4u, 65536u, 20u, false);
+        check_topk_case(3u, 4101u, 20u, false);   // unaligned row stride fallback
+        check_topk_case(2u, 65536u, 20u, true);   // >256 ties fallback
+        check_topk_case(2u, 65536u, 40u, false);  // top-64 path
+        check_topk_case(2u, 65536u, 64u, false);
+    }
+
+    // 8. Opt-in FLy --spec-relaxed GPU parity (greedy-relaxed + sampled-relaxed entropy gating)
+    {
+        constexpr uint32_t kV = 4u, kK = 20u;
+        auto* d_tk_i = static_cast<int32_t*>(arena.alloc(kV * kK * 4u, 256));
+        auto* d_tk_v = static_cast<float*>(arena.alloc(kV * kK * 4u, 256));
+        auto* d_dr = static_cast<int32_t*>(arena.alloc(kV * 4u, 256));
+        auto* d_out = static_cast<K::VerifyAcceptResult*>(arena.alloc(sizeof(K::VerifyAcceptResult), 256));
+
+        std::vector<int32_t> h_i(kV * kK);
+        std::vector<float> h_v(kV * kK);
+        for (uint32_t r = 0u; r < kV; ++r) {
+            for (uint32_t c = 0u; c < kK; ++c) h_i[r * kK + c] = static_cast<int32_t>(10 + c);
+        }
+        // Row 0: HIGH entropy (flat top-8 logits, H ~ 2.4 >= 1.2), gap(tok11 vs tok10) = 0.35 <= tau=0.6
+        for (uint32_t c = 0u; c < kK; ++c) h_v[0 * kK + c] = 5.0f - 0.15f * static_cast<float>(c);
+        h_v[0 * kK + 1] = 4.65f;  // gap 0.35 <= 0.6 -> accepted under greedy_relaxed!
+        // Row 1: LOW entropy (peaked argmax, H ~ 0.05 < 1.2), gap(tok11 vs tok10) = 0.35 (still MUST reject!)
+        h_v[1 * kK + 0] = 10.0f;
+        for (uint32_t c = 1u; c < kK; ++c) h_v[1 * kK + c] = 1.0f - 0.1f * static_cast<float>(c);
+        // Row 2 & 3: standard
+        for (uint32_t r = 2u; r < kV; ++r) {
+            for (uint32_t c = 0u; c < kK; ++c) h_v[r * kK + c] = 5.0f - 0.2f * static_cast<float>(c);
+        }
+        const int32_t h_dr[3] = {11, 11, 10};  // row0=runner-up(high H->accept!), row1=runner-up(low H->reject!)
+        EXTENSA_ASSERT(cuda_copy_h2d(d_tk_i, h_i.data(), h_i.size() * 4u, err));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_tk_v, h_v.data(), h_v.size() * 4u, err));
+        EXTENSA_ASSERT(cuda_copy_h2d(d_dr, h_dr, sizeof(h_dr), err));
+
+        // Greedy relaxed (tau=0.6, H>=1.2): accepts row 0 (tok 11), rejects row 1 (low H -> exact argmax tok 10)!
+        EXTENSA_ASSERT(K::verify_accept_stochastic_batch_ex(
+            d_tk_i, d_tk_v, kV, kK, d_dr, nullptr, false, false, 1.0f, 1.0f, 42ull, 10, 999, 998,
+            d_out, nullptr, err, {}, 0.6f, 1.2f, /*greedy_relaxed=*/true));
+        K::VerifyAcceptResult gr{};
+        EXTENSA_ASSERT(cuda_copy_d2h(&gr, d_out, sizeof(gr), err));
+        EXTENSA_ASSERT(gr.matched_drafts == 1u && gr.bonus_tok == 10);
+
+        // Greedy exact (tau=0.0): rejects row 0 immediately and emits argmax tok 10!
+        EXTENSA_ASSERT(K::verify_accept_stochastic_batch_ex(
+            d_tk_i, d_tk_v, kV, kK, d_dr, nullptr, false, false, 1.0f, 1.0f, 42ull, 10, 999, 998,
+            d_out, nullptr, err, {}, 0.0f, 1.2f, /*greedy_relaxed=*/true));
+        EXTENSA_ASSERT(cuda_copy_d2h(&gr, d_out, sizeof(gr), err));
+        EXTENSA_ASSERT(gr.matched_drafts == 0u && gr.bonus_tok == 10);
+
+        // Sampled relaxed (tau=0.8, H>=1.2) vs lossless (tau=0.0) across 200 seeds on high-entropy row 0
+        uint32_t acc_exact = 0u, acc_relax = 0u;
+        for (uint32_t s = 0u; s < 200u; ++s) {
+            EXTENSA_ASSERT(K::verify_accept_stochastic_batch_ex(
+                d_tk_i, d_tk_v, 2u, kK, d_dr, nullptr, false, false, 0.7f, 0.95f, 1000ull + s, 10, 999, 998,
+                d_out, nullptr, err, {}, 0.0f, 1.2f, false));
+            EXTENSA_ASSERT(cuda_copy_d2h(&gr, d_out, sizeof(gr), err));
+            acc_exact += gr.matched_drafts;
+            EXTENSA_ASSERT(K::verify_accept_stochastic_batch_ex(
+                d_tk_i, d_tk_v, 2u, kK, d_dr, nullptr, false, false, 0.7f, 0.95f, 1000ull + s, 10, 999, 998,
+                d_out, nullptr, err, {}, 0.8f, 1.2f, false));
+            EXTENSA_ASSERT(cuda_copy_d2h(&gr, d_out, sizeof(gr), err));
+            acc_relax += gr.matched_drafts;
+        }
+        EXTENSA_ASSERT(acc_relax > acc_exact + 15u);
+    }
+
     std::printf("[PASS] track_bc_stoch_tree_gpu_parity (SpecTr-GBV bit-exact, 7-warp ov_grid, k_cand=32+SAM tree, "
-                "PLE/GDN-FP16/QSA T3 <1e-4, C2 fused commit)\n");
+                "PLE/GDN-FP16+inline/QSA T3 <1e-4, C2 fused commit, top-20 shfl_up, FLy spec-relaxed)\n");
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

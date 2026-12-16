@@ -111,13 +111,13 @@ void print_usage() {
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort xhigh|high|low|off]\n"
         "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--max-tokens N]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort xhigh|high|low|off]\n"
         "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N]\n"
-        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N]\n"
+        "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
@@ -469,6 +469,9 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        float lora_scale,
                        const std::string& dflash_dir,
                        uint32_t spec_window,
+                       bool spec_relaxed_set,
+                       float spec_relaxed_tau,
+                       float spec_relaxed_entropy,
                        const std::string& expert_profile,
                        const std::string& prompt,
                        const std::vector<int32_t>& pretokenized_ids,
@@ -604,6 +607,9 @@ int cmd_generate_qwen4(const std::string& model_dir,
         return 1;
     }
     eng.set_spec_window(spec_window);
+    if (spec_relaxed_set) {
+        eng.set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
+    }
     if (prefix_cache_opts.enabled()) {
         const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
         const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
@@ -906,6 +912,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     float lora_scale,
                     const std::string& dflash_dir,
                     uint32_t spec_window,
+                    bool spec_relaxed_set,
+                    float spec_relaxed_tau,
+                    float spec_relaxed_entropy,
                     const std::string& expert_profile,
                     const std::string& host,
                     uint16_t port,
@@ -1046,6 +1055,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
             return nullptr;
         }
         eng->set_spec_window(spec_window);
+        if (spec_relaxed_set) {
+            eng->set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
+        }
         if (prefix_cache_opts.enabled()) {
             std::string derr;
             if (!eng->configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
@@ -1631,6 +1643,9 @@ int main(int argc, char** argv) {
     float lora_scale = 1.0f;
     std::string dflash_dir;
     uint32_t spec_window = 8;
+    bool spec_relaxed_set = false;
+    float spec_relaxed_tau = 0.0f;
+    float spec_relaxed_entropy = 1.2f;
     std::string expert_profile;
     std::string effort = "low";
     std::string host = "127.0.0.1";
@@ -1684,6 +1699,25 @@ int main(int argc, char** argv) {
             if (!parse_u32_cli(argv[++i], spec_window, 1u, 64u)) {
                 std::fprintf(stderr, "invalid --spec-window (expected integer in 1..64)\n");
                 return 2;
+            }
+        } else if (a == "--spec-relaxed") {
+            spec_relaxed_set = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                const char* raw = argv[++i];
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+                extensa::models::qwen4_moe::SpecRelaxedConfig parsed{};
+                if (!extensa::models::qwen4_moe::parse_spec_relaxed_spec(raw, parsed)) {
+                    std::fprintf(stderr, "invalid --spec-relaxed '%s' (expected TAU or TAU/H, e.g. 0.5/1.2 or 0)\n", raw);
+                    return 2;
+                }
+                spec_relaxed_tau = parsed.tau;
+                spec_relaxed_entropy = parsed.min_entropy;
+#else
+                (void) raw;
+#endif
+            } else {
+                spec_relaxed_tau = 0.5f;
+                spec_relaxed_entropy = 1.2f;
             }
         } else if (a == "--expert-profile" && i + 1 < argc) {
             expert_profile = argv[++i];
@@ -1836,6 +1870,9 @@ int main(int argc, char** argv) {
     (void) lora_scale;
     (void) dflash_dir;
     (void) spec_window;
+    (void) spec_relaxed_set;
+    (void) spec_relaxed_tau;
+    (void) spec_relaxed_entropy;
     (void) expert_profile;
     (void) direct_ple;
     (void) q4_kv;
@@ -1893,7 +1930,9 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
                 return 2;
             }
-            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, prompt,
+            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
+                                      spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
+                                      expert_profile, prompt,
                                       pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
                                       max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple, raw_prompt,
                                       profile, vram_headroom_mib, ple_cache_mb, json_object_mode, json_schema_file,
@@ -1909,7 +1948,9 @@ int main(int argc, char** argv) {
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window, expert_profile, host, port,
+            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
+                                   spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
+                                   expert_profile, host, port,
                                    eff_name, api_key_file, cors_origin, idle_sleep_sec, serve_temp, top_p, top_k, effort,
                                    ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);

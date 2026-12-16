@@ -32,6 +32,134 @@ bool stoch_ema_enabled() {
     return stoch_calib_enabled();
 }
 
+bool draft_shaping_enabled() {
+    const char* env = std::getenv("EXTENSA_DRAFT_SHAPING");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return true;
+}
+
+float draft_shaping_scale() {
+    const char* env = std::getenv("EXTENSA_DRAFT_SCALE");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return std::clamp(v, 0.1f, 2.0f);
+        }
+    }
+    return 0.6f;
+}
+
+float draft_shaping_top_p() {
+    const char* env = std::getenv("EXTENSA_DRAFT_TOPP");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return std::clamp(v, 0.05f, 1.0f);
+        }
+    }
+    return 0.9f;
+}
+
+bool causal_trim_enabled() {
+    const char* env = std::getenv("EXTENSA_CAUSAL_TRIM");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return true;
+}
+
+float causal_trim_tau(bool greedy) {
+    if (greedy) {
+        const char* env = std::getenv("EXTENSA_TRIM_TAU_GREEDY");
+        if (env != nullptr && env[0] != '\0') {
+            char* end = nullptr;
+            const float v = std::strtof(env, &end);
+            if (end != env && std::isfinite(v) && v >= 0.0f) return std::clamp(v, 0.0f, 1.0f);
+        }
+        return 0.25f;
+    }
+    const char* env = std::getenv("EXTENSA_TRIM_TAU");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v >= 0.0f) return std::clamp(v, 0.0f, 1.0f);
+    }
+    return 0.35f;
+}
+
+uint32_t causal_trim_kmin() {
+    const char* env = std::getenv("EXTENSA_TRIM_KMIN");
+    if (env != nullptr && env[0] != '\0') {
+        const int v = std::atoi(env);
+        return static_cast<uint32_t>(std::clamp(v, 1, 7));
+    }
+    return 2u;
+}
+
+uint32_t compute_causal_trim_window(const float* conf,
+                                    const float* conf_expected,
+                                    uint32_t max_V,
+                                    bool greedy,
+                                    float tau_override,
+                                    uint32_t kmin_override) {
+    if (max_V <= 2u || conf == nullptr || conf_expected == nullptr) return max_V;
+    const uint32_t max_drafts = max_V - 1u;
+    const float tau = (tau_override >= 0.0f) ? tau_override : causal_trim_tau(greedy);
+    const uint32_t kmin = (kmin_override > 0u) ? kmin_override : causal_trim_kmin();
+    if (tau <= 0.0f) return max_V;
+    double run = 1.0;
+    uint32_t k = 0u;
+    while (k < max_drafts && run * static_cast<double>(conf_expected[k]) >= static_cast<double>(tau)) {
+        run *= static_cast<double>(conf[k]);
+        ++k;
+    }
+    const uint32_t keep = std::min<uint32_t>(max_drafts, std::max<uint32_t>(k, kmin));
+    return keep + 1u;
+}
+
+bool parse_spec_relaxed_spec(const char* raw, SpecRelaxedConfig& out) {
+    out = SpecRelaxedConfig{};
+    if (raw == nullptr || raw[0] == '\0') return true;
+    const std::string s(raw);
+    if (s == "0" || s == "off" || s == "false") {
+        out.tau = 0.0f;
+        out.min_entropy = 1.2f;
+        return true;
+    }
+    if (s == "1" || s == "on" || s == "true") {
+        out.tau = 0.5f;
+        out.min_entropy = 1.2f;
+        return true;
+    }
+    const size_t slash = s.find('/');
+    auto parse_f = [](const std::string& tok, float lo, float hi, float& dst) -> bool {
+        if (tok.empty()) return false;
+        char* end = nullptr;
+        const float v = std::strtof(tok.c_str(), &end);
+        if (end == tok.c_str() || *end != '\0' || !std::isfinite(v) || v < lo || v > hi) return false;
+        dst = v;
+        return true;
+    };
+    if (slash == std::string::npos) {
+        if (!parse_f(s, 0.0f, 5.0f, out.tau)) return false;
+        out.min_entropy = 1.2f;
+        return true;
+    }
+    if (!parse_f(s.substr(0, slash), 0.0f, 5.0f, out.tau)) return false;
+    if (!parse_f(s.substr(slash + 1u), 0.0f, 10.0f, out.min_entropy)) return false;
+    return true;
+}
+
+SpecRelaxedConfig spec_relaxed_from_env() {
+    SpecRelaxedConfig cfg{};
+    const char* env = std::getenv("EXTENSA_SPEC_RELAXED");
+    if (env != nullptr && env[0] != '\0') {
+        SpecRelaxedConfig parsed{};
+        if (parse_spec_relaxed_spec(env, parsed)) cfg = parsed;
+    }
+    return cfg;
+}
+
 TreeVerifyHostResult verify_tree_spectr_gbv_host(const TreeSpecDesc& tree,
                                                  const int32_t* node_toks,
                                                  const int32_t* target_ids,

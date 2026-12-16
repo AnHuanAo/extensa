@@ -88,8 +88,11 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
                                        uint32_t top_k,
                                        uint32_t rank,
                                        int32_t* out_tokens,
-                                       float* out_probs) {
+                                       float* out_probs,
+                                       float* out_conf,
+                                       float* out_conf_exp) {
     std::vector<float> ph(rank);
+    std::vector<float> scores(top_k);
     int32_t prev = anchor_tok;
     for (uint32_t p = 0; p < n_pos; ++p) {
         const uint16_t* pred_row = pred_cb + static_cast<size_t>(prev) * rank;
@@ -110,6 +113,7 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
             }
             const float lp = cand_lp[static_cast<size_t>(p) * top_k + c];
             const float score = lp + dot;
+            scores[c] = score;
             if (score > best_score) {
                 best_score = score;
                 best_lp = lp;
@@ -118,6 +122,13 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
         }
         out_tokens[p] = best_id;
         if (out_probs) out_probs[p] = std::exp(std::min(0.0f, best_lp));
+        if (out_conf || out_conf_exp) {
+            float z = 0.0f;
+            for (uint32_t c = 0; c < top_k; ++c) z += std::exp(scores[c] - best_score);
+            const float p_max = (z > 0.0f) ? (1.0f / z) : 1.0f;
+            if (out_conf) out_conf[p] = p_max;
+            if (out_conf_exp) out_conf_exp[p] = p_max;
+        }
         prev = best_id;
     }
 }
@@ -147,7 +158,9 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
                                        bool kcand32,
                                        int32_t* out_tokens,
                                        float* out_probs,
-                                       DraftPosDist* out_dists) {
+                                       DraftPosDist* out_dists,
+                                       float* out_conf = nullptr,
+                                       float* out_conf_exp = nullptr) {
     std::vector<float> ph(rank);
     const uint32_t eff_k = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
                                               std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
@@ -210,8 +223,8 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
 
         const float b_lo = (p == 0u) ? beta_low_h : beta_low_h_p1;
         const float b_hi = (p == 0u) ? beta_high_h : beta_high_h_p1;
-        float mult = (fixed_mult > 0.0f) ? fixed_mult : ((H_p < 1.2f) ? b_lo : b_hi);
-        mult = std::clamp(mult, 0.35f, 1.25f);
+        float mult = (fixed_mult > 0.0f) ? std::clamp(fixed_mult, 0.1f, 2.0f)
+                                         : std::clamp((H_p < 1.2f) ? b_lo : b_hi, 0.35f, 1.25f);
         const float inv_t = 1.0f / std::max(mult * t_eff, 1e-4f);
 
         float probs[DraftPosDist::kMaxK];
@@ -266,6 +279,12 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
         const int32_t chosen_id = dist.ids[pick];
         out_tokens[p] = chosen_id;
         if (out_probs) out_probs[p] = std::clamp(1.0f - 0.14f * H_p, 0.25f, 0.99f);
+        if (out_conf) out_conf[p] = probs[pick];
+        if (out_conf_exp) {
+            float q2 = 0.0f;
+            for (uint32_t i = 0; i < cut; ++i) q2 += probs[i] * probs[i];
+            out_conf_exp[p] = q2;
+        }
         prev = chosen_id;
     }
 }
@@ -629,8 +648,12 @@ void DFlash2Drafter::release() {
     d_supp_count_ = nullptr;
     h_out_draft_ = nullptr;
     h_out_probs_ = nullptr;
+    h_out_conf_ = nullptr;
+    h_out_conf_exp_ = nullptr;
     d_out_draft_ = nullptr;
     d_out_probs_ = nullptr;
+    d_out_conf_ = nullptr;
+    d_out_conf_exp_ = nullptr;
     supp_bitset_.clear();
     supp_count_ = 0;
     supp_ring_cursor_ = kSpecialCount;
@@ -1044,6 +1067,8 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_supp_count_ = static_cast<uint32_t*>(runtime_vram_.alloc(256, 256));
     d_out_draft_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
     d_out_probs_ = reinterpret_cast<float*>(d_out_draft_ + 16);
+    d_out_conf_ = d_out_probs_ + 16;
+    d_out_conf_exp_ = d_out_probs_ + 32;
 
     if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_);
@@ -1056,6 +1081,8 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     h_supp_count_ = reinterpret_cast<uint32_t*>(hb + 87296);   // 4 bytes
     h_out_draft_ = reinterpret_cast<int32_t*>(hb + 87552);     // 64 bytes
     h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);// 64 bytes (contiguous with h_out_draft_!)
+    h_out_conf_ = h_out_probs_ + 16;                           // 64 bytes (contiguous, 256 B total slab)
+    h_out_conf_exp_ = h_out_probs_ + 32;                       // 64 bytes
     h_cand_lse_ = reinterpret_cast<float*>(hb + 87808);        // 64 bytes
     h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + 88064); // 64 bytes
     h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + 88320);      // <= 256 bytes
@@ -1239,7 +1266,9 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            float beta_low_h_p1,
                            float beta_high_h_p1,
                            const DraftTreeConfig* tree_cfg,
-                           TreeSpecDesc* out_tree) {
+                           TreeSpecDesc* out_tree,
+                           float* out_conf,
+                           float* out_conf_exp) {
     if (out_gpu_stoch_used) *out_gpu_stoch_used = false;
     if (out_pos0_alt_tok) *out_pos0_alt_tok = -1;
     if (out_pos0_alt_prob) *out_pos0_alt_prob = 0.0f;
@@ -1535,7 +1564,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
                             D1, k_cand, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, d_draft_dists_, stream, err,
-                            d_tree_cfg_, d_out_tree_)) {
+                            d_tree_cfg_, d_out_tree_, d_out_conf_, d_out_conf_exp_)) {
                         return false;
                     }
                     if (!cuda_copy_d2h_async(h_out_tree_, d_out_tree_, sizeof(TreeSpecDesc), stream, err)) return false;
@@ -1546,11 +1575,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             static_cast<const uint16_t*>(d_succ_cb_mapped_),
                             d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, stream, err,
-                            reanchor_active ? 2u : 0u)) {
+                            reanchor_active ? 2u : 0u, d_out_conf_, d_out_conf_exp_)) {
                         return false;
                     }
                 }
-                if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 32u * sizeof(uint32_t), stream, err)) return false;
+                if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) return false;
             } else {
                 const uint64_t cand_n = static_cast<uint64_t>(D1) * k_cand;
                 if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;
@@ -1610,6 +1639,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     if (gpu_sel_active) {
         std::memcpy(out_draft, h_out_draft_, static_cast<size_t>(D1) * sizeof(int32_t));
         if (out_probs) std::memcpy(out_probs, h_out_probs_, static_cast<size_t>(D1) * sizeof(float));
+        if (out_conf) std::memcpy(out_conf, h_out_conf_, static_cast<size_t>(D1) * sizeof(float));
+        if (out_conf_exp) std::memcpy(out_conf_exp, h_out_conf_exp_, static_cast<size_t>(D1) * sizeof(float));
         if (out_pos0_alt_tok) *out_pos0_alt_tok = h_out_draft_[D1];
         if (out_pos0_alt_prob) *out_pos0_alt_prob = h_out_probs_[D1];
         if (stochastic && out_tree != nullptr) *out_tree = *h_out_tree_;
@@ -1635,11 +1666,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                               draft_temp, draft_top_p, draft_seed,
                                               beta_low_h, beta_high_h, fixed_mult,
                                               beta_low_h_p1, beta_high_h_p1, kcand32,
-                                              out_draft, out_probs, out_dists);
+                                              out_draft, out_probs, out_dists, out_conf, out_conf_exp);
         } else {
             dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
                                               pred_ptr, succ_ptr,
-                                              anchor_tok, D1, cfg_.selector_top_k, cfg_.selector_rank, out_draft, out_probs);
+                                              anchor_tok, D1, cfg_.selector_top_k, cfg_.selector_rank,
+                                              out_draft, out_probs, out_conf, out_conf_exp);
         }
     }
     return true;

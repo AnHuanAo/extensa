@@ -381,6 +381,11 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         err = "context length exceeded (max_ctx=" + std::to_string(max_ctx_) + ")";
         return false;
     }
+    if (suffix_req_last_pos_ >= 0 && pos_ < suffix_req_last_pos_ && !suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        suffix_req_last_pos_ = -1;
+    }
     if (token_id < 0 || static_cast<uint32_t>(token_id) >= S::kVocabSize) {
         err = "token_id out of vocab range: " + std::to_string(token_id);
         return false;
@@ -1789,7 +1794,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                            batch, S::kGdnValHeads, S::kHiddenSize, stream_, rerr)) {
                 return false;
             }
-            float* qkv_base = d_verify_gdn_qkv_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim;
+            float* qkv_base = (d_verify_gdn_qkv_ != nullptr)
+                                  ? (d_verify_gdn_qkv_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim)
+                                  : d_b_xn_;
             float* gate_base = d_verify_gdn_gate_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads;
             float* beta_base = d_verify_gdn_beta_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads;
             if (fuse_v2) {
@@ -2550,6 +2557,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     out_tokens.clear();
     if (max_new_tokens == 0) return true;
 
+    // Cross-request suffix cache lifecycle: flush previous request's generated output on reset/rewind.
+    if (suffix_req_last_pos_ >= 0 && pos_ < suffix_req_last_pos_ && !suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        suffix_req_last_pos_ = -1;
+    }
+    if (suffix_req_buf_.empty() && anchor_tok >= 0 &&
+        anchor_tok != S::kEosTokenId && anchor_tok != S::kEotTokenId) {
+        suffix_req_buf_.push_back(anchor_tok);
+    }
+
     const bool grammar_active = (grammar != nullptr && grammar->is_active());
     const bool tc_active = (!grammar_active && tool_choice != nullptr &&
                             tool_choice->is_active() && tool_choice->is_constraining());
@@ -2581,13 +2599,18 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t max_V = std::min<uint32_t>({B, max_new_tokens, rem_ctx});
 
     // 1. Grammar/ToolChoice Forced Speculation (0.00 ms draft!) OR Stage 6A O(1) Online Suffix Automaton (SAM)
+    //    + Cross-Request Suffix Cache (EXTENSA_SUFFIX_CACHE=1 default, strictly lossless at T=0 and T>0!)
     int32_t draft_ids[kMaxVerifyWindow]{};
     float draft_probs[kMaxVerifyWindow]{};
+    float draft_conf[kMaxVerifyWindow]{};
+    float draft_conf_exp[kMaxVerifyWindow]{};
     int32_t sam_alt_ids[kMaxVerifyWindow]{};
     uint32_t sam_alt_len = 0u;
     uint32_t V = max_V;
     bool ngram_hit = false;
     bool sam_skip_used = false;
+    bool suffix_cache_used = false;
+    CrossRequestSuffixCache::Proposal suffix_prop{};
     uint32_t grammar_forced_tail_start = kMaxVerifyWindow;
     const bool has_rep_pen = (params.repetition_penalty != 1.0f);
     bool tree_spec_enabled = !constrained_active;
@@ -2683,6 +2706,49 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
     }
 
+    // Cross-Request Suffix Cache (qwengine 2.0 4-way ring buffer, windows 8 & 4, EXTENSA_SUFFIX_CACHE=1):
+    // Strictly lossless at both T=0 and T>0 (deterministic proposal verifies against exact target p(d)).
+    if (!constrained_active && !has_rep_pen && max_V >= 4u && suffix_cache_.is_enabled()) {
+        const size_t n = history_tokens_.size();
+        const size_t tail_hist = std::min<size_t>(n, 127u);
+        if (tail_hist + 1u >= CrossRequestSuffixCache::kWindows.back()) {
+            int32_t suffix_ctx[128];
+            for (size_t k = 0u; k < tail_hist; ++k) {
+                suffix_ctx[k] = history_tokens_[n - tail_hist + k];
+            }
+            suffix_ctx[tail_hist] = anchor_tok;
+            const bool is_stoch_req = (params.temperature > 0.0f);
+            const uint32_t sc_cap = std::min<uint32_t>(
+                {is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : kMaxVerifyWindow,
+                 max_new_tokens, rem_ctx});
+            const uint32_t max_out = (sc_cap > 1u) ? (sc_cap - 1u) : 0u;
+            int32_t suffix_cand[kMaxVerifyWindow]{};
+            if (max_out >= 3u) {
+                suffix_prop = suffix_cache_.propose(
+                    suffix_ctx, tail_hist + 1u, suffix_cand, max_out, S::kEosTokenId, S::kEotTokenId);
+                if (!ngram_hit && suffix_prop.count >= 3u &&
+                    (suffix_prop.match_len >= 8u || suffix_prop.expected_accepted >= 1.5f)) {
+                    const uint32_t take_cap =
+                        (!is_stoch_req && suffix_prop.match_len >= 8u && suffix_prop.expected_accepted >= 5.0f)
+                            ? max_out
+                            : std::min<uint32_t>(max_out, max_V - 1u);
+                    const uint32_t take = std::min<uint32_t>(suffix_prop.count, take_cap);
+                    if (take >= 3u) {
+                        for (uint32_t k = 0u; k < take; ++k) draft_ids[k] = suffix_cand[k];
+                        V = take + 1u;
+                        if (V == 9u && SpecCostModel::enabled()) V = 8u;
+                        ngram_hit = true;
+                        suffix_cache_used = true;
+                    }
+                } else if (!ngram_hit && sam_alt_len == 0u && suffix_prop.count >= 2u &&
+                           (!is_stoch_req || stoch_kcand32_enabled()) && tree_spec_enabled) {
+                    const uint32_t avail = std::min<uint32_t>(suffix_prop.count, 3u);
+                    for (uint32_t k = 0u; k < avail; ++k) sam_alt_ids[sam_alt_len++] = suffix_cand[k];
+                }
+            }
+        }
+    }
+
     DraftPosDist draft_dists[kMaxDraftRows]{};
     bool has_stochastic_draft = false;
     bool gpu_stoch_used = false;
@@ -2734,10 +2800,22 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (const char* env_s = std::getenv("EXTENSA_STOCH_DRAFT")) {
             use_stoch = (std::atoi(env_s) != 0) && (params.temperature > 0.0f);
         }
+        // Per-Slot Draft Shaping (qwengine 2.0 0.6/0.9 on k_cand=16, EXTENSA_DRAFT_SHAPING=1 default):
+        // Composes cleanly without double-sharpening (overrides stoch_beta_* unless EXTENSA_DRAFT_T_MULT is explicit).
+        const bool shaping_on = use_stoch && draft_shaping_enabled();
         float fixed_mult = 0.0f;
+        bool fixed_mult_explicit = false;
         if (const char* env_m = std::getenv("EXTENSA_DRAFT_T_MULT")) {
-            fixed_mult = static_cast<float>(std::atof(env_m));
+            if (env_m[0] != '\0') {
+                fixed_mult = static_cast<float>(std::atof(env_m));
+                fixed_mult_explicit = true;
+            }
         }
+        if (!fixed_mult_explicit && shaping_on) {
+            fixed_mult = draft_shaping_scale();
+        }
+        const float eff_draft_top_p =
+            use_stoch ? (shaping_on ? std::min<float>(params.top_p, draft_shaping_top_p()) : params.top_p) : 1.0f;
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
@@ -2776,7 +2854,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (!drafter_->draft(anchor_tok, pos_, *w_, d_logits_, stream_, draft_ids, err, draft_probs,
                              use_stoch ? draft_dists : nullptr,
                              draft_t,
-                             use_stoch ? params.top_p : 1.0f,
+                             eff_draft_top_p,
                              params.seed,
                              target_top_k,
                              has_rep_pen ? params.repetition_penalty : 1.0f,
@@ -2792,17 +2870,21 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                              stoch_beta_low_p1_,
                              stoch_beta_high_p1_,
                              use_stoch ? &stoch_tree_cfg : nullptr,
-                             use_stoch ? &stoch_tree : nullptr)) {
+                             use_stoch ? &stoch_tree : nullptr,
+                             draft_conf,
+                             draft_conf_exp)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
         round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
         stats_.prof_dflash_draft_ms += round_draft_ms;
 
-        // Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (EXTENSA_SPEC_COST_MODEL=1/0, default 1).
-        // Maximizes E[a(v) + 1] / (D + V(v + 1)) using calibrated per-slot conditional acceptance EMAs + live
-        // GPU/CPU verify cost decomposition snapped to N=8 TC tile stairs. Honors explicit EXTENSA_SPEC_CONF override!
-        if (SpecCostModel::enabled() && !spec_conf_override_) {
+        // Causal Confidence Verify Trimming (qwengine 2.0, EXTENSA_CAUSAL_TRIM=1 default):
+        // Trims V before the target forward pass using ONLY prefix d_{<j} (prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau),
+        // strictly 0% lookahead bias / 100% lossless! Honors explicit EXTENSA_SPEC_CONF override.
+        if (causal_trim_enabled() && !spec_conf_override_) {
+            V = compute_causal_trim_window(draft_conf, draft_conf_exp, max_V, params.temperature <= 0.0f);
+        } else if (SpecCostModel::enabled() && !spec_conf_override_) {
             const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
             V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
                 draft_probs, max_V, min_v, has_stochastic_draft);
@@ -2863,6 +2945,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     //    - Track C1 (T>0, EXTENSA_STOCH_TREE=1): V<=8 without-replacement Sequoia + SpecTr-GBV tree selected by DP
     //    - Greedy / legacy T>0 (EXTENSA_STOCH_TREE=0): 2-Branch tree [anchor, Branch A (V_A-1), optional Branch B (V_B)]
     const bool is_greedy = (params.temperature <= 0.0f && !has_rep_pen);
+    const SpecRelaxedConfig spec_rel = spec_relaxed();
     const bool use_stoch_tree = (has_stochastic_draft && gpu_stoch_used && stoch_tree_cfg.tree_enabled != 0u &&
                                  stoch_tree.n_nodes >= 2u && !ngram_hit && !constrained_active && !has_rep_pen);
     TreeSpecDesc active_tree{};
@@ -2871,6 +2954,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint32_t V_B = 0u;
     if (use_stoch_tree) {
         active_tree = stoch_tree;
+        if (!active_tree.has_branch() && causal_trim_enabled() && !spec_conf_override_ && V < active_tree.n_nodes) {
+            active_tree = TreeSpecDesc::make_linear(V);
+        }
         V_A = active_tree.n_nodes;
         V_B = 0u;
     } else if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u) {
@@ -2979,9 +3065,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
         }
     }
-    // For legacy T>0 2-branch (EXTENSA_STOCH_TREE=0), express Branch B as a 1-node deterministic Sequoia child
-    // so Track C2 zero-sync GPU verify resolves Branch B + bonus token in ONE launch & ONE D2H!
-    if (!use_stoch_tree && !is_greedy && V_B > 0u && V_A + V_B <= TreeSpecDesc::kMaxNodes) {
+    const bool use_greedy_relaxed =
+        is_greedy && spec_rel.enabled() && !constrained_active && !has_rep_pen &&
+        d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr && (V_A + V_B <= kMaxLogitsRows);
+    // For legacy T>0 2-branch (EXTENSA_STOCH_TREE=0) or opt-in greedy-relaxed 2-branch, express Branch B as a
+    // deterministic tree branch so single-kernel GPU verify resolves Branch B + bonus token in ONE launch & ONE D2H!
+    if (!use_stoch_tree && (!is_greedy || use_greedy_relaxed) && V_B > 0u && V_A + V_B <= TreeSpecDesc::kMaxNodes) {
         active_tree = TreeSpecDesc::make_two_branch(V_A, V_B);
         for (uint32_t j = 0u; j < V_B; ++j) {
             active_tree.det_mask |= static_cast<uint8_t>(1u << (V_A + j));
@@ -3006,18 +3095,20 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const size_t base_hist_size = history_tokens_.size();
 
     // 3. Exact V-token target verification pass (linear, 2-branch, or V<=8 Sequoia tree!)
-    const bool use_fused_lmhead_argmax = !constrained_active && is_greedy && (V <= kMaxVerifyWindow);
+    const uint32_t greedy_rel_k = 20u;
+    const uint32_t lmhead_topk_k = use_greedy_relaxed ? greedy_rel_k : eff_k_cfg;
+    const bool use_fused_lmhead_argmax = !constrained_active && is_greedy && !use_greedy_relaxed && (V <= kMaxVerifyWindow);
     const bool use_fused_lmhead_topk =
-        !constrained_active && !is_greedy && !has_rep_pen &&
-        params.temperature > 0.0f && eff_k_cfg <= 64u && (V <= kMaxLogitsRows) &&
+        !constrained_active && !has_rep_pen && (V <= kMaxLogitsRows) &&
+        ((!is_greedy && params.temperature > 0.0f && eff_k_cfg <= 64u) || use_greedy_relaxed) &&
         ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) && w_->lm_head.bf16_ref == nullptr;
     auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
-    auto* d_fused_tk_vals = use_fused_lmhead_topk ? (d_b_tmp4096_ + static_cast<size_t>(V) * eff_k_cfg) : nullptr;
+    auto* d_fused_tk_vals = use_fused_lmhead_topk ? (d_b_tmp4096_ + static_cast<size_t>(V) * lmhead_topk_k) : nullptr;
     const double cpu_ms_before_verify = stats_.miss_h2d_ms;
     const auto t_v0 = Clock::now();
-    if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy,
+    if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy && !use_greedy_relaxed,
                        use_fused_lmhead_argmax ? d_verify_argmax_ids_ : nullptr,
-                       d_fused_tk_ids, d_fused_tk_vals, use_fused_lmhead_topk ? eff_k_cfg : 0u, branch_split,
+                       d_fused_tk_ids, d_fused_tk_vals, use_fused_lmhead_topk ? lmhead_topk_k : 0u, branch_split,
                        nullptr, nullptr, 0u, nullptr, active_tree)) {
         return false;
     }
@@ -3281,6 +3372,43 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (bonus_tok < 0) {
             if (!pick_tc_row(matched_drafts, st, bonus_tok)) return false;
         }
+    } else if (use_greedy_relaxed) {
+        // Opt-in FLy entropy-gated relaxed greedy verification (EXTENSA_SPEC_RELAXED / --spec-relaxed).
+        use_gpu_accept_ran = true;
+        auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+        auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * greedy_rel_k;
+        if (!use_fused_lmhead_topk) {
+            if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, greedy_rel_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
+                                         stream_, err)) {
+                return false;
+            }
+        }
+        const uint32_t n_upload_drafts = (V > 1u) ? (V - 1u) : 0u;
+        if (n_upload_drafts > 0u) {
+            std::memcpy(h_verify_draft_ids_, verify_ids + 1u, n_upload_drafts * sizeof(int32_t));
+            if (!cuda_copy_h2d_async(d_verify_draft_ids_, h_verify_draft_ids_,
+                                     n_upload_drafts * sizeof(int32_t), stream_, err)) {
+                return false;
+            }
+        }
+        if (!kernels::verify_accept_stochastic_batch_ex(
+                d_tk_ids, d_tk_vals, V, greedy_rel_k, d_verify_draft_ids_, nullptr,
+                /*has_stoch_draft=*/false, /*use_block_verify=*/false,
+                /*temperature=*/1.0f, /*top_p=*/1.0f, params.seed, base_pos,
+                S::kEosTokenId, S::kEotTokenId, d_verify_res_, stream_, err, active_tree,
+                spec_rel.tau, spec_rel.min_entropy, /*greedy_relaxed=*/true)) {
+            return false;
+        }
+        if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult), stream_, err)) {
+            return false;
+        }
+        if (!cuda_stream_sync(stream_, err)) return false;
+
+        matched_drafts = h_verify_res_->matched_drafts;
+        bonus_tok = h_verify_res_->bonus_tok;
+        win_branch = h_verify_res_->win_branch;
+        win_leaf = h_verify_res_->win_leaf;
+        win_path_packed = h_verify_res_->win_path_packed;
     } else if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         if (!use_fused_lmhead_argmax) {
             if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {
@@ -3346,12 +3474,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
             // Track C1+C2: Exact lossless Block Verification (linear) OR Sequoia + SpecTr-GBV Traversal Verification
             // (V<=8 tree / legacy Branch B) in ONE single kernel launch & ONE 256-byte D2H!
-            if (!kernels::verify_accept_stochastic_batch(
+            // (When opt-in --spec-relaxed / EXTENSA_SPEC_RELAXED is enabled, applies FLy entropy-gated relaxation.)
+            if (!kernels::verify_accept_stochastic_batch_ex(
                     d_tk_ids, d_tk_vals, V, eff_k, d_verify_draft_ids_,
                     (has_stochastic_draft && gpu_stoch_used) ? drafter_->draft_dists_dev() : nullptr,
                     has_stochastic_draft, use_block_verify,
                     params.temperature, params.top_p, params.seed, base_pos,
-                    S::kEosTokenId, S::kEotTokenId, d_verify_res_, stream_, err, active_tree)) {
+                    S::kEosTokenId, S::kEotTokenId, d_verify_res_, stream_, err, active_tree,
+                    spec_rel.tau, spec_rel.min_entropy, /*greedy_relaxed=*/false)) {
                 return false;
             }
             if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult), stream_, err)) {
@@ -3365,9 +3495,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             win_leaf = h_verify_res_->win_leaf;
             win_path_packed = h_verify_res_->win_path_packed;
 
-            // Track B1: Dual-stratum 7-warp parallel counterfactual online calibration (default ON via EXTENSA_STOCH_CALIB=1).
+            // Track B1: Dual-stratum 7-warp parallel counterfactual online calibration (when EXTENSA_DRAFT_SHAPING=0).
             // Updates BOTH H < 1.2 and H >= 1.2 strata, and tracks separate p = 0 vs p >= 1 multipliers!
-            if (stoch_ema_enabled() && h_verify_res_->has_ov_grid) {
+            if (!draft_shaping_enabled() && stoch_ema_enabled() && h_verify_res_->has_ov_grid) {
                 const uint32_t s0 = (h_verify_res_->pos0_entropy < 1.2f) ? 0u : 1u;
                 auto& ema0 = stoch_beta_ema_[s0];
                 float best_v0 = -1.0f;
@@ -3502,7 +3632,18 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                     if (pr.second == d) { pd = pr.first; break; }
                 }
                 const float qd = lookup_q(r, d);
-                const float accept_prob = (qd > 0.0f) ? std::min(1.0f, pd / qd) : pd;
+                float accept_scale = 1.0f;
+                if (spec_rel.enabled() && pd > 0.0f) {
+                    float H = 0.0f;
+                    for (const auto& pr : dist) {
+                        if (pr.first > 1e-12f) H -= pr.first * std::log(pr.first);
+                    }
+                    if (H >= spec_rel.min_entropy) {
+                        accept_scale = std::exp(spec_rel.tau);
+                    }
+                }
+                const float accept_prob = (qd > 0.0f) ? std::min(1.0f, (pd * accept_scale) / qd)
+                                                      : std::min(1.0f, pd * accept_scale);
                 if (ops::philox_u01(params.seed, sample_pos, ops::kPhiloxAccept) < accept_prob) {
                     ++matched_drafts;
                     if (has_rep_pen && !gpu_rep_pen_applied) cur_recent.push_back(d);
@@ -3550,7 +3691,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (drafter_) {
         auto& ra = drafter_->reanchor_state();
         ra.clear();
-        if (ReAnchorState::enabled() && is_greedy && !constrained_active && win_branch == 0u &&
+        if (ReAnchorState::enabled() && is_greedy && !use_greedy_relaxed && !constrained_active && win_branch == 0u &&
             matched_drafts < n_draft_verify && bonus_tok >= 0 &&
             bonus_tok != S::kEosTokenId && bonus_tok != S::kEotTokenId) {
             const uint32_t rej_start = matched_drafts + 1u;  // verify_ids index of first rejected draft token
@@ -3610,6 +3751,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // 5. ReplaySSM + Stage 4 R4 immutable commits on dedicated commit_stream_ (linear, 2-branch, or V<=8 tree!),
     //    fully overlapped behind drafter_->defer_commit(...) + next-round drafter_->draft(...) on stream_!
     const uint32_t branch_b_commit = (!active_tree.has_branch() && win_branch == 1u && accepted > 1u) ? V_A : 0u;
+    // CRITICAL STOCH_TREE FIX: gdn_commit_all_layers[_f16]_inline unpacks path_packed as 4-bit nibbles
+    // ((path_packed >> (t*4)) & 0xF), whereas TreeSpecDesc::pack_path_to packs 8-bit bytes for all other kernels!
+    const uint64_t inline_gdn_path =
+        (win_path_packed != 0ull) ? TreeSpecDesc::pack_path_nibbles(win_path_packed, accepted) : 0ull;
     double round_rollback_ms = 0.0;
     {
         const auto t_r0 = Clock::now();
@@ -3626,7 +3771,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                             S::kNumGdnLayers, kMaxVerifyWindow, accepted,
                             S::kGdnQkvDim, S::kGdnKeyDim,
                             S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps,
-                            commit_stream_, err, branch_b_commit, win_path_packed)) {
+                            commit_stream_, err, branch_b_commit, inline_gdn_path)) {
                         return false;
                     }
                 } else {
@@ -3650,7 +3795,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                             S::kNumGdnLayers, kMaxVerifyWindow, accepted,
                             S::kGdnQkvDim, S::kGdnKeyDim,
                             S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps,
-                            commit_stream_, err, branch_b_commit, win_path_packed)) {
+                            commit_stream_, err, branch_b_commit, inline_gdn_path)) {
                         return false;
                     }
                 } else {
@@ -3793,10 +3938,29 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (drafter_) {
         const float draft_ov_ms = static_cast<float>(round_draft_ms + round_rollback_ms + round_commit_ms);
         const bool update_acc = (!ngram_hit && !constrained_active && !stopped_on_draft_eos &&
-                                 (win_branch == 0u || stoch_kcand32_enabled()));
+                                 (active_tree.has_branch() || win_branch == 0u || stoch_kcand32_enabled()));
+        uint32_t obs_drafts = n_draft_verify;
+        float path_probs[kMaxVerifyWindow]{};
+        const float* obs_probs = draft_probs;
+        if (active_tree.has_branch()) {
+            const uint32_t max_d = active_tree.depth[win_leaf];
+            const uint8_t cm = active_tree.child_mask[win_leaf] &
+                               static_cast<uint8_t>((1u << active_tree.n_nodes) - 1u);
+            obs_drafts = (cm != 0u) ? std::min<uint32_t>(max_d + 1u, n_draft_verify) : max_d;
+            for (uint32_t k = 0u; k < max_d && k < kMaxVerifyWindow; ++k) {
+                const uint32_t node = active_tree.anc(win_leaf, k + 1u);
+                path_probs[k] = (node > 0u && node - 1u < kMaxVerifyWindow) ? draft_probs[node - 1u] : 0.0f;
+            }
+            if (cm != 0u && max_d < kMaxVerifyWindow) {
+                uint32_t rc = 0u;
+                while (rc < TreeSpecDesc::kMaxNodes && ((cm >> rc) & 1u) == 0u) ++rc;
+                if (rc > 0u && rc - 1u < kMaxVerifyWindow) path_probs[max_d] = draft_probs[rc - 1u];
+            }
+            obs_probs = path_probs;
+        }
         drafter_->cost_model(has_stochastic_draft).observe_round(
-            V, n_draft_verify, matched_drafts,
-            update_acc ? draft_probs : nullptr,
+            V, obs_drafts, matched_drafts,
+            update_acc ? obs_probs : nullptr,
             ngram_hit ? 0.0f : draft_ov_ms,
             static_cast<float>(round_verify_ms),
             static_cast<float>(round_cpu_ms),
@@ -3811,6 +3975,25 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 drafter_->sam_skip(is_stoch_req).tick_dflash_round();
             }
         }
+    }
+
+    // Update Cross-Request Suffix Cache online calibration & record completed request output into ring buffer.
+    if (suffix_prop.count > 0u || suffix_cache_used) {
+        suffix_cache_.observe(out_tokens.data(), static_cast<uint32_t>(out_tokens.size()));
+    }
+    bool hit_eos_out = stopped_on_draft_eos;
+    for (int32_t t : out_tokens) {
+        if (t == S::kEosTokenId || t == S::kEotTokenId) {
+            hit_eos_out = true;
+            break;
+        }
+        if (t >= 0) suffix_req_buf_.push_back(t);
+    }
+    suffix_req_last_pos_ = pos_;
+    if (hit_eos_out && !suffix_req_buf_.empty()) {
+        suffix_cache_.record_output(suffix_req_buf_);
+        suffix_req_buf_.clear();
+        suffix_req_last_pos_ = -1;
     }
 
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
