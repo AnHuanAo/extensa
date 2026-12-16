@@ -30,7 +30,7 @@
   <text x="84" y="43" text-anchor="middle" class="mono bar-dim">2</text>
   <text x="110" y="43" text-anchor="middle" class="mono bar-dim">3</text>
   <text x="136" y="43" text-anchor="middle" class="mono bar-dim">4</text>
-  <text x="600" y="43.5" text-anchor="middle" class="mono bar-txt">extensa v0.7.0 · Qwen4-35B-A3B</text>
+  <text x="600" y="43.5" text-anchor="middle" class="mono bar-txt">extensa v0.7.1 · Qwen4-35B-A3B</text>
   <text x="1146" y="43" text-anchor="end" class="mono bar-hi">36 GB MODEL → 8 GB LAPTOP GPU</text>
   <line x1="36" y1="55.5" x2="720" y2="55.5" stroke="#b59790" stroke-width="1.2"/>
 
@@ -42,7 +42,7 @@
 
   <text x="66" y="162" class="sans" font-size="44" font-weight="700" fill="#b59790" letter-spacing="-1.8">137–166 <tspan font-size="18" font-weight="300" fill="#cfd3cd" letter-spacing="0">tok/s interactive</tspan></text>
   <text x="592" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#c4d8e2">11–13× VS LLAMA.CPP</text>
-  <text x="592" y="172" text-anchor="end" class="mono row-sub">342 peak edits · 79.7°C (-23.5°C)</text>
+  <text x="592" y="172" text-anchor="end" class="mono row-sub">342 peak edits · lossless DFlash2</text>
   <g transform="translate(0, 198)">
     <text x="68" y="0" class="mono row-name-dim">LLAMA.CPP (Q4_K_XL · 4-BIT)</text>
     <text x="592" y="0" text-anchor="end" class="mono" font-size="13.5" font-weight="700" fill="#8a8184">10–15 tok/s</text>
@@ -121,7 +121,7 @@
     <text x="0" y="34" class="mono fid-k">NVME COLD-KV SPILL</text>
     <text x="524" y="34" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#cfd3cd">650K NIAH 3/3 · 18.2 GiB RSS · 0 OOM</text>
     <text x="0" y="68" class="mono fid-k">NVME PREFIX CACHE</text>
-    <text x="524" y="68" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#b59790">236K tok/s restore (470K) · 0 MiB idle</text>
+    <text x="524" y="68" text-anchor="end" class="mono" font-size="12.5" font-weight="600" fill="#b59790">236K tok/s restore · v3 lazy · 0 MiB idle</text>
   </g>
 
   <!-- BOTTOM-RIGHT PANE 04: MODEL FIDELITY -->
