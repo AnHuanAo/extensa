@@ -6,6 +6,7 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/suffix_cache.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/cpu_nvfp4.hpp"
@@ -472,6 +473,19 @@ public:
         spec_conf_override_ = true;
     }
     float spec_conf_thresh() const { return spec_conf_thresh_; }
+    void set_spec_relaxed(float tau, float min_entropy = 1.2f) {
+        spec_relaxed_.tau = (tau > 0.0f) ? tau : 0.0f;
+        spec_relaxed_.min_entropy = (min_entropy >= 0.0f) ? min_entropy : 0.0f;
+        spec_relaxed_override_ = true;
+    }
+    SpecRelaxedConfig spec_relaxed() const {
+        return spec_relaxed_override_ ? spec_relaxed_ : spec_relaxed_from_env();
+    }
+    CrossRequestSuffixCache& suffix_cache() { return suffix_cache_; }
+    const CrossRequestSuffixCache& suffix_cache() const { return suffix_cache_; }
+    void record_suffix_cache_output(const int32_t* tokens, size_t count) {
+        suffix_cache_.record_output(tokens, count);
+    }
 
     // Pre-warm the Unified VRAM Expert Cache from a saved 40x256 hot-expert profile (.extensa-warm-cache.bin).
     // Returns false only on CUDA error (missing file returns true with *out_loaded = 0).
@@ -618,6 +632,11 @@ private:
     uint32_t spec_window_{8};
     float spec_conf_thresh_{0.18f};
     bool spec_conf_override_{false};
+    SpecRelaxedConfig spec_relaxed_{};
+    bool spec_relaxed_override_{false};
+    CrossRequestSuffixCache suffix_cache_{};
+    std::vector<int32_t> suffix_req_buf_;
+    int32_t suffix_req_last_pos_{-1};
     bool vram_reclaim_{true};
     bool cache_policy_v2_{true};
     uint32_t decode_pcie_stage_slots_{0u};

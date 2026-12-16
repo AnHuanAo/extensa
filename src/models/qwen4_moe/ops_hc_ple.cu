@@ -1526,6 +1526,273 @@ __global__ void topk_batch_stage2_kernel(const uint64_t* __restrict__ partials,
     }
 }
 
+// qwengine 2.0 (9500cf1): Threshold-bounded top-20 + 4-instruction shfl_up insert fast path (top_k <= 20).
+constexpr uint32_t kTop20Cap = 20u;
+
+__device__ __forceinline__ uint64_t topk20_warp_insert1(uint64_t top20, uint64_t k_new, uint32_t lane) {
+    const uint32_t gt_mask = __ballot_sync(0xffffffffu, lane < kTop20Cap && top20 > k_new);
+    const uint32_t pos = static_cast<uint32_t>(__popc(gt_mask));
+    const uint64_t shifted = __shfl_up_sync(0xffffffffu, top20, 1);
+    return (lane < pos) ? top20 : ((lane == pos) ? k_new : shifted);
+}
+
+__device__ __forceinline__ uint64_t topk20_warp_merge_from32(uint64_t top20,
+                                                             uint64_t in_key,
+                                                             uint32_t cap,
+                                                             uint32_t lane) {
+    const uint64_t thresh = __shfl_sync(0xffffffffu, top20, static_cast<int>(cap - 1u));
+    uint32_t mask = __ballot_sync(0xffffffffu, in_key > thresh);
+    if (mask == 0u) return top20;
+    if (__popc(mask) <= 4) {
+        while (mask != 0u) {
+            const int src = __ffs(static_cast<int>(mask)) - 1;
+            mask &= (mask - 1u);
+            const uint64_t k_new = __shfl_sync(0xffffffffu, in_key, src);
+            top20 = topk20_warp_insert1(top20, k_new, lane);
+        }
+        return top20;
+    }
+    if (mask & 0x00000FFFu) {
+        const uint64_t s = __shfl_sync(0xffffffffu, in_key, (lane >= 20u) ? static_cast<int>(lane - 20u) : 0);
+        top20 = warp_bitonic_sort32_desc((lane < 20u) ? top20 : s, lane);
+    }
+    if (mask & 0x00FFF000u) {
+        const uint64_t s = __shfl_sync(0xffffffffu, in_key, (lane >= 20u) ? static_cast<int>(lane - 8u) : 0);
+        top20 = warp_bitonic_sort32_desc((lane < 20u) ? top20 : s, lane);
+    }
+    if (mask & 0xFF000000u) {
+        const uint64_t s =
+            __shfl_sync(0xffffffffu, in_key, (lane >= 20u && lane < 28u) ? static_cast<int>(lane + 4u) : 0);
+        top20 = warp_bitonic_sort32_desc((lane < 20u) ? top20 : ((lane < 28u) ? s : 0ull), lane);
+    }
+    return top20;
+}
+
+__device__ __forceinline__ uint64_t topk20_warp_merge(uint64_t top20,
+                                                      uint64_t cand20,
+                                                      uint32_t cap,
+                                                      uint32_t lane) {
+    const uint64_t thresh = __shfl_sync(0xffffffffu, top20, static_cast<int>(cap - 1u));
+    const uint32_t mask = __ballot_sync(0xffffffffu, lane < cap && cand20 > thresh);
+    if (mask == 0u) return top20;
+    const int cnt = __popc(mask);
+    if (cnt <= 4) {
+        for (int i = 0; i < cnt; ++i) {
+            const uint64_t k_new = __shfl_sync(0xffffffffu, cand20, i);
+            top20 = topk20_warp_insert1(top20, k_new, lane);
+        }
+        return top20;
+    }
+    const uint64_t lo12 = __shfl_sync(0xffffffffu, cand20, (lane >= 20u) ? static_cast<int>(lane - 20u) : 0);
+    top20 = warp_bitonic_sort32_desc((lane < 20u) ? top20 : lo12, lane);
+    if (mask & 0x000FF000u) {
+        const uint64_t thresh2 = __shfl_sync(0xffffffffu, top20, static_cast<int>(cap - 1u));
+        const uint64_t c12 = __shfl_sync(0xffffffffu, cand20, 12);
+        if (c12 > thresh2) {
+            const uint64_t hi8 =
+                __shfl_sync(0xffffffffu, cand20, (lane >= 20u && lane < 28u) ? static_cast<int>(lane - 8u) : 0);
+            top20 = warp_bitonic_sort32_desc((lane < 20u) ? top20 : ((lane < 28u) ? hi8 : 0ull), lane);
+        }
+    }
+    return top20;
+}
+
+__device__ __forceinline__ uint64_t topk20_block_merge(uint64_t top20,
+                                                       uint32_t cap,
+                                                       uint32_t wid,
+                                                       uint32_t lane,
+                                                       uint64_t (&smem)[8][kTop20Cap]) {
+    if (lane < kTop20Cap) smem[wid][lane] = top20;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t stride = 4u; stride > 0u; stride >>= 1) {
+        if (wid < stride) {
+            const uint64_t cand = (lane < kTop20Cap) ? smem[wid + stride][lane] : 0ull;
+            top20 = topk20_warp_merge(top20, cand, cap, lane);
+            if (stride > 1u && lane < kTop20Cap) smem[wid][lane] = top20;
+        }
+        if (stride > 1u) __syncthreads();
+    }
+    return top20;
+}
+
+__device__ __forceinline__ bool topk20_tile_fast(const float* __restrict__ lr,
+                                                 uint32_t i0,
+                                                 uint32_t i1,
+                                                 uint32_t cap,
+                                                 uint32_t tid,
+                                                 uint32_t wid,
+                                                 uint32_t lane,
+                                                 uint64_t& out_warp0_top20) {
+    constexpr uint32_t kFastCandCap = 256u;
+    if (((reinterpret_cast<uintptr_t>(lr) & 15u) != 0u) || ((i0 & 3u) != 0u) || (i1 - i0 > 4096u)) {
+        return false;
+    }
+
+    __shared__ float s_w3[8];
+    __shared__ uint32_t s_cnt;
+    __shared__ uint64_t s_cand[kFastCandCap];
+
+    const float neg_inf = __int_as_float(static_cast<int>(0xff800000u));
+    float reg[16];
+    float my_max = neg_inf;
+    const float4* row4 = reinterpret_cast<const float4*>(lr);
+#pragma unroll
+    for (uint32_t it = 0u; it < 4u; ++it) {
+        const uint32_t v0 = i0 + (it * 256u + tid) * 4u;
+        if (v0 + 4u <= i1) {
+            const float4 f = ld_cs_f4(row4 + (v0 >> 2));
+            reg[it * 4u + 0u] = f.x;
+            reg[it * 4u + 1u] = f.y;
+            reg[it * 4u + 2u] = f.z;
+            reg[it * 4u + 3u] = f.w;
+            my_max = fmaxf(my_max, fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w)));
+        } else {
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t v = v0 + j;
+                if (v < i1) {
+                    const float x = lr[v];
+                    reg[it * 4u + j] = x;
+                    my_max = fmaxf(my_max, x);
+                } else {
+                    reg[it * 4u + j] = neg_inf;
+                }
+            }
+        }
+    }
+
+    auto warp_argmax_lane = [&](float val) -> uint32_t {
+        float bv = val;
+        uint32_t bi = lane;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off, 32);
+            const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, off, 32);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        return bi;
+    };
+    float m = my_max;
+    const uint32_t w0 = warp_argmax_lane(m);
+    if (lane == w0) m = neg_inf;
+    const uint32_t w1 = warp_argmax_lane(m);
+    if (lane == w1) m = neg_inf;
+    float m3 = m;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m3 = fmaxf(m3, __shfl_xor_sync(0xffffffffu, m3, off, 32));
+    }
+    if (lane == 0u) s_w3[wid] = m3;
+    if (tid == 0u) s_cnt = 0u;
+    __syncthreads();
+
+    float thresh_f = s_w3[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < 8u; ++w) thresh_f = fminf(thresh_f, s_w3[w]);
+
+    if (my_max >= thresh_f) {
+#pragma unroll
+        for (uint32_t it = 0u; it < 4u; ++it) {
+            const uint32_t v0 = i0 + (it * 256u + tid) * 4u;
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t v = v0 + j;
+                if (v < i1 && reg[it * 4u + j] >= thresh_f) {
+                    const uint32_t slot = atomicAdd(&s_cnt, 1u);
+                    if (slot < kFastCandCap) {
+                        s_cand[slot] = f32_id_order_key(reg[it * 4u + j], v);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t cnt = s_cnt;
+    if (cnt > kFastCandCap) return false;
+
+    if (wid == 0u) {
+        uint64_t top20 = 0ull;
+        for (uint32_t base = 0u; base < cnt; base += 32u) {
+            const uint32_t idx = base + lane;
+            const uint64_t key = (idx < cnt) ? s_cand[idx] : 0ull;
+            top20 = topk20_warp_merge_from32(top20, key, cap, lane);
+        }
+        out_warp0_top20 = top20;
+    }
+    return true;
+}
+
+__global__ void __launch_bounds__(256)
+topk20_batch_stage1_kernel(const float* __restrict__ logits,
+                           uint32_t vocab,
+                           uint32_t top_k,
+                           uint64_t* __restrict__ partials) {
+    const uint32_t tile = blockIdx.x;
+    const uint32_t row = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t tile_len = ((vocab + kArgmaxTiles - 1u) / kArgmaxTiles + 3u) & ~3u;
+    const uint32_t i0 = tile * tile_len;
+    const uint32_t i1 = min(vocab, i0 + tile_len);
+    uint64_t* dst = partials + (static_cast<size_t>(row) * kArgmaxTiles + tile) * kTop20Cap;
+    if (i0 >= i1) {
+        if (wid == 0u && lane < top_k) dst[lane] = 0ull;
+        return;
+    }
+    const float* lr = logits + static_cast<size_t>(row) * vocab;
+    uint64_t merged = 0ull;
+    if (!topk20_tile_fast(lr, i0, i1, top_k, tid, wid, lane, merged)) {
+        uint64_t top20 = 0ull;
+        float thresh_f = __int_as_float(static_cast<int>(0xff800000u));
+        for (uint32_t base = i0 + wid * 32u; base < i1; base += 256u) {
+            const uint32_t idx = base + lane;
+            const bool in = (idx < i1);
+            const float x = in ? lr[idx] : __int_as_float(static_cast<int>(0xff800000u));
+            if (__any_sync(0xffffffffu, in && x >= thresh_f)) {
+                const uint64_t key = (in && x >= thresh_f) ? f32_id_order_key(x, idx) : 0ull;
+                top20 = topk20_warp_merge_from32(top20, key, top_k, lane);
+                const uint64_t tu = __shfl_sync(0xffffffffu, top20, static_cast<int>(top_k - 1u));
+                thresh_f = (tu == 0ull) ? __int_as_float(static_cast<int>(0xff800000u)) : order_key_to_f32(tu);
+            }
+        }
+        __shared__ uint64_t s_m[8][kTop20Cap];
+        merged = topk20_block_merge(top20, top_k, wid, lane, s_m);
+    }
+    if (wid == 0u && lane < top_k) {
+        dst[lane] = merged;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+topk20_batch_stage2_kernel(const uint64_t* __restrict__ partials,
+                           uint32_t top_k,
+                           int32_t* __restrict__ out_ids,
+                           float* __restrict__ out_vals) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint64_t* row_p = partials + static_cast<size_t>(row) * kArgmaxTiles * kTop20Cap;
+
+    uint64_t top20 = 0ull;
+    for (uint32_t t = wid; t < kArgmaxTiles; t += 8u) {
+        const uint64_t cand = (lane < top_k) ? row_p[t * kTop20Cap + lane] : 0ull;
+        top20 = topk20_warp_merge(top20, cand, top_k, lane);
+    }
+    __shared__ uint64_t s_m[8][kTop20Cap];
+    const uint64_t merged = topk20_block_merge(top20, top_k, wid, lane, s_m);
+    if (wid == 0u && lane < top_k) {
+        out_ids[static_cast<size_t>(row) * top_k + lane] = order_key_to_id(merged);
+        out_vals[static_cast<size_t>(row) * top_k + lane] = order_key_to_f32(merged);
+    }
+}
+
 // SPEC-09 §3.2: Exact sequential-equivalent on-GPU repetition penalty across `batch` rows.
 // Grid: (ceil(n_pen / 128), batch), Block: 128. Unique pen_ids guarantee zero write-write races.
 __global__ void apply_repetition_penalty_batch_kernel(float* __restrict__ logits,
@@ -1601,7 +1868,10 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
                                                 int32_t eos_id,
                                                 int32_t eot_id,
                                                 VerifyAcceptResult* __restrict__ out_res,
-                                                TreeSpecDesc tree) {
+                                                TreeSpecDesc tree,
+                                                float spec_relaxed_tau,
+                                                float spec_relaxed_entropy,
+                                                bool greedy_relaxed) {
     constexpr uint32_t kMaxV = 16u;
     constexpr uint32_t kMaxK = 64u;
     __shared__ int32_t s_p_ids[kMaxV][kMaxK];
@@ -1612,7 +1882,8 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
     const uint32_t tid = threadIdx.x;  // 0..255
     const uint32_t wid = tid >> 5;     // 0..7
     const uint32_t lane = tid & 31u;   // 0..31
-    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+    const float inv_t = greedy_relaxed ? 1.0f : (1.0f / fmaxf(temperature, 1e-6f));
+    const float eff_top_p = greedy_relaxed ? 1.0f : top_p;
 
     // 1. All 8 warps build exact normalized target distributions p_0 .. p_{V-1} in parallel
     for (uint32_t r = wid; r < V; r += 8u) {
@@ -1630,11 +1901,11 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
             for (uint32_t i = 0u; i < eff_k; ++i) s_p_probs[r][i] *= inv_sum;
 
             uint32_t cut = eff_k;
-            if (top_p < 1.0f) {
+            if (eff_top_p < 1.0f) {
                 float cum = 0.0f;
                 for (uint32_t i = 0u; i < eff_k; ++i) {
                     cum += s_p_probs[r][i];
-                    if (cum >= top_p) {
+                    if (cum >= eff_top_p) {
                         cut = i + 1u;
                         break;
                     }
@@ -1719,6 +1990,19 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
             return 0.0;
         };
 
+        auto row_entropy = [&](uint32_t r) -> float {
+            const uint32_t pc = s_p_cnt[r];
+            float H = 0.0f;
+            for (uint32_t i = 0u; i < pc; ++i) {
+                const float pj = s_p_probs[r][i];
+                if (pj > 1e-12f) H -= pj * __logf(pj);
+            }
+            return H;
+        };
+        const bool relaxed = (spec_relaxed_tau > 0.0f);
+        const double relax_boost = relaxed ? exp(static_cast<double>(spec_relaxed_tau)) : 1.0;
+        const float greedy_ratio_min = relaxed ? expf(-spec_relaxed_tau) : 1.0f;
+
         auto sample_from_p = [&](uint32_t r, uint32_t sample_pos, uint32_t purpose, uint32_t sub_seq = 0u) -> int32_t {
             const uint32_t pc = s_p_cnt[r];
             double draw = static_cast<double>(ops::philox_u01(seed, sample_pos, purpose, sub_seq));
@@ -1781,7 +2065,101 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
         uint32_t rej_row = 0u;
 
         if (n_draft == 0u) {
-            bonus_tok = sample_from_p(0u, static_cast<uint32_t>(base_pos + 1), ops::kPhiloxBonus);
+            bonus_tok = greedy_relaxed
+                            ? s_p_ids[0][0]
+                            : sample_from_p(0u, static_cast<uint32_t>(base_pos + 1), ops::kPhiloxBonus);
+        } else if (greedy_relaxed) {
+            // Opt-in FLy entropy-gated relaxed greedy verification (EXTENSA_SPEC_RELAXED / --spec-relaxed):
+            // Exact argmax whenever H(p_i) < spec_relaxed_entropy; on high-entropy slots, accepts an
+            // in-support draft whose target probability is within exp(-tau) of top-1 (logit gap <= tau).
+            if (is_tree_mode) {
+                const uint32_t n = min(static_cast<uint32_t>(tree.n_nodes), V);
+                uint32_t u = 0u;
+                for (;;) {
+                    uint8_t cm = tree.child_mask[u] & static_cast<uint8_t>((1u << n) - 1u);
+                    const int32_t top1 = s_p_ids[u][0];
+                    uint32_t chosen_c = 0u;
+                    // Exact argmax child always takes priority
+                    for (uint8_t m = cm; m != 0u;) {
+                        const uint32_t c = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                        m &= static_cast<uint8_t>(~(1u << c));
+                        if (draft_ids[c - 1u] == top1) {
+                            chosen_c = c;
+                            break;
+                        }
+                    }
+                    if (chosen_c == 0u && relaxed && cm != 0u && row_entropy(u) >= spec_relaxed_entropy) {
+                        const float min_p = s_p_probs[u][0] * greedy_ratio_min;
+                        for (uint8_t m = cm; m != 0u;) {
+                            const uint32_t c = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                            m &= static_cast<uint8_t>(~(1u << c));
+                            const float pd = static_cast<float>(lookup_p(u, draft_ids[c - 1u]));
+                            if (pd > 0.0f && pd >= min_p) {
+                                chosen_c = c;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen_c != 0u) {
+                        u = chosen_c;
+                    } else {
+                        win_leaf = u;
+                        bonus_tok = top1;
+                        break;
+                    }
+                }
+                const uint32_t d = tree.depth[win_leaf];
+                matched = d;
+                accepted = d + 1u;
+                for (uint32_t k = 1u; k <= d; ++k) {
+                    const uint32_t node = tree.anc(win_leaf, k);
+                    const int32_t dt = draft_ids[node - 1u];
+                    win_tokens[k - 1u] = dt;
+                    if (dt == eos_id || dt == eot_id) {
+                        matched = k;
+                        accepted = k;
+                        win_leaf = tree.anc(win_leaf, k - 1u);
+                        stopped_on_eos = 1u;
+                        bonus_tok = -1;
+                        break;
+                    }
+                }
+                win_path_packed = tree.pack_path_to(win_leaf);
+                win_branch = (win_path_packed != 0ull) ? 1u : 0u;
+            } else {
+                for (uint32_t r = 0u; r < n_draft; ++r) {
+                    const int32_t d = draft_ids[r];
+                    const int32_t top1 = s_p_ids[r][0];
+                    if (d == top1) {
+                        ++matched;
+                        continue;
+                    }
+                    if (relaxed && row_entropy(r) >= spec_relaxed_entropy) {
+                        const float pd = static_cast<float>(lookup_p(r, d));
+                        if (pd > 0.0f && pd >= s_p_probs[r][0] * greedy_ratio_min) {
+                            ++matched;
+                            continue;
+                        }
+                    }
+                    bonus_tok = top1;
+                    break;
+                }
+                if (bonus_tok < 0) bonus_tok = s_p_ids[n_draft][0];
+                accepted = matched + 1u;
+                win_leaf = matched;
+                for (uint32_t i = 0u; i < matched; ++i) {
+                    const int32_t dt = draft_ids[i];
+                    if (i < 8u) win_tokens[i] = dt;
+                    if (dt == eos_id || dt == eot_id) {
+                        matched = i + 1u;
+                        accepted = i + 1u;
+                        win_leaf = i;
+                        stopped_on_eos = 1u;
+                        bonus_tok = -1;
+                        break;
+                    }
+                }
+            }
         } else if (is_tree_mode) {
             // Exact V<=8 Sequoia without-replacement + SpecTr-GBV / Traversal Verification (0% TVD drift!)
             const uint32_t n = min(static_cast<uint32_t>(tree.n_nodes), V);
@@ -1829,7 +2207,7 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
                 }
             };
 
-            if (use_block_verify) {
+            if (use_block_verify && !relaxed) {
                 // Iterative DFS SpecTr-GBV / Traversal Verification (Sun et al. Alg 6 + Sequoia)
                 init_node(0u, 1.0);
                 uint32_t u = 0u;
@@ -1886,7 +2264,11 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
                             if (s_p_ids[u][i] == xc) { wc = s_w[u][i]; break; }
                         }
                         const double qc = lookup_tree_q(c, xc);
-                        const double a = (qc > 0.0) ? fmin(1.0, wc / qc) : 0.0;
+                        double accept_scale = 1.0;
+                        if (relaxed && wc > 0.0 && row_entropy(u) >= spec_relaxed_entropy) {
+                            accept_scale = relax_boost;
+                        }
+                        const double a = (qc > 0.0) ? fmin(1.0, (wc * accept_scale) / qc) : 0.0;
                         const double U = static_cast<double>(
                             ops::philox_u01(seed, static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(tree.depth[u])),
                                             ops::kPhiloxTreeAccept, c));
@@ -1936,7 +2318,7 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
             }
         } else {
             // Linear path: Exact Token-Level Leviathan-Chen OR Sun et al. Block Verification
-            if (use_block_verify && has_stoch_draft) {
+            if (use_block_verify && has_stoch_draft && !relaxed) {
                 double rho[kMaxV + 1u];
                 rho[0] = 1.0;
                 for (uint32_t j = 0u; j < n_draft; ++j) {
@@ -1992,7 +2374,12 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
                     const int32_t d = draft_ids[r];
                     const double pd = lookup_p(r, d);
                     const double qd = lookup_q_sum_dev(draft_dists, draft_ids, has_stoch_draft, r, d);
-                    const double accept_prob = (qd > 0.0) ? fmin(1.0, pd / qd) : pd;
+                    double accept_scale = 1.0;
+                    if (relaxed && pd > 0.0 && row_entropy(r) >= spec_relaxed_entropy) {
+                        accept_scale = relax_boost;
+                    }
+                    const double accept_prob = (qd > 0.0) ? fmin(1.0, (pd * accept_scale) / qd)
+                                                          : fmin(1.0, pd * accept_scale);
                     if (static_cast<double>(ops::philox_u01(seed, sample_pos, ops::kPhiloxAccept)) < accept_prob) {
                         ++matched;
                     } else {
@@ -2489,6 +2876,12 @@ bool topk_batch_f32(const float* logits_dev,
     }
     auto cs = static_cast<cudaStream_t>(stream);
     auto* partials = static_cast<uint64_t*>(scratch_dev);
+    if (top_k <= kTop20Cap) {
+        topk20_batch_stage1_kernel<<<dim3(kArgmaxTiles, batch), 256u, 0, cs>>>(logits_dev, vocab, top_k, partials);
+        if (!check_launch("topk20_batch_stage1", err)) return false;
+        topk20_batch_stage2_kernel<<<batch, 256u, 0, cs>>>(partials, top_k, out_ids_dev, out_vals_dev);
+        return check_launch("topk20_batch_stage2", err);
+    }
     topk_batch_stage1_kernel<<<dim3(kArgmaxTiles, batch), 256u, 0, cs>>>(logits_dev, vocab, partials);
     if (!check_launch("topk_batch_stage1", err)) return false;
     topk_batch_stage2_kernel<<<batch, 256u, 0, cs>>>(partials, top_k, out_ids_dev, out_vals_dev);
@@ -2513,6 +2906,39 @@ bool apply_repetition_penalty_batch(float* logits_dev,
     return check_launch("apply_repetition_penalty_batch", err);
 }
 
+bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,
+                                       const float* tk_vals_dev,
+                                       uint32_t V,
+                                       uint32_t eff_k,
+                                       const int32_t* draft_ids_dev,
+                                       const DraftPosDist* draft_dists_dev,
+                                       bool has_stoch_draft,
+                                       bool use_block_verify,
+                                       float temperature,
+                                       float top_p,
+                                       uint64_t seed,
+                                       int32_t base_pos,
+                                       int32_t eos_id,
+                                       int32_t eot_id,
+                                       VerifyAcceptResult* out_res_dev,
+                                       void* stream,
+                                       std::string& err,
+                                       TreeSpecDesc tree,
+                                       float spec_relaxed_tau,
+                                       float spec_relaxed_entropy,
+                                       bool greedy_relaxed) {
+    if (V == 0u || V > 16u || eff_k == 0u || eff_k > 64u) {
+        err = "verify_accept_stochastic_batch requires 1 <= V <= 16 and 1 <= eff_k <= 64";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    verify_accept_stochastic_kernel<<<1u, 256u, 0, cs>>>(
+        tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,
+        has_stoch_draft, use_block_verify, temperature, top_p, seed, base_pos,
+        eos_id, eot_id, out_res_dev, tree, spec_relaxed_tau, spec_relaxed_entropy, greedy_relaxed);
+    return check_launch("verify_accept_stochastic_batch", err);
+}
+
 bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,
                                     const float* tk_vals_dev,
                                     uint32_t V,
@@ -2531,16 +2957,10 @@ bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,
                                     void* stream,
                                     std::string& err,
                                     TreeSpecDesc tree) {
-    if (V == 0u || V > 16u || eff_k == 0u || eff_k > 64u) {
-        err = "verify_accept_stochastic_batch requires 1 <= V <= 16 and 1 <= eff_k <= 64";
-        return false;
-    }
-    auto cs = static_cast<cudaStream_t>(stream);
-    verify_accept_stochastic_kernel<<<1u, 256u, 0, cs>>>(
+    return verify_accept_stochastic_batch_ex(
         tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,
         has_stoch_draft, use_block_verify, temperature, top_p, seed, base_pos,
-        eos_id, eot_id, out_res_dev, tree);
-    return check_launch("verify_accept_stochastic_batch", err);
+        eos_id, eot_id, out_res_dev, stream, err, tree, 0.0f, 1.2f, false);
 }
 
 bool test_philox_u01_gpu(uint64_t seed,

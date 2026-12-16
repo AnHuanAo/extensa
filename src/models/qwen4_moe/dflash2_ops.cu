@@ -112,12 +112,23 @@ __global__ void bf16_to_f32_rmsnorm_kernel(const uint16_t* __restrict__ in,
     ::extensa::pdl_wait();
     float reg[8];
     float sq = 0.0f;
-    uint32_t k = 0u;
-    for (uint32_t c = tid; c < cols; c += 256u, ++k) {
-        const float v = bf16_to_f32_dev(ir[c]);
-        fr[c] = v;
-        if (k < 8u) reg[k] = v;
-        sq = fmaf(v, v, sq);
+    if (cols <= 2048u) {
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t c = tid + k * 256u;
+            if (c < cols) {
+                const float v = bf16_to_f32_dev(ir[c]);
+                fr[c] = v;
+                reg[k] = v;
+                sq = fmaf(v, v, sq);
+            }
+        }
+    } else {
+        for (uint32_t c = tid; c < cols; c += 256u) {
+            const float v = bf16_to_f32_dev(ir[c]);
+            fr[c] = v;
+            sq = fmaf(v, v, sq);
+        }
     }
     __shared__ float smem[8];
     sq = warp_sum(sq);
@@ -130,10 +141,16 @@ __global__ void bf16_to_f32_rmsnorm_kernel(const uint16_t* __restrict__ in,
     }
     __syncthreads();
     const float inv = smem[0];
-    k = 0u;
-    for (uint32_t c = tid; c < cols; c += 256u, ++k) {
-        const float v = (k < 8u) ? reg[k] : fr[c];
-        nr[c] = v * inv * w[c];
+    if (cols <= 2048u) {
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t c = tid + k * 256u;
+            if (c < cols) nr[c] = reg[k] * inv * w[c];
+        }
+    } else {
+        for (uint32_t c = tid; c < cols; c += 256u) {
+            nr[c] = fr[c] * inv * w[c];
+        }
     }
     ::extensa::pdl_trigger();
 }
@@ -1989,21 +2006,39 @@ __global__ void topk_merge_kernel(uint32_t vocab,
     ::extensa::pdl_trigger();
 }
 
+// Unpack 8 BF16 values from a 16-byte uint4 load and accumulate dot product against s_ph[r0..r0+7]
+// with zero local-stack array spills (portable across sm_75..sm_120a).
+__device__ __forceinline__ float df2_dot8_bf16_u4(const uint4 raw, const float* __restrict__ s_ph, uint32_t r0) {
+    float dot = 0.0f;
+    dot = fmaf(s_ph[r0 + 0u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.x & 0xFFFFu))), dot);
+    dot = fmaf(s_ph[r0 + 1u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.x >> 16))), dot);
+    dot = fmaf(s_ph[r0 + 2u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.y & 0xFFFFu))), dot);
+    dot = fmaf(s_ph[r0 + 3u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.y >> 16))), dot);
+    dot = fmaf(s_ph[r0 + 4u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.z & 0xFFFFu))), dot);
+    dot = fmaf(s_ph[r0 + 5u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.z >> 16))), dot);
+    dot = fmaf(s_ph[r0 + 6u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.w & 0xFFFFu))), dot);
+    dot = fmaf(s_ph[r0 + 7u], __bfloat162float(__ushort_as_bfloat16(static_cast<uint16_t>(raw.w >> 16))), dot);
+    return dot;
+}
+
 // 1-block x 512-thread (16-warp) Parallel GPU Lazy Rank-256 Bilinear Candidate Path Selector:
 // Each warp `c` handles candidate `c` in parallel with 128-bit coalesced PCIe loads (8 BF16/lane),
-// issuing all 16 successor rows concurrently instead of serially!
-__global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
-                                           const float* __restrict__ cand_lp,
-                                           const float* __restrict__ sel_h,
-                                           const uint16_t* __restrict__ pred_cb,
-                                           const uint16_t* __restrict__ succ_cb,
-                                           const int32_t* __restrict__ anchor_tok_dev,
-                                           uint32_t n_pos,
-                                           uint32_t top_k,
-                                           uint32_t vocab_size,
-                                           int32_t* __restrict__ out_tokens,
-                                           float* __restrict__ out_probs,
-                                           uint32_t alt_cont_steps) {
+// prefetching slot p+1's 16 successor rows concurrently with slot p's pred_cb row load (qwengine 2.0 057977c!).
+__global__ void __launch_bounds__(512, 1)
+dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
+                           const float* __restrict__ cand_lp,
+                           const float* __restrict__ sel_h,
+                           const uint16_t* __restrict__ pred_cb,
+                           const uint16_t* __restrict__ succ_cb,
+                           const int32_t* __restrict__ anchor_tok_dev,
+                           uint32_t n_pos,
+                           uint32_t top_k,
+                           uint32_t vocab_size,
+                           int32_t* __restrict__ out_tokens,
+                           float* __restrict__ out_probs,
+                           uint32_t alt_cont_steps,
+                           float* __restrict__ out_conf,
+                           float* __restrict__ out_conf_exp) {
     const uint32_t tid = threadIdx.x;   // 0..511
     const uint32_t warp = tid >> 5;     // 0..15 (candidate index)
     const uint32_t lane = tid & 31u;    // 0..31 (8 rank dims per lane = 256)
@@ -2017,7 +2052,31 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
     ::extensa::pdl_wait();
     if (tid == 0u) s_alt_prev = -1;
     int32_t prev = *anchor_tok_dev;
+
+    // Issue all 16 candidates' slot-0 successor loads up front across all 16 warps!
+    int32_t cid_cur = 0;
+    uint4 succ_cur = make_uint4(0u, 0u, 0u, 0u);
+    float lp_cur = 0.0f;
+    if (warp < top_k) {
+        cid_cur = cand_ids[warp];
+        const uint32_t cid_u =
+            (cid_cur >= 0 && static_cast<uint32_t>(cid_cur) < vocab_size) ? static_cast<uint32_t>(cid_cur) : 0u;
+        succ_cur = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
+        if (lane == 0u) lp_cur = cand_lp[warp];
+    }
+
     for (uint32_t p = 0; p < n_pos; ++p) {
+        // Prefetch slot p+1's successor rows in parallel with slot p's pred_cb load!
+        int32_t cid_next = 0;
+        uint4 succ_next = make_uint4(0u, 0u, 0u, 0u);
+        float lp_next = 0.0f;
+        if (p + 1u < n_pos && warp < top_k) {
+            cid_next = cand_ids[static_cast<size_t>(p + 1u) * top_k + warp];
+            const uint32_t next_u =
+                (cid_next >= 0 && static_cast<uint32_t>(cid_next) < vocab_size) ? static_cast<uint32_t>(cid_next) : 0u;
+            succ_next = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(next_u) * 256u)[lane];
+            if (lane == 0u) lp_next = cand_lp[static_cast<size_t>(p + 1u) * top_k + warp];
+        }
         if (tid < 256u) {
             const uint32_t prev_u =
                 (prev >= 0 && static_cast<uint32_t>(prev) < vocab_size) ? static_cast<uint32_t>(prev) : 0u;
@@ -2026,29 +2085,12 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
         }
         __syncthreads();
 
-        // All 16 warps concurrently fetch their candidate's 256 BF16 row (16 bytes/lane = 128-bit uint4!)
         if (warp < top_k) {
-            const int32_t cid = cand_ids[static_cast<size_t>(p) * top_k + warp];
-            const uint32_t cid_u =
-                (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
-            const uint4 raw = reinterpret_cast<const uint4*>(
-                succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
-            const uint32_t r0 = lane * 8u;
-            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-            float dot = 0.0f;
-#pragma unroll
-            for (uint32_t j = 0; j < 4u; ++j) {
-                const uint16_t lo = static_cast<uint16_t>(words[j] & 0xFFFFu);
-                const uint16_t hi = static_cast<uint16_t>(words[j] >> 16);
-                dot += s_ph[r0 + j * 2u] * __bfloat162float(__ushort_as_bfloat16(lo));
-                dot += s_ph[r0 + j * 2u + 1u] * __bfloat162float(__ushort_as_bfloat16(hi));
-            }
-            dot = warp_sum(dot);
+            const float dot = warp_sum(df2_dot8_bf16_u4(succ_cur, s_ph, lane * 8u));
             if (lane == 0u) {
-                const float lp = cand_lp[static_cast<size_t>(p) * top_k + warp];
-                s_score[warp] = lp + dot;
-                s_lp[warp] = lp;
-                s_cid[warp] = cid;
+                s_score[warp] = lp_cur + dot;
+                s_lp[warp] = lp_cur;
+                s_cid[warp] = cid_cur;
             }
         }
         __syncthreads();
@@ -2080,6 +2122,13 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
             }
             out_tokens[p] = best_id;
             if (out_probs != nullptr) out_probs[p] = expf(fminf(0.0f, best_lp));
+            if (out_conf != nullptr || out_conf_exp != nullptr) {
+                float z = 0.0f;
+                for (uint32_t c = 0u; c < top_k; ++c) z += expf(s_score[c] - best_score);
+                const float p_max = (z > 0.0f) ? (1.0f / z) : 1.0f;
+                if (out_conf != nullptr) out_conf[p] = p_max;
+                if (out_conf_exp != nullptr) out_conf_exp[p] = p_max;
+            }
             if (p == 0u) {
                 out_tokens[n_pos] = second_id;
                 if (out_probs != nullptr) {
@@ -2091,6 +2140,11 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
         }
         __syncthreads();
         prev = s_prev;
+        if (p + 1u < n_pos) {
+            cid_cur = cid_next;
+            succ_cur = succ_next;
+            lp_cur = lp_next;
+        }
     }
 
     // Phase 10B (opt-in): Walk up to `alt_cont_steps` (<= 2) Markov Branch-B steps starting from pos-0 runner-up!
@@ -2120,17 +2174,7 @@ __global__ void dflash2_lazy_select_kernel(const int32_t* __restrict__ cand_ids,
                     (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
                 const uint4 raw = reinterpret_cast<const uint4*>(
                     succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
-                const uint32_t r0 = lane * 8u;
-                const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-                float dot = 0.0f;
-#pragma unroll
-                for (uint32_t j = 0; j < 4u; ++j) {
-                    const uint16_t lo = static_cast<uint16_t>(words[j] & 0xFFFFu);
-                    const uint16_t hi = static_cast<uint16_t>(words[j] >> 16);
-                    dot += s_ph[r0 + j * 2u] * __bfloat162float(__ushort_as_bfloat16(lo));
-                    dot += s_ph[r0 + j * 2u + 1u] * __bfloat162float(__ushort_as_bfloat16(hi));
-                }
-                dot = warp_sum(dot);
+                const float dot = warp_sum(df2_dot8_bf16_u4(raw, s_ph, lane * 8u));
                 if (lane == 0u) {
                     const float lp = cand_lp[static_cast<size_t>(p) * top_k + warp];
                     s_score[warp] = lp + dot;
@@ -2196,7 +2240,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                            float* __restrict__ out_probs,
                            DraftPosDist* __restrict__ out_dists,
                            const DraftTreeConfig* __restrict__ tree_cfg_dev,
-                           TreeSpecDesc* __restrict__ out_tree_dev) {
+                           TreeSpecDesc* __restrict__ out_tree_dev,
+                           float* __restrict__ out_conf,
+                           float* __restrict__ out_conf_exp) {
     const uint32_t tid = threadIdx.x;   // 0..511
     const uint32_t warp = tid >> 5;     // 0..15
     const uint32_t lane = tid & 31u;    // 0..31
@@ -2214,6 +2260,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ int32_t s_qk_ids[DraftPosDist::kMaxK];
     __shared__ TreeSpecDesc s_tree;
     __shared__ int32_t s_node_tok[TreeSpecDesc::kMaxNodes];
+    __shared__ uint32_t s_kids[TreeSpecDesc::kMaxNodes];
+    __shared__ uint8_t s_parents[TreeSpecDesc::kMaxNodes];
+    __shared__ float s_top4_nom[4];
     __shared__ int32_t s_anc_toks[16];
     __shared__ uint32_t s_anc_cnt;
     __shared__ uint32_t s_eval_u;
@@ -2222,13 +2271,16 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ uint32_t s_should_run;
 
     ::extensa::pdl_wait();
-    const DraftStochParams sp = *params;
-    const uint32_t eff_k = min(max(sp.eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
-    const bool kcand32 = ((sp.flags & 1u) != 0u);
+    // Avoid copying DraftStochParams (64 B) onto every thread's local stack (qwengine 057977c!).
+    const uint32_t eff_k = min(max(params->eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
+    const uint32_t sp_flags = params->flags;
+    const bool kcand32 = ((sp_flags & 1u) != 0u);
     const uint32_t n_bi = kcand32 ? min(eff_k, 32u) : min(eff_k, 16u);
-    const float target_t = fmaxf(sp.target_temp, 1e-4f);
+    const float target_t = fmaxf(params->target_temp, 1e-4f);
     const float inv_target_t = 1.0f / target_t;
-    const bool has_rp = (sp.rep_penalty != 1.0f);
+    const float rep_penalty = params->rep_penalty;
+    const uint32_t n_pen = params->n_pen;
+    const bool has_rp = (rep_penalty != 1.0f);
     const bool tree_mode = (tree_cfg_dev != nullptr && tree_cfg_dev->tree_enabled != 0u);
 
     uint32_t linear_step = 0u;
@@ -2308,17 +2360,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             const uint32_t cid_u =
                 (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
             const uint4 raw = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
-            const uint32_t r0 = lane * 8u;
-            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-            float dot = 0.0f;
-#pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                const uint16_t lo = static_cast<uint16_t>(words[j] & 0xFFFFu);
-                const uint16_t hi = static_cast<uint16_t>(words[j] >> 16);
-                dot += s_ph[r0 + j * 2u] * __bfloat162float(__ushort_as_bfloat16(lo));
-                dot += s_ph[r0 + j * 2u + 1u] * __bfloat162float(__ushort_as_bfloat16(hi));
-            }
-            dot = warp_sum(dot);
+            const float dot = warp_sum(df2_dot8_bf16_u4(raw, s_ph, lane * 8u));
             if (lane == 0u) s_dot[c] = dot;
         }
         __syncthreads();
@@ -2328,8 +2370,8 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + tid];
             float lp = cand_lp[static_cast<size_t>(p) * cand_stride + tid];
             if (has_rp && cid >= 0) {
-                uint32_t cnt = (pen_ids != nullptr && sp.n_pen > 0u)
-                                   ? lookup_pen_count_dev(pen_ids, pen_counts, sp.n_pen, cid)
+                uint32_t cnt = (pen_ids != nullptr && n_pen > 0u)
+                                   ? lookup_pen_count_dev(pen_ids, pen_counts, n_pen, cid)
                                    : 0u;
                 const uint32_t ac = s_anc_cnt;
                 for (uint32_t prev_i = 0u; prev_i < ac; ++prev_i) {
@@ -2339,7 +2381,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     const float lse = (cand_lse != nullptr) ? cand_lse[p] : 0.0f;
                     float z = lp + lse;
                     for (uint32_t r = 0u; r < cnt; ++r) {
-                        z = (z > 0.0f) ? __fdiv_rn(z, sp.rep_penalty) : __fmul_rn(z, sp.rep_penalty);
+                        z = (z > 0.0f) ? __fdiv_rn(z, rep_penalty) : __fmul_rn(z, rep_penalty);
                     }
                     lp = z - lse;
                 }
@@ -2392,11 +2434,13 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 if (pi > 1e-7f) H_p -= pi * logf(pi);
             }
 
-            // B1: Select causal calibrated draft temperature multiplier (separate p=0 vs p>=1)
-            const float b_lo = (p == 0u) ? sp.beta_low_h : sp.beta_low_h_p1;
-            const float b_hi = (p == 0u) ? sp.beta_high_h : sp.beta_high_h_p1;
-            float mult = (sp.fixed_mult > 0.0f) ? sp.fixed_mult : ((H_p < 1.2f) ? b_lo : b_hi);
-            mult = fminf(1.25f, fmaxf(0.35f, mult));
+            // Draft temperature scaling: fixed_mult (qwengine 0.6 shaping or explicit override) or causal B1 stratum
+            const float sp_fixed_mult = params->fixed_mult;
+            const float b_lo = (p == 0u) ? params->beta_low_h : params->beta_low_h_p1;
+            const float b_hi = (p == 0u) ? params->beta_high_h : params->beta_high_h_p1;
+            const float mult = (sp_fixed_mult > 0.0f)
+                                   ? fminf(2.0f, fmaxf(0.1f, sp_fixed_mult))
+                                   : fminf(1.25f, fmaxf(0.35f, (H_p < 1.2f) ? b_lo : b_hi));
             const float inv_dt = 1.0f / fmaxf(mult * target_t, 1e-4f);
 
             float* probs = s_probs;
@@ -2409,11 +2453,12 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             for (uint32_t i = 0u; i < eff_k; ++i) probs[i] *= inv_sum;
 
             uint32_t cut = eff_k;
-            if (sp.top_p < 1.0f) {
+            const float sp_top_p = params->top_p;
+            if (sp_top_p < 1.0f) {
                 float cum = 0.0f;
                 for (uint32_t i = 0u; i < eff_k; ++i) {
                     cum += probs[i];
-                    if (cum >= sp.top_p) {
+                    if (cum >= sp_top_p) {
                         cut = i + 1u;
                         break;
                     }
@@ -2485,8 +2530,8 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     }
                 }
 
-                const uint32_t sample_pos = static_cast<uint32_t>(sp.base_pos + 1 + static_cast<int32_t>(p));
-                float draw = ops::philox_u01(sp.seed, sample_pos, ops::kPhiloxDraft);
+                const uint32_t sample_pos = static_cast<uint32_t>(params->base_pos + 1 + static_cast<int32_t>(p));
+                float draw = ops::philox_u01(params->seed, sample_pos, ops::kPhiloxDraft);
                 uint32_t pick = cut - 1u;
                 for (uint32_t i = 0u; i < cut; ++i) {
                     draw -= probs[i];
@@ -2500,6 +2545,12 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 if (out_probs != nullptr) {
                     // B2 fix: emit entropy-calibrated expected acceptance alpha_hat(H_p) (consistent with CPU selector)
                     out_probs[p] = kcand32 ? alpha_hat : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
+                }
+                if (out_conf != nullptr) out_conf[p] = probs[pick];
+                if (out_conf_exp != nullptr) {
+                    float q2 = 0.0f;
+                    for (uint32_t i = 0u; i < cut; ++i) q2 = fmaf(probs[i], probs[i], q2);
+                    out_conf_exp[p] = q2;
                 }
                 if (p == 0u) {
                     int32_t alt_id = -1;
@@ -2517,21 +2568,18 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             } else {
                 // C1: Tree mode — select optimal V<=8 topology at root, then sample siblings WITHOUT REPLACEMENT!
                 if (cur_u == 0u) {
-                    float top4_nom[4]{};
                     const uint32_t t4 = min(eff_k, 4u);
-                    for (uint32_t i = 0u; i < t4; ++i) top4_nom[i] = probs_nom[i] * inv_nom;
-                    DraftTreeConfig local_cfg = *tree_cfg_dev;
-                    local_cfg.max_nodes = min(local_cfg.max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
-                    if (local_cfg.max_nodes < 2u) local_cfg.max_nodes = 2u;
-                    s_tree = select_optimal_tree_topology(local_cfg, H_p, top4_nom, t4);
+                    for (uint32_t i = 0u; i < 4u; ++i) s_top4_nom[i] = (i < t4) ? (probs_nom[i] * inv_nom) : 0.0f;
+                    uint32_t max_nodes_clamped = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
+                    if (max_nodes_clamped < 2u) max_nodes_clamped = 2u;
+                    s_tree = select_optimal_tree_topology(*tree_cfg_dev, H_p, s_top4_nom, t4, max_nodes_clamped);
                 }
 
-                // Collect stochastic children of cur_u in topological order
-                uint32_t kids[TreeSpecDesc::kMaxNodes];
+                // Collect stochastic children of cur_u in topological order (SMEM s_kids avoids local stack spill)
                 uint32_t n_kids = 0u;
                 uint8_t km = static_cast<uint8_t>(s_tree.child_mask[cur_u] & static_cast<uint8_t>(~s_tree.det_mask));
                 for (uint32_t c = 1u; c < s_tree.n_nodes; ++c) {
-                    if ((km >> c) & 1u) kids[n_kids++] = c;
+                    if ((km >> c) & 1u) s_kids[n_kids++] = c;
                 }
 
                 float* q_rem = s_q_rem;
@@ -2540,7 +2588,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 uint64_t used_mask = 0ull;
 
                 for (uint32_t k = 0u; k < n_kids; ++k) {
-                    const uint32_t c = kids[k];
+                    const uint32_t c = s_kids[k];
                     const uint32_t d_idx = c - 1u;
                     if (rem_sum > 1e-7f) {
                         const float inv_r = 1.0f / rem_sum;
@@ -2574,9 +2622,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                                 }
                             }
                             const uint32_t sample_pos =
-                                static_cast<uint32_t>(sp.base_pos + 1 + static_cast<int32_t>(p));
+                                static_cast<uint32_t>(params->base_pos + 1 + static_cast<int32_t>(p));
                             const uint32_t sub_seq = (k == 0u && c == p + 1u) ? 0u : c;
-                            float draw = ops::philox_u01(sp.seed, sample_pos, ops::kPhiloxDraft, sub_seq);
+                            float draw = ops::philox_u01(params->seed, sample_pos, ops::kPhiloxDraft, sub_seq);
                             uint32_t pick = dc - 1u;
                             for (uint32_t i = 0u; i < dc; ++i) {
                                 draw -= qk_probs[i];
@@ -2590,6 +2638,12 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                             s_node_tok[c] = chosen_id;
                             out_tokens[d_idx] = chosen_id;
                             if (out_probs != nullptr) out_probs[d_idx] = alpha_hat;
+                            if (out_conf != nullptr) out_conf[d_idx] = qk_probs[pick];
+                            if (out_conf_exp != nullptr) {
+                                float q2 = 0.0f;
+                                for (uint32_t i = 0u; i < dc; ++i) q2 = fmaf(qk_probs[i], qk_probs[i], q2);
+                                out_conf_exp[d_idx] = q2;
+                            }
                             rem_sum -= q_rem[orig_i];
                             q_rem[orig_i] = 0.0f;
                             for (uint32_t i = 0u; i < eff_k; ++i) {
@@ -2618,6 +2672,8 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     s_node_tok[c] = fb_id;
                     out_tokens[d_idx] = fb_id;
                     if (out_probs != nullptr) out_probs[d_idx] = 0.25f;
+                    if (out_conf != nullptr) out_conf[d_idx] = 0.0f;
+                    if (out_conf_exp != nullptr) out_conf_exp[d_idx] = 0.0f;
                     if (out_dists != nullptr) {
                         DraftPosDist& dist = out_dists[d_idx];
                         dist.count = 1u;
@@ -2655,8 +2711,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                         }
                         if (!already_root) {
                             const uint32_t sam_len = min(tree_cfg_dev->sam_alt_len, 3u);
-                            uint8_t parents[TreeSpecDesc::kMaxNodes]{};
-                            for (uint32_t i = 0u; i < s_tree.n_nodes; ++i) parents[i] = s_tree.parent[i];
+                            for (uint32_t i = 0u; i < TreeSpecDesc::kMaxNodes; ++i) {
+                                s_parents[i] = (i < s_tree.n_nodes) ? s_tree.parent[i] : 0u;
+                            }
                             uint8_t det_m = s_tree.det_mask;
                             uint32_t b = s_tree.n_nodes;
                             uint32_t take = 0u;
@@ -2685,11 +2742,13 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                                         take = k;
                                         break;
                                     }
-                                    parents[node] = (k == 0u) ? 0u : static_cast<uint8_t>(node - 1u);
+                                    s_parents[node] = (k == 0u) ? 0u : static_cast<uint8_t>(node - 1u);
                                     det_m |= static_cast<uint8_t>(1u << node);
                                     s_node_tok[node] = sid;
                                     out_tokens[node - 1u] = sid;
                                     if (out_probs != nullptr) out_probs[node - 1u] = 0.55f;
+                                    if (out_conf != nullptr) out_conf[node - 1u] = 0.55f;
+                                    if (out_conf_exp != nullptr) out_conf_exp[node - 1u] = 0.55f;
                                     if (out_dists != nullptr) {
                                         DraftPosDist& dist = out_dists[node - 1u];
                                         dist.count = 1u;
@@ -2700,7 +2759,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                                     }
                                 }
                                 if (take > 0u) {
-                                    s_tree = TreeSpecDesc::from_parents(b + take, parents, det_m);
+                                    s_tree = TreeSpecDesc::from_parents(b + take, s_parents, det_m);
                                 }
                             }
                         }
@@ -3079,7 +3138,9 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
                                 float* out_probs_dev,
                                 void* stream,
                                 std::string& err,
-                                uint32_t alt_cont_steps) {
+                                uint32_t alt_cont_steps,
+                                float* out_conf_dev,
+                                float* out_conf_exp_dev) {
     if (rank != 256u || top_k > 16u) {
         err = "lazy_select_candidate_path currently requires rank == 256 and top_k <= 16";
         return false;
@@ -3088,7 +3149,8 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
     return ::extensa::pdl_launch("dflash2_lazy_select", err, dflash2_lazy_select_kernel,
                                  dim3(1u), dim3(512u), 0, static_cast<cudaStream_t>(stream),
                                  cand_ids_dev, cand_lp_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
-                                 n_pos, top_k, vocab_size, out_tokens_dev, out_probs_dev, alt_cont_steps);
+                                 n_pos, top_k, vocab_size, out_tokens_dev, out_probs_dev, alt_cont_steps,
+                                 out_conf_dev, out_conf_exp_dev);
 }
 
 bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
@@ -3111,7 +3173,9 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 void* stream,
                                 std::string& err,
                                 const DraftTreeConfig* tree_cfg_dev,
-                                TreeSpecDesc* out_tree_dev) {
+                                TreeSpecDesc* out_tree_dev,
+                                float* out_conf_dev,
+                                float* out_conf_exp_dev) {
     if (rank != 256u || cand_stride == 0u || cand_stride > DraftPosDist::kMaxK) {
         err = "lazy_sample_candidate_path requires rank == 256 and 1 <= cand_stride <= 64";
         return false;
@@ -3121,7 +3185,8 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                  dim3(1u), dim3(512u), 0, static_cast<cudaStream_t>(stream),
                                  cand_ids_dev, cand_lp_dev, cand_lse_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
                                  stoch_params_dev, pen_ids_dev, pen_counts_dev, n_pos, cand_stride, vocab_size,
-                                 out_tokens_dev, out_probs_dev, out_dists_dev, tree_cfg_dev, out_tree_dev);
+                                 out_tokens_dev, out_probs_dev, out_dists_dev, tree_cfg_dev, out_tree_dev,
+                                 out_conf_dev, out_conf_exp_dev);
 }
 
 bool draft_lmhead_hi4_batch(const ops::Q6Matrix& w,

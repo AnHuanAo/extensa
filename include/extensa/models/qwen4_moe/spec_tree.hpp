@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 #ifdef __CUDACC__
 #define EXTENSA_TREE_HD __host__ __device__ __forceinline__
@@ -11,11 +12,38 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Runtime A/B/B/A env toggles (all default ON = 1, read dynamically so harnesses/tests can flip them cleanly).
+// Runtime A/B/B/A env toggles (read dynamically so harnesses/tests can flip them cleanly).
 bool stoch_calib_enabled();    // EXTENSA_STOCH_CALIB (default 1): B1 0.45f fix + dual-stratum 7-warp calibration
-bool stoch_kcand32_enabled();  // EXTENSA_STOCH_KCAND32 (default 1): B2 out_probs fix + k_cand=32 + stochastic SAM Branch B
-bool stoch_tree_enabled();     // EXTENSA_STOCH_TREE (default 1): C1 V<=8 Sequoia+SpecTr-GBV tree + C2 zero-sync/graph-fused commit
+bool stoch_kcand32_enabled();  // EXTENSA_STOCH_KCAND32 (default 0): k_cand=32 (keep 16 by default)
+bool stoch_tree_enabled();     // EXTENSA_STOCH_TREE (default 0): C1 V<=8 Sequoia+SpecTr-GBV tree (fixed, ready for A/B)
 bool stoch_ema_enabled();      // EXTENSA_STOCH_EMA (default = stoch_calib_enabled())
+
+// qwengine 2.0 strictly-lossless speculative breakthroughs (default ON, toggleable for A/B/B/A gating):
+bool draft_shaping_enabled();     // EXTENSA_DRAFT_SHAPING (default 1): 0.6 temp scale + 0.9 top-p on k_cand=16
+float draft_shaping_scale();      // EXTENSA_DRAFT_SCALE (default 0.6)
+float draft_shaping_top_p();      // EXTENSA_DRAFT_TOPP (default 0.9)
+bool causal_trim_enabled();       // EXTENSA_CAUSAL_TRIM (default 1): causal prefix-confidence verify trim
+float causal_trim_tau(bool greedy);  // EXTENSA_TRIM_TAU (0.35 sampled) / EXTENSA_TRIM_TAU_GREEDY (0.25 greedy)
+uint32_t causal_trim_kmin();      // EXTENSA_TRIM_KMIN (default 2 drafts -> V>=3; kmin=1 -> V>=2)
+
+// Causal prefix-confidence verify window trim (100% lossless, zero lookahead bias):
+// Verifies draft slot j only while prod_{i<j} conf[i] * conf_expected[j] >= tau,
+// keeping at least kmin drafts (clamped to max_V - 1).
+uint32_t compute_causal_trim_window(const float* conf,
+                                    const float* conf_expected,
+                                    uint32_t max_V,
+                                    bool greedy,
+                                    float tau_override = -1.0f,
+                                    uint32_t kmin_override = 0u);
+
+// Opt-in FLy entropy-gated relaxed speculation (EXTENSA_SPEC_RELAXED=0 / --spec-relaxed, STRICTLY OFF by default).
+struct SpecRelaxedConfig {
+    float tau{0.0f};
+    float min_entropy{1.2f};
+    bool enabled() const { return tau > 0.0f; }
+};
+bool parse_spec_relaxed_spec(const char* raw, SpecRelaxedConfig& out);
+SpecRelaxedConfig spec_relaxed_from_env();
 
 // B1 widened 7-warp counterfactual draft temperature multiplier grid.
 inline constexpr uint32_t kStochBetaGridSize = 7u;
@@ -87,6 +115,19 @@ struct alignas(8) TreeSpecDesc {
             packed |= (static_cast<uint64_t>(anc(leaf, k) & 0xFFu) << (8u * k));
         }
         return packed;
+    }
+
+    // Convert byte-packed root->leaf path (8 bits/node) to 4-bit nibble packing required by
+    // ops_gdn.cu's gdn_commit_all_layers[_f16]_inline kernels (node indices 0..15).
+    EXTENSA_TREE_HD static uint64_t pack_path_nibbles(uint64_t byte_packed, uint32_t count) {
+        if (byte_packed == 0ull || count == 0u) return 0ull;
+        const uint32_t lim = (count > 8u) ? 8u : count;
+        uint64_t nib = 0ull;
+        for (uint32_t k = 0u; k < lim; ++k) {
+            const uint64_t r = (byte_packed >> (8u * k)) & 0xFull;
+            nib |= (r << (4u * k));
+        }
+        return nib;
     }
 
     // Build a valid TreeSpecDesc from topological parent array `parents[0..n-1]` (parent[0]=0, parent[t] < t).
@@ -211,17 +252,21 @@ struct alignas(16) DraftTreeConfig {
 EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig& cfg,
                                                           float H0,
                                                           const float* root_top_probs,
-                                                          uint32_t root_top_cnt) {
-    const uint32_t max_n = (cfg.max_nodes > TreeSpecDesc::kMaxNodes)
+                                                          uint32_t root_top_cnt,
+                                                          uint32_t max_nodes_override = 0u) {
+    const uint32_t raw_max = (max_nodes_override > 0u && max_nodes_override < cfg.max_nodes)
+                                 ? max_nodes_override
+                                 : cfg.max_nodes;
+    const uint32_t max_n = (raw_max > TreeSpecDesc::kMaxNodes)
                                ? TreeSpecDesc::kMaxNodes
-                               : ((cfg.max_nodes < 2u) ? 2u : cfg.max_nodes);
+                               : ((raw_max < 2u) ? 2u : raw_max);
     const uint32_t min_n = (cfg.min_nodes < 2u) ? 2u : ((cfg.min_nodes > max_n) ? max_n : cfg.min_nodes);
     if (!cfg.tree_enabled || max_n <= 2u) {
         return TreeSpecDesc::make_linear(max_n);
     }
 
     // Calibrated root acceptance probability alpha_0 and sibling marginal capture estimates
-    const float alpha_h0 = fminf(0.98f, fmaxf(0.22f, 1.0f - 0.14f * H0));
+    const float alpha_h0 = fminf(0.98f, fmaxf(0.22f, 1.0f - 0.16f * H0));
     const float a0_base = fminf(0.98f, fmaxf(0.20f, 0.55f * alpha_h0 + 0.45f * cfg.sigma[0]));
 
     // Root top-k nominal probabilities (sorted descending) guide how much probability mass siblings capture!
@@ -239,18 +284,20 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
         rp[3] = rem * 0.15f;
     }
 
-    // Marginal capture probability for the j-th root sibling under without-replacement Sequoia sampling:
-    // Sibling 0 captures ~a0_base; each subsequent sibling j >= 1 captures a calibrated fraction of remaining mass
-    // weighted by nominal runner-up density rp[j], scaled so cumulative root capture never exceeds 0.98.
+    // Realistic marginal capture probability for the j-th root sibling under without-replacement Sequoia:
+    // Sibling j >= 1 only fires on the rejected residual (1 - a0_base), capturing a conditional fraction
+    // proportional to rp[j] / (1 - sum_{k<j} rp[k]) (never double-counting mass already accepted).
     float root_sib_cap[4]{};
     root_sib_cap[0] = a0_base;
-    float rem_mass = fmaxf(0.0f, 0.98f - root_sib_cap[0]);
+    float rem_mass = fmaxf(0.0f, 0.96f - root_sib_cap[0]);
+    float cum_rp = rp[0];
     for (uint32_t j = 1u; j < 4u; ++j) {
-        // At higher entropy, without-replacement siblings rescue significantly more residual probability mass.
-        const float density_boost = fminf(1.0f, rp[j] * (1.35f + 0.15f * H0));
-        const float cap = fminf(rem_mass * 0.65f, fmaxf(rp[j] * 0.85f, rem_mass * density_boost));
+        const float denom = fmaxf(0.15f, 1.0f - cum_rp);
+        const float frac = fminf(0.65f, (rp[j] / denom) * (1.0f + 0.15f * H0));
+        const float cap = rem_mass * frac;
         root_sib_cap[j] = fminf(rem_mass, cap);
         rem_mass = fmaxf(0.0f, rem_mass - root_sib_cap[j]);
+        cum_rp = fminf(0.99f, cum_rp + rp[j]);
     }
 
     // Depth-d continuation acceptance probability (first child) and depth-2 sibling capture
@@ -259,11 +306,12 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
         const float s = (d < 8u) ? cfg.sigma[d] : 0.40f;
         cont_p[d] = fminf(0.95f, fmaxf(0.15f, s));
     }
-    const float d2_fork_gain = fminf(0.55f, fmaxf(0.05f, (1.0f - cont_p[1]) * (0.28f + 0.16f * H0)));
+    const float d2_fork_gain = fminf(0.35f, fmaxf(0.03f, (1.0f - cont_p[1]) * (0.20f + 0.10f * H0)));
 
     const float fixed_ov = fmaxf(0.1f, cfg.draft_overhead_ms + cfg.verify_fixed_ms);
     const float var_unit = fmaxf(0.0f, cfg.verify_var_unit_ms);
-    const float sib_disc = fminf(1.0f, fmaxf(0.45f, cfg.sibling_discount));
+    // Conservative sibling discount (siblings share prefix context but still route distinct tokens through MoE)
+    const float sib_disc = fminf(1.0f, fmaxf(0.85f, cfg.sibling_discount));
 
     auto eval_tree = [&](const TreeSpecDesc& t) -> float {
         float reach[8]{};
@@ -277,13 +325,11 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
             const uint32_t rank = sib_rank_seen[p]++;
             float edge_p = 0.0f;
             if (p == 0u) {
-                edge_p = (rank < 4u) ? root_sib_cap[rank] : (rem_mass * 0.25f);
+                edge_p = (rank < 4u) ? root_sib_cap[rank] : (rem_mass * 0.20f);
             } else if (rank == 0u) {
-                // First continuation along a non-primary root branch is slightly discounted vs primary
-                const float branch_disc = (t.anc(v, 1u) == 1u) ? 1.0f : 0.88f;
+                const float branch_disc = (t.anc(v, 1u) == 1u) ? 1.0f : 0.85f;
                 edge_p = cont_p[(dep - 1u) < 8u ? (dep - 1u) : 7u] * branch_disc;
             } else {
-                // Depth>=2 fork sibling (e.g. A1 -> A2')
                 edge_p = d2_fork_gain;
             }
             reach[v] = reach[p] * edge_p;
@@ -309,9 +355,10 @@ EXTENSA_TREE_HD TreeSpecDesc select_optimal_tree_topology(const DraftTreeConfig&
         }
     }
 
-    // 2. Evaluate all 6 Pareto templates at V = max_n (and V = max_n - 1 when max_n >= 6 for MoE-heavy regimes)
-    if (H0 >= 0.45f && max_n >= 4u) {
-        const uint32_t v_lo = (max_n >= 6u) ? (max_n - 1u) : max_n;
+    // 2. Only consider multi-branch topologies on genuinely uncertain root steps (H0 >= 1.15 && top-1 < 0.62)
+    //    so confident steps never sacrifice deep A4..A7 chain acceptance for redundant root siblings!
+    if (H0 >= 1.15f && rp[0] < 0.62f && max_n >= 4u) {
+        const uint32_t v_lo = (min_n > 4u) ? min_n : 4u;
         for (uint32_t n = v_lo; n <= max_n; ++n) {
             for (uint32_t tpl = 1u; tpl < TreeSpecDesc::kNumTemplates; ++tpl) {
                 const TreeSpecDesc cand = TreeSpecDesc::make_template(tpl, n);
@@ -352,5 +399,33 @@ TreeVerifyHostResult verify_tree_spectr_gbv_host(const TreeSpecDesc& tree,
                                                  int32_t base_pos,
                                                  int32_t eos_id,
                                                  int32_t eot_id);
+
+namespace kernels {
+struct VerifyAcceptResult;
+
+// Extended GPU speculative verify entry point supporting opt-in FLy entropy-gated relaxed speculation
+// (both greedy and sampled; spec_relaxed_tau == 0.0f is bit-identical to lossless verify_accept_stochastic_batch).
+bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,
+                                       const float* tk_vals_dev,
+                                       uint32_t V,
+                                       uint32_t eff_k,
+                                       const int32_t* draft_ids_dev,
+                                       const DraftPosDist* draft_dists_dev,
+                                       bool has_stoch_draft,
+                                       bool use_block_verify,
+                                       float temperature,
+                                       float top_p,
+                                       uint64_t seed,
+                                       int32_t base_pos,
+                                       int32_t eos_id,
+                                       int32_t eot_id,
+                                       VerifyAcceptResult* out_res_dev,
+                                       void* stream,
+                                       std::string& err,
+                                       TreeSpecDesc tree = {},
+                                       float spec_relaxed_tau = 0.0f,
+                                       float spec_relaxed_entropy = 1.2f,
+                                       bool greedy_relaxed = false);
+}  // namespace kernels
 
 }  // namespace extensa::models::qwen4_moe

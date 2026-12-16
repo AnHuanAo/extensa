@@ -303,7 +303,9 @@ public:
                float beta_low_h_p1 = 0.75f,
                float beta_high_h_p1 = 0.85f,
                const DraftTreeConfig* tree_cfg = nullptr,
-               TreeSpecDesc* out_tree = nullptr);
+               TreeSpecDesc* out_tree = nullptr,
+               float* out_conf = nullptr,
+               float* out_conf_exp = nullptr);
 
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
     const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }
@@ -458,10 +460,14 @@ private:
     uint32_t* h_supp_count_{nullptr};  // [1]
     int32_t* d_supp_ids_{nullptr};     // [kMaxSuppTokens]
     uint32_t* d_supp_count_{nullptr};  // [1]
-    int32_t* h_out_draft_{nullptr};    // [16] followed immediately by float h_out_probs_[16]
+    int32_t* h_out_draft_{nullptr};    // [16] followed by probs[16], conf[16], conf_exp[16] (256 B contiguous)
     float* h_out_probs_{nullptr};      // [16]
-    int32_t* d_out_draft_{nullptr};    // [16] followed immediately by float d_out_probs_[16]
+    float* h_out_conf_{nullptr};       // [16]
+    float* h_out_conf_exp_{nullptr};   // [16]
+    int32_t* d_out_draft_{nullptr};    // [16] followed by probs[16], conf[16], conf_exp[16] (256 B contiguous)
     float* d_out_probs_{nullptr};      // [16]
+    float* d_out_conf_{nullptr};       // [16]
+    float* d_out_conf_exp_{nullptr};   // [16]
 
     // Dynamic per-sequence supplement state (specials + prompt/history tokens >= draft_vocab_limit_)
     std::vector<uint8_t> supp_bitset_;
@@ -666,7 +672,9 @@ bool lazy_select_candidate_path(const int32_t* cand_ids_dev,
                                 float* out_probs_dev,
                                 void* stream,
                                 std::string& err,
-                                uint32_t alt_cont_steps = 0u);
+                                uint32_t alt_cont_steps = 0u,
+                                float* out_conf_dev = nullptr,
+                                float* out_conf_exp_dev = nullptr);
 
 // GPU stochastic rank-256 bilinear candidate path sampler (1 block x 512 threads, zero graph recapture!):
 // Computes top-16 bilinear dots + tail widening (up to 64), applies exact raw-logit repetition penalty
@@ -692,7 +700,9 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 void* stream,
                                 std::string& err,
                                 const DraftTreeConfig* tree_cfg_dev = nullptr,
-                                TreeSpecDesc* out_tree_dev = nullptr);
+                                TreeSpecDesc* out_tree_dev = nullptr,
+                                float* out_conf_dev = nullptr,
+                                float* out_conf_exp_dev = nullptr);
 
 // Phase 14B: Zero-extra-VRAM 4-bit Plane-0 draft lm_head GEMV over bit-plane Q6_32 lm_head.
 // Reads ONLY Plane 0 (hi4 + gs = 68% of bytes, unbiased midpoint bias 1054.5f) on sm_80+; returns false
@@ -784,6 +794,8 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
                                        uint32_t top_k,
                                        uint32_t rank,
                                        int32_t* out_tokens,
-                                       float* out_probs = nullptr);
+                                       float* out_probs = nullptr,
+                                       float* out_conf = nullptr,
+                                       float* out_conf_exp = nullptr);
 
 }  // namespace extensa::models::qwen4_moe
