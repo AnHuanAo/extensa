@@ -118,6 +118,8 @@ void test_phase11_gpu_rep_penalty_philox_and_verify_ple();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_stage2_stochastic_gpu_and_block_verify();
+void test_track_bc_stoch_tree_tvd_cpu();
+void test_track_bc_stoch_tree_gpu_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_stage3_serial_gpu_kernels();

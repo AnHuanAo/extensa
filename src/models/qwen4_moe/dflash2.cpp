@@ -142,13 +142,16 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
                                        float beta_low_h,
                                        float beta_high_h,
                                        float fixed_mult,
+                                       float beta_low_h_p1,
+                                       float beta_high_h_p1,
+                                       bool kcand32,
                                        int32_t* out_tokens,
                                        float* out_probs,
                                        DraftPosDist* out_dists) {
     std::vector<float> ph(rank);
     const uint32_t eff_k = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
                                               std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
-    const uint32_t n_bi = std::min<uint32_t>(eff_k, 16u);
+    const uint32_t n_bi = kcand32 ? std::min<uint32_t>(eff_k, 32u) : std::min<uint32_t>(eff_k, 16u);
     const float t_eff = std::max(target_temp, 1e-4f);
     const float inv_target_t = 1.0f / t_eff;
     int32_t prev = anchor_tok;
@@ -205,7 +208,9 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
             if (pi > 1e-7f) H_p -= pi * std::log(pi);
         }
 
-        float mult = (fixed_mult > 0.0f) ? fixed_mult : ((H_p < 1.2f) ? beta_low_h : beta_high_h);
+        const float b_lo = (p == 0u) ? beta_low_h : beta_low_h_p1;
+        const float b_hi = (p == 0u) ? beta_high_h : beta_high_h_p1;
+        float mult = (fixed_mult > 0.0f) ? fixed_mult : ((H_p < 1.2f) ? b_lo : b_hi);
         mult = std::clamp(mult, 0.35f, 1.25f);
         const float inv_t = 1.0f / std::max(mult * t_eff, 1e-4f);
 
@@ -606,9 +611,16 @@ void DFlash2Drafter::release() {
     h_cand_lse_ = nullptr;
     h_sel_h_ = nullptr;
     h_stoch_params_ = nullptr;
+    h_tree_cfg_ = nullptr;
+    h_out_tree_ = nullptr;
+    h_commit_meta_ = nullptr;
+    pending_commit_ = {};
     d_cand_lse_ = nullptr;
     d_stoch_params_ = nullptr;
     d_draft_dists_ = nullptr;
+    d_tree_cfg_ = nullptr;
+    d_out_tree_ = nullptr;
+    d_commit_meta_ = nullptr;
     h_anchor_pos_ = nullptr;
     d_anchor_pos_ = nullptr;
     h_supp_ids_ = nullptr;
@@ -1022,6 +1034,9 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_cand_lse_ = alloc_f32(B);
     d_stoch_params_ = static_cast<DraftStochParams*>(runtime_vram_.alloc(sizeof(DraftStochParams), 256));
     d_draft_dists_ = static_cast<DraftPosDist*>(runtime_vram_.alloc(16ull * sizeof(DraftPosDist), 256));
+    d_tree_cfg_ = static_cast<DraftTreeConfig*>(runtime_vram_.alloc(sizeof(DraftTreeConfig), 256));
+    d_out_tree_ = static_cast<TreeSpecDesc*>(runtime_vram_.alloc(sizeof(TreeSpecDesc), 256));
+    d_commit_meta_ = static_cast<DFlashCommitMeta*>(runtime_vram_.alloc(sizeof(DFlashCommitMeta), 256));
     d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK));
     d_sp_logits_ = alloc_f32(static_cast<uint64_t>(B) * kMaxSuppTokens);
     d_anchor_pos_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
@@ -1043,6 +1058,10 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);// 64 bytes (contiguous with h_out_draft_!)
     h_cand_lse_ = reinterpret_cast<float*>(hb + 87808);        // 64 bytes
     h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + 88064); // 64 bytes
+    h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + 88320);      // <= 256 bytes
+    h_out_tree_ = reinterpret_cast<TreeSpecDesc*>(hb + 88576);         // 64 bytes
+    h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + 88832);  // 64 bytes
+    pending_commit_ = {};
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
 
@@ -1062,6 +1081,7 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     sam_skip_greedy_.reset();
     sam_skip_stoch_.reset();
     last_alt_cont_len_ = 0u;
+    pending_commit_ = {};
     return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
 }
 
@@ -1123,7 +1143,28 @@ bool DFlash2Drafter::commit_from_taps(const float* taps_dev, uint32_t count, int
     return true;
 }
 
-bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::string& err, uint32_t branch_b_start) {
+bool DFlash2Drafter::commit(uint32_t count,
+                            int32_t pos0,
+                            void* stream,
+                            std::string& err,
+                            uint32_t branch_b_start,
+                            uint64_t path_packed) {
+    if (!loaded_ || count == 0u) return true;
+    if (path_packed != 0ull && count <= 16u) {
+        const uint32_t row_floats = static_cast<uint32_t>(cfg_.target_layer_ids.size()) * cfg_.hidden_size;
+        DFlashCommitMeta meta{};
+        meta.count = count;
+        meta.pos0 = pos0;
+        meta.path_packed = path_packed;
+        meta.branch_b_start = branch_b_start;
+        *h_commit_meta_ = meta;
+        if (!cuda_copy_h2d_async(d_commit_meta_, h_commit_meta_, sizeof(DFlashCommitMeta), stream, err)) return false;
+        float* compacted = d_taps_ + static_cast<size_t>(16u) * row_floats;
+        if (!dflash2_kernels::compact_taps_by_meta(d_taps_, compacted, d_commit_meta_, count, row_floats, stream, err)) {
+            return false;
+        }
+        return commit_from_taps(compacted, count, pos0, stream, err);
+    }
     if (branch_b_start > 1u && count > 1u) {
         // Compact winning Branch B taps [branch_b_start .. branch_b_start + count - 2] down to rows [1 .. count - 1]!
         const uint64_t row_bytes =
@@ -1135,6 +1176,36 @@ bool DFlash2Drafter::commit(uint32_t count, int32_t pos0, void* stream, std::str
         }
     }
     return commit_from_taps(d_taps_, count, pos0, stream, err);
+}
+
+bool DFlash2Drafter::defer_commit(uint32_t count,
+                                  int32_t pos0,
+                                  void* stream,
+                                  std::string& err,
+                                  uint32_t branch_b_start,
+                                  uint64_t path_packed) {
+    if (!loaded_ || count == 0u) return true;
+    if (pending_commit_.count > 0u) {
+        if (!flush_pending_commit(stream, err)) return false;
+    }
+    if (stoch_tree_enabled() && count <= 8u) {
+        pending_commit_.count = count;
+        pending_commit_.pos0 = pos0;
+        pending_commit_.branch_b_start = branch_b_start;
+        pending_commit_.path_packed = path_packed;
+        return true;
+    }
+    return commit(count, pos0, stream, err, branch_b_start, path_packed);
+}
+
+bool DFlash2Drafter::flush_pending_commit(void* stream, std::string& err) {
+    if (!loaded_ || pending_commit_.count == 0u) {
+        pending_commit_.count = 0u;
+        return true;
+    }
+    const DFlashCommitMeta m = pending_commit_;
+    pending_commit_ = {};
+    return commit(m.count, m.pos0, stream, err, m.branch_b_start, m.path_packed);
 }
 
 bool DFlash2Drafter::draft(int32_t anchor_tok,
@@ -1159,10 +1230,15 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            float fixed_mult,
                            bool* out_gpu_stoch_used,
                            int32_t* out_pos0_alt_tok,
-                           float* out_pos0_alt_prob) {
+                           float* out_pos0_alt_prob,
+                           float beta_low_h_p1,
+                           float beta_high_h_p1,
+                           const DraftTreeConfig* tree_cfg,
+                           TreeSpecDesc* out_tree) {
     if (out_gpu_stoch_used) *out_gpu_stoch_used = false;
     if (out_pos0_alt_tok) *out_pos0_alt_tok = -1;
     if (out_pos0_alt_prob) *out_pos0_alt_prob = 0.0f;
+    if (out_tree) *out_tree = TreeSpecDesc::make_linear(cfg_.block_size > 0u ? cfg_.block_size : 1u);
     if (!loaded_) {
         err = "dflash2: drafter not loaded";
         return false;
@@ -1213,9 +1289,13 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     if (const char* env_cpu = std::getenv("EXTENSA_CPU_SELECTOR")) {
         if (std::atoi(env_cpu) != 0) gpu_sel_active = false;
     }
-    const uint32_t k_cand = cfg_.selector_top_k;
+    const bool kcand32 = stoch_kcand32_enabled();
+    const uint32_t k_cand = (stochastic && kcand32)
+                                ? std::min<uint32_t>(std::max<uint32_t>(cfg_.selector_top_k, 32u), DraftPosDist::kMaxK)
+                                : cfg_.selector_top_k;
     const uint32_t eff_k_clamped = std::min<uint32_t>(
         std::max<uint32_t>(target_top_k > 0u ? target_top_k : k_cand, 1u), k_cand);
+    const bool tree_mode = (stochastic && gpu_sel_active);
     if (stochastic && gpu_sel_active) {
         DraftStochParams sp{};
         sp.seed = draft_seed;
@@ -1228,8 +1308,30 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         sp.beta_low_h = beta_low_h;
         sp.beta_high_h = beta_high_h;
         sp.fixed_mult = fixed_mult;
+        sp.beta_low_h_p1 = beta_low_h_p1;
+        sp.beta_high_h_p1 = beta_high_h_p1;
+        sp.flags = (kcand32 ? 1u : 0u) | ((tree_cfg != nullptr && tree_cfg->tree_enabled != 0u) ? 2u : 0u);
         *h_stoch_params_ = sp;
         if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err)) return false;
+
+        DraftTreeConfig tc{};
+        if (tree_cfg != nullptr) {
+            tc = *tree_cfg;
+        } else {
+            tc.tree_enabled = 0u;
+        }
+        *h_tree_cfg_ = tc;
+        if (!cuda_copy_h2d_async(d_tree_cfg_, h_tree_cfg_, sizeof(DraftTreeConfig), stream, err)) return false;
+    }
+
+    // Track C2: Fuse deferred commit (1..8 rows) directly into the draft() CUDA Graph!
+    const bool fused_commit = (pending_commit_.count > 0u && pending_commit_.count <= 8u);
+    if (fused_commit) {
+        *h_commit_meta_ = pending_commit_;
+        pending_commit_ = {};
+        if (!cuda_copy_h2d_async(d_commit_meta_, h_commit_meta_, sizeof(DFlashCommitMeta), stream, err)) return false;
+    } else if (pending_commit_.count > 8u) {
+        if (!flush_pending_commit(stream, err)) return false;
     }
 
     const void* g_pen_ids = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_ids_dev) : nullptr;
@@ -1253,7 +1355,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             g.df2_fast == df2_fast &&
             g.df2_hi4 == df2_hi4 &&
             g.pen_ids == g_pen_ids &&
-            g.pen_counts == g_pen_cnt) {
+            g.pen_counts == g_pen_cnt &&
+            g.k_cand == k_cand &&
+            g.fused_commit == fused_commit &&
+            g.tree_mode == tree_mode) {
             graph_exec = g.exec;
             break;
         }
@@ -1266,6 +1371,42 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
         auto record_body = [&]() -> bool {
             const uint32_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
+            if (fused_commit) {
+                constexpr uint32_t kCommitBatch = 8u;
+                const uint32_t row_floats = static_cast<uint32_t>(cfg_.target_layer_ids.size()) * H;
+                float* compacted_taps = d_taps_ + static_cast<size_t>(16u) * row_floats;
+                if (!dflash2_kernels::compact_taps_by_meta(d_taps_, compacted_taps, d_commit_meta_,
+                                                           kCommitBatch, row_floats, stream, err)) {
+                    return false;
+                }
+                if (nvfp4_all_active_) {
+                    if (!ops::gemv_nvfp4_batch(fc_fp4_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) {
+                        return false;
+                    }
+                } else {
+                    if (!ops::gemv_q6_batch(fc_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) return false;
+                }
+                if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, kCommitBatch, H,
+                                                   cfg_.rms_norm_eps, stream, err)) {
+                    return false;
+                }
+                for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+                    const auto& L = layers_[l];
+                    if (nvfp4_all_active_) {
+                        if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
+                    } else {
+                        if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
+                    }
+                    if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
+                                                             d_ring_k_[l], d_ring_v_[l], kCommitBatch, 0, ring_cap_,
+                                                             0u, cfg_.num_key_value_heads, cfg_.head_dim,
+                                                             cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
+                                                             &d_commit_meta_->pos0, 2u * KV,
+                                                             d_ring_k_sc_[l], d_ring_v_sc_[l], &d_commit_meta_->count)) {
+                        return false;
+                    }
+                }
+            }
             // Fused BF16->FP32 unpack + Layer 0 input RMSNorm (saves 1 launch + d_x_ round-trip!)
             if (!dflash2_kernels::bf16_to_f32_rmsnorm(d_emb_bf16_, layers_[0].input_ln, d_x_, d_xn_,
                                                       B, H, cfg_.rms_norm_eps, stream, err)) {
@@ -1388,9 +1529,11 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             static_cast<const uint16_t*>(d_succ_cb_mapped_),
                             d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
                             D1, k_cand, cfg_.selector_rank, cfg_.vocab_size,
-                            d_out_draft_, d_out_probs_, d_draft_dists_, stream, err)) {
+                            d_out_draft_, d_out_probs_, d_draft_dists_, stream, err,
+                            d_tree_cfg_, d_out_tree_)) {
                         return false;
                     }
+                    if (!cuda_copy_d2h_async(h_out_tree_, d_out_tree_, sizeof(TreeSpecDesc), stream, err)) return false;
                 } else {
                     if (!dflash2_kernels::lazy_select_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_sel_h_out_,
@@ -1431,7 +1574,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             err = end_err;
             return false;
         }
-        if (draft_graphs_.size() >= 8u) {
+        if (draft_graphs_.size() >= 12u) {
             if (draft_graphs_.front().exec) cuda_graph_exec_destroy(draft_graphs_.front().exec);
             draft_graphs_.erase(draft_graphs_.begin());
         }
@@ -1449,6 +1592,9 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.df2_hi4 = df2_hi4;
         entry.pen_ids = g_pen_ids;
         entry.pen_counts = g_pen_cnt;
+        entry.k_cand = k_cand;
+        entry.fused_commit = fused_commit;
+        entry.tree_mode = tree_mode;
         draft_graphs_.push_back(entry);
         graph_exec = exec;
     }
@@ -1461,6 +1607,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (out_probs) std::memcpy(out_probs, h_out_probs_, static_cast<size_t>(D1) * sizeof(float));
         if (out_pos0_alt_tok) *out_pos0_alt_tok = h_out_draft_[D1];
         if (out_pos0_alt_prob) *out_pos0_alt_prob = h_out_probs_[D1];
+        if (stochastic && out_tree != nullptr) *out_tree = *h_out_tree_;
         if (reanchor_active && D1 >= 3u && h_out_draft_[D1] >= 0 && D1 + 3u <= 16u) {
             last_alt_cont_[0] = h_out_draft_[D1 + 1u];
             last_alt_cont_[1] = h_out_draft_[D1 + 2u];
@@ -1482,6 +1629,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                               anchor_tok, pos, D1, k_cand, eff_k_clamped, cfg_.selector_rank,
                                               draft_temp, draft_top_p, draft_seed,
                                               beta_low_h, beta_high_h, fixed_mult,
+                                              beta_low_h_p1, beta_high_h_p1, kcand32,
                                               out_draft, out_probs, out_dists);
         } else {
             dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,

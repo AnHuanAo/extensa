@@ -488,6 +488,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         flush_ignore();
         return false;
     }
+    if (drafter_ && drafter_->has_pending_commit()) {
+        if (!drafter_->flush_pending_commit(stream_, err)) {
+            flush_ignore();
+            return false;
+        }
+    }
 
     const auto pf_setup_t0 = std::chrono::steady_clock::now();
 

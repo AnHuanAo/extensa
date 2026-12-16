@@ -35,7 +35,11 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
                                             uint64_t snap_stride_bytes,
                                             uint64_t conv_small_off_bytes,
                                             bool write_hist,
-                                            uint32_t branch_split) {
+                                            uint32_t branch_split,
+                                            uint8_t save0_mask,
+                                            uint8_t save1_mask,
+                                            uint8_t load0_mask,
+                                            uint8_t load1_mask) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const float* w = conv_w + static_cast<size_t>(c) * 4u;
@@ -43,10 +47,14 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
     pdl_wait();
     float* h = hist + static_cast<size_t>(c) * 3u;
     float h0 = h[0], h1 = h[1], h2 = h[2];
-    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+    float f0[3] = {0.0f, 0.0f, 0.0f};
+    float f1[3] = {0.0f, 0.0f, 0.0f};
     for (uint32_t t = 0; t < batch; ++t) {
-        if (branch_split > 0u && t == branch_split) {
-            h0 = f0; h1 = f1; h2 = f2;
+        const uint32_t bit = (t < 8u) ? (1u << t) : 0u;
+        if ((load0_mask & bit) != 0u || (load0_mask == 0u && branch_split > 0u && t == branch_split)) {
+            h0 = f0[0]; h1 = f0[1]; h2 = f0[2];
+        } else if ((load1_mask & bit) != 0u) {
+            h0 = f1[0]; h1 = f1[1]; h2 = f1[2];
         }
         const size_t idx = static_cast<size_t>(t) * channels + c;
         const float v = qkv_in[idx];
@@ -55,8 +63,11 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
         h0 = h1;
         h1 = h2;
         h2 = v;
-        if (branch_split > 0u && t == 0u) {
-            f0 = h0; f1 = h1; f2 = h2;
+        if ((save0_mask & bit) != 0u || (save0_mask == 0u && branch_split > 0u && t == 0u)) {
+            f0[0] = h0; f0[1] = h1; f0[2] = h2;
+        }
+        if ((save1_mask & bit) != 0u) {
+            f1[0] = h0; f1[1] = h1; f1[2] = h2;
         }
         if (snap_base != nullptr && (t + 1u) < batch) {
             float* sh = reinterpret_cast<float*>(
@@ -163,7 +174,8 @@ __global__ void gdn_commit_conv_hist_all_layers_kernel(float* __restrict__ hist_
                                                        uint32_t max_window,
                                                        uint32_t accepted,
                                                        uint32_t channels,
-                                                       uint32_t branch_b_start) {
+                                                       uint32_t branch_b_start,
+                                                       uint64_t path_packed) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t g = blockIdx.y;
     if (c >= channels) return;
@@ -171,7 +183,9 @@ __global__ void gdn_commit_conv_hist_all_layers_kernel(float* __restrict__ hist_
     const float* in_layer = verify_conv_in + static_cast<size_t>(g) * max_window * channels;
     float h0 = h[0], h1 = h[1], h2 = h[2];
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const uint32_t row = (path_packed != 0ull && t < 8u)
+                                 ? static_cast<uint32_t>((path_packed >> (8u * t)) & 0xFFu)
+                                 : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float v = in_layer[static_cast<size_t>(row) * channels + c];
         h0 = h1;
         h1 = h2;
@@ -438,8 +452,8 @@ __global__ __launch_bounds__(512, 2) void gdn_recurrent_window_kernel(float* __r
 // Stage 3B + Top-3 Branching Tree: 4-CTA/head Batched GDN Recurrent Window.
 // Templated on HasBranch so linear verify (HasBranch=false) keeps exact 2 KB smem & zero overhead,
 // while 2-branch tree verify (HasBranch=true) forks at t==0 using 16 KB smem_fork (still 4 blocks/SM!).
-template <bool HasBranch>
-__global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float* __restrict__ state,
+template <bool HasBranch, bool HasSlot1 = false>
+__global__ __launch_bounds__(128, HasSlot1 ? 2 : 4) void gdn_recurrent_window_4cta_kernel(float* __restrict__ state,
                                                                            const float* __restrict__ qkv,
                                                                            const float* __restrict__ gate,
                                                                            const float* __restrict__ beta,
@@ -450,7 +464,11 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
                                                                            uint32_t h_v,
                                                                            uint32_t ratio_v_per_k,
                                                                            bool write_state,
-                                                                           uint32_t branch_split) {
+                                                                           uint32_t branch_split,
+                                                                           uint8_t save0_mask,
+                                                                           uint8_t save1_mask,
+                                                                           uint8_t load0_mask,
+                                                                           uint8_t load1_mask) {
     constexpr uint32_t S = 128u;
     const uint32_t head = blockIdx.x >> 2;
     const uint32_t ctile = blockIdx.x & 3u;
@@ -465,7 +483,7 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
     __shared__ float smem_v[32];
     __shared__ float smem_kv[4][32];
     __shared__ float smem_attn[4][32];
-    __shared__ float smem_fork[HasBranch ? 32 : 1][HasBranch ? 4 : 1][HasBranch ? 32 : 1];
+    __shared__ float smem_fork[HasBranch ? (HasSlot1 ? 2 : 1) : 1][HasBranch ? 32 : 1][HasBranch ? 4 : 1][HasBranch ? 32 : 1];
 
     float* head_state = state + static_cast<size_t>(head) * S * S;
     pdl_wait();
@@ -477,10 +495,18 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
 
     for (uint32_t t = 0; t < batch; ++t) {
         if constexpr (HasBranch) {
-            if (branch_split > 0u && t == branch_split) {
+            const uint32_t bit = (t < 8u) ? (1u << t) : 0u;
+            if ((load0_mask & bit) != 0u || (load0_mask == 0u && branch_split > 0u && t == branch_split)) {
 #pragma unroll
                 for (uint32_t r = 0; r < 32u; ++r) {
-                    s_reg[r] = smem_fork[r][rg][c_local];
+                    s_reg[r] = smem_fork[0][r][rg][c_local];
+                }
+            } else if constexpr (HasSlot1) {
+                if ((load1_mask & bit) != 0u) {
+#pragma unroll
+                    for (uint32_t r = 0; r < 32u; ++r) {
+                        s_reg[r] = smem_fork[1][r][rg][c_local];
+                    }
                 }
             }
         }
@@ -513,10 +539,19 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_4cta_kernel(float
             if (raw_out != nullptr) attn_part = fmaf(nv, smem_q[row_base + r], attn_part);
         }
         if constexpr (HasBranch) {
-            if (branch_split > 0u && t == 0u) {
+            const uint32_t bit = (t < 8u) ? (1u << t) : 0u;
+            if ((save0_mask & bit) != 0u || (save0_mask == 0u && branch_split > 0u && t == 0u)) {
 #pragma unroll
                 for (uint32_t r = 0; r < 32u; ++r) {
-                    smem_fork[r][rg][c_local] = s_reg[r];
+                    smem_fork[0][r][rg][c_local] = s_reg[r];
+                }
+            }
+            if constexpr (HasSlot1) {
+                if ((save1_mask & bit) != 0u) {
+#pragma unroll
+                    for (uint32_t r = 0; r < 32u; ++r) {
+                        smem_fork[1][r][rg][c_local] = s_reg[r];
+                    }
                 }
             }
         }
@@ -555,7 +590,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_kernel(float* __
                                                                        uint32_t key_dim,
                                                                        uint32_t h_v,
                                                                        uint32_t ratio_v_per_k,
-                                                                       uint32_t branch_b_start) {
+                                                                       uint32_t branch_b_start,
+                                                                       uint64_t path_packed) {
     constexpr uint32_t S = 128u;
     const uint32_t g = blockIdx.y;
     const uint32_t head = blockIdx.x >> 2;
@@ -583,7 +619,9 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_kernel(float* __
     const float* beta_layer = verify_beta + static_cast<size_t>(g) * max_window * h_v;
 
     for (uint32_t t = 0; t < accepted; ++t) {
-        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const uint32_t row = (path_packed != 0ull && t < 8u)
+                                 ? static_cast<uint32_t>((path_packed >> (8u * t)) & 0xFFu)
+                                 : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float* qt = qkv_layer + static_cast<size_t>(row) * qkv_stride;
         // All 128 threads cooperatively load the 128-element K vector (4 warps x 32!)
         smem_k[row_base + c_local] = qt[key_dim + static_cast<size_t>(qh) * S + row_base + c_local];
@@ -634,7 +672,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_inline_kernel(
     uint32_t h_v,
     uint32_t ratio_v_per_k,
     float eps,
-    uint32_t branch_b_start) {
+    uint32_t branch_b_start,
+    uint64_t path_packed) {
     constexpr uint32_t S = 128u;
     const uint32_t g = blockIdx.y;
     const uint32_t head = blockIdx.x >> 2;
@@ -683,7 +722,9 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_inline_kernel(
     }
 
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const uint32_t row = (path_packed != 0ull)
+            ? static_cast<uint32_t>((path_packed >> (t * 4u)) & 0xFu)
+            : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float* in_row = conv_in_layer + static_cast<size_t>(row) * qkv_stride;
 
         const float vk = in_row[c_k];
@@ -776,7 +817,11 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
     uint32_t h_v,
     uint32_t ratio_v_per_k,
     bool write_state,
-    uint32_t branch_split
+    uint32_t branch_split,
+    uint8_t save0_mask,
+    uint8_t save1_mask,
+    uint8_t load0_mask,
+    uint8_t load1_mask
 ) {
     constexpr uint32_t S = 128u;
     constexpr float kQScale = 0.08838834764831844f;
@@ -793,7 +838,8 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
 
     __shared__ float s_g[16];
     __shared__ float s_b[16];
-    __shared__ alignas(16) float4 s_fork[HasBranch ? 32 : 1][HasBranch ? 32 : 1];
+    // Track C1: 2-slot FP16 s_fork[2][32][16] = 2 * 8 KB = 16 KB (IDENTICAL SMEM to prior 1-slot FP32 s_fork!)
+    __shared__ alignas(16) uint4 s_fork[HasBranch ? 2 : 1][HasBranch ? 32 : 1][HasBranch ? 16 : 1];
 
     uint16_t* row_base = state_f16 + (static_cast<size_t>(head) * S + dv0) * S;
     pdl_wait();
@@ -813,11 +859,20 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
 
     for (uint32_t t = 0u; t < batch; ++t) {
         if constexpr (HasBranch) {
-            if (branch_split > 0u && t == branch_split) {
+            const uint32_t bit = (t < 8u) ? (1u << t) : 0u;
+            if ((load0_mask & bit) != 0u || (load0_mask == 0u && branch_split > 0u && t == branch_split)) {
 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    s0[r] = s_fork[hwid * 4u + r][l16 * 2u + 0u];
-                    s1[r] = s_fork[hwid * 4u + r][l16 * 2u + 1u];
+                    const uint4 raw = s_fork[0][hwid * 4u + r][l16];
+                    s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+                    s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+                }
+            } else if ((load1_mask & bit) != 0u) {
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint4 raw = s_fork[1][hwid * 4u + r][l16];
+                    s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+                    s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
                 }
             }
         }
@@ -869,11 +924,21 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
             }
         }
         if constexpr (HasBranch) {
-            if (branch_split > 0u && t == 0u) {
+            const uint32_t bit = (t < 8u) ? (1u << t) : 0u;
+            if ((save0_mask & bit) != 0u || (save0_mask == 0u && branch_split > 0u && t == 0u)) {
 #pragma unroll
                 for (uint32_t r = 0u; r < 4u; ++r) {
-                    s_fork[hwid * 4u + r][l16 * 2u + 0u] = s0[r];
-                    s_fork[hwid * 4u + r][l16 * 2u + 1u] = s1[r];
+                    const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+                    const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+                    s_fork[0][hwid * 4u + r][l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+            }
+            if ((save1_mask & bit) != 0u) {
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+                    const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+                    s_fork[1][hwid * 4u + r][l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
                 }
             }
         }
@@ -908,7 +973,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
     uint32_t key_dim,
     uint32_t h_v,
     uint32_t ratio_v_per_k,
-    uint32_t branch_b_start
+    uint32_t branch_b_start,
+    uint64_t path_packed
 ) {
     constexpr uint32_t S = 128u;
     const uint32_t g = blockIdx.y;
@@ -930,7 +996,9 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
     __shared__ float s_g[16];
     __shared__ float s_b[16];
     if (tid < 16u && tid < accepted) {
-        const uint32_t row = (tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u);
+        const uint32_t row = (path_packed != 0ull && tid < 8u)
+                                 ? static_cast<uint32_t>((path_packed >> (8u * tid)) & 0xFFu)
+                                 : ((tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u));
         s_g[tid] = expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
         s_b[tid] = beta_layer[static_cast<size_t>(row) * h_v + head];
     }
@@ -947,7 +1015,9 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
     __syncthreads();
 
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const uint32_t row = (path_packed != 0ull && t < 8u)
+                                 ? static_cast<uint32_t>((path_packed >> (8u * t)) & 0xFFu)
+                                 : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float* qt = qkv_layer + static_cast<size_t>(row) * qkv_stride;
         const float* kp = qt + key_dim + static_cast<size_t>(qh) * S + dk0;
         const float4 k0 = *reinterpret_cast<const float4*>(kp);
@@ -1010,7 +1080,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
     uint32_t h_v,
     uint32_t ratio_v_per_k,
     float eps,
-    uint32_t branch_b_start) {
+    uint32_t branch_b_start,
+    uint64_t path_packed) {
     constexpr uint32_t S = 128u;
     const uint32_t g = blockIdx.y;
     const uint32_t head = blockIdx.x >> 2;
@@ -1037,7 +1108,9 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
     __shared__ float s_ksq[4];
 
     if (tid < 16u && tid < accepted) {
-        const uint32_t row = (tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u);
+        const uint32_t row = (path_packed != 0ull)
+            ? static_cast<uint32_t>((path_packed >> (tid * 4u)) & 0xFu)
+            : ((tid == 0u || branch_b_start == 0u) ? tid : (branch_b_start + tid - 1u));
         s_g[tid] = expf(gate_layer[static_cast<size_t>(row) * h_v + head]);
         s_b[tid] = beta_layer[static_cast<size_t>(row) * h_v + head];
     }
@@ -1071,7 +1144,9 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
     __syncthreads();
 
     for (uint32_t t = 0u; t < accepted; ++t) {
-        const uint32_t row = (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+        const uint32_t row = (path_packed != 0ull)
+            ? static_cast<uint32_t>((path_packed >> (t * 4u)) & 0xFu)
+            : ((t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u));
         const float* in_row = conv_in_layer + static_cast<size_t>(row) * qkv_stride;
 
         const float vk = in_row[c_k];
@@ -2933,12 +3008,14 @@ bool gdn_conv_silu_window(float* hist_dev,
                           void* stream,
                           std::string& err,
                           bool write_hist,
-                          uint32_t branch_split) {
+                          uint32_t branch_split,
+                          TreeSpecDesc tree) {
     if (batch == 0) return true;
     return pdl_launch("gdn_conv_silu_window", err, gdn_conv_silu_window_kernel,
                       dim3((channels + 255u) / 256u), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev, batch, channels,
-                      snap_base_dev, snap_stride_bytes, conv_small_off_bytes, write_hist, branch_split);
+                      snap_base_dev, snap_stride_bytes, conv_small_off_bytes, write_hist, branch_split,
+                      tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask);
 }
 
 bool gdn_conv_silu_prefill_par(float* hist_dev,
@@ -3028,11 +3105,13 @@ bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
                                      uint32_t channels,
                                      void* stream,
                                      std::string& err,
-                                     uint32_t branch_b_start) {
+                                     uint32_t branch_b_start,
+                                     uint64_t path_packed) {
     if (accepted == 0u || num_gdn_layers == 0u) return true;
     const dim3 grid((channels + 255u) / 256u, num_gdn_layers);
     gdn_commit_conv_hist_all_layers_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        hist_base_dev, hist_layer_stride_floats, verify_conv_in_dev, max_window, accepted, channels, branch_b_start);
+        hist_base_dev, hist_layer_stride_floats, verify_conv_in_dev, max_window, accepted, channels,
+        branch_b_start, path_packed);
     return check_launch("gdn_commit_conv_hist_all_layers", err);
 }
 
@@ -3096,24 +3175,36 @@ bool gdn_recurrent_window(float* state_dev,
                           float eps,
                           bool write_state,
                           float* raw_out_scratch_dev,
-                          uint32_t branch_split) {
+                          uint32_t branch_split,
+                          TreeSpecDesc tree) {
     if (batch == 0) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     if (raw_out_scratch_dev != nullptr && out_dev != nullptr) {
         const bool fuse_norm_gate = (z_dev != nullptr && gamma_dev != nullptr);
         float* raw_dst = fuse_norm_gate ? raw_out_scratch_dev : out_dev;
-        if (branch_split > 0u) {
-            if (!pdl_launch("gdn_recurrent_window_4cta", err, gdn_recurrent_window_4cta_kernel<true>,
+        const bool has_branch = tree.has_branch() || (branch_split > 0u);
+        if (has_branch && tree.has_slot1()) {
+            if (!pdl_launch("gdn_recurrent_window_4cta_s2", err, gdn_recurrent_window_4cta_kernel<true, true>,
                             dim3(4u * h_v), dim3(32u, 4u), 0, cs,
                             state_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                            batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, branch_split)) {
+                            batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, branch_split,
+                            tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
+                return false;
+            }
+        } else if (has_branch) {
+            if (!pdl_launch("gdn_recurrent_window_4cta", err, gdn_recurrent_window_4cta_kernel<true, false>,
+                            dim3(4u * h_v), dim3(32u, 4u), 0, cs,
+                            state_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                            batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, branch_split,
+                            tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
                 return false;
             }
         } else {
-            if (!pdl_launch("gdn_recurrent_window_4cta", err, gdn_recurrent_window_4cta_kernel<false>,
+            if (!pdl_launch("gdn_recurrent_window_4cta", err, gdn_recurrent_window_4cta_kernel<false, false>,
                             dim3(4u * h_v), dim3(32u, 4u), 0, cs,
                             state_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                            batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, 0u)) {
+                            batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, 0u,
+                            static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u))) {
                 return false;
             }
         }
@@ -3149,7 +3240,8 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               float eps,
                               bool write_state,
                               float* raw_out_scratch_dev,
-                              uint32_t branch_split) {
+                              uint32_t branch_split,
+                              TreeSpecDesc tree) {
     if (batch == 0u || h_v == 0u) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     const bool apply_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
@@ -3158,18 +3250,21 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
         return false;
     }
     float* raw_dst = apply_norm_gate ? ((raw_out_scratch_dev != nullptr) ? raw_out_scratch_dev : out_dev) : out_dev;
-    if (branch_split > 0u) {
+    const bool has_branch = tree.has_branch() || (branch_split > 0u);
+    if (has_branch) {
         if (!pdl_launch("gdn_recurrent_window_f16_branch", err, gdn_recurrent_window_f16_kernel<true>,
                         dim3(4u * h_v), dim3(128u), 0, cs,
                         state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, branch_split)) {
+                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, branch_split,
+                        tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
             return false;
         }
     } else {
         if (!pdl_launch("gdn_recurrent_window_f16", err, gdn_recurrent_window_f16_kernel<false>,
                         dim3(4u * h_v), dim3(128u), 0, cs,
                         state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, 0u)) {
+                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, 0u,
+                        static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u))) {
             return false;
         }
     }
@@ -3195,13 +3290,14 @@ bool gdn_commit_all_layers(float* state_base_dev,
                            uint32_t h_v,
                            void* stream,
                            std::string& err,
-                           uint32_t branch_b_start) {
+                           uint32_t branch_b_start,
+                           uint64_t path_packed) {
     if (accepted == 0 || num_gdn_layers == 0) return true;
     const dim3 grid(4u * h_v, num_gdn_layers);
     const dim3 block(32u, 4u);
     gdn_commit_all_layers_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
         state_base_dev, state_layer_stride_floats, verify_qkv_dev, verify_gate_dev, verify_beta_dev,
-        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, branch_b_start);
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, branch_b_start, path_packed);
     return check_launch("gdn_commit_all_layers", err);
 }
 
@@ -3219,13 +3315,14 @@ bool gdn_commit_all_layers_f16(uint16_t* state_base_f16_dev,
                                uint32_t h_v,
                                void* stream,
                                std::string& err,
-                               uint32_t branch_b_start) {
+                               uint32_t branch_b_start,
+                               uint64_t path_packed) {
     if (accepted == 0u || num_gdn_layers == 0u) return true;
     const dim3 grid(4u * h_v, num_gdn_layers);
     const dim3 block(128u);
     gdn_commit_all_layers_f16_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
         state_base_f16_dev, state_layer_stride_halves, verify_qkv_dev, verify_gate_dev, verify_beta_dev,
-        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, branch_b_start);
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, branch_b_start, path_packed);
     return check_launch("gdn_commit_all_layers_f16", err);
 }
 
@@ -3247,14 +3344,15 @@ bool gdn_commit_all_layers_inline(float* state_base_dev,
                                   float eps,
                                   void* stream,
                                   std::string& err,
-                                  uint32_t branch_b_start) {
+                                  uint32_t branch_b_start,
+                                  uint64_t path_packed) {
     if (accepted == 0u || num_gdn_layers == 0u) return true;
     const dim3 grid(4u * h_v, num_gdn_layers);
     const dim3 block(32u, 4u);
     gdn_commit_all_layers_inline_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
         state_base_dev, state_layer_stride_floats, verify_conv_in_dev, conv_hist_base_dev,
         conv_hist_layer_stride_floats, conv_w_ptrs_dev, verify_gate_dev, verify_beta_dev,
-        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_b_start);
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_b_start, path_packed);
     return check_launch("gdn_commit_all_layers_inline", err);
 }
 
@@ -3276,14 +3374,15 @@ bool gdn_commit_all_layers_f16_inline(uint16_t* state_base_f16_dev,
                                       float eps,
                                       void* stream,
                                       std::string& err,
-                                      uint32_t branch_b_start) {
+                                      uint32_t branch_b_start,
+                                      uint64_t path_packed) {
     if (accepted == 0u || num_gdn_layers == 0u) return true;
     const dim3 grid(4u * h_v, num_gdn_layers);
     const dim3 block(128u);
     gdn_commit_all_layers_f16_inline_kernel<<<grid, block, 0, static_cast<cudaStream_t>(stream)>>>(
         state_base_f16_dev, state_layer_stride_halves, verify_conv_in_dev, conv_hist_base_dev,
         conv_hist_layer_stride_floats, conv_w_ptrs_dev, verify_gate_dev, verify_beta_dev,
-        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_b_start);
+        max_window, accepted, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_b_start, path_packed);
     return check_launch("gdn_commit_all_layers_f16_inline", err);
 }
 

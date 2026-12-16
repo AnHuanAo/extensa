@@ -1939,10 +1939,18 @@ bool Qwen4Engine::reset(std::string& err) {
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
-    stoch_beta_ema_[0].fill(0.0f);
-    stoch_beta_ema_[1].fill(0.0f);
-    stoch_beta_low_ = 0.45f;
-    stoch_beta_high_ = 0.45f;
+    for (auto& e : stoch_beta_ema_) e.fill(0.0f);
+    if (stoch_calib_enabled()) {
+        stoch_beta_low_ = 0.75f;
+        stoch_beta_high_ = 0.85f;
+        stoch_beta_low_p1_ = 0.75f;
+        stoch_beta_high_p1_ = 0.85f;
+    } else {
+        stoch_beta_low_ = 0.45f;
+        stoch_beta_high_ = 0.45f;
+        stoch_beta_low_p1_ = 0.45f;
+        stoch_beta_high_p1_ = 0.45f;
+    }
     history_tokens_.clear();
     ngram_clear();
     // Phase 13A: Reclaim oversized SAM / history vectors after long 256K-1M runs (without churning small chats).

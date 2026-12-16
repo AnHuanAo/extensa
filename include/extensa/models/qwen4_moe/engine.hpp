@@ -506,7 +506,8 @@ private:
                        const uint16_t* vision_embs_bf16 = nullptr,
                        uint32_t* vision_cursor = nullptr,
                        uint32_t vision_emb_count = 0u,
-                       const int32_t* d_mrope_pos3d_all = nullptr);
+                       const int32_t* d_mrope_pos3d_all = nullptr,
+                       TreeSpecDesc tree = {});
     bool forward_prefill_gpu(const int32_t* token_ids,
                              uint32_t batch,
                              bool compute_last_logits,
@@ -627,10 +628,12 @@ private:
     float decode_miss_ema_{0.25f};
     uint32_t draft_oov_rej_{0};
     uint32_t draft_oov_rounds_{0};
-    // Stage 2 causal 6-grid EMA for lossless stochastic draft temperature calibration ({0.45,0.55,0.65,0.75,0.85,0.95})
-    std::array<std::array<float, 6>, 2> stoch_beta_ema_{};
+    // Track B1: Dual-stratum 7-warp online calibration ({0.55..1.15}) for (p=0, H<1.2 / H>=1.2) and (p>=1, H<1.2 / H>=1.2)
+    std::array<std::array<float, kStochBetaGridSize>, 4> stoch_beta_ema_{};
     float stoch_beta_low_{0.75f};
     float stoch_beta_high_{0.85f};
+    float stoch_beta_low_p1_{0.75f};
+    float stoch_beta_high_p1_{0.85f};
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;

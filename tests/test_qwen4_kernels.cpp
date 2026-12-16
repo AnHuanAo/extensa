@@ -4738,24 +4738,24 @@ void test_blackwell_graph_d3_d5_parity() {
                 if (!kernels::qsa_prep_qkv_rope_i8_window(
                         d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out,
                         nullptr, nullptr, nullptr, nullptr, base_pos, B, HQ, HKV, HD, NROT, EPS, THETA,
-                        stream, rerr, kv, 0u, 0, nullptr, d_bp)) return false;
+                        stream, rerr, kv, 0u, 0, nullptr, TreeSpecDesc{}, d_bp)) return false;
                 return kernels::qsa_indexer_append_k_window(
                     d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail, nullptr,
-                    base_pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv, 0u, nullptr, 0, nullptr, d_bp);
+                    base_pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv, 0u, nullptr, 0, nullptr, TreeSpecDesc{}, 0ull, d_bp);
             };
             cbs.record_qsa_dense = [&](std::string& rerr) {
                 return kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                    base_pos, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, d_bp);
+                    base_pos, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
             };
             cbs.record_qsa_sparse = [&](std::string& rerr) {
                 if (!kernels::qsa_indexer_select_window(
                         d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
                         d_idx_scores, 512u, d_idx_cells, base_pos, B, BUDGET, IH, ID, NROT, EPS, THETA,
-                        stream, rerr, kv, 0u, 0, nullptr, false, false, nullptr, d_bp)) return false;
+                        stream, rerr, kv, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_bp)) return false;
                 return kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                    base_pos, B, HQ, HKV, HD, stream, rerr, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, d_bp);
+                    base_pos, B, HQ, HKV, HD, stream, rerr, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
             };
             cbs.record_post_qsa_to_shared = [&](std::string& rerr) {
                 if (!cuda_copy_d2h_async(h_pinned_d2h, d_attn_g, B * sizeof(float), stream, rerr)) return false;
@@ -4837,10 +4837,10 @@ void test_blackwell_graph_d3_d5_parity() {
                 if (!kernels::qsa_prep_qkv_rope_i8_window(
                         d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out,
                         nullptr, nullptr, nullptr, nullptr, 16, B, HQ, HKV, HD, NROT, EPS, THETA,
-                        stream, rerr, kv, 0u, 0, nullptr, d_bp)) return false;
+                        stream, rerr, kv, 0u, 0, nullptr, TreeSpecDesc{}, d_bp)) return false;
                 return kernels::qsa_indexer_append_k_window(
                     d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail, nullptr,
-                    16, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv, 0u, nullptr, 0, nullptr, d_bp);
+                    16, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv, 0u, nullptr, 0, nullptr, TreeSpecDesc{}, 0ull, d_bp);
             };
             av_cbs.record_qsa_body = [&](uint32_t l, bool sparse, std::string& rerr) {
                 if (l != 3u) return true;
@@ -4848,15 +4848,15 @@ void test_blackwell_graph_d3_d5_parity() {
                 if (!sparse) {
                     return kernels::qsa_gqa_decode_i8_gated_window(
                         d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                        16, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, d_bp);
+                        16, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
                 }
                 if (!kernels::qsa_indexer_select_window(
                         d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
                         d_idx_scores, 512u, d_idx_cells, 128, B, BUDGET, IH, ID, NROT, EPS, THETA,
-                        stream, rerr, kv, 0u, 0, nullptr, false, false, nullptr, d_bp)) return false;
+                        stream, rerr, kv, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_bp)) return false;
                 return kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                    128, B, HQ, HKV, HD, stream, rerr, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, d_bp);
+                    128, B, HQ, HKV, HD, stream, rerr, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
             };
             av_cbs.record_post_qsa = [&](uint32_t l, std::string& rerr) {
                 if (l != 39u) return true;
