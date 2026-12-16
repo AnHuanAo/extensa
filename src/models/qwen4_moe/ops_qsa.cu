@@ -8,6 +8,39 @@ using namespace detail;
 
 namespace {
 
+__device__ __forceinline__ int32_t qsa_tree_seq_len(int32_t base_pos, uint32_t gstep,
+                                                    uint32_t branch_split, const TreeSpecDesc& tree) {
+    if (tree.has_branch() && gstep < tree.n_nodes) {
+        return base_pos + 1 + static_cast<int32_t>(tree.depth[gstep]);
+    }
+    const bool is_b = (branch_split > 0u && gstep >= branch_split);
+    return is_b ? (base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
+                : (base_pos + static_cast<int32_t>(gstep) + 1);
+}
+
+__device__ __forceinline__ int32_t qsa_tree_total_tail(int32_t base_pos, uint32_t gstep,
+                                                       uint32_t branch_split, const TreeSpecDesc& tree) {
+    if (tree.has_branch() && gstep < tree.n_nodes) {
+        return ((base_pos + 1) & 3) + static_cast<int32_t>(tree.depth[gstep]);
+    }
+    const bool is_b = (branch_split > 0u && gstep >= branch_split);
+    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
+                                 : (base_pos + static_cast<int32_t>(gstep) + 1);
+    return is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(gstep - branch_split + 1u)) : (seq_len & 3);
+}
+
+__device__ __forceinline__ int32_t qsa_tree_dense_slot(int32_t base_pos, uint32_t step, int32_t idx,
+                                                       uint32_t branch_split, const TreeSpecDesc& tree) {
+    if (tree.has_branch() && step < tree.n_nodes) {
+        if (idx <= base_pos) return idx;
+        return base_pos + static_cast<int32_t>(tree.anc(step, static_cast<uint32_t>(idx - base_pos)));
+    }
+    const bool is_b = (branch_split > 0u && step >= branch_split);
+    return (is_b && idx > base_pos)
+               ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1))
+               : idx;
+}
+
 // Phase 13B: Exact FP64 RoPE inv_freq for Qwen4 QSA (theta=1e7, n_rot=64), used ONLY when |pos| >= 262144
 // so < 256K stays 100% bit-identical to the fast FP32 path with 0.00% overhead while 512K-1M hits ~1e-7!
 __constant__ double kQsaRopeInvFreq64F64[32] = {
@@ -265,14 +298,13 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
                                                    QsaKvView kv,
                                                    uint32_t branch_split,
                                                    int32_t rope_delta,
-                                                   const int32_t* __restrict__ mrope_pos_3d_all) {
+                                                   const int32_t* __restrict__ mrope_pos_3d_all,
+                                                   TreeSpecDesc tree) {
     const uint32_t bid = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
     const int32_t pos = base_pos + static_cast<int32_t>(t);
-    const int32_t rope_pos = (branch_split > 0u && t >= branch_split)
-                                 ? (base_pos + 1 + static_cast<int32_t>(t - branch_split))
-                                 : pos;
+    const int32_t rope_pos = qsa_tree_seq_len(base_pos, t, branch_split, tree) - 1;
     const float* q_full = q_full_all + static_cast<size_t>(t) * h_q * 2u * head_dim;
     const float* k_in = k_in_all + static_cast<size_t>(t) * h_kv * head_dim;
     const float* v_in = v_in_all + static_cast<size_t>(t) * h_kv * head_dim;
@@ -534,7 +566,9 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                                                    uint32_t branch_split,
                                                    float* __restrict__ save_k_raw,
                                                    int32_t rope_delta,
-                                                   const int32_t* __restrict__ mrope_pos_3d_all) {
+                                                   const int32_t* __restrict__ mrope_pos_3d_all,
+                                                   TreeSpecDesc tree,
+                                                   uint64_t path_packed) {
     const uint32_t d = threadIdx.x;
     if (d >= idx_dim) return;
     const float k_ln_d = k_ln[d];
@@ -547,11 +581,18 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
     const uint32_t half_rot = n_rot >> 1;
 
     for (uint32_t step = 0; step < batch; ++step) {
-        const float incoming = idx_qk[static_cast<size_t>(step) * idx_qk_stride + idx_k_off + d];
+        const uint32_t src_row = (path_packed != 0ull && (step + 1u) < 8u)
+                                     ? static_cast<uint32_t>((path_packed >> (8u * (step + 1u))) & 0xFFu)
+                                     : step;
+        const float incoming = idx_qk[static_cast<size_t>(src_row) * idx_qk_stride + idx_k_off + d];
         if (save_k_raw != nullptr) {
             save_k_raw[static_cast<size_t>(step) * idx_dim + d] = incoming;
         }
-        if (branch_split > 0u && step >= branch_split) continue;
+        if (tree.has_branch()) {
+            if (step > 0u) continue;
+        } else if (branch_split > 0u && step >= branch_split) {
+            continue;
+        }
         const int32_t pos = base_pos + static_cast<int32_t>(step);
         const uint32_t slot = static_cast<uint32_t>(pos) & 3u;
         if (slot == 0u) t0 = incoming;
@@ -728,14 +769,19 @@ __global__ void qsa_compact_branch_b_kv_kernel(int8_t* __restrict__ k_cache,
                                                uint32_t n_move,
                                                uint32_t h_kv,
                                                uint32_t head_dim,
-                                               QsaKvView kv) {
+                                               QsaKvView kv,
+                                               uint64_t path_packed) {
     const uint32_t bid = blockIdx.x;
     const bool is_k = (bid < h_kv);
     const uint32_t h = is_k ? bid : (bid - h_kv);
     const uint32_t d = threadIdx.x;
     if (d >= head_dim) return;
     for (uint32_t k = 0u; k < n_move; ++k) {
-        const uint32_t src_pos = static_cast<uint32_t>(base_pos) + branch_b_start + k;
+        const uint32_t src_off = (path_packed != 0ull && (k + 1u) < 8u)
+                                     ? static_cast<uint32_t>((path_packed >> (8u * (k + 1u))) & 0xFFu)
+                                     : (branch_b_start + k);
+        if (src_off == (1u + k)) continue;
+        const uint32_t src_pos = static_cast<uint32_t>(base_pos) + src_off;
         const uint32_t dst_pos = static_cast<uint32_t>(base_pos) + 1u + k;
         if (kv.pages != nullptr) {
             const uint8_t* spg = kv_layer_page_ro(kv, src_pos >> QsaKvView::kPageShift);
@@ -1301,7 +1347,8 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
                                                       QsaKvView kv,
                                                       uint32_t branch_split,
                                                       int32_t rope_delta,
-                                                      const int32_t* __restrict__ mrope_pos_3d_all) {
+                                                      const int32_t* __restrict__ mrope_pos_3d_all,
+                                                      TreeSpecDesc tree) {
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1316,10 +1363,9 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
     // 1. Prepare RMSNorm + RoPE queries for all active sparse verify rows (<= 8)
     for (uint32_t step = 0u; step < batch; ++step) {
         const uint32_t gstep = step_off + step;
-        const bool is_b = (branch_split > 0u && gstep >= branch_split);
-        const int32_t cur_pos = is_b ? (orig_base_pos + 1 + static_cast<int32_t>(gstep - branch_split))
-                                     : (orig_base_pos + static_cast<int32_t>(gstep));
-        const uint32_t seq_len = static_cast<uint32_t>(cur_pos + 1);
+        const int32_t seq_i = qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree);
+        const int32_t cur_pos = seq_i - 1;
+        const uint32_t seq_len = static_cast<uint32_t>(seq_i);
         if (static_cast<int32_t>(seq_len) <= budget) continue;
         const float* q_raw = idx_qk_batch + static_cast<size_t>(step) * idx_qk_stride;
         for (uint32_t h0 = 0u; h0 < idx_heads; h0 += 2u) {
@@ -1372,10 +1418,9 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
         for (uint32_t step = 0u; step < batch; ++step) {
             const uint32_t gstep = step_off + step;
             const bool is_b = (branch_split > 0u && gstep >= branch_split);
-            const uint32_t seq_len = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
-                                          : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gstep) + 1);
+            const uint32_t seq_len = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
             if (static_cast<int32_t>(seq_len) <= budget) continue;
-            const uint32_t row_blocks = is_b ? comm_blocks : (seq_len >> 2);
+            const uint32_t row_blocks = (tree.has_branch() || is_b) ? comm_blocks : (seq_len >> 2);
             if (b >= row_blocks) continue;
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             a0 = fmaf(kv0, s_q[step][0][lane], a0);
@@ -1433,7 +1478,8 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
                                       QsaKvView kv,
                                       uint32_t branch_split,
                                       int32_t rope_delta,
-                                      const int32_t* __restrict__ mrope_pos_3d_all) {
+                                      const int32_t* __restrict__ mrope_pos_3d_all,
+                                      TreeSpecDesc tree) {
     struct IdxFp8TcSmem {
         alignas(16) uint8_t s_q[8][4][128];   // 4,096 B
         alignas(16) float s_qsc[8][4];        //   128 B
@@ -1482,10 +1528,9 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
         const uint32_t step = q_idx / idx_heads;
         const uint32_t h = q_idx - step * idx_heads;
         const uint32_t gstep = eff_step_off + step;
-        const bool is_b = (branch_split > 0u && gstep >= branch_split);
-        const int32_t cur_pos = is_b ? (orig_base_pos + 1 + static_cast<int32_t>(gstep - branch_split))
-                                     : (orig_base_pos + static_cast<int32_t>(gstep));
-        const uint32_t seq_len = static_cast<uint32_t>(cur_pos + 1);
+        const int32_t seq_i = qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree);
+        const int32_t cur_pos = seq_i - 1;
+        const uint32_t seq_len = static_cast<uint32_t>(seq_i);
         if (static_cast<int32_t>(seq_len) <= budget) continue;
 
         const float* qr = q_chunk + static_cast<size_t>(step) * idx_qk_stride + static_cast<size_t>(h) * 128u;
@@ -1566,18 +1611,16 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     if (bl_lo < local_batch) {
         const uint32_t gs = eff_step_off + bl_lo;
         const bool is_b = (branch_split > 0u && gs >= branch_split);
-        const uint32_t sl = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gs - branch_split))
-                                 : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gs) + 1);
+        const uint32_t sl = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gs, branch_split, tree));
         valid_lo = (static_cast<int32_t>(sl) > budget);
-        row_blocks_lo = is_b ? comm_blocks : (sl >> 2);
+        row_blocks_lo = (tree.has_branch() || is_b) ? comm_blocks : (sl >> 2);
     }
     if (bl_hi < local_batch) {
         const uint32_t gs = eff_step_off + bl_hi;
         const bool is_b = (branch_split > 0u && gs >= branch_split);
-        const uint32_t sl = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gs - branch_split))
-                                 : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gs) + 1);
+        const uint32_t sl = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gs, branch_split, tree));
         valid_hi = (static_cast<int32_t>(sl) > budget);
-        row_blocks_hi = is_b ? comm_blocks : (sl >> 2);
+        row_blocks_hi = (tree.has_branch() || is_b) ? comm_blocks : (sl >> 2);
     }
     const float qsc_lo = (valid_lo && h_loc < idx_heads) ? sm.s_qsc[bl_lo][h_loc] : 0.0f;
     const float qsc_hi = (valid_hi && h_loc < idx_heads) ? sm.s_qsc[bl_hi][h_loc] : 0.0f;
@@ -1980,12 +2023,13 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
                                                         int32_t orig_base_pos,
                                                         uint32_t step_off,
                                                         int32_t budget,
-                                                        uint32_t branch_split) {
+                                                        uint32_t branch_split,
+                                                        TreeSpecDesc tree) {
     const uint32_t step = blockIdx.x;
     const uint32_t gstep = step_off + step;
-    const bool is_b = (branch_split > 0u && gstep >= branch_split);
-    const uint32_t seq_len = is_b ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
-                                  : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gstep) + 1);
+    const bool is_tree = (tree.has_branch() && gstep < tree.n_nodes);
+    const bool is_b = !is_tree && (branch_split > 0u && gstep >= branch_split);
+    const uint32_t seq_len = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
     if (static_cast<int32_t>(seq_len) <= budget) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1998,7 +2042,7 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[11];
     pdl_wait();
-    if (!is_b) {
+    if (!is_tree && !is_b) {
         const uint32_t n_blocks = seq_len >> 2;
         const uint32_t tail_len = seq_len & 3u;
         const uint32_t need_blocks = (static_cast<uint32_t>(budget) - tail_len) >> 2;
@@ -2007,13 +2051,14 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
         const uint32_t comm_seq = static_cast<uint32_t>(orig_base_pos + 1);
         const uint32_t n_blocks = comm_seq >> 2;
         const uint32_t comm_tail_len = comm_seq & 3u;
-        const uint32_t b_tail_len = gstep - branch_split + 1u;
+        const uint32_t b_tail_len = is_tree ? static_cast<uint32_t>(tree.depth[gstep]) : (gstep - branch_split + 1u);
         const uint32_t total_tail = comm_tail_len + b_tail_len;
         const uint32_t need_blocks = (static_cast<uint32_t>(budget) - total_tail) >> 2;
         radix_select_and_compact_256<false>(block_scores, n_blocks, need_blocks, comm_seq, out_cells, tid, wid, lane, s_hist, s_meta);
         if (tid < b_tail_len) {
-            out_cells[(need_blocks << 2) + comm_tail_len + tid] =
-                orig_base_pos + static_cast<int32_t>(branch_split + tid);
+            out_cells[(need_blocks << 2) + comm_tail_len + tid] = is_tree
+                ? (orig_base_pos + static_cast<int32_t>(tree.anc(gstep, tid + 1u)))
+                : (orig_base_pos + static_cast<int32_t>(branch_split + tid));
         }
     }
     pdl_trigger();
@@ -2080,12 +2125,12 @@ struct RadixRowGeom {
 __device__ __forceinline__ RadixRowGeom compute_radix_row_geom(int32_t orig_base_pos,
                                                                uint32_t gstep,
                                                                int32_t budget,
-                                                               uint32_t branch_split) {
+                                                               uint32_t branch_split,
+                                                               const TreeSpecDesc& tree = {}) {
     RadixRowGeom g{};
-    g.is_b = (branch_split > 0u && gstep >= branch_split);
-    const uint32_t seq_len = g.is_b
-        ? static_cast<uint32_t>(orig_base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
-        : static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(gstep) + 1);
+    const bool is_tree = (tree.has_branch() && gstep < tree.n_nodes);
+    g.is_b = is_tree || (branch_split > 0u && gstep >= branch_split);
+    const uint32_t seq_len = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
     if (static_cast<int32_t>(seq_len) <= budget) {
         g.active = false;
         return g;
@@ -2100,7 +2145,7 @@ __device__ __forceinline__ RadixRowGeom compute_radix_row_geom(int32_t orig_base
         const uint32_t comm_seq = static_cast<uint32_t>(orig_base_pos + 1);
         g.n_blocks = comm_seq >> 2;
         g.comm_tail_len = comm_seq & 3u;
-        g.b_tail_len = gstep - branch_split + 1u;
+        g.b_tail_len = is_tree ? static_cast<uint32_t>(tree.depth[gstep]) : (gstep - branch_split + 1u);
         const uint32_t total_tail = g.comm_tail_len + g.b_tail_len;
         g.need_blocks = (static_cast<uint32_t>(budget) - total_tail) >> 2;
     }
@@ -2161,7 +2206,8 @@ qsa_radix_par_hist_kernel(const float* __restrict__ block_scores_batch,
                           int32_t orig_base_pos,
                           uint32_t step_off,
                           int32_t budget,
-                          uint32_t branch_split) {
+                          uint32_t branch_split,
+                          TreeSpecDesc tree) {
     constexpr uint32_t kShift = (Pass == 0) ? 21u : ((Pass == 1) ? 10u : 0u);
     constexpr uint32_t kBins = (Pass == 2) ? 1024u : 2048u;
     constexpr uint32_t kMask = (Pass == 0) ? 0u : ((Pass == 1) ? 0xFFE00000u : 0xFFFFFC00u);
@@ -2174,7 +2220,7 @@ qsa_radix_par_hist_kernel(const float* __restrict__ block_scores_batch,
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split);
+    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split, tree);
     if (!g.active || g.need_blocks == 0u) return;
 
     QsaRadixParRowState* st = states + step;
@@ -2312,7 +2358,8 @@ qsa_radix_par_count_kernel(const float* __restrict__ block_scores_batch,
                            int32_t orig_base_pos,
                            uint32_t step_off,
                            int32_t budget,
-                           uint32_t branch_split) {
+                           uint32_t branch_split,
+                           TreeSpecDesc tree) {
     const uint32_t p = blockIdx.x;
     const uint32_t P = gridDim.x;
     const uint32_t step = blockIdx.y;
@@ -2320,7 +2367,7 @@ qsa_radix_par_count_kernel(const float* __restrict__ block_scores_batch,
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split);
+    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split, tree);
     if (!g.active || g.need_blocks == 0u) return;
 
     QsaRadixParRowState* st = states + step;
@@ -2436,7 +2483,8 @@ qsa_radix_par_compact_kernel(const float* __restrict__ block_scores_batch,
                              int32_t orig_base_pos,
                              uint32_t step_off,
                              int32_t budget,
-                             uint32_t branch_split) {
+                             uint32_t branch_split,
+                             TreeSpecDesc tree) {
     const uint32_t p = blockIdx.x;
     const uint32_t P = gridDim.x;
     const uint32_t step = blockIdx.y;
@@ -2444,7 +2492,8 @@ qsa_radix_par_compact_kernel(const float* __restrict__ block_scores_batch,
     const uint32_t wid = tid >> 5;
     const uint32_t lane = tid & 31u;
 
-    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split);
+    const uint32_t gstep = step_off + step;
+    const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, gstep, budget, branch_split, tree);
     if (!g.active) return;
 
     const uint32_t out_stride = CompactBlocks ? (static_cast<uint32_t>(budget) >> 2)
@@ -2458,8 +2507,10 @@ qsa_radix_par_compact_kernel(const float* __restrict__ block_scores_batch,
                 out_cells[(g.need_blocks << 2) + tid] = static_cast<int32_t>((g.n_blocks << 2) + tid);
             }
             if (g.is_b && tid < g.b_tail_len) {
-                out_cells[(g.need_blocks << 2) + g.comm_tail_len + tid] =
-                    orig_base_pos + static_cast<int32_t>(branch_split + tid);
+                const bool is_tree = (tree.has_branch() && gstep < tree.n_nodes);
+                out_cells[(g.need_blocks << 2) + g.comm_tail_len + tid] = is_tree
+                    ? (orig_base_pos + static_cast<int32_t>(tree.anc(gstep, tid + 1u)))
+                    : (orig_base_pos + static_cast<int32_t>(branch_split + tid));
             }
         }
     }
@@ -3067,7 +3118,8 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
                                                       const int32_t* __restrict__ selected_cells_batch,
                                                       int32_t budget,
                                                       QsaKvView kv,
-                                                      uint32_t branch_split) {
+                                                      uint32_t branch_split,
+                                                      TreeSpecDesc tree) {
     const uint32_t qh = blockIdx.x;
     const uint32_t step = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -3077,12 +3129,10 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     const uint32_t grp = d0 >> 6;
     const uint32_t kh = qh / (h_q / h_kv);
     const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
-    const bool is_b = (branch_split > 0u && step >= branch_split);
-    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
-                                 : (base_pos + static_cast<int32_t>(step) + 1);
+    const int32_t seq_len = qsa_tree_seq_len(base_pos, step, branch_split, tree);
     const bool use_sparse = (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
     const int32_t* sel = use_sparse ? (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)) : nullptr;
-    const int32_t total_tail = is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t total_tail = qsa_tree_total_tail(base_pos, step, branch_split, tree);
     const int32_t n_cells = use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len;
 
     const float* q_ptr = q_all + (static_cast<size_t>(step) * h_q + qh) * head_dim + d0;
@@ -3113,8 +3163,7 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
-        const int32_t t = (sel != nullptr) ? sel[idx]
-                          : ((is_b && idx > base_pos) ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1)) : idx);
+        const int32_t t = (sel != nullptr) ? sel[idx] : qsa_tree_dense_slot(base_pos, step, idx, branch_split, tree);
         float score = 0.0f;
         float k_sc = 0.0f;
         float v_sc_base = 0.0f;
@@ -3296,7 +3345,8 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
                                          const int32_t* __restrict__ selected_cells_batch,
                                          int32_t budget,
                                          QsaKvView kv,
-                                         uint32_t branch_split) {
+                                         uint32_t branch_split,
+                                         TreeSpecDesc tree) {
     const uint32_t qh0 = blockIdx.x * 4u;
     const uint32_t step = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -3306,13 +3356,11 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
     const uint32_t grp = d0 >> 6;
     const uint32_t kh = qh0 / (h_q / h_kv);
     const float q_scale = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
-    const bool is_b = (branch_split > 0u && step >= branch_split);
-    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
-                                 : (base_pos + static_cast<int32_t>(step) + 1);
+    const int32_t seq_len = qsa_tree_seq_len(base_pos, step, branch_split, tree);
     const bool use_sparse = (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
     const int32_t* sel =
         use_sparse ? (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)) : nullptr;
-    const int32_t total_tail = is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t total_tail = qsa_tree_total_tail(base_pos, step, branch_split, tree);
     const int32_t n_cells = use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len;
 
     // Load 4 Q-heads into registers (32 floats) and pre-scale by log2(e)/sqrt(d) ONCE!
@@ -3360,8 +3408,7 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
 
     // ZERO __syncthreads() in the entire K/V loop!
     for (int32_t idx = static_cast<int32_t>(wid); idx < n_cells; idx += 8) {
-        const int32_t t = (sel != nullptr) ? sel[idx]
-                          : ((is_b && idx > base_pos) ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1)) : idx);
+        const int32_t t = (sel != nullptr) ? sel[idx] : qsa_tree_dense_slot(base_pos, step, idx, branch_split, tree);
         const int8_t* k_row_ptr;
         const uint16_t* ks_ptr;
         const int8_t* v_row_ptr;
@@ -3503,7 +3550,8 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
                                          const int32_t* __restrict__ selected_cells_batch,
                                          int32_t budget,
                                          QsaKvView kv,
-                                         uint32_t branch_split) {
+                                         uint32_t branch_split,
+                                         TreeSpecDesc tree) {
     const uint32_t qh0 = blockIdx.x * 4u;
     const uint32_t step = blockIdx.y;
     const uint32_t split = blockIdx.z;  // 0 or 1
@@ -3514,13 +3562,11 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
     const uint32_t grp = d0 >> 6;
     const uint32_t kh = qh0 / (h_q / h_kv);
     const float q_scale = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
-    const bool is_b = (branch_split > 0u && step >= branch_split);
-    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
-                                 : (base_pos + static_cast<int32_t>(step) + 1);
+    const int32_t seq_len = qsa_tree_seq_len(base_pos, step, branch_split, tree);
     const bool use_sparse = (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
     const int32_t* sel =
         use_sparse ? (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)) : nullptr;
-    const int32_t total_tail = is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t total_tail = qsa_tree_total_tail(base_pos, step, branch_split, tree);
     const int32_t n_cells = use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len;
 
     float4 q0[4], q1[4];
@@ -3566,8 +3612,7 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
     }
 
     for (int32_t idx = static_cast<int32_t>(split * 8u + wid); idx < n_cells; idx += 16) {
-        const int32_t t = (sel != nullptr) ? sel[idx]
-                          : ((is_b && idx > base_pos) ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1)) : idx);
+        const int32_t t = (sel != nullptr) ? sel[idx] : qsa_tree_dense_slot(base_pos, step, idx, branch_split, tree);
         const int8_t* k_row_ptr;
         const uint16_t* ks_ptr;
         const int8_t* v_row_ptr;
@@ -3737,7 +3782,8 @@ qsa_sparse_splitkv_i4_tc_kernel(const float* __restrict__ q_all,
                                 int32_t budget,
                                 int32_t n_cells_override,
                                 QsaKvView kv,
-                                uint32_t branch_split) {
+                                uint32_t branch_split,
+                                TreeSpecDesc tree) {
     union QsaI4TcSmem {
         alignas(16) uint8_t s_q_init[8][256];              //  2,048 B
         struct {
@@ -3766,9 +3812,7 @@ qsa_sparse_splitkv_i4_tc_kernel(const float* __restrict__ q_all,
     const uint32_t grp = lane >> 2;    // 0..7 (GQA head)
     const uint32_t t4 = lane & 3u;
 
-    const bool is_b = (branch_split > 0u && step >= branch_split);
-    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
-                                 : (base_pos + static_cast<int32_t>(step) + 1);
+    const int32_t seq_len = qsa_tree_seq_len(base_pos, step, branch_split, tree);
     const bool use_sparse = (n_cells_override > 0)
                                 ? (selected_cells_batch != nullptr)
                                 : (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
@@ -3777,8 +3821,7 @@ qsa_sparse_splitkv_i4_tc_kernel(const float* __restrict__ q_all,
                                     ? selected_cells_batch
                                     : (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)))
                              : nullptr;
-    const int32_t total_tail =
-        is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t total_tail = qsa_tree_total_tail(base_pos, step, branch_split, tree);
     const int32_t n_cells =
         (n_cells_override > 0) ? n_cells_override : (use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len);
 
@@ -3867,10 +3910,7 @@ qsa_sparse_splitkv_i4_tc_kernel(const float* __restrict__ q_all,
             const int32_t t_loc = t_base + k;
             if (t_loc < n_t) {
                 const int32_t idx = idx_lo + off + t_loc;
-                const int32_t t = (sel != nullptr) ? sel[idx]
-                                  : ((is_b && idx > base_pos)
-                                         ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1))
-                                         : idx);
+                const int32_t t = (sel != nullptr) ? sel[idx] : qsa_tree_dense_slot(base_pos, step, idx, branch_split, tree);
                 if (lane == 0u) sm.kv.s_tok[t_loc] = t;
                 const uint8_t* k_row_ptr;
                 const uint16_t* ks_ptr;
@@ -4161,7 +4201,8 @@ qsa_sparse_splitkv_i8_tc_kernel(const float* __restrict__ q_all,
                                 int32_t budget,
                                 int32_t n_cells_override,
                                 QsaKvView kv,
-                                uint32_t branch_split) {
+                                uint32_t branch_split,
+                                TreeSpecDesc tree) {
     union QsaI8TcSmem {
         alignas(16) uint16_t s_q_init[8][256];      //  4,096 B (__half)
         struct {
@@ -4189,9 +4230,7 @@ qsa_sparse_splitkv_i8_tc_kernel(const float* __restrict__ q_all,
     const uint32_t t4 = lane & 3u;
     const uint32_t qh = kvh * 8u + grp;
 
-    const bool is_b = (branch_split > 0u && step >= branch_split);
-    const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(step - branch_split))
-                                 : (base_pos + static_cast<int32_t>(step) + 1);
+    const int32_t seq_len = qsa_tree_seq_len(base_pos, step, branch_split, tree);
     const bool use_sparse = (n_cells_override > 0)
                                 ? (selected_cells_batch != nullptr)
                                 : (selected_cells_batch != nullptr && budget > 0 && seq_len > budget);
@@ -4200,8 +4239,7 @@ qsa_sparse_splitkv_i8_tc_kernel(const float* __restrict__ q_all,
                                     ? selected_cells_batch
                                     : (selected_cells_batch + static_cast<size_t>(step) * static_cast<uint32_t>(budget)))
                              : nullptr;
-    const int32_t total_tail =
-        is_b ? (((base_pos + 1) & 3) + static_cast<int32_t>(step - branch_split + 1u)) : (seq_len & 3);
+    const int32_t total_tail = qsa_tree_total_tail(base_pos, step, branch_split, tree);
     const int32_t n_cells =
         (n_cells_override > 0) ? n_cells_override : (use_sparse ? (((budget - total_tail) & ~3) + total_tail) : seq_len);
 
@@ -4276,10 +4314,7 @@ qsa_sparse_splitkv_i8_tc_kernel(const float* __restrict__ q_all,
             const int32_t t_loc = static_cast<int32_t>(d_grp) + step_l * 4;
             if (t_loc < n_t) {
                 const int32_t idx = idx_lo + off + t_loc;
-                const int32_t t = (sel != nullptr) ? sel[idx]
-                                  : ((is_b && idx > base_pos)
-                                         ? (base_pos + static_cast<int32_t>(branch_split) + (idx - base_pos - 1))
-                                         : idx);
+                const int32_t t = (sel != nullptr) ? sel[idx] : qsa_tree_dense_slot(base_pos, step, idx, branch_split, tree);
                 const int8_t* k_row_ptr;
                 const uint16_t* ks_ptr;
                 const int8_t* v_row_ptr;
@@ -7173,7 +7208,8 @@ static bool launch_radix_par_window_chunk(const float* block_scores_batch_dev,
                                           bool compact_blocks,
                                           void* par_radix_scratch_dev,
                                           cudaStream_t cs,
-                                          std::string& err) {
+                                          std::string& err,
+                                          TreeSpecDesc tree = {}) {
     EXTENSA_ASSERT(b >= 1u && b <= 8u);
     auto* states = static_cast<QsaRadixParRowState*>(par_radix_scratch_dev);
     if (states == nullptr) {
@@ -7188,7 +7224,7 @@ static bool launch_radix_par_window_chunk(const float* block_scores_batch_dev,
         return pdl_launch("qsa_indexer_radix_compact_window_fb", err, qsa_indexer_radix_compact_window_kernel,
                           dim3(b), dim3(256u), 0, cs,
                           block_scores_batch_dev, scores_stride, out_batch_dev,
-                          orig_base_pos, step_off, budget, branch_split);
+                          orig_base_pos, step_off, budget, branch_split, tree);
     }
 
     const uint32_t max_blocks = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step_off + b)) >> 2;
@@ -7200,34 +7236,34 @@ static bool launch_radix_par_window_chunk(const float* block_scores_batch_dev,
     }
     if (!pdl_launch("qsa_radix_par_hist0", err, qsa_radix_par_hist_kernel<0>,
                     dim3(P, b), dim3(256u), 0, cs,
-                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split, tree)) {
         return false;
     }
     if (!pdl_launch("qsa_radix_par_hist1", err, qsa_radix_par_hist_kernel<1>,
                     dim3(P, b), dim3(256u), 0, cs,
-                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split, tree)) {
         return false;
     }
     if (!pdl_launch("qsa_radix_par_hist2", err, qsa_radix_par_hist_kernel<2>,
                     dim3(P, b), dim3(256u), 0, cs,
-                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split, tree)) {
         return false;
     }
     if (!pdl_launch("qsa_radix_par_count", err, qsa_radix_par_count_kernel,
                     dim3(P, b), dim3(256u), 0, cs,
-                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split)) {
+                    block_scores_batch_dev, scores_stride, states, orig_base_pos, step_off, budget, branch_split, tree)) {
         return false;
     }
     if (compact_blocks) {
         return pdl_launch("qsa_radix_par_compact_blk", err, qsa_radix_par_compact_kernel<true>,
                           dim3(P, b), dim3(256u), 0, cs,
                           block_scores_batch_dev, scores_stride, states, out_batch_dev,
-                          orig_base_pos, step_off, budget, branch_split);
+                          orig_base_pos, step_off, budget, branch_split, tree);
     }
     return pdl_launch("qsa_radix_par_compact", err, qsa_radix_par_compact_kernel<false>,
                       dim3(P, b), dim3(256u), 0, cs,
                       block_scores_batch_dev, scores_stride, states, out_batch_dev,
-                      orig_base_pos, step_off, budget, branch_split);
+                      orig_base_pos, step_off, budget, branch_split, tree);
 }
 
 static void ensure_qsa_tc_smem_carveout(bool q4_kv) {
@@ -7298,14 +7334,16 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev, const int8_t* k_cache_i8_dev,
                 if (!pdl_launch("qsa_sparse_splitkv_i4_tc", err, qsa_sparse_splitkv_i4_tc_kernel,
                                 dim3(h_kv, n_splits, 1u), dim3(128u), 0, cs,
                                 q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-                                split_scratch_dev, 0, h_q, h_kv, selected_cells_dev, 0, n_cells, kv, 0u)) {
+                                split_scratch_dev, 0, h_q, h_kv, selected_cells_dev, 0, n_cells, kv, 0u,
+                                TreeSpecDesc{})) {
                     return false;
                 }
             } else {
                 if (!pdl_launch("qsa_sparse_splitkv_i8_tc", err, qsa_sparse_splitkv_i8_tc_kernel,
                                 dim3(h_kv, n_splits, 1u), dim3(128u), 0, cs,
                                 q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-                                split_scratch_dev, 0, h_q, h_kv, selected_cells_dev, 0, n_cells, kv, 0u)) {
+                                split_scratch_dev, 0, h_q, h_kv, selected_cells_dev, 0, n_cells, kv, 0u,
+                                TreeSpecDesc{})) {
                     return false;
                 }
             }
@@ -7327,7 +7365,8 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                                  int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv,
                                  uint32_t head_dim, uint32_t n_rot, float eps, double rope_theta,
                                  void* stream, std::string& err, QsaKvView kv, uint32_t branch_split,
-                                 int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
+                                 int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev,
+                                 TreeSpecDesc tree) {
     if (batch == 0) return true;
     EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
     EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
@@ -7337,7 +7376,7 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                       q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
                       k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
                       base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split,
-                      rope_delta, mrope_pos_3d_all_dev);
+                      rope_delta, mrope_pos_3d_all_dev, tree);
 }
 
 bool qsa_prep_qkv_rope_bf16q_fp8_window(const uint16_t* q_full_bf16_dev, const float* k_in_dev, const float* v_in_dev,
@@ -7367,13 +7406,14 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                                  uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes,
                                  void* stream, std::string& err, QsaKvView kv,
                                  uint32_t branch_split, float* save_k_raw_dev,
-                                 int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev) {
+                                 int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev,
+                                 TreeSpecDesc tree, uint64_t path_packed) {
     if (batch == 0) return true;
     EXTENSA_ASSERT(!kv.idx_fp8 || (idx_dim == 128u && kv.pages != nullptr));
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
     if (batch >= 16u && snap_base_dev == nullptr && save_k_raw_dev == nullptr && branch_split == 0u &&
-        base_pos >= 0 && idx_dim == 128u) {
+        !tree.has_branch() && path_packed == 0ull && base_pos >= 0 && idx_dim == 128u) {
         const uint32_t ubase = static_cast<uint32_t>(base_pos);
         const uint32_t first_b = ubase >> 2;
         const uint32_t end_b = (ubase + batch) >> 2;
@@ -7393,7 +7433,7 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev, uint32_t idx_qk_stride
                       idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
                       base_pos, batch, idx_dim, n_rot, eps, theta_scale,
                       snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, kv, branch_split, save_k_raw_dev,
-                      rope_delta, mrope_pos_3d_all_dev);
+                      rope_delta, mrope_pos_3d_all_dev, tree, path_packed);
 }
 
 bool qsa_compact_branch_b_kv(int8_t* k_cache_i8_dev,
@@ -7407,11 +7447,12 @@ bool qsa_compact_branch_b_kv(int8_t* k_cache_i8_dev,
                              uint32_t head_dim,
                              void* stream,
                              std::string& err,
-                             QsaKvView kv) {
-    if (n_move == 0u || branch_b_start <= 1u) return true;
+                             QsaKvView kv,
+                             uint64_t path_packed) {
+    if (n_move == 0u || (path_packed == 0ull && branch_b_start <= 1u)) return true;
     qsa_compact_branch_b_kv_kernel<<<2u * h_kv, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
         k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        base_pos, branch_b_start, n_move, h_kv, head_dim, kv);
+        base_pos, branch_b_start, n_move, h_kv, head_dim, kv, path_packed);
     return check_launch("qsa_compact_branch_b_kv", err);
 }
 
@@ -7459,7 +7500,7 @@ bool qsa_indexer_score_fp8_prefill(const float* idx_qk_batch_dev,
         idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
         block_scores_batch_dev, scores_stride, base_pos, 0u, batch, budget,
         idx_heads, idx_dim, n_rot, eps, theta_scale, kv, 0u,
-        rope_delta, mrope_pos_3d_all_dev);
+        rope_delta, mrope_pos_3d_all_dev, TreeSpecDesc{});
     return check_launch("qsa_indexer_score_fp8tc_window_2d", err);
 }
 
@@ -7489,7 +7530,7 @@ bool qsa_indexer_radix_topk_window(const float* block_scores_batch_dev,
         return pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
                           dim3(batch), dim3(256u), 0, cs,
                           block_scores_batch_dev, scores_stride, out_batch_dev,
-                          orig_base_pos, step_off, budget, branch_split);
+                          orig_base_pos, step_off, budget, branch_split, TreeSpecDesc{});
     }
     if (batch >= 16u) {
         if (compact_blocks) {
@@ -7543,7 +7584,7 @@ bool qsa_indexer_topk_prefill(const float* block_scores_batch_dev,
         return check_launch("qsa_indexer_radix_compact_blocks", err);
     }
     qsa_indexer_radix_compact_window_kernel<<<batch, 256u, 0, cs>>>(
-        block_scores_batch_dev, scores_stride, out_batch_dev, base_pos, 0u, budget, 0u);
+        block_scores_batch_dev, scores_stride, out_batch_dev, base_pos, 0u, budget, 0u, TreeSpecDesc{});
     return check_launch("qsa_indexer_radix_compact_window_full", err);
 }
 
@@ -7570,13 +7611,14 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                const int32_t* mrope_pos_3d_all_dev,
                                bool scores_full_batch,
                                bool compact_blocks,
-                               void* par_radix_scratch_dev) {
+                               void* par_radix_scratch_dev,
+                               TreeSpecDesc tree) {
     if (batch == 0) return true;
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     auto cs = static_cast<cudaStream_t>(stream);
     if (kv.idx_fp8) {
         EXTENSA_ASSERT(idx_heads >= 1u && idx_heads <= 4u && idx_dim == 128u && kv.pages != nullptr);
-        if (scores_full_batch && batch > 8u && branch_split == 0u) {
+        if (scores_full_batch && batch > 8u && branch_split == 0u && !tree.has_branch()) {
             if (!qsa_indexer_score_fp8_prefill(idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
                                                block_scores_batch_dev, scores_stride, base_pos, batch, budget,
                                                idx_heads, idx_dim, n_rot, eps, rope_theta, stream, err, kv,
@@ -7597,7 +7639,7 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                 idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,
                 block_scores_batch_dev, scores_stride, base_pos, 0u, batch, budget,
                 idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                rope_delta, mrope_pos_3d_all_dev);
+                rope_delta, mrope_pos_3d_all_dev, tree);
             if (!check_launch("qsa_indexer_score_fp8tc_window_2d", err)) return false;
             if (max_blocks > kRadixParMinBlocks && use_par_qsa_radix()) {
                 return qsa_indexer_radix_topk_window(block_scores_batch_dev, scores_stride, out_cells_batch_dev,
@@ -7606,7 +7648,7 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
             }
             qsa_indexer_radix_compact_window_kernel<<<batch, 256u, 0, cs>>>(
                 block_scores_batch_dev, scores_stride, out_cells_batch_dev,
-                base_pos, 0u, budget, branch_split);
+                base_pos, 0u, budget, branch_split, tree);
             return check_launch("qsa_indexer_radix_compact_window_full", err);
         }
         for (uint32_t off = 0u; off < batch; off += 8u) {
@@ -7619,7 +7661,7 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                             idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev,
                             block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
                             idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                            rope_delta, mrope_pos_3d_all_dev)) {
+                            rope_delta, mrope_pos_3d_all_dev, tree)) {
                 return false;
             }
             if (max_blocks > kRadixParMinBlocks && use_par_qsa_radix()) {
@@ -7627,7 +7669,7 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                         block_scores_batch_dev, scores_stride,
                         out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
                         base_pos, off, b, budget, branch_split, /*compact_blocks=*/false,
-                        par_radix_scratch_dev, cs, err)) {
+                        par_radix_scratch_dev, cs, err, tree)) {
                     return false;
                 }
             } else {
@@ -7635,7 +7677,7 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                 dim3(b), dim3(256u), 0, cs,
                                 block_scores_batch_dev, scores_stride,
                                 out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
-                                base_pos, off, budget, branch_split)) {
+                                base_pos, off, budget, branch_split, tree)) {
                     return false;
                 }
             }
@@ -7651,21 +7693,21 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                 idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
                 block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
                 idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                rope_delta, mrope_pos_3d_all_dev);
+                rope_delta, mrope_pos_3d_all_dev, tree);
             if (!check_launch("qsa_indexer_score_tiled_window", err)) return false;
             if (max_blocks > kRadixParMinBlocks && use_par_qsa_radix()) {
                 if (!launch_radix_par_window_chunk(
                         block_scores_batch_dev, scores_stride,
                         out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
                         base_pos, off, b, budget, branch_split, /*compact_blocks=*/false,
-                        par_radix_scratch_dev, cs, err)) {
+                        par_radix_scratch_dev, cs, err, tree)) {
                     return false;
                 }
             } else {
                 qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
                     block_scores_batch_dev, scores_stride,
                     out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
-                    base_pos, off, budget, branch_split);
+                    base_pos, off, budget, branch_split, tree);
                 if (!check_launch("qsa_indexer_radix_compact_window", err)) return false;
             }
         }
@@ -7689,11 +7731,12 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                                     QsaKvView kv,
                                     float* split_scratch_dev,
                                     uint32_t branch_split,
-                                    uint32_t split_scratch_floats) {
+                                    uint32_t split_scratch_floats,
+                                    TreeSpecDesc tree) {
     if (batch == 0) return true;
     auto cs = static_cast<cudaStream_t>(stream);
     // Prefill fast paths for INT4 KV: Phase 8A 4Q/CTA dense TC & pipelined 2Q/CTA sparse TC (with EXTENSA_QSA_LEGACY=1 toggle).
-    if (!is_sm61_qsa() && batch >= 16u && branch_split == 0u && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u) {
+    if (!is_sm61_qsa() && batch >= 16u && branch_split == 0u && !tree.has_branch() && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u) {
         ensure_qsa_tc_smem_carveout(true);
         const bool all_dense =
             (selected_cells_batch == nullptr) || (budget <= 0) ||
@@ -7736,14 +7779,14 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                 if (!pdl_launch("qsa_sparse_splitkv_i4_tc", err, qsa_sparse_splitkv_i4_tc_kernel,
                                 dim3(h_kv, n_splits, batch), dim3(128u), 0, cs,
                                 q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-                                split_scratch_dev, base_pos, h_q, h_kv, selected_cells_batch, budget, 0, kv, branch_split)) {
+                                split_scratch_dev, base_pos, h_q, h_kv, selected_cells_batch, budget, 0, kv, branch_split, tree)) {
                     return false;
                 }
             } else {
                 if (!pdl_launch("qsa_sparse_splitkv_i8_tc", err, qsa_sparse_splitkv_i8_tc_kernel,
                                 dim3(h_kv, n_splits, batch), dim3(128u), 0, cs,
                                 q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-                                split_scratch_dev, base_pos, h_q, h_kv, selected_cells_batch, budget, 0, kv, branch_split)) {
+                                split_scratch_dev, base_pos, h_q, h_kv, selected_cells_batch, budget, 0, kv, branch_split, tree)) {
                     return false;
                 }
             }
@@ -7755,7 +7798,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
     if (kv.q4_kv) {
         qsa_gqa_decode_i8_gated_window_kernel<<<dim3(h_q, batch), head_dim, 0, cs>>>(
             q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-            q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
+            q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split, tree);
         return check_launch("qsa_gqa_decode_i8_gated_window", err);
     }
     const uint32_t gqa_ratio = (h_kv > 0u) ? (h_q / h_kv) : 0u;
@@ -7763,7 +7806,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
         (gqa_ratio & 3u) == 0u && gqa_ratio >= 4u && batch >= 2u && batch <= 8u && base_pos >= 256) {
         qsa_gqa_decode_i8_gated_q4_split2_kernel<<<dim3(h_q >> 2, batch, 2u), 256u, 0, cs>>>(
             q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-            split_scratch_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
+            split_scratch_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split, tree);
         if (!check_launch("qsa_gqa_decode_i8_gated_q4_split2", err)) return false;
         qsa_gqa_decode_i8_gated_merge2_kernel<<<dim3(h_q, batch), head_dim, 0, cs>>>(
             split_scratch_dev, q_full_dev, out_dev, h_q, head_dim);
@@ -7773,12 +7816,12 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
         (batch >= 16u || (batch >= 2u && base_pos >= 256))) {
         qsa_gqa_decode_i8_gated_q4_window_kernel<<<dim3(h_q >> 2, batch), 256u, 0, cs>>>(
             q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-            q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
+            q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split, tree);
         return check_launch("qsa_gqa_decode_i8_gated_q4_window", err);
     }
     qsa_gqa_decode_i8_gated_window_kernel<<<dim3(h_q, batch), head_dim, 0, cs>>>(
         q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-        q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split);
+        q_full_dev, out_dev, base_pos, h_q, h_kv, head_dim, selected_cells_batch, budget, kv, branch_split, tree);
     return check_launch("qsa_gqa_decode_i8_gated_window", err);
 }
 

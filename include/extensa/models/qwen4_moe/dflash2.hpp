@@ -1,6 +1,7 @@
 #pragma once
 
 #include "extensa/core/memory.hpp"
+#include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/fp8_pack.hpp"
 
@@ -79,9 +80,13 @@ struct alignas(16) DraftStochParams {
     uint32_t n_pen{0u};
     float beta_low_h{0.75f};
     float beta_high_h{0.85f};
-    float fixed_mult{0.0f};  // > 0 overrides adaptive beta_low_h/beta_high_h
-    uint32_t pad[5]{};
+    float fixed_mult{0.0f};      // > 0 overrides adaptive beta_low_h/beta_high_h
+    float beta_low_h_p1{0.75f};  // B1: separate p >= 1 low-entropy multiplier
+    float beta_high_h_p1{0.85f}; // B1: separate p >= 1 high-entropy multiplier
+    uint32_t flags{0u};          // bit 0: kcand32_enabled, bit 1: tree_mode
+    uint32_t pad[2]{};
 };
+static_assert(sizeof(DraftStochParams) == 64u, "DraftStochParams must remain 64 bytes");
 
 // Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (EXTENSA_SPEC_COST_MODEL=1/0, default 1).
 // Tracks live EMA per-slot conditional acceptance probabilities sigma[j] (calibrated against drafter probs)
@@ -122,7 +127,9 @@ struct SpecCostModel {
                        bool update_acceptance = true);
 };
 
-// Phase 10B: Rejected-row target argmax state for opt-in ReAnchor (EXTENSA_DFLASH_REANCHOR=1/0, default 0).
+// Phase 10B + Track C2: Rejected-row target argmax & stochastic distribution state for opt-in ReAnchor
+// (EXTENSA_DFLASH_REANCHOR=1/0, default 0). In stochastic mode, feeds exact lossless mixture proposal
+// q'_p = (1 - lambda) * q_{df2,p} + lambda * p_rej on 1-token insertion-shift triggers.
 struct ReAnchorState {
     static constexpr uint32_t kMaxRej = 15u;
     int32_t rej_tokens[kMaxRej]{};
@@ -130,11 +137,28 @@ struct ReAnchorState {
     uint32_t rej_count{0u};
     int32_t bonus_anchor{-1};
 
+    // Stochastic rejected-row target distribution (top-8 normalized p_rej)
+    int32_t stoch_rej_tok{-1};
+    uint32_t stoch_rej_count{0u};
+    int32_t stoch_rej_ids[8]{};
+    float stoch_rej_probs[8]{};
+
     void clear() {
         rej_count = 0u;
         bonus_anchor = -1;
+        stoch_rej_tok = -1;
+        stoch_rej_count = 0u;
     }
     static bool enabled();
+};
+
+// Track C2: Device metadata for graph-fused commit+draft (zero loose commit launches!).
+struct alignas(16) DFlashCommitMeta {
+    uint32_t count{0u};
+    int32_t pos0{0};
+    uint64_t path_packed{0ull};
+    uint32_t branch_b_start{0u};
+    uint32_t pad[3]{};
 };
 
 // Phase 14B: Adaptive SAM-Skip DFlash2 controller (EXTENSA_SAM_SKIP_DRAFT=1/0, default 1;
@@ -234,8 +258,16 @@ public:
     bool record_tap_mixed_to(const float* mixed_dev, float* dst_taps_dev, uint32_t batch, uint32_t slot, void* stream, std::string& err);
 
     // Commit `count` recorded tap rows [0..count-1] (or [0, branch_b_start .. branch_b_start+count-2] when
-    // branch_b_start > 0) at sequence positions [pos0 .. pos0+count-1] into KV ring.
-    bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err, uint32_t branch_b_start = 0u);
+    // branch_b_start > 0, or arbitrary tree `path_packed` when non-zero) at positions [pos0 .. pos0+count-1].
+    bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err,
+                uint32_t branch_b_start = 0u, uint64_t path_packed = 0ull);
+    // Track C2: Defer commit (1 <= count <= 8) so it fuses into the next draft() cudaGraphExec_t launch!
+    // Automatically falls back to immediate commit() when count > 8 or EXTENSA_STOCH_TREE=0.
+    bool defer_commit(uint32_t count, int32_t pos0, void* stream, std::string& err,
+                      uint32_t branch_b_start = 0u, uint64_t path_packed = 0ull);
+    // Flush any deferred commit before non-draft paths (SAM-skip, checkpoint save, single-token decode).
+    bool flush_pending_commit(void* stream, std::string& err);
+    bool has_pending_commit() const { return pending_commit_.count > 0u; }
     // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.
     bool commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err);
 
@@ -267,9 +299,14 @@ public:
                float fixed_mult = 0.0f,
                bool* out_gpu_stoch_used = nullptr,
                int32_t* out_pos0_alt_tok = nullptr,
-               float* out_pos0_alt_prob = nullptr);
+               float* out_pos0_alt_prob = nullptr,
+               float beta_low_h_p1 = 0.75f,
+               float beta_high_h_p1 = 0.85f,
+               const DraftTreeConfig* tree_cfg = nullptr,
+               TreeSpecDesc* out_tree = nullptr);
 
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
+    const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }
 
     // Phase 10A online speculative draft-width cost models (separate acceptance EMAs for greedy vs stochastic).
     SpecCostModel& cost_model(bool stochastic) { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
@@ -332,6 +369,9 @@ private:
         bool df2_hi4{false};
         const void* pen_ids{nullptr};
         const void* pen_counts{nullptr};
+        uint32_t k_cand{16u};
+        bool fused_commit{false};
+        bool tree_mode{false};
     };
 
     DFlash2Config cfg_{};
@@ -392,6 +432,9 @@ private:
     float* d_cand_lse_{nullptr};     // [block]
     DraftStochParams* d_stoch_params_{nullptr};
     DraftPosDist* d_draft_dists_{nullptr};  // [16]
+    DraftTreeConfig* d_tree_cfg_{nullptr};
+    TreeSpecDesc* d_out_tree_{nullptr};
+    DFlashCommitMeta* d_commit_meta_{nullptr};
     float* d_topk_scratch_{nullptr}; // 2-stage shared-memory topk_logprobs scratch (~160 KB)
 
     // Small pinned host staging for async D2H/H2D
@@ -402,6 +445,10 @@ private:
     float* h_cand_lse_{nullptr};
     float* h_sel_h_{nullptr};
     DraftStochParams* h_stoch_params_{nullptr};
+    DraftTreeConfig* h_tree_cfg_{nullptr};
+    TreeSpecDesc* h_out_tree_{nullptr};
+    DFlashCommitMeta* h_commit_meta_{nullptr};
+    DFlashCommitMeta pending_commit_{};
     int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* h_supp_ids_{nullptr};     // [kMaxSuppTokens]
@@ -540,7 +587,18 @@ bool qk_rope_ring_write(const float* q_in,
                         void* stream,
                         std::string& err,
                         const int32_t* pos0_dev = nullptr,
-                        uint32_t kv_row_stride = 0u);
+                        uint32_t kv_row_stride = 0u,
+                        const uint32_t* count_dev = nullptr);
+
+// Track C2: Compact tap rows into dst_taps_dev[0..max_rows-1] according to device commit metadata
+// (path_packed or branch_b_start) for graph-fused commit+draft!
+bool compact_taps_by_meta(const float* src_taps_dev,
+                          float* dst_taps_dev,
+                          const DFlashCommitMeta* meta_dev,
+                          uint32_t max_rows,
+                          uint32_t row_floats,
+                          void* stream,
+                          std::string& err);
 
 // Sliding-window GQA over BF16 circular KV ring (4-warp parallel Split-KV, zero barriers inside KV loop).
 // If pos0_dev != nullptr, reads pos0 from device memory (for CUDA Graph capture!).
@@ -624,7 +682,9 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 float* out_probs_dev,
                                 DraftPosDist* out_dists_dev,
                                 void* stream,
-                                std::string& err);
+                                std::string& err,
+                                const DraftTreeConfig* tree_cfg_dev = nullptr,
+                                TreeSpecDesc* out_tree_dev = nullptr);
 
 // Phase 14B: Zero-extra-VRAM 4-bit Plane-0 draft lm_head GEMV over bit-plane Q6_32 lm_head.
 // Reads ONLY Plane 0 (hi4 + gs = 68% of bytes, unbiased midpoint bias 1054.5f) on sm_80+; returns false
@@ -661,7 +721,8 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
                                      void* stream,
                                      std::string& err,
                                      bool write_hist = true,
-                                     uint32_t branch_split = 0u);
+                                     uint32_t branch_split = 0u,
+                                     TreeSpecDesc tree = {});
 
 // 2. Fused MoE Router Top-8 + Device Route Plan in ONE 1-CTA x 256-thread PDL launch (1 <= batch <= 16).
 //    Replaces moe_router_top8 + moe_plan_route_batch across 40 layers (-40 launches + zero router_ids/weights reload).

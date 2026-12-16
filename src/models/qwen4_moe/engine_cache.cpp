@@ -156,6 +156,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
                     }
                     std::vector<uint8_t> dflash_buf;
                     if (drafter_) {
+                        if (!drafter_->flush_pending_commit(stream_, err)) return false;
                         if (!drafter_->save_ring_checkpoint(dflash_buf, stream_, err)) return false;
                     }
                     if (!cuda_stream_sync(stream_, err)) return false;
@@ -217,6 +218,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     cp->state_bytes.resize(state_zero_bytes_);
     if (!cuda_copy_d2h_async(cp->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
     if (drafter_) {
+        if (!drafter_->flush_pending_commit(stream_, err)) return false;
         if (!drafter_->save_ring_checkpoint(cp->dflash_ring_bytes, stream_, err)) return false;
     }
     cp->kv_pages = n_pages;
@@ -345,10 +347,18 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         round_decode_hits_ = 0;
         round_decode_misses_ = 0;
         decode_miss_ema_ = 0.25f;
-        stoch_beta_ema_[0].fill(0.0f);
-        stoch_beta_ema_[1].fill(0.0f);
-        stoch_beta_low_ = 0.45f;
-        stoch_beta_high_ = 0.45f;
+        for (auto& e : stoch_beta_ema_) e.fill(0.0f);
+        if (stoch_calib_enabled()) {
+            stoch_beta_low_ = 0.75f;
+            stoch_beta_high_ = 0.85f;
+            stoch_beta_low_p1_ = 0.75f;
+            stoch_beta_high_p1_ = 0.85f;
+        } else {
+            stoch_beta_low_ = 0.45f;
+            stoch_beta_high_ = 0.45f;
+            stoch_beta_low_p1_ = 0.45f;
+            stoch_beta_high_p1_ = 0.45f;
+        }
 
         out_restored_tokens = static_cast<uint32_t>(history_tokens_.size());
         const double restore_ms =
@@ -444,10 +454,18 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
-    stoch_beta_ema_[0].fill(0.0f);
-    stoch_beta_ema_[1].fill(0.0f);
-    stoch_beta_low_ = 0.45f;
-    stoch_beta_high_ = 0.45f;
+    for (auto& e : stoch_beta_ema_) e.fill(0.0f);
+    if (stoch_calib_enabled()) {
+        stoch_beta_low_ = 0.75f;
+        stoch_beta_high_ = 0.85f;
+        stoch_beta_low_p1_ = 0.75f;
+        stoch_beta_high_p1_ = 0.85f;
+    } else {
+        stoch_beta_low_ = 0.45f;
+        stoch_beta_high_ = 0.45f;
+        stoch_beta_low_p1_ = 0.45f;
+        stoch_beta_high_p1_ = 0.45f;
+    }
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     const uint64_t idx_pool_off = kv_idx_pool_off();

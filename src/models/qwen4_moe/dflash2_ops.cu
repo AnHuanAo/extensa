@@ -314,7 +314,8 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
                                           uint32_t head_dim,
                                           float eps,
                                           double rope_theta,
-                                          uint32_t kv_row_stride) {
+                                          uint32_t kv_row_stride,
+                                          const uint32_t* __restrict__ count_dev) {
     const uint32_t h_all = blockIdx.x;
     const uint32_t t = blockIdx.y;
     const uint32_t d = threadIdx.x;
@@ -326,6 +327,10 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
     const float nw_d = nw[d];
 
     ::extensa::pdl_wait();
+    if (count_dev != nullptr && t >= *count_dev) {
+        ::extensa::pdl_trigger();
+        return;
+    }
     const int32_t pos0 = (pos0_dev != nullptr) ? *pos0_dev : pos0_val;
     const int32_t pos = pos0 + static_cast<int32_t>(t);
     const uint32_t half = head_dim >> 1;
@@ -389,6 +394,38 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
         const float vval = v_in[static_cast<size_t>(t) * kv_stride + static_cast<size_t>(h) * head_dim + d];
         ring_v[ring_off] = f32_to_bf16_dev(vval);
     }
+    ::extensa::pdl_trigger();
+}
+
+// Track C2: Compact tap rows into dst_taps[0..max_rows-1] according to device commit metadata
+// (path_packed or branch_b_start) so commit+draft can be fused into ONE CUDA Graph!
+__global__ void compact_taps_by_meta_kernel(const float* __restrict__ src_taps,
+                                            float* __restrict__ dst_taps,
+                                            const DFlashCommitMeta* __restrict__ meta_dev,
+                                            uint32_t max_rows,
+                                            uint32_t row_floats) {
+    const uint32_t row = blockIdx.y;
+    if (row >= max_rows) return;
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    ::extensa::pdl_wait();
+    const uint32_t count = meta_dev->count;
+    if (count == 0u || col >= row_floats) {
+        ::extensa::pdl_trigger();
+        return;
+    }
+    uint32_t src_row = 0u;
+    if (row < count) {
+        const uint64_t packed = meta_dev->path_packed;
+        if (packed != 0ull) {
+            src_row = static_cast<uint32_t>((packed >> (8u * row)) & 0xFFull);
+        } else if (meta_dev->branch_b_start > 0u && row > 0u) {
+            src_row = meta_dev->branch_b_start + row - 1u;
+        } else {
+            src_row = row;
+        }
+    }
+    dst_taps[static_cast<size_t>(row) * row_floats + col] =
+        src_taps[static_cast<size_t>(src_row) * row_floats + col];
     ::extensa::pdl_trigger();
 }
 
@@ -1283,7 +1320,8 @@ gdn_conv_silu_preprocess_window_kernel(float* __restrict__ hist,
                                        uint32_t head_dim,
                                        float eps,
                                        bool write_hist,
-                                       uint32_t branch_split) {
+                                       uint32_t branch_split,
+                                       TreeSpecDesc tree) {
     const uint32_t bid = blockIdx.x;
     const uint32_t tid = threadIdx.x;
     ::extensa::pdl_wait();
@@ -1310,13 +1348,23 @@ gdn_conv_silu_preprocess_window_kernel(float* __restrict__ hist,
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
     float* h = hist + static_cast<size_t>(c) * 3u;
     float h0 = h[0], h1 = h[1], h2 = h[2];
-    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+    float f0_0 = 0.0f, f0_1 = 0.0f, f0_2 = 0.0f;
+    float f1_0 = 0.0f, f1_1 = 0.0f, f1_2 = 0.0f;
+    const uint32_t save0_mask = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot0_mask)
+                                                  : ((branch_split > 0u) ? 1u : 0u);
+    const uint32_t save1_mask = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot1_mask) : 0u;
+    const uint32_t load0_mask = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot0_mask)
+                                                  : ((branch_split > 0u && branch_split < 32u) ? (1u << branch_split) : 0u);
+    const uint32_t load1_mask = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot1_mask) : 0u;
     const bool do_l2 = (bid < n_qk_heads);
     __shared__ float smem[4];
 
     for (uint32_t t = 0u; t < batch; ++t) {
-        if (branch_split > 0u && t == branch_split) {
-            h0 = f0; h1 = f1; h2 = f2;
+        const uint32_t bit = 1u << t;
+        if (load0_mask & bit) {
+            h0 = f0_0; h1 = f0_1; h2 = f0_2;
+        } else if (load1_mask & bit) {
+            h0 = f1_0; h1 = f1_1; h2 = f1_2;
         }
         const size_t idx = static_cast<size_t>(t) * qkv_stride + c;
         const float v = qkv_in[idx];
@@ -1325,8 +1373,11 @@ gdn_conv_silu_preprocess_window_kernel(float* __restrict__ hist,
         h0 = h1;
         h1 = h2;
         h2 = v;
-        if (branch_split > 0u && t == 0u) {
-            f0 = h0; f1 = h1; f2 = h2;
+        if (save0_mask & bit) {
+            f0_0 = h0; f0_1 = h1; f0_2 = h2;
+        }
+        if (save1_mask & bit) {
+            f1_0 = h0; f1_1 = h1; f1_2 = h2;
         }
         if (do_l2) {
             float sq = warp_sum(y * y);
@@ -1972,42 +2023,122 @@ __device__ __forceinline__ uint32_t lookup_pen_count_dev(const int32_t* __restri
     return (lo < n_pen && pen_ids[lo] == tok) ? pen_counts[lo] : 0u;
 }
 
-__global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
-                                           const float* __restrict__ cand_lp,
-                                           const float* __restrict__ cand_lse,
-                                           const float* __restrict__ sel_h,
-                                           const uint16_t* __restrict__ pred_cb,
-                                           const uint16_t* __restrict__ succ_cb,
-                                           const int32_t* __restrict__ anchor_tok_dev,
-                                           const DraftStochParams* __restrict__ params,
-                                           const int32_t* __restrict__ pen_ids,
-                                           const uint32_t* __restrict__ pen_counts,
-                                           uint32_t n_pos,
-                                           uint32_t cand_stride,
-                                           uint32_t vocab_size,
-                                           int32_t* __restrict__ out_tokens,
-                                           float* __restrict__ out_probs,
-                                           DraftPosDist* __restrict__ out_dists) {
+__global__ void __launch_bounds__(512, 1)
+dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
+                           const float* __restrict__ cand_lp,
+                           const float* __restrict__ cand_lse,
+                           const float* __restrict__ sel_h,
+                           const uint16_t* __restrict__ pred_cb,
+                           const uint16_t* __restrict__ succ_cb,
+                           const int32_t* __restrict__ anchor_tok_dev,
+                           const DraftStochParams* __restrict__ params,
+                           const int32_t* __restrict__ pen_ids,
+                           const uint32_t* __restrict__ pen_counts,
+                           uint32_t n_pos,
+                           uint32_t cand_stride,
+                           uint32_t vocab_size,
+                           int32_t* __restrict__ out_tokens,
+                           float* __restrict__ out_probs,
+                           DraftPosDist* __restrict__ out_dists,
+                           const DraftTreeConfig* __restrict__ tree_cfg_dev,
+                           TreeSpecDesc* __restrict__ out_tree_dev) {
     const uint32_t tid = threadIdx.x;   // 0..511
     const uint32_t warp = tid >> 5;     // 0..15
     const uint32_t lane = tid & 31u;    // 0..31
     __shared__ float s_ph[256];
-    __shared__ float s_dot[16];
+    __shared__ float s_dot[DraftPosDist::kMaxK];
     __shared__ float s_score[DraftPosDist::kMaxK];
     __shared__ float s_lp[DraftPosDist::kMaxK];
     __shared__ int32_t s_cid[DraftPosDist::kMaxK];
-    __shared__ int32_t s_prev;
+    __shared__ float s_probs_nom[DraftPosDist::kMaxK];
+    __shared__ float s_probs[DraftPosDist::kMaxK];
+    __shared__ int32_t s_dist_ids[DraftPosDist::kMaxK];
+    __shared__ float s_q_rem[DraftPosDist::kMaxK];
+    __shared__ uint32_t s_orig_map[DraftPosDist::kMaxK];
+    __shared__ float s_qk_probs[DraftPosDist::kMaxK];
+    __shared__ int32_t s_qk_ids[DraftPosDist::kMaxK];
+    __shared__ TreeSpecDesc s_tree;
+    __shared__ int32_t s_node_tok[TreeSpecDesc::kMaxNodes];
+    __shared__ int32_t s_anc_toks[16];
+    __shared__ uint32_t s_anc_cnt;
+    __shared__ uint32_t s_eval_u;
+    __shared__ uint32_t s_eval_p;
+    __shared__ int32_t s_eval_prev;
+    __shared__ uint32_t s_should_run;
 
     ::extensa::pdl_wait();
     const DraftStochParams sp = *params;
     const uint32_t eff_k = min(max(sp.eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
-    const uint32_t n_bi = min(eff_k, 16u);
+    const bool kcand32 = ((sp.flags & 1u) != 0u);
+    const uint32_t n_bi = kcand32 ? min(eff_k, 32u) : min(eff_k, 16u);
     const float target_t = fmaxf(sp.target_temp, 1e-4f);
     const float inv_target_t = 1.0f / target_t;
     const bool has_rp = (sp.rep_penalty != 1.0f);
+    const bool tree_mode = (tree_cfg_dev != nullptr && tree_cfg_dev->tree_enabled != 0u);
 
-    int32_t prev = *anchor_tok_dev;
-    for (uint32_t p = 0u; p < n_pos; ++p) {
+    uint32_t linear_step = 0u;
+    uint32_t tree_cursor = 0u;
+    if (tid == 0u) {
+        s_node_tok[0] = *anchor_tok_dev;
+        for (uint32_t i = 1u; i < TreeSpecDesc::kMaxNodes; ++i) s_node_tok[i] = -1;
+        s_tree = TreeSpecDesc::make_linear(min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
+        s_anc_cnt = 0u;
+        s_eval_u = 0u;
+        s_eval_p = 0u;
+        s_eval_prev = s_node_tok[0];
+        s_should_run = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t iter = 0u; iter < (tree_mode ? TreeSpecDesc::kMaxNodes : n_pos); ++iter) {
+        if (tid == 0u) {
+            s_should_run = 0u;
+            if (!tree_mode) {
+                if (linear_step < n_pos) {
+                    s_eval_u = linear_step;
+                    s_eval_p = linear_step;
+                    s_eval_prev = (linear_step == 0u) ? s_node_tok[0] : out_tokens[linear_step - 1u];
+                    const uint32_t ac = min(linear_step, 16u);
+                    s_anc_cnt = ac;
+                    for (uint32_t k = 0u; k < ac; ++k) s_anc_toks[k] = out_tokens[k];
+                    s_should_run = 1u;
+                    ++linear_step;
+                }
+            } else {
+                while (tree_cursor < s_tree.n_nodes) {
+                    const uint32_t u = tree_cursor++;
+                    if (u == 0u) {
+                        s_eval_u = 0u;
+                        s_eval_p = 0u;
+                        s_eval_prev = s_node_tok[0];
+                        s_anc_cnt = 0u;
+                        s_should_run = 1u;
+                        break;
+                    }
+                    const uint8_t stoch_kids =
+                        static_cast<uint8_t>(s_tree.child_mask[u] & static_cast<uint8_t>(~s_tree.det_mask));
+                    if (stoch_kids != 0u && s_tree.depth[u] < n_pos) {
+                        s_eval_u = u;
+                        s_eval_p = s_tree.depth[u];
+                        s_eval_prev = s_node_tok[u];
+                        const uint32_t dep = s_tree.depth[u];
+                        s_anc_cnt = dep;
+                        for (uint32_t d = 1u; d <= dep; ++d) {
+                            s_anc_toks[d - 1u] = s_node_tok[s_tree.anc(u, d)];
+                        }
+                        s_should_run = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (s_should_run == 0u) break;
+
+        const uint32_t cur_u = s_eval_u;
+        const uint32_t p = s_eval_p;
+        const int32_t prev = s_eval_prev;
+
         if (tid < 256u) {
             const uint32_t prev_u =
                 (prev >= 0 && static_cast<uint32_t>(prev) < vocab_size) ? static_cast<uint32_t>(prev) : 0u;
@@ -2016,9 +2147,9 @@ __global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         }
         __syncthreads();
 
-        // 16 warps concurrently fetch top-16 successor rows via 128-bit coalesced PCIe loads
-        if (warp < n_bi) {
-            const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + warp];
+        // B2: 16 warps loop over all n_bi (up to 32 when kcand32=1) candidates for exact rank-256 bilinear scores!
+        for (uint32_t c = warp; c < n_bi; c += 16u) {
+            const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
             const uint32_t cid_u =
                 (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
             const uint4 raw = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
@@ -2033,11 +2164,11 @@ __global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 dot += s_ph[r0 + j * 2u + 1u] * __bfloat162float(__ushort_as_bfloat16(hi));
             }
             dot = warp_sum(dot);
-            if (lane == 0u) s_dot[warp] = dot;
+            if (lane == 0u) s_dot[c] = dot;
         }
         __syncthreads();
 
-        // Parallel score assembly + exact raw-logit repetition penalty for all c in [0..eff_k)
+        // Parallel score assembly + exact raw-logit repetition penalty along ancestor path
         if (tid < eff_k) {
             const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + tid];
             float lp = cand_lp[static_cast<size_t>(p) * cand_stride + tid];
@@ -2045,8 +2176,9 @@ __global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 uint32_t cnt = (pen_ids != nullptr && sp.n_pen > 0u)
                                    ? lookup_pen_count_dev(pen_ids, pen_counts, sp.n_pen, cid)
                                    : 0u;
-                for (uint32_t prev_p = 0u; prev_p < p; ++prev_p) {
-                    if (out_tokens[prev_p] == cid) ++cnt;
+                const uint32_t ac = s_anc_cnt;
+                for (uint32_t prev_i = 0u; prev_i < ac; ++prev_i) {
+                    if (s_anc_toks[prev_i] == cid) ++cnt;
                 }
                 if (cnt > 0u) {
                     const float lse = (cand_lse != nullptr) ? cand_lse[p] : 0.0f;
@@ -2092,7 +2224,7 @@ __global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             // Compute nominal entropy H_p at target_temp for causal stratum selection & AdaEDL window proxy
             const float max_s = s_score[0];
             float sum_nom = 0.0f;
-            float probs_nom[DraftPosDist::kMaxK];
+            float* probs_nom = s_probs_nom;
             for (uint32_t i = 0u; i < eff_k; ++i) {
                 const float ex = expf((s_score[i] - max_s) * inv_target_t);
                 probs_nom[i] = ex;
@@ -2105,13 +2237,14 @@ __global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 if (pi > 1e-7f) H_p -= pi * logf(pi);
             }
 
-            // Select causal calibrated draft temperature multiplier
-            float mult = (sp.fixed_mult > 0.0f) ? sp.fixed_mult
-                                                : ((H_p < 1.2f) ? sp.beta_low_h : sp.beta_high_h);
+            // B1: Select causal calibrated draft temperature multiplier (separate p=0 vs p>=1)
+            const float b_lo = (p == 0u) ? sp.beta_low_h : sp.beta_low_h_p1;
+            const float b_hi = (p == 0u) ? sp.beta_high_h : sp.beta_high_h_p1;
+            float mult = (sp.fixed_mult > 0.0f) ? sp.fixed_mult : ((H_p < 1.2f) ? b_lo : b_hi);
             mult = fminf(1.25f, fmaxf(0.35f, mult));
             const float inv_dt = 1.0f / fmaxf(mult * target_t, 1e-4f);
 
-            float probs[DraftPosDist::kMaxK];
+            float* probs = s_probs;
             float sum = 0.0f;
             for (uint32_t i = 0u; i < eff_k; ++i) {
                 probs[i] = expf((s_score[i] - max_s) * inv_dt);
@@ -2138,53 +2271,301 @@ __global__ void dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 }
             }
 
-            if (out_dists != nullptr) {
-                DraftPosDist& dist = out_dists[p];
-                dist.count = cut;
-                dist.raw_count = eff_k;
-                dist.entropy = H_p;
-                for (uint32_t i = 0u; i < cut; ++i) {
-                    dist.ids[i] = s_cid[i];
-                    dist.probs[i] = probs[i];
+            // C2: Opt-in lossless ReAnchor stochastic mixture q'_p = (1 - lambda) * q_df2 + lambda * p_rej
+            int32_t* dist_ids = s_dist_ids;
+            for (uint32_t i = 0u; i < eff_k; ++i) dist_ids[i] = s_cid[i];
+            if (tree_cfg_dev != nullptr && tree_cfg_dev->reanchor_count > 0u && p == 1u &&
+                prev == tree_cfg_dev->reanchor_tok && prev >= 0) {
+                const float lam = fminf(0.8f, fmaxf(0.0f, tree_cfg_dev->reanchor_lambda));
+                const uint32_t ra_cnt = min(tree_cfg_dev->reanchor_count, 8u);
+                float ra_sum = 0.0f;
+                for (uint32_t j = 0u; j < ra_cnt; ++j) {
+                    ra_sum += fmaxf(0.0f, tree_cfg_dev->reanchor_top_probs[j]);
                 }
-                for (uint32_t i = 0u; i < eff_k; ++i) {
-                    dist.raw_ids[i] = s_cid[i];
-                    dist.raw_scores[i] = s_score[i];
+                if (lam > 0.0f && ra_sum > 1e-7f) {
+                    const float keep = 1.0f - lam;
+                    for (uint32_t i = 0u; i < cut; ++i) probs[i] *= keep;
+                    for (uint32_t j = 0u; j < ra_cnt; ++j) {
+                        const int32_t rid = tree_cfg_dev->reanchor_top_ids[j];
+                        const float rp = lam * fmaxf(0.0f, tree_cfg_dev->reanchor_top_probs[j]) / ra_sum;
+                        if (rid < 0 || rp <= 0.0f) continue;
+                        bool found = false;
+                        for (uint32_t i = 0u; i < cut; ++i) {
+                            if (dist_ids[i] == rid) {
+                                probs[i] += rp;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found && cut < DraftPosDist::kMaxK) {
+                            dist_ids[cut] = rid;
+                            probs[cut] = rp;
+                            ++cut;
+                        }
+                    }
+                    float msum = 0.0f;
+                    for (uint32_t i = 0u; i < cut; ++i) msum += probs[i];
+                    if (msum > 0.0f) {
+                        const float inv_m = 1.0f / msum;
+                        for (uint32_t i = 0u; i < cut; ++i) probs[i] *= inv_m;
+                    }
                 }
             }
 
-            const uint32_t sample_pos = static_cast<uint32_t>(sp.base_pos + 1 + static_cast<int32_t>(p));
-            float draw = ops::philox_u01(sp.seed, sample_pos, ops::kPhiloxDraft);
-            uint32_t pick = cut - 1u;
-            for (uint32_t i = 0u; i < cut; ++i) {
-                draw -= probs[i];
-                if (draw <= 0.0f) {
-                    pick = i;
-                    break;
+            const float alpha_hat = fminf(0.99f, fmaxf(0.25f, 1.0f - 0.14f * H_p));
+
+            if (!tree_mode) {
+                if (out_dists != nullptr) {
+                    DraftPosDist& dist = out_dists[p];
+                    dist.count = cut;
+                    dist.raw_count = eff_k;
+                    dist.entropy = H_p;
+                    for (uint32_t i = 0u; i < cut; ++i) {
+                        dist.ids[i] = dist_ids[i];
+                        dist.probs[i] = probs[i];
+                    }
+                    for (uint32_t i = 0u; i < eff_k; ++i) {
+                        dist.raw_ids[i] = s_cid[i];
+                        dist.raw_scores[i] = s_score[i];
+                    }
                 }
-            }
-            const int32_t chosen_id = s_cid[pick];
-            out_tokens[p] = chosen_id;
-            if (out_probs != nullptr) {
-                out_probs[p] = expf(fminf(0.0f, s_lp[pick]));
-            }
-            if (p == 0u) {
-                int32_t alt_id = -1;
-                float alt_pr = 0.0f;
-                for (uint32_t i = 0u; i < eff_k; ++i) {
-                    if (s_cid[i] >= 0 && s_cid[i] != chosen_id) {
-                        alt_id = s_cid[i];
-                        alt_pr = probs_nom[i] * inv_nom;
+
+                const uint32_t sample_pos = static_cast<uint32_t>(sp.base_pos + 1 + static_cast<int32_t>(p));
+                float draw = ops::philox_u01(sp.seed, sample_pos, ops::kPhiloxDraft);
+                uint32_t pick = cut - 1u;
+                for (uint32_t i = 0u; i < cut; ++i) {
+                    draw -= probs[i];
+                    if (draw <= 0.0f) {
+                        pick = i;
                         break;
                     }
                 }
-                out_tokens[n_pos] = alt_id;
-                if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
+                const int32_t chosen_id = dist_ids[pick];
+                out_tokens[p] = chosen_id;
+                if (out_probs != nullptr) {
+                    // B2 fix: emit entropy-calibrated expected acceptance alpha_hat(H_p) (consistent with CPU selector)
+                    out_probs[p] = kcand32 ? alpha_hat : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
+                }
+                if (p == 0u) {
+                    int32_t alt_id = -1;
+                    float alt_pr = 0.0f;
+                    for (uint32_t i = 0u; i < eff_k; ++i) {
+                        if (s_cid[i] >= 0 && s_cid[i] != chosen_id) {
+                            alt_id = s_cid[i];
+                            alt_pr = probs_nom[i] * inv_nom;
+                            break;
+                        }
+                    }
+                    out_tokens[n_pos] = alt_id;
+                    if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
+                }
+            } else {
+                // C1: Tree mode — select optimal V<=8 topology at root, then sample siblings WITHOUT REPLACEMENT!
+                if (cur_u == 0u) {
+                    float top4_nom[4]{};
+                    const uint32_t t4 = min(eff_k, 4u);
+                    for (uint32_t i = 0u; i < t4; ++i) top4_nom[i] = probs_nom[i] * inv_nom;
+                    DraftTreeConfig local_cfg = *tree_cfg_dev;
+                    local_cfg.max_nodes = min(local_cfg.max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
+                    if (local_cfg.max_nodes < 2u) local_cfg.max_nodes = 2u;
+                    s_tree = select_optimal_tree_topology(local_cfg, H_p, top4_nom, t4);
+                }
+
+                // Collect stochastic children of cur_u in topological order
+                uint32_t kids[TreeSpecDesc::kMaxNodes];
+                uint32_t n_kids = 0u;
+                uint8_t km = static_cast<uint8_t>(s_tree.child_mask[cur_u] & static_cast<uint8_t>(~s_tree.det_mask));
+                for (uint32_t c = 1u; c < s_tree.n_nodes; ++c) {
+                    if ((km >> c) & 1u) kids[n_kids++] = c;
+                }
+
+                float* q_rem = s_q_rem;
+                for (uint32_t i = 0u; i < cut; ++i) q_rem[i] = probs[i];
+                float rem_sum = 1.0f;
+                uint64_t used_mask = 0ull;
+
+                for (uint32_t k = 0u; k < n_kids; ++k) {
+                    const uint32_t c = kids[k];
+                    const uint32_t d_idx = c - 1u;
+                    if (rem_sum > 1e-7f) {
+                        const float inv_r = 1.0f / rem_sum;
+                        uint32_t dc = 0u;
+                        uint32_t* orig_map = s_orig_map;
+                        float* qk_probs = s_qk_probs;
+                        int32_t* qk_ids = s_qk_ids;
+                        for (uint32_t i = 0u; i < cut; ++i) {
+                            if (q_rem[i] > 0.0f) {
+                                orig_map[dc] = i;
+                                qk_ids[dc] = dist_ids[i];
+                                qk_probs[dc] = q_rem[i] * inv_r;
+                                ++dc;
+                            }
+                        }
+                        if (dc > 0u) {
+                            if (out_dists != nullptr) {
+                                DraftPosDist& dist = out_dists[d_idx];
+                                dist.count = dc;
+                                dist.raw_count = (k == 0u) ? eff_k : 0u;
+                                dist.entropy = H_p;
+                                for (uint32_t i = 0u; i < dc; ++i) {
+                                    dist.ids[i] = qk_ids[i];
+                                    dist.probs[i] = qk_probs[i];
+                                }
+                                if (k == 0u) {
+                                    for (uint32_t i = 0u; i < eff_k; ++i) {
+                                        dist.raw_ids[i] = s_cid[i];
+                                        dist.raw_scores[i] = s_score[i];
+                                    }
+                                }
+                            }
+                            const uint32_t sample_pos =
+                                static_cast<uint32_t>(sp.base_pos + 1 + static_cast<int32_t>(p));
+                            const uint32_t sub_seq = (k == 0u && c == p + 1u) ? 0u : c;
+                            float draw = ops::philox_u01(sp.seed, sample_pos, ops::kPhiloxDraft, sub_seq);
+                            uint32_t pick = dc - 1u;
+                            for (uint32_t i = 0u; i < dc; ++i) {
+                                draw -= qk_probs[i];
+                                if (draw <= 0.0f) {
+                                    pick = i;
+                                    break;
+                                }
+                            }
+                            const int32_t chosen_id = qk_ids[pick];
+                            const uint32_t orig_i = orig_map[pick];
+                            s_node_tok[c] = chosen_id;
+                            out_tokens[d_idx] = chosen_id;
+                            if (out_probs != nullptr) out_probs[d_idx] = alpha_hat;
+                            rem_sum -= q_rem[orig_i];
+                            q_rem[orig_i] = 0.0f;
+                            for (uint32_t i = 0u; i < eff_k; ++i) {
+                                if (s_cid[i] == chosen_id) used_mask |= (1ull << i);
+                            }
+                            for (uint32_t i = 0u; i < cut; ++i) {
+                                if (dist_ids[i] == chosen_id && q_rem[i] > 0.0f) {
+                                    rem_sum -= q_rem[i];
+                                    q_rem[i] = 0.0f;
+                                }
+                            }
+                            if (rem_sum < 0.0f) rem_sum = 0.0f;
+                            continue;
+                        }
+                    }
+                    // Without-replacement exhaustion fallback: deterministic unused candidate (100% lossless!)
+                    int32_t fb_id = s_cid[0];
+                    for (uint32_t i = 0u; i < eff_k; ++i) {
+                        if (s_cid[i] >= 0 && ((used_mask >> i) & 1ull) == 0ull) {
+                            fb_id = s_cid[i];
+                            used_mask |= (1ull << i);
+                            break;
+                        }
+                    }
+                    s_tree.det_mask |= static_cast<uint8_t>(1u << c);
+                    s_node_tok[c] = fb_id;
+                    out_tokens[d_idx] = fb_id;
+                    if (out_probs != nullptr) out_probs[d_idx] = 0.25f;
+                    if (out_dists != nullptr) {
+                        DraftPosDist& dist = out_dists[d_idx];
+                        dist.count = 1u;
+                        dist.raw_count = 0u;
+                        dist.entropy = H_p;
+                        dist.ids[0] = fb_id;
+                        dist.probs[0] = 1.0f;
+                    }
+                }
+
+                // At root, emit pos-0 runner-up alt token and optionally splice lossless deterministic Hybrid SAM branch!
+                if (cur_u == 0u) {
+                    int32_t alt_id = -1;
+                    float alt_pr = 0.0f;
+                    const int32_t first_tok = (s_tree.n_nodes > 1u) ? s_node_tok[1] : -1;
+                    for (uint32_t i = 0u; i < eff_k; ++i) {
+                        if (s_cid[i] >= 0 && s_cid[i] != first_tok) {
+                            alt_id = s_cid[i];
+                            alt_pr = probs_nom[i] * inv_nom;
+                            break;
+                        }
+                    }
+                    out_tokens[n_pos] = alt_id;
+                    if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
+
+                    const uint32_t max_n = min(tree_cfg_dev->max_nodes, min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
+                    if (kcand32 && tree_cfg_dev->sam_alt_len >= 1u && tree_cfg_dev->sam_alt_ids[0] >= 0 && max_n >= 3u) {
+                        const int32_t s0 = tree_cfg_dev->sam_alt_ids[0];
+                        bool already_root = false;
+                        for (uint32_t c = 1u; c < s_tree.n_nodes; ++c) {
+                            if (s_tree.parent[c] == 0u && s_node_tok[c] == s0) {
+                                already_root = true;
+                                break;
+                            }
+                        }
+                        if (!already_root) {
+                            const uint32_t sam_len = min(tree_cfg_dev->sam_alt_len, 3u);
+                            uint8_t parents[TreeSpecDesc::kMaxNodes]{};
+                            for (uint32_t i = 0u; i < s_tree.n_nodes; ++i) parents[i] = s_tree.parent[i];
+                            uint8_t det_m = s_tree.det_mask;
+                            uint32_t b = s_tree.n_nodes;
+                            uint32_t take = 0u;
+                            if (s_tree.n_nodes < max_n) {
+                                b = s_tree.n_nodes;
+                                take = min(sam_len, max_n - s_tree.n_nodes);
+                            } else if (s_tree.root_fork_mask != 0u) {
+                                uint32_t last_rb = 1u;
+                                for (uint32_t c = 2u; c < s_tree.n_nodes; ++c) {
+                                    if (s_tree.parent[c] == 0u) last_rb = c;
+                                }
+                                if (last_rb >= 2u) {
+                                    b = last_rb;
+                                    take = min(sam_len, s_tree.n_nodes - b);
+                                }
+                            } else if (s_tree.n_nodes >= 4u) {
+                                take = min(sam_len, min(2u, s_tree.n_nodes - 3u));
+                                b = s_tree.n_nodes - take;
+                            }
+                            if (take > 0u && b >= 2u && b + take <= max_n) {
+                                det_m &= static_cast<uint8_t>((1u << b) - 1u);
+                                for (uint32_t k = 0u; k < take; ++k) {
+                                    const uint32_t node = b + k;
+                                    const int32_t sid = tree_cfg_dev->sam_alt_ids[k];
+                                    if (sid < 0) {
+                                        take = k;
+                                        break;
+                                    }
+                                    parents[node] = (k == 0u) ? 0u : static_cast<uint8_t>(node - 1u);
+                                    det_m |= static_cast<uint8_t>(1u << node);
+                                    s_node_tok[node] = sid;
+                                    out_tokens[node - 1u] = sid;
+                                    if (out_probs != nullptr) out_probs[node - 1u] = 0.55f;
+                                    if (out_dists != nullptr) {
+                                        DraftPosDist& dist = out_dists[node - 1u];
+                                        dist.count = 1u;
+                                        dist.raw_count = 0u;
+                                        dist.entropy = 0.0f;
+                                        dist.ids[0] = sid;
+                                        dist.probs[0] = 1.0f;
+                                    }
+                                }
+                                if (take > 0u) {
+                                    s_tree = TreeSpecDesc::from_parents(b + take, parents, det_m);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            s_prev = chosen_id;
         }
         __syncthreads();
-        prev = s_prev;
+    }
+
+    if (tid == 0u) {
+        if (tree_mode) {
+            for (uint32_t i = (s_tree.n_nodes > 0u ? (s_tree.n_nodes - 1u) : 0u); i < n_pos; ++i) {
+                out_tokens[i] = -1;
+                if (out_probs != nullptr) out_probs[i] = 0.0f;
+            }
+            if (out_tree_dev != nullptr) *out_tree_dev = s_tree;
+        } else if (out_tree_dev != nullptr) {
+            *out_tree_dev = TreeSpecDesc::make_linear(min(n_pos + 1u, TreeSpecDesc::kMaxNodes));
+        }
     }
     ::extensa::pdl_trigger();
 }
@@ -2330,13 +2711,29 @@ bool qk_rope_ring_write(const float* q_in,
                         void* stream,
                         std::string& err,
                         const int32_t* pos0_dev,
-                        uint32_t kv_row_stride) {
+                        uint32_t kv_row_stride,
+                        const uint32_t* count_dev) {
     const uint32_t actual_nq = (q_in != nullptr) ? n_q : 0u;
     const dim3 grid(actual_nq + n_kv, T);
     return ::extensa::pdl_launch("qk_rope_ring_write", err, qk_rope_ring_write_kernel,
                                  grid, dim3(head_dim), 0, static_cast<cudaStream_t>(stream),
                                  q_in, k_in, v_in, q_norm, k_norm, q_out, ring_k, ring_v,
-                                 pos0, pos0_dev, ring_cap, actual_nq, n_kv, head_dim, eps, rope_theta, kv_row_stride);
+                                 pos0, pos0_dev, ring_cap, actual_nq, n_kv, head_dim, eps, rope_theta, kv_row_stride,
+                                 count_dev);
+}
+
+bool compact_taps_by_meta(const float* src_taps_dev,
+                          float* dst_taps_dev,
+                          const DFlashCommitMeta* meta_dev,
+                          uint32_t max_rows,
+                          uint32_t row_floats,
+                          void* stream,
+                          std::string& err) {
+    if (max_rows == 0u || row_floats == 0u) return true;
+    const dim3 grid((row_floats + 255u) / 256u, max_rows);
+    return ::extensa::pdl_launch("compact_taps_by_meta", err, compact_taps_by_meta_kernel,
+                                 grid, dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                 src_taps_dev, dst_taps_dev, meta_dev, max_rows, row_floats);
 }
 
 bool sliding_window_gqa(const float* q_dev,
@@ -2514,7 +2911,9 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 float* out_probs_dev,
                                 DraftPosDist* out_dists_dev,
                                 void* stream,
-                                std::string& err) {
+                                std::string& err,
+                                const DraftTreeConfig* tree_cfg_dev,
+                                TreeSpecDesc* out_tree_dev) {
     if (rank != 256u || cand_stride == 0u || cand_stride > DraftPosDist::kMaxK) {
         err = "lazy_sample_candidate_path requires rank == 256 and 1 <= cand_stride <= 64";
         return false;
@@ -2524,7 +2923,7 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                  dim3(1u), dim3(512u), 0, static_cast<cudaStream_t>(stream),
                                  cand_ids_dev, cand_lp_dev, cand_lse_dev, sel_h_dev, pred_cb_dev, succ_cb_dev, anchor_tok_dev,
                                  stoch_params_dev, pen_ids_dev, pen_counts_dev, n_pos, cand_stride, vocab_size,
-                                 out_tokens_dev, out_probs_dev, out_dists_dev);
+                                 out_tokens_dev, out_probs_dev, out_dists_dev, tree_cfg_dev, out_tree_dev);
 }
 
 bool draft_lmhead_hi4_batch(const ops::Q6Matrix& w,
@@ -2586,7 +2985,8 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
                                      void* stream,
                                      std::string& err,
                                      bool write_hist,
-                                     uint32_t branch_split) {
+                                     uint32_t branch_split,
+                                     TreeSpecDesc tree) {
     if (batch == 0u) return true;
     if (head_dim != 128u || key_dim != h_k * head_dim || (qkv_stride % head_dim) != 0u) {
         err = "gdn_conv_silu_preprocess_window requires head_dim==128, key_dim==h_k*128, qkv_stride%128==0";
@@ -2598,7 +2998,8 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
                                  dim3(n_total_heads + 1u), dim3(128u), 0, static_cast<cudaStream_t>(stream),
                                  hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
                                  alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
-                                 batch, qkv_stride, n_qk_heads, n_total_heads, h_v, head_dim, eps, write_hist, branch_split);
+                                 batch, qkv_stride, n_qk_heads, n_total_heads, h_v, head_dim, eps, write_hist, branch_split,
+                                 tree);
 }
 
 bool moe_router_top8_and_plan_batch(const float* logits_dev,

@@ -12,6 +12,7 @@ int main() {
     test_p1_iouring_timeout_and_pread_fallback();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_p1_ple_cache_layout();
+    test_track_bc_stoch_tree_tvd_cpu();
 #endif
     test_stop_sequence_filter_and_host_mem();
     test_fp8_quant_gpu();
@@ -24,6 +25,7 @@ int main() {
     test_top3_json_schema_grammar();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_stage2_stochastic_gpu_and_block_verify();
+    test_track_bc_stoch_tree_gpu_parity();
     test_stage3_serial_gpu_kernels();
     test_stage4_r4_immutable_conv_ple_and_blas_ws();
     test_stage5_cpu_moe_and_device_plan();

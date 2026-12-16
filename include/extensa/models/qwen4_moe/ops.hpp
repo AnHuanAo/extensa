@@ -1,5 +1,7 @@
 #pragma once
 
+#include "extensa/models/qwen4_moe/spec_tree.hpp"
+
 #include <cstdint>
 #include <string>
 
@@ -193,7 +195,9 @@ bool ple_dilated_conv_residual_gated_window(float* hist_dev,
                                             uint32_t batch,
                                             void* stream,
                                             std::string& err,
-                                            bool write_hist = true);
+                                            bool write_hist = true,
+                                            uint32_t branch_split = 0u,
+                                            TreeSpecDesc tree = {});
 
 // PLE dilated conv1d (kernel=4, dilation=3, 9-row history) + SiLU + in-place R residual + history shift.
 // hist_dev layout: [hc_dim, 9] (channel-major, 9 oldest-to-newest normalized history slots).
@@ -222,17 +226,19 @@ bool ple_dilated_conv_residual_window(float* hist_dev,
                                       uint64_t snap_stride_bytes = 0,
                                       uint64_t ple_small_off_bytes = 0,
                                       bool write_hist = true,
-                                      uint32_t branch_split = 0u);
+                                      uint32_t branch_split = 0u,
+                                      TreeSpecDesc tree = {});
 
 // Stage 4 R4: Commit `accepted` pre-conv norm rows into immutable PLE 9-slot history in 1 launch (~1 us).
-// When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
+// When path_packed != 0, commits rows (path_packed >> 8*t) & 0xFF; else branch_b_start or linear.
 bool ple_commit_hist_window(float* hist_dev,
                             const float* verify_ple_norm_dev,
                             uint32_t accepted,
                             uint32_t hc_dim,
                             void* stream,
                             std::string& err,
-                            uint32_t branch_b_start = 0u);
+                            uint32_t branch_b_start = 0u,
+                            uint64_t path_packed = 0ull);
 
 // GDN 4-tap causal conv1d + SiLU + 3-step history update.
 // hist_dev layout: [channels, 3] (channel-major, oldest to newest).
@@ -259,7 +265,8 @@ bool gdn_conv_silu_window(float* hist_dev,
                           void* stream,
                           std::string& err,
                           bool write_hist = true,
-                          uint32_t branch_split = 0u);
+                          uint32_t branch_split = 0u,
+                          TreeSpecDesc tree = {});
 
 // 2D-parallel 4-tap causal conv1d + SiLU + 3-step history update for prefill (bit-exact with gdn_conv_silu_window).
 // Requires qkv_in_dev != qkv_out_dev (falls back to gdn_conv_silu_window if in-place).
@@ -306,7 +313,8 @@ bool gdn_commit_conv_hist_all_layers(float* hist_base_dev,
                                      uint32_t channels,
                                      void* stream,
                                      std::string& err,
-                                     uint32_t branch_b_start = 0u);
+                                     uint32_t branch_b_start = 0u,
+                                     uint64_t path_packed = 0ull);
 
 // GDN preprocess: L2-norm Q [h_k, d] and K [h_k, d], beta = sigmoid(beta), gate = softplus(alpha + dt_bias) * a_negexp.
 bool gdn_preprocess(float* q_dev,
@@ -379,10 +387,11 @@ bool gdn_recurrent_window(float* state_dev,
                           float eps = 1e-6f,
                           bool write_state = true,
                           float* raw_out_scratch_dev = nullptr,
-                          uint32_t branch_split = 0u);
+                          uint32_t branch_split = 0u,
+                          TreeSpecDesc tree = {});
 
 // Phase 9B: Zero-barrier FP16 transposed GDN recurrent window (state [h_v, 128(dv), 128(dk)] stored as FP16,
-// 64 B/quarter-warp coalesced uint2 loads/stores, ALL recurrence & branching math in FP32, 0 SMEM, 0 __syncthreads!).
+// 64 B/quarter-warp coalesced uint2 loads/stores, ALL recurrence & branching math in FP32, 0 B extra SMEM for 2-slot FP16 tree!).
 bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               const float* qkv_dev,
                               const float* gate_dev,
@@ -400,12 +409,13 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               float eps = 1e-6f,
                               bool write_state = true,
                               float* raw_out_scratch_dev = nullptr,
-                              uint32_t branch_split = 0u);
+                              uint32_t branch_split = 0u,
+                              TreeSpecDesc tree = {});
 
 // Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
 // Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
 // zero 26-SM wave tail, replaces 30 separate rollback launches + eliminates the 60 MiB verify GDN snapshot!
-// When branch_b_start > 0, commits rows [0, branch_b_start .. branch_b_start + accepted - 2].
+// When path_packed != 0, commits arbitrary tree rows; else branch_b_start or linear.
 bool gdn_commit_all_layers(float* state_base_dev,
                            uint64_t state_layer_stride_floats,
                            const float* verify_qkv_dev,
@@ -420,7 +430,8 @@ bool gdn_commit_all_layers(float* state_base_dev,
                            uint32_t h_v,
                            void* stream,
                            std::string& err,
-                           uint32_t branch_b_start = 0u);
+                           uint32_t branch_b_start = 0u,
+                           uint64_t path_packed = 0ull);
 
 // Phase 9B: Single-launch zero-barrier ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP16
 // transposed GDN states [num_gdn_layers, h_v, 128(dv), 128(dk)] with pure FP32 update math!
@@ -438,7 +449,8 @@ bool gdn_commit_all_layers_f16(uint16_t* state_base_f16_dev,
                                uint32_t h_v,
                                void* stream,
                                std::string& err,
-                               uint32_t branch_b_start = 0u);
+                               uint32_t branch_b_start = 0u,
+                               uint64_t path_packed = 0ull);
 
 // GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,
@@ -830,7 +842,8 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  QsaKvView kv = {},
                                  uint32_t branch_split = 0u,
                                  int32_t rope_delta = 0,
-                                 const int32_t* mrope_pos_3d_all_dev = nullptr);
+                                 const int32_t* mrope_pos_3d_all_dev = nullptr,
+                                 TreeSpecDesc tree = {});
 
 // Phase 8A: Prefill QSA prep reading compact BF16 q_full [batch, h_q, 2, head_dim], emitting pre-quantized
 // FP8-E4M3 Q [batch, h_q, head_dim] + per-head FP32 scales [batch, h_q] and writing INT4/INT8 K/V cache!
@@ -883,10 +896,11 @@ bool qsa_indexer_append_k_window(const float* idx_qk_dev,
                                  uint32_t branch_split = 0u,
                                  float* save_k_raw_dev = nullptr,
                                  int32_t rope_delta = 0,
-                                 const int32_t* mrope_pos_3d_all_dev = nullptr);
+                                 const int32_t* mrope_pos_3d_all_dev = nullptr,
+                                 TreeSpecDesc tree = {},
+                                 uint64_t path_packed = 0ull);
 
-// Compact winning Branch B INT8 K/V + scales from physical slots [base_pos + branch_b_start + k] down to
-// [base_pos + 1 + k] (k = 0..n_move-1) for one QSA layer (1 launch, <2 us!).
+// Compact winning Branch B or arbitrary tree path (`path_packed`) INT8/INT4 K/V + scales in-place (dst <= src always!).
 bool qsa_compact_branch_b_kv(int8_t* k_cache_i8_dev,
                              uint16_t* k_scales_f16_dev,
                              int8_t* v_cache_i8_dev,
@@ -898,7 +912,8 @@ bool qsa_compact_branch_b_kv(int8_t* k_cache_i8_dev,
                              uint32_t head_dim,
                              void* stream,
                              std::string& err,
-                             QsaKvView kv = {});
+                             QsaKvView kv = {},
+                             uint64_t path_packed = 0ull);
 
 // Batched QSA MQA Indexer score & select top-K blocks across `batch` tokens in ONE launch!
 // For each token t in [0..batch-1] with cur_pos = base_pos + t: if cur_pos + 1 > budget,
@@ -926,7 +941,8 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                                const int32_t* mrope_pos_3d_all_dev = nullptr,
                                bool scores_full_batch = false,
                                bool compact_blocks = false,
-                               void* par_radix_scratch_dev = nullptr);
+                               void* par_radix_scratch_dev = nullptr,
+                               TreeSpecDesc tree = {});
 
 // Phase 8A: Split FP8-TC 16x64 batched indexer scorer & fast warp-aggregated radix top-k for prefill subprofiling
 // and compact block-base output (budget >> 2 int32s/token instead of expanded budget cell indices).
@@ -1001,7 +1017,8 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     QsaKvView kv = {},
                                     float* split_scratch_dev = nullptr,
                                     uint32_t branch_split = 0u,
-                                    uint32_t split_scratch_floats = 0u);
+                                    uint32_t split_scratch_floats = 0u,
+                                    TreeSpecDesc tree = {});
 
 // Phase 8A: Prefill INT4-KV FP8-TC attention reading pre-quantized FP8 Q + compact BF16 gate + optional compact
 // block list (stride budget >> 2), writing BF16 gated output directly (4Q/CTA dense, pipelined 2Q/CTA sparse).
@@ -1148,16 +1165,33 @@ struct alignas(16) VerifyAcceptResult {
     uint32_t accepted{1};
     int32_t bonus_tok{-1};
     uint32_t stopped_on_eos{0};
-    float pos0_entropy{0.0f};
-    uint32_t has_ov_grid{0};
-    float ov_grid[6]{};  // counterfactual sum min(p_0, q_0(beta_m)) for beta in {0.45,0.55,0.65,0.75,0.85,0.95}
-    uint32_t pad[2]{};
-};
 
-// Stage 2 On-GPU Exact Stochastic Verification (Token-Level Leviathan-Chen OR Sun et al. Block Verification):
-// Consumes GPU top-K target logits (`tk_ids_dev`, `tk_vals_dev`) and VRAM `draft_dists_dev` (or point-mass
-// `draft_ids_dev` when `has_stoch_draft == false`), runs exact temperature + top-p + duplicate-ID-summed
-// acceptance/residual/bonus + EOS stop + 6-grid counterfactual overlap telemetry in 1 CTA (~4 us)!
+    // Track C1/C2: On-GPU tree verify winning path (zero 2nd D2H / zero 2nd sync!)
+    uint32_t win_branch{0};        // 0 = primary/linear branch, 1 = non-linear tree/Branch-B path
+    uint32_t win_leaf{0};          // winning node index in [0..n_nodes-1]
+    uint64_t win_path_packed{0};   // byte k = physical row of depth k (0 if strictly linear [0..accepted-1])
+    int32_t win_tokens[8]{};       // accepted draft tokens along winning path [0..matched_drafts-1]
+
+    // Track B1: Dual-stratum 7-warp counterfactual overlap telemetry for both p=0 and p>=1
+    float pos0_entropy{0.0f};
+    float pos1_entropy{0.0f};
+    uint32_t has_ov_grid{0};
+    uint32_t has_ov_grid_p1{0};
+    float ov_grid[7]{};            // beta in {0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15} at p=0
+    float ov_grid_p1[7]{};         // beta in {0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15} at p>=1
+
+    // Track C2: Stochastic ReAnchor rejected-row top-8 target distribution p_rej
+    int32_t rej_tok{-1};
+    uint32_t rej_count{0};
+    int32_t rej_top_ids[8]{};
+    float rej_top_probs[8]{};
+};
+static_assert(sizeof(VerifyAcceptResult) <= 256u, "VerifyAcceptResult must fit in 256-byte pinned slot");
+
+// Stage 2 + Track B1/C1/C2 On-GPU Exact Stochastic Verification:
+// Supports linear (Token-Level Leviathan-Chen OR Sun et al. Block Verification) AND arbitrary V<=8 multi-branch
+// trees (Sequoia without-replacement residual cascade + SpecTr-GBV Traversal Verification), plus 7-warp parallel
+// counterfactual overlap telemetry (p=0 & p>=1) and stochastic ReAnchor p_rej capture in ONE CTA launch & ONE D2H!
 bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,
                                     const float* tk_vals_dev,
                                     uint32_t V,
@@ -1174,7 +1208,8 @@ bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,
                                     int32_t eot_id,
                                     VerifyAcceptResult* out_res_dev,
                                     void* stream,
-                                    std::string& err);
+                                    std::string& err,
+                                    TreeSpecDesc tree = {});
 
 // Unit-test helper: evaluate device philox_u01 across N (seed, pos, purpose) tuples.
 bool test_philox_u01_gpu(uint64_t seed,
