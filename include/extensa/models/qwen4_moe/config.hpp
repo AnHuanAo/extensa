@@ -4,6 +4,7 @@
 #include "extensa/models/qwen4_moe/shape.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -36,12 +37,35 @@ struct Qwen4Config {
 };
 
 struct DenseNvfp4Policy {
-    bool shared_nvfp4{false};  // EXTENSA_SHARED_NVFP4=1/0 (default 1 on sm_100+, auto 0 on <sm_100 / EXTENSA_DENSE_BF16=1)
+    bool shared_nvfp4{false};  // EXTENSA_SHARED_NVFP4=1/0 (default 1 on sm_80+, auto 0 on <sm_80 / EXTENSA_DENSE_BF16=1)
     bool qsa_nvfp4{false};     // EXTENSA_QSA_NVFP4=1/0 (opt-in until KLD <= 0.025 verified)
+    bool qsa_qo_nvfp4{false};  // EXTENSA_QSA_QO_NVFP4=1/0 (selective q_proj + o_proj NVFP4, opt-in for KLD gate)
     bool hc_nvfp4{false};      // EXTENSA_HC_NVFP4=1/0 (opt-in until KLD <= 0.025 verified)
+    bool hc_up_nvfp4{false};   // EXTENSA_HC_UP_NVFP4=1/0 (selective hc.up NVFP4, opt-in for KLD gate)
 
-    bool any() const { return shared_nvfp4 || qsa_nvfp4 || hc_nvfp4; }
+    bool any() const { return shared_nvfp4 || qsa_nvfp4 || qsa_qo_nvfp4 || hc_nvfp4 || hc_up_nvfp4; }
 };
+
+inline bool vram_reclaim_enabled() {
+    if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM"); v != nullptr && v[0] != '\0') {
+        return std::atoi(v) != 0;
+    }
+    return true;
+}
+
+inline bool cache_policy_v2_enabled() {
+    if (const char* v = std::getenv("EXTENSA_CACHE_POLICY_V2"); v != nullptr && v[0] != '\0') {
+        return std::atoi(v) != 0;
+    }
+    return true;
+}
+
+inline bool df2_kv_int8_enabled() {
+    if (const char* v = std::getenv("EXTENSA_DF2_KV_INT8"); v != nullptr && v[0] != '\0') {
+        return std::atoi(v) != 0;
+    }
+    return vram_reclaim_enabled();
+}
 
 DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf16);
 

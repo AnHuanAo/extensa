@@ -145,6 +145,36 @@ public:
                             float gate_softcap = 0.0f,
                             float up_softcap = 0.0f);
 
+    // B7 pre-quantized Q8_16 + FP16 return grouped decode misses:
+    // Consumes GPU-quantized interleaved Q8_16 activations directly (skipping CPU x_quant & xq_done_ barrier!)
+    // and optionally writes FP16 partial outputs into `out_batch_f16` (2x smaller H2D!).
+    // `out_batch_f32` is used as per-thread L1-hot FP32 accumulator scratch (must be [batch, hidden_size]).
+    void run_grouped_misses_q8_f16(const uint8_t* const* unique_slots,
+                                   const uint32_t* unique_off,
+                                   const uint32_t* unique_cnt,
+                                   uint32_t num_unique,
+                                   const uint32_t* pair_tok,
+                                   const float* pair_w,
+                                   const int8_t* x_q8_even,
+                                   const int8_t* x_q8_odd,
+                                   const int32_t* x_bias12,
+                                   const float* x_scales,
+                                   float* out_batch_f32,
+                                   uint16_t* out_batch_f16,
+                                   uint32_t batch,
+                                   uint32_t hidden_size,
+                                   uint32_t inter_size,
+                                   uint64_t gate_data_off,
+                                   uint64_t gate_scale_off,
+                                   uint64_t up_data_off,
+                                   uint64_t up_scale_off,
+                                   uint64_t down_data_off,
+                                   uint64_t down_scale_off,
+                                   uint64_t meta_off,
+                                   CpuStageProfile* prof = nullptr,
+                                   float gate_softcap = 0.0f,
+                                   float up_softcap = 0.0f);
+
     // Large-batch grouped layer misses for hybrid CPU+GPU prefill (arbitrary batch & cnt, e.g. B up to 16384):
     // Lazily sizes dynamic quantization buffers (0 overhead during decode), pre-unpacks NVFP4 weight rows once
     // across multi-token tiles, and writes deterministic FP32 partial outputs to `out_batch[batch, hidden_size]`.
@@ -206,6 +236,10 @@ private:
         const float* weights{nullptr};
         const float* x_batch_f32{nullptr};
         const uint16_t* x_batch_bf16{nullptr};
+        const int8_t* x_q8_even{nullptr};
+        const int8_t* x_q8_odd{nullptr};
+        const int32_t* x_bias12{nullptr};
+        const float* x_scales{nullptr};
         float* out_f32{nullptr};
         uint16_t* out_f16{nullptr};
         const uint8_t* single_slot{nullptr};
@@ -256,10 +290,13 @@ private:
     };
     PaddedAtomicU32 exp_s5_done_[kMaxPipelinedExperts]{};
     std::vector<std::thread> workers_;
+    std::thread::id init_thread_id_{};
 #ifndef _WIN32
     cpu_set_t saved_caller_affinity_{};
-    bool has_saved_affinity_{false};
+#else
+    uintptr_t saved_win_affinity_{0};
 #endif
+    bool has_saved_affinity_{false};
 
     // Stage 5A: Pad all hot atomics to separate 64B cache lines (zero cross-core false sharing!)
     alignas(64) std::atomic<bool> stop_{false};
@@ -302,5 +339,13 @@ private:
     std::vector<int32_t> pf_inter_bias12_;
     std::vector<float> pf_inter_scales_;
 };
+
+// CPU reference interleaved Q8_16 quantizer (exposed for GPU/CPU Q8_16 parity unit tests).
+void quantize_split_q8_16_interleaved_ref(const float* x,
+                                          uint32_t n,
+                                          int8_t* q_even,
+                                          int8_t* q_odd,
+                                          int32_t* bias12,
+                                          float* scales);
 
 }  // namespace extensa::ops

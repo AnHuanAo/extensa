@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -1502,6 +1503,7 @@ void cpu_low_power_cuda_wait_step(uint32_t poll_iter) {
 }
 
 std::vector<uint32_t> parse_cpu_list_string(const std::string& text) {
+    constexpr uint32_t kMaxCpuId = 4096u;
     std::vector<uint32_t> out;
     size_t i = 0;
     while (i < text.size()) {
@@ -1513,23 +1515,28 @@ std::vector<uint32_t> parse_cpu_list_string(const std::string& text) {
         size_t j = i;
         while (j < text.size() && text[j] >= '0' && text[j] <= '9') ++j;
         if (j == i) break;
-        const uint32_t a = static_cast<uint32_t>(std::stoul(text.substr(i, j - i)));
+        uint32_t a = 0u;
+        const auto res_a = std::from_chars(text.data() + i, text.data() + j, a);
+        const bool a_ok = (res_a.ec == std::errc() && a <= kMaxCpuId);
         if (j < text.size() && text[j] == '-') {
             const size_t k = j + 1;
             size_t m = k;
             while (m < text.size() && text[m] >= '0' && text[m] <= '9') ++m;
             if (m > k) {
-                const uint32_t b = static_cast<uint32_t>(std::stoul(text.substr(k, m - k)));
-                if (b >= a && (b - a) <= 4096u) {
+                uint32_t b = 0u;
+                const auto res_b = std::from_chars(text.data() + k, text.data() + m, b);
+                if (a_ok && res_b.ec == std::errc() && b >= a && b <= kMaxCpuId) {
                     for (uint32_t c = a; c <= b; ++c) out.push_back(c);
-                } else {
+                } else if (a_ok) {
                     out.push_back(a);
                 }
                 i = m;
                 continue;
             }
         }
-        out.push_back(a);
+        if (a_ok) {
+            out.push_back(a);
+        }
         i = j;
     }
     return out;
@@ -1671,11 +1678,23 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
     inter_scales_.assign(static_cast<size_t>(kMaxGroupedPairs) * 128u, 0.0f);
 
     // Pin calling thread (worker 0) to first fast P-core and spawn workers pinned to discovered P+E topology.
+    init_thread_id_ = std::this_thread::get_id();
     if (worker_cpus_.size() >= num_threads_ && hw >= 4u) {
 #ifndef _WIN32
         has_saved_affinity_ = (sched_getaffinity(0, sizeof(cpu_set_t), &saved_caller_affinity_) == 0);
-#endif
         pin_thread_to_cpu(worker_cpus_[0]);
+#else
+        if (worker_cpus_[0] < 64u) {
+            const DWORD_PTR prev = ::SetThreadAffinityMask(::GetCurrentThread(),
+                                                           static_cast<DWORD_PTR>(1ULL << worker_cpus_[0]));
+            if (prev != 0) {
+                saved_win_affinity_ = static_cast<uintptr_t>(prev);
+                has_saved_affinity_ = true;
+            }
+        } else {
+            pin_thread_to_cpu(worker_cpus_[0]);
+        }
+#endif
     }
     workers_.reserve(num_threads_ - 1);
     for (uint32_t tid = 1; tid < num_threads_; ++tid) {
@@ -1697,12 +1716,16 @@ void CpuNvfp4Pool::shutdown() {
         workers_.clear();
     }
     num_threads_ = 0;
+    if (has_saved_affinity_ && std::this_thread::get_id() == init_thread_id_) {
 #ifndef _WIN32
-    if (has_saved_affinity_) {
         (void) sched_setaffinity(0, sizeof(cpu_set_t), &saved_caller_affinity_);
+#else
+        if (saved_win_affinity_ != 0) {
+            (void) ::SetThreadAffinityMask(::GetCurrentThread(), static_cast<DWORD_PTR>(saved_win_affinity_));
+        }
+#endif
         has_saved_affinity_ = false;
     }
-#endif
 }
 
 void CpuNvfp4Pool::worker_loop(uint32_t tid) {
@@ -2505,7 +2528,13 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         //  4) Per-expert pipelined Stage 5 -> Stage 6 (hides Stage 5 barrier tail completely!)
         //  5) Specialized unrolled Stage 6 down_proj for inter_size==512 (ng==32) with hsum4 + FMADD
         const uint32_t num_groups_in = job.hidden_size >> 4;
-        if (job.x_batch_f32 != nullptr && n_active_toks_ > 0u) {
+        const bool has_prequant_x = (job.x_q8_even != nullptr && job.x_q8_odd != nullptr &&
+                                     job.x_bias12 != nullptr && job.x_scales != nullptr);
+        const int8_t* x_even_ptr = has_prequant_x ? job.x_q8_even : x_q8_even_;
+        const int8_t* x_odd_ptr = has_prequant_x ? job.x_q8_odd : x_q8_odd_;
+        const int32_t* x_bias_ptr = has_prequant_x ? job.x_bias12 : x_bias12_;
+        const float* x_scales_ptr = has_prequant_x ? job.x_scales : x_scales_;
+        if (!has_prequant_x && job.x_batch_f32 != nullptr && n_active_toks_ > 0u) {
             for (uint32_t idx = tid; idx < n_active_toks_; idx += num_threads_) {
                 const uint32_t b = active_toks_[idx];
                 quantize_split_q8_16_interleaved(job.x_batch_f32 + static_cast<size_t>(b) * job.hidden_size,
@@ -2539,10 +2568,10 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
 
             if (cnt == 1u) {
                 const uint32_t tok = job.pair_tok[off];
-                const int8_t* xe = x_q8_even_ + static_cast<size_t>(tok) * num_groups_in * 8u;
-                const int8_t* xo = x_q8_odd_ + static_cast<size_t>(tok) * num_groups_in * 8u;
-                const int32_t* xb = x_bias12_ + static_cast<size_t>(tok) * num_groups_in;
-                const float* xs = x_scales_ + static_cast<size_t>(tok) * num_groups_in;
+                const int8_t* xe = x_even_ptr + static_cast<size_t>(tok) * num_groups_in * 8u;
+                const int8_t* xo = x_odd_ptr + static_cast<size_t>(tok) * num_groups_in * 8u;
+                const int32_t* xb = x_bias_ptr + static_cast<size_t>(tok) * num_groups_in;
+                const float* xs = x_scales_ptr + static_cast<size_t>(tok) * num_groups_in;
 
                 alignas(32) float g16[16], u16[16], sw16[16];
                 for (uint32_t dr = 0; dr < 16u; dr += 2u) {
@@ -2604,7 +2633,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     }
                     float gv[kMaxBatchTok], uv[kMaxBatchTok];
                     nvfp4_row_dot2_multi_v2_avx2(g_data, g_scale, u_data, u_scale,
-                                                 x_q8_even_, x_q8_odd_, x_bias12_, x_scales_,
+                                                 x_even_ptr, x_odd_ptr, x_bias_ptr, x_scales_ptr,
                                                  job.pair_tok + off, cnt, num_groups_in, gv, uv);
                     for (uint32_t k = 0; k < cnt; ++k) {
                         g16[k][dr] = gv[k];
@@ -2808,6 +2837,14 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     }
                 }
             }
+            if (job.out_f16 != nullptr) {
+                const uint32_t rw = r1 - r0;
+                for (uint32_t b = 0; b < job.batch_toks; ++b) {
+                    store_f32_to_f16_slice(job.out_f32 + static_cast<size_t>(b) * job.hidden_size + r0,
+                                           job.out_f16 + static_cast<size_t>(b) * job.hidden_size + r0,
+                                           rw);
+                }
+            }
         };
 
         // Stage 6 static contiguous band + 16-row dynamic steal tail (with P-only final-tail guard)
@@ -2860,7 +2897,13 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
     cur_job_.pair_tok = pair_tok;
     cur_job_.pair_w = pair_w;
     cur_job_.x_batch_f32 = x_batch;
+    cur_job_.x_batch_bf16 = nullptr;
+    cur_job_.x_q8_even = nullptr;
+    cur_job_.x_q8_odd = nullptr;
+    cur_job_.x_bias12 = nullptr;
+    cur_job_.x_scales = nullptr;
     cur_job_.out_f32 = out_batch;
+    cur_job_.out_f16 = nullptr;
     cur_job_.batch_toks = batch;
     cur_job_.num_experts = num_unique;
     cur_job_.hidden_size = hidden_size;
@@ -2963,6 +3006,132 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
         prof->calls += 1;
         prof->stage5_ms += std::chrono::duration<double, std::milli>(t2 - t0).count();
     }
+}
+
+void CpuNvfp4Pool::run_grouped_misses_q8_f16(const uint8_t* const* unique_slots,
+                                             const uint32_t* unique_off,
+                                             const uint32_t* unique_cnt,
+                                             uint32_t num_unique,
+                                             const uint32_t* pair_tok,
+                                             const float* pair_w,
+                                             const int8_t* x_q8_even,
+                                             const int8_t* x_q8_odd,
+                                             const int32_t* x_bias12,
+                                             const float* x_scales,
+                                             float* out_batch_f32,
+                                             uint16_t* out_batch_f16,
+                                             uint32_t batch,
+                                             uint32_t hidden_size,
+                                             uint32_t inter_size,
+                                             uint64_t gate_data_off,
+                                             uint64_t gate_scale_off,
+                                             uint64_t up_data_off,
+                                             uint64_t up_scale_off,
+                                             uint64_t down_data_off,
+                                             uint64_t down_scale_off,
+                                             uint64_t meta_off,
+                                             CpuStageProfile* prof,
+                                             float gate_softcap,
+                                             float up_softcap) {
+    if (num_unique == 0 || batch == 0) return;
+    if (num_threads_ == 0) init(14);
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = prof ? Clock::now() : Clock::time_point{};
+
+    cur_job_.host_slots = unique_slots;
+    cur_job_.unique_off = unique_off;
+    cur_job_.unique_cnt = unique_cnt;
+    cur_job_.pair_tok = pair_tok;
+    cur_job_.pair_w = pair_w;
+    cur_job_.x_batch_f32 = nullptr;
+    cur_job_.x_batch_bf16 = nullptr;
+    cur_job_.x_q8_even = x_q8_even;
+    cur_job_.x_q8_odd = x_q8_odd;
+    cur_job_.x_bias12 = x_bias12;
+    cur_job_.x_scales = x_scales;
+    cur_job_.out_f32 = out_batch_f32;
+    cur_job_.out_f16 = out_batch_f16;
+    cur_job_.batch_toks = batch;
+    cur_job_.num_experts = num_unique;
+    cur_job_.hidden_size = hidden_size;
+    cur_job_.inter_size = inter_size;
+    cur_job_.gate_data_off = gate_data_off;
+    cur_job_.gate_scale_off = gate_scale_off;
+    cur_job_.up_data_off = up_data_off;
+    cur_job_.up_scale_off = up_scale_off;
+    cur_job_.down_data_off = down_data_off;
+    cur_job_.down_scale_off = down_scale_off;
+    cur_job_.meta_off = meta_off;
+    cur_job_.gate_softcap = gate_softcap;
+    cur_job_.up_softcap = up_softcap;
+
+    n_active_toks_ = 0u;
+    use_pipelined_s56_ = (num_unique <= kMaxPipelinedExperts);
+    if (use_pipelined_s56_) {
+        for (uint32_t u = 0; u < num_unique; ++u) {
+            exp_s5_done_[u].val.store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    const uint32_t inter_groups = inter_size >> 4;
+    const uint32_t total_chunks5 = num_unique * inter_groups;
+    const bool is_hybrid = (num_pcores_ > 0u && num_pcores_ < num_threads_);
+    auto core_weight = [&](uint32_t t) -> uint32_t {
+        if (!is_hybrid) return 1u;
+        return (t < num_pcores_) ? 17u : 10u;
+    };
+    uint32_t wsum = 0u;
+    for (uint32_t t = 0; t < num_threads_; ++t) wsum += core_weight(t);
+
+    if (num_threads_ <= 1u) {
+        s5_start_[0] = 0u;
+        s5_end_[0] = total_chunks5;
+        s5_dyn_start_ = total_chunks5;
+        s6_start_[0] = 0u;
+        s6_end_[0] = hidden_size;
+        s6_dyn_start_ = hidden_size;
+    } else {
+        const uint32_t static_c5 = (total_chunks5 * 78u) / 100u;
+        uint32_t acc = 0u;
+        uint32_t pos = 0u;
+        for (uint32_t t = 0; t < num_threads_; ++t) {
+            s5_start_[t] = pos;
+            acc += core_weight(t);
+            pos = (static_c5 * acc) / wsum;
+            s5_end_[t] = pos;
+        }
+        s5_dyn_start_ = pos;
+
+        const uint32_t total_b6 = hidden_size / 16u;
+        const uint32_t static_b6 = (total_b6 >= 16u) ? ((total_b6 * 78u) / 100u) : 0u;
+        acc = 0u;
+        pos = 0u;
+        for (uint32_t t = 0; t < num_threads_; ++t) {
+            s6_start_[t] = pos * 16u;
+            acc += core_weight(t);
+            pos = (static_b6 * acc) / wsum;
+            s6_end_[t] = pos * 16u;
+        }
+        s6_dyn_start_ = pos * 16u;
+    }
+
+    dispatch_stage(58);
+
+    if (prof) {
+        const auto t2 = Clock::now();
+        prof->calls += 1;
+        prof->stage5_ms += std::chrono::duration<double, std::milli>(t2 - t0).count();
+    }
+}
+
+void quantize_split_q8_16_interleaved_ref(const float* x,
+                                          uint32_t n,
+                                          int8_t* q_even,
+                                          int8_t* q_odd,
+                                          int32_t* bias12,
+                                          float* scales) {
+    quantize_split_q8_16_interleaved(x, n, q_even, q_odd, bias12, scales);
 }
 
 void CpuNvfp4Pool::run_prefill_misses(const uint8_t* const* unique_slots,

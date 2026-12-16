@@ -172,6 +172,7 @@ void test_prefill_phase1_megabatch_hybrid_and_ple();
 void test_prefill_phase2_fp4_tc_hc_and_qsa();
 void test_prefill_phase7a_fp8_dense_gemm();
 void test_prefill_phase7c_dense_floor_kernels();
+void test_v08_b3_b7_vram_cache_parity();
 #endif
 #ifdef EXTENSA_MODEL_INKLING2_MINI
 void test_inkling2_shape_and_schedule();

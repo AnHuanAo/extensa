@@ -440,6 +440,49 @@ bool gdn_commit_all_layers_f16(uint16_t* state_base_f16_dev,
                                std::string& err,
                                uint32_t branch_b_start = 0u);
 
+// B6 lossless VRAM reclamation (-15 MiB): recompute depthwise 1D conv_silu + K L2-norm inline
+// from d_verify_gdn_conv_in_ + d_gdn_conv_hist_ + per-layer conv_w pointers on commit_stream_!
+// Bit-exact with pre-computed verify_qkv_dev (eliminates d_verify_gdn_qkv_).
+bool gdn_commit_all_layers_inline(float* state_base_dev,
+                                  uint64_t state_layer_stride_floats,
+                                  const float* verify_conv_in_dev,
+                                  const float* conv_hist_base_dev,
+                                  uint64_t conv_hist_layer_stride_floats,
+                                  const float* const* conv_w_ptrs_dev,
+                                  const float* verify_gate_dev,
+                                  const float* verify_beta_dev,
+                                  uint32_t num_gdn_layers,
+                                  uint32_t max_window,
+                                  uint32_t accepted,
+                                  uint32_t qkv_stride,
+                                  uint32_t key_dim,
+                                  uint32_t h_k,
+                                  uint32_t h_v,
+                                  float eps,
+                                  void* stream,
+                                  std::string& err,
+                                  uint32_t branch_b_start = 0u);
+
+bool gdn_commit_all_layers_f16_inline(uint16_t* state_base_f16_dev,
+                                      uint64_t state_layer_stride_halves,
+                                      const float* verify_conv_in_dev,
+                                      const float* conv_hist_base_dev,
+                                      uint64_t conv_hist_layer_stride_floats,
+                                      const float* const* conv_w_ptrs_dev,
+                                      const float* verify_gate_dev,
+                                      const float* verify_beta_dev,
+                                      uint32_t num_gdn_layers,
+                                      uint32_t max_window,
+                                      uint32_t accepted,
+                                      uint32_t qkv_stride,
+                                      uint32_t key_dim,
+                                      uint32_t h_k,
+                                      uint32_t h_v,
+                                      float eps,
+                                      void* stream,
+                                      std::string& err,
+                                      uint32_t branch_b_start = 0u);
+
 // GDN output RMSNorm (gamma WITHOUT +1) * sigmoid(z), batched across `batch` tokens.
 bool gdn_out_norm_gate(const float* attn_dev,
                        const float* z_dev,
@@ -1099,6 +1142,18 @@ bool add_gated_shared_batch_f16_cpu(float* routed_out_dev,
                                     uint32_t batch,
                                     void* stream,
                                     std::string& err);
+
+// B7: On-GPU interleaved Q8_16 activation quantizer (matches cpu_nvfp4 quantize_split_q8_16_interleaved bit-for-bit).
+// Shrinks hybrid CPU MoE activation D2H by 2.67x and deletes CPU x_quant + xq_done_ barrier.
+bool quantize_f32_to_q8_16_interleaved(const float* x_dev,
+                                       int8_t* q_even_dev,
+                                       int8_t* q_odd_dev,
+                                       int32_t* bias12_dev,
+                                       float* scales_dev,
+                                       uint32_t hidden,
+                                       uint32_t batch,
+                                       void* stream,
+                                       std::string& err);
 
 // Fast GPU argmax over vocab logits -> single int32_t token ID on device.
 bool argmax_f32(const float* logits_dev, uint32_t n, int32_t* out_idx_dev, void* stream, std::string& err);

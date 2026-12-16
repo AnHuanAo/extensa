@@ -113,6 +113,15 @@ public:
     // File-backed only (no-op otherwise): start async readahead of [offset, offset + bytes) with MADV_WILLNEED,
     // for bulk reads (warm-cache hydration, prefill waves) and per-layer decode/prefill miss prefetching.
     void advise_willneed(uint64_t offset, uint64_t bytes) const;
+    // File-backed only (no-op otherwise): check page-cache residency via mincore() and only issue MADV_WILLNEED
+    // when pages are cold (avoids redundant page-table walks on page-cache-hot misses).
+    void advise_willneed_if_cold(uint64_t offset, uint64_t bytes) const;
+    // File-backed only (no-op otherwise): drop OS page-cache & PTE residency for [offset, offset + bytes)
+    // once experts are resident in VRAM (frees ~5.45 GiB duplicate OS page cache on 16 GB laptops).
+    void advise_dontneed(uint64_t offset, uint64_t bytes) const;
+    // File-backed only (returns true on RAM-backed arenas): true when all pages in [offset, offset + bytes)
+    // are currently resident in OS RAM (checked via mincore on Linux).
+    bool is_range_resident(uint64_t offset, uint64_t bytes) const;
     void release();
 
     uint8_t* host_base() const { return host_base_; }
@@ -163,6 +172,10 @@ private:
     bool pinned_{false};
     bool registered_{false};
     bool file_backed_{false};
+#ifndef _WIN32
+    int file_fd_{-1};
+    uint64_t file_offset_{0};
+#endif
 };
 
 struct HostMemInfo {

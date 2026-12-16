@@ -46,27 +46,31 @@ bool quantize_bf16_to_nvfp4_mse(const void* src_bf16_dev,
 // When nvfp4_gscales != nullptr (Phase 14A EXTENSA_HC_NVFP4=1), `data` stores packed NVFP4 E2M1 [rows, cols/2],
 // `nvfp4_gscales` stores [rows, cols/16] UE4M3 group scales, and `row_scales` stores [rows] NVFP4 row scales.
 struct Fp8Matrix {
-    uint8_t* data{nullptr};          // [rows, cols] FP8 E4M3 on device (or NVFP4 [rows, cols/2] when nvfp4_gscales != nullptr)
-    float* row_scales{nullptr};      // [rows] F32 scale on device (max_abs / 448.0f, or NVFP4 row_scale)
+    uint8_t* data{nullptr};          // [rows, cols] FP8 E4M3 (or NVFP4 [rows, cols/2], or Q6Block256 [rows, (cols/256)*200])
+    float* row_scales{nullptr};      // [rows] F32 scale on device (max_abs / 448.0f, NVFP4 row_scale, or Q6 row_scale)
     uint32_t rows{0};
     uint32_t cols{0};
     uint16_t* bf16_ref{nullptr};     // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
     uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales
+    bool q6_256{false};              // B6 lossless VRAM reclamation: Q6_32 256-col block layout (200 B / 256 w = 25/32 B/w)
 
     bool is_nvfp4() const { return nvfp4_gscales != nullptr; }
+    bool is_q6_256() const { return q6_256 && nvfp4_gscales == nullptr && bf16_ref == nullptr; }
     Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{data, nvfp4_gscales, row_scales, rows, cols}; }
 
     uint64_t data_bytes() const { return static_cast<uint64_t>(rows) * cols; }
+    uint64_t q6_256_data_bytes() const { return static_cast<uint64_t>(rows) * (cols >> 8) * 200ull; }
     uint64_t scale_bytes() const { return static_cast<uint64_t>(rows) * sizeof(float); }
 };
 
-// Lightweight device-pointer registry for NVFP4-backed Fp8Matrix weights passed as raw pointers to cublasLt prefill.
+// Lightweight device-pointer registry for NVFP4- or Q6_256-backed Fp8Matrix weights passed as raw pointers to cublasLt prefill.
 struct Fp8Nvfp4Desc {
     const uint8_t* data{nullptr};
     const uint8_t* group_scales{nullptr};
     uint32_t rows{0};
     uint32_t cols{0};
     uint64_t generation{0};
+    bool is_q6_256{false};
 };
 void fp8_nvfp4_register(const Fp8Matrix& w);
 void fp8_nvfp4_unregister(const void* data_ptr);
@@ -159,5 +163,14 @@ bool quantize_bf16_to_q6_32(const void* src_bf16_dev,
                             uint32_t rows,
                             uint32_t cols,
                             std::string& err);
+
+// Quantize a [rows, cols] BF16 matrix on device into compact Q6Block256 (200 B / 256 w = 25/32 B/w,
+// 8 groups of 32 weights with FP8-E4M3 group scales + per-row F32 scale; requires cols % 256 == 0).
+bool quantize_bf16_to_q6_256(const void* src_bf16_dev,
+                             uint8_t* dst_blocks_dev,
+                             float* dst_row_scales_dev,
+                             uint32_t rows,
+                             uint32_t cols,
+                             std::string& err);
 
 }  // namespace extensa::ops

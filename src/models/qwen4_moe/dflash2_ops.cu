@@ -24,6 +24,38 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float warp_max_f(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off, 32));
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint16_t f32_to_f16_dev(float f) {
+    const float fc = fminf(fmaxf(f, -65504.0f), 65504.0f);
+    __half h = __float2half_rn(fc);
+    return *reinterpret_cast<const uint16_t*>(&h);
+}
+
+__device__ __forceinline__ float f16_to_f32_dev(uint16_t u) {
+    return __half2float(*reinterpret_cast<const __half*>(&u));
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint2 i8x4_scaled_to_f16x4_u2(int32_t packed, float sc) {
+    const float f0 = static_cast<float>(static_cast<int8_t>(packed & 0xFF)) * sc;
+    const float f1 = static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFF)) * sc;
+    const float f2 = static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFF)) * sc;
+    const float f3 = static_cast<float>(static_cast<int8_t>((packed >> 24) & 0xFF)) * sc;
+    const __half2 h0 = __floats2half2_rn(fminf(fmaxf(f0, -65504.0f), 65504.0f),
+                                         fminf(fmaxf(f1, -65504.0f), 65504.0f));
+    const __half2 h1 = __floats2half2_rn(fminf(fmaxf(f2, -65504.0f), 65504.0f),
+                                         fminf(fmaxf(f3, -65504.0f), 65504.0f));
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+#endif
+
 __device__ __forceinline__ float bf16_to_f32_dev(uint16_t b) {
     return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&b));
 }
@@ -298,6 +330,7 @@ __constant__ double kDflashRopeInvFreq128F64[64] = {
 
 // Grid: (n_q + n_kv, T), Block: 128 (head_dim == 128).
 // Handles full head_dim NeoX half-split RoPE (pairs d and d + 64) + RMSNorm (no +1) + ring store.
+template <bool Int8Ring>
 __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
                                           const float* __restrict__ k_in,
                                           const float* __restrict__ v_in,
@@ -306,6 +339,8 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
                                           float* __restrict__ q_out,
                                           uint16_t* __restrict__ ring_k,
                                           uint16_t* __restrict__ ring_v,
+                                          uint16_t* __restrict__ ring_k_sc,
+                                          uint16_t* __restrict__ ring_v_sc,
                                           int32_t pos0_val,
                                           const int32_t* __restrict__ pos0_dev,
                                           uint32_t ring_cap,
@@ -384,10 +419,37 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
         q_out[(static_cast<size_t>(t) * n_q + h) * head_dim + d] = rot;
     } else {
         const uint32_t cell = static_cast<uint32_t>(pos) % ring_cap;
-        const size_t ring_off = (static_cast<size_t>(cell) * n_kv + h) * head_dim + d;
-        ring_k[ring_off] = f32_to_bf16_dev(rot);
+        const size_t head_slot = static_cast<size_t>(cell) * n_kv + h;
+        const size_t ring_off = head_slot * head_dim + d;
         const float vval = v_in[static_cast<size_t>(t) * kv_stride + static_cast<size_t>(h) * head_dim + d];
-        ring_v[ring_off] = f32_to_bf16_dev(vval);
+        if constexpr (Int8Ring) {
+            float k_am = warp_max_f(fabsf(rot));
+            float v_am = warp_max_f(fabsf(vval));
+            __shared__ float s_kam[4];
+            __shared__ float s_vam[4];
+            if ((d & 31u) == 0u) {
+                s_kam[d >> 5] = k_am;
+                s_vam[d >> 5] = v_am;
+            }
+            __syncthreads();
+            const float kam = fmaxf(fmaxf(s_kam[0], s_kam[1]), fmaxf(s_kam[2], s_kam[3]));
+            const float vam = fmaxf(fmaxf(s_vam[0], s_vam[1]), fmaxf(s_vam[2], s_vam[3]));
+            const float k_sc = (kam > 1e-30f) ? (kam / 127.0f) : 0.0f;
+            const float v_sc = (vam > 1e-30f) ? (vam / 127.0f) : 0.0f;
+            const float k_inv = (kam > 1e-30f) ? (127.0f / kam) : 0.0f;
+            const float v_inv = (vam > 1e-30f) ? (127.0f / vam) : 0.0f;
+            const int kq = max(-127, min(127, __float2int_rn(rot * k_inv)));
+            const int vq = max(-127, min(127, __float2int_rn(vval * v_inv)));
+            reinterpret_cast<int8_t*>(ring_k)[ring_off] = static_cast<int8_t>(kq);
+            reinterpret_cast<int8_t*>(ring_v)[ring_off] = static_cast<int8_t>(vq);
+            if (d == 0u) {
+                ring_k_sc[head_slot] = f32_to_f16_dev(k_sc);
+                ring_v_sc[head_slot] = f32_to_f16_dev(v_sc);
+            }
+        } else {
+            ring_k[ring_off] = f32_to_bf16_dev(rot);
+            ring_v[ring_off] = f32_to_bf16_dev(vval);
+        }
     }
     ::extensa::pdl_trigger();
 }
@@ -395,9 +457,12 @@ __global__ void qk_rope_ring_write_kernel(const float* __restrict__ q_in,
 // Warp-parallel Split-KV sliding-window GQA over BF16 circular ring (head_dim == 128).
 // Grid: (n_q, T), Block: 128 threads = 4 warps (each lane handles 4 dims of head_dim=128!).
 // Zero __syncthreads() inside the KV loop -> 1 single merge barrier at the end!
+template <bool Int8Ring>
 __global__ void sliding_window_gqa_kernel(const float* __restrict__ q,
                                           const uint16_t* __restrict__ ring_k,
                                           const uint16_t* __restrict__ ring_v,
+                                          const uint16_t* __restrict__ ring_k_sc,
+                                          const uint16_t* __restrict__ ring_v_sc,
                                           float* __restrict__ out,
                                           uint32_t T,
                                           int32_t pos0_val,
@@ -432,17 +497,33 @@ __global__ void sliding_window_gqa_kernel(const float* __restrict__ q,
 
     for (int32_t p = lo + static_cast<int32_t>(warp); p < hi; p += 4) {
         const uint32_t cell = static_cast<uint32_t>(p) % ring_cap;
-        const size_t base_off = (static_cast<size_t>(cell) * n_kv + kv_h) * head_dim;
-        const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
-        const float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
-        const float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
+        const size_t head_slot = static_cast<size_t>(cell) * n_kv + kv_h;
+        const size_t base_off = head_slot * head_dim;
+        float2 k01, k23, v01, v23;
+        if constexpr (Int8Ring) {
+            const float ksc = f16_to_f32_dev(ring_k_sc[head_slot]);
+            const float vsc = f16_to_f32_dev(ring_v_sc[head_slot]);
+            const int32_t kp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_k) + base_off)[lane];
+            const int32_t vp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_v) + base_off)[lane];
+            k01 = make_float2(static_cast<float>(static_cast<int8_t>(kp & 0xFF)) * ksc,
+                              static_cast<float>(static_cast<int8_t>((kp >> 8) & 0xFF)) * ksc);
+            k23 = make_float2(static_cast<float>(static_cast<int8_t>((kp >> 16) & 0xFF)) * ksc,
+                              static_cast<float>(static_cast<int8_t>((kp >> 24) & 0xFF)) * ksc);
+            v01 = make_float2(static_cast<float>(static_cast<int8_t>(vp & 0xFF)) * vsc,
+                              static_cast<float>(static_cast<int8_t>((vp >> 8) & 0xFF)) * vsc);
+            v23 = make_float2(static_cast<float>(static_cast<int8_t>((vp >> 16) & 0xFF)) * vsc,
+                              static_cast<float>(static_cast<int8_t>((vp >> 24) & 0xFF)) * vsc);
+        } else {
+            const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
+            k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
+            k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
+            const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
+            v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.x));
+            v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.y));
+        }
 
         float dot = qv.x * k01.x + qv.y * k01.y + qv.z * k23.x + qv.w * k23.y;
         dot = warp_sum(dot) * scale;
-
-        const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
-        const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.x));
-        const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.y));
 
         const float new_max = fmaxf(w_max, dot);
         const float corr = expf(w_max - new_max);
@@ -488,9 +569,12 @@ __global__ void sliding_window_gqa_kernel(const float* __restrict__ q,
 // Phase 10 Zero-Barrier 4-Head-Per-Warp Sliding-Window GQA (Grid (n_q/4, T), Block 128):
 // Holds 4 Q-heads sharing 1 KV head in registers (~48 regs/thread, 0 spills, 0 barriers in KV loop!)
 // Cuts DFlash2 2K-window L2 K/V bandwidth & BF16 unpacks by 4x (-1.2 to -1.5 ms/round at 2K-128K ctx!).
+template <bool Int8Ring>
 __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
                                              const uint16_t* __restrict__ ring_k,
                                              const uint16_t* __restrict__ ring_v,
+                                             const uint16_t* __restrict__ ring_k_sc,
+                                             const uint16_t* __restrict__ ring_v_sc,
                                              float* __restrict__ out,
                                              uint32_t T,
                                              int32_t pos0_val,
@@ -528,16 +612,33 @@ __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
 
     uint32_t cell = static_cast<uint32_t>(lo + static_cast<int32_t>(warp)) % ring_cap;
     for (int32_t p = lo + static_cast<int32_t>(warp); p < hi; p += 4) {
-        const size_t base_off = (static_cast<size_t>(cell) * n_kv + kv_h) * head_dim;
+        const size_t head_slot = static_cast<size_t>(cell) * n_kv + kv_h;
+        const size_t base_off = head_slot * head_dim;
         cell += 4u;
         if (cell >= ring_cap) cell -= ring_cap;
-        const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
-        const float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
-        const float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
+        float2 k01, k23, v01, v23;
+        if constexpr (Int8Ring) {
+            const float ksc = f16_to_f32_dev(ring_k_sc[head_slot]);
+            const float vsc = f16_to_f32_dev(ring_v_sc[head_slot]);
+            const int32_t kp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_k) + base_off)[lane];
+            const int32_t vp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_v) + base_off)[lane];
+            k01 = make_float2(static_cast<float>(static_cast<int8_t>(kp & 0xFF)) * ksc,
+                              static_cast<float>(static_cast<int8_t>((kp >> 8) & 0xFF)) * ksc);
+            k23 = make_float2(static_cast<float>(static_cast<int8_t>((kp >> 16) & 0xFF)) * ksc,
+                              static_cast<float>(static_cast<int8_t>((kp >> 24) & 0xFF)) * ksc);
+            v01 = make_float2(static_cast<float>(static_cast<int8_t>(vp & 0xFF)) * vsc,
+                              static_cast<float>(static_cast<int8_t>((vp >> 8) & 0xFF)) * vsc);
+            v23 = make_float2(static_cast<float>(static_cast<int8_t>((vp >> 16) & 0xFF)) * vsc,
+                              static_cast<float>(static_cast<int8_t>((vp >> 24) & 0xFF)) * vsc);
+        } else {
+            const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
+            k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
+            k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
 
-        const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
-        const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.x));
-        const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.y));
+            const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
+            v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.x));
+            v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.y));
+        }
 
 #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
@@ -588,9 +689,12 @@ __global__ void sliding_window_gqa_q4_kernel(const float* __restrict__ q,
 }
 
 // Generalized Multi-Split SWA (Grid (n_q/4, T, n_splits<=8): up to 192 CTAs on 26 SMs -> 92% SM fill at 2K window!)
+template <bool Int8Ring>
 __global__ void sliding_window_gqa_q4_split_kernel(const float* __restrict__ q,
                                                    const uint16_t* __restrict__ ring_k,
                                                    const uint16_t* __restrict__ ring_v,
+                                                   const uint16_t* __restrict__ ring_k_sc,
+                                                   const uint16_t* __restrict__ ring_v_sc,
                                                    float* __restrict__ scratch,
                                                    uint32_t T,
                                                    int32_t pos0_val,
@@ -647,15 +751,32 @@ __global__ void sliding_window_gqa_q4_split_kernel(const float* __restrict__ q,
 
     uint32_t cell = static_cast<uint32_t>(lo + static_cast<int32_t>(warp)) % ring_cap;
     for (int32_t p = lo + static_cast<int32_t>(warp); p < hi; p += 4) {
-        const size_t base_off = (static_cast<size_t>(cell) * n_kv + kv_h) * head_dim;
+        const size_t head_slot = static_cast<size_t>(cell) * n_kv + kv_h;
+        const size_t base_off = head_slot * head_dim;
         cell += 4u;
         if (cell >= ring_cap) cell -= ring_cap;
-        const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
-        const float2 k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
-        const float2 k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
-        const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
-        const float2 v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.x));
-        const float2 v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.y));
+        float2 k01, k23, v01, v23;
+        if constexpr (Int8Ring) {
+            const float ksc = f16_to_f32_dev(ring_k_sc[head_slot]);
+            const float vsc = f16_to_f32_dev(ring_v_sc[head_slot]);
+            const int32_t kp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_k) + base_off)[lane];
+            const int32_t vp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_v) + base_off)[lane];
+            k01 = make_float2(static_cast<float>(static_cast<int8_t>(kp & 0xFF)) * ksc,
+                              static_cast<float>(static_cast<int8_t>((kp >> 8) & 0xFF)) * ksc);
+            k23 = make_float2(static_cast<float>(static_cast<int8_t>((kp >> 16) & 0xFF)) * ksc,
+                              static_cast<float>(static_cast<int8_t>((kp >> 24) & 0xFF)) * ksc);
+            v01 = make_float2(static_cast<float>(static_cast<int8_t>(vp & 0xFF)) * vsc,
+                              static_cast<float>(static_cast<int8_t>((vp >> 8) & 0xFF)) * vsc);
+            v23 = make_float2(static_cast<float>(static_cast<int8_t>((vp >> 16) & 0xFF)) * vsc,
+                              static_cast<float>(static_cast<int8_t>((vp >> 24) & 0xFF)) * vsc);
+        } else {
+            const uint2 kb = reinterpret_cast<const uint2*>(ring_k + base_off)[lane];
+            k01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.x));
+            k23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kb.y));
+            const uint2 vb = reinterpret_cast<const uint2*>(ring_v + base_off)[lane];
+            v01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.x));
+            v23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&vb.y));
+        }
 #pragma unroll
         for (uint32_t i = 0u; i < 4u; ++i) {
             float dot = qv[i].x * k01.x + qv[i].y * k01.y + qv[i].z * k23.x + qv[i].w * k23.y;
@@ -788,10 +909,13 @@ __device__ __forceinline__ uint32_t df2_bf16x2_to_f16x2_u32(uint32_t bf2) {
 }
 #endif
 
+template <bool Int8Ring>
 __global__ void __launch_bounds__(128)
 sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
                                    const uint16_t* __restrict__ ring_k,
                                    const uint16_t* __restrict__ ring_v,
+                                   const uint16_t* __restrict__ ring_k_sc,
+                                   const uint16_t* __restrict__ ring_v_sc,
                                    float* __restrict__ scratch,
                                    uint32_t T,
                                    int32_t pos0_val,
@@ -899,20 +1023,30 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
     for (int32_t tile_p = sp_lo; tile_p < sp_hi; tile_p += 16) {
         const int32_t tile_n = min(16, sp_hi - tile_p);
 
-        // Cooperative BF16 -> FP16 load of 16 KV tokens by 128 threads (4 tokens per warp, 4 dims per lane).
+        // Cooperative BF16/INT8 -> FP16 load of 16 KV tokens by 128 threads (4 tokens per warp, 4 dims per lane).
 #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const int32_t u = static_cast<int32_t>(warp + r * 4u);
             if (u < tile_n) {
                 uint32_t cell = cell_base + static_cast<uint32_t>(u);
                 if (cell >= ring_cap) cell -= ring_cap;
-                const size_t bo = (static_cast<size_t>(cell) * n_kv + kv_h) * 128u;
-                const uint2 kb = reinterpret_cast<const uint2*>(ring_k + bo)[lane];
-                const uint2 vb = reinterpret_cast<const uint2*>(ring_v + bo)[lane];
-                *reinterpret_cast<uint2*>(&s_k[u][lane * 4u]) =
-                    make_uint2(df2_bf16x2_to_f16x2_u32(kb.x), df2_bf16x2_to_f16x2_u32(kb.y));
-                *reinterpret_cast<uint2*>(&s_v[u][lane * 4u]) =
-                    make_uint2(df2_bf16x2_to_f16x2_u32(vb.x), df2_bf16x2_to_f16x2_u32(vb.y));
+                const size_t head_slot = static_cast<size_t>(cell) * n_kv + kv_h;
+                const size_t bo = head_slot * 128u;
+                if constexpr (Int8Ring) {
+                    const float ksc = f16_to_f32_dev(ring_k_sc[head_slot]);
+                    const float vsc = f16_to_f32_dev(ring_v_sc[head_slot]);
+                    const int32_t kp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_k) + bo)[lane];
+                    const int32_t vp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_v) + bo)[lane];
+                    *reinterpret_cast<uint2*>(&s_k[u][lane * 4u]) = i8x4_scaled_to_f16x4_u2(kp, ksc);
+                    *reinterpret_cast<uint2*>(&s_v[u][lane * 4u]) = i8x4_scaled_to_f16x4_u2(vp, vsc);
+                } else {
+                    const uint2 kb = reinterpret_cast<const uint2*>(ring_k + bo)[lane];
+                    const uint2 vb = reinterpret_cast<const uint2*>(ring_v + bo)[lane];
+                    *reinterpret_cast<uint2*>(&s_k[u][lane * 4u]) =
+                        make_uint2(df2_bf16x2_to_f16x2_u32(kb.x), df2_bf16x2_to_f16x2_u32(kb.y));
+                    *reinterpret_cast<uint2*>(&s_v[u][lane * 4u]) =
+                        make_uint2(df2_bf16x2_to_f16x2_u32(vb.x), df2_bf16x2_to_f16x2_u32(vb.y));
+                }
             } else {
                 *reinterpret_cast<uint2*>(&s_k[u][lane * 4u]) = make_uint2(0u, 0u);
                 *reinterpret_cast<uint2*>(&s_v[u][lane * 4u]) = make_uint2(0u, 0u);
@@ -1056,7 +1190,8 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
     }
     ::extensa::pdl_trigger();
 #else
-    (void) q; (void) ring_k; (void) ring_v; (void) scratch; (void) T; (void) pos0_val; (void) pos0_dev;
+    (void) q; (void) ring_k; (void) ring_v; (void) ring_k_sc; (void) ring_v_sc;
+    (void) scratch; (void) T; (void) pos0_val; (void) pos0_dev;
     (void) window; (void) ring_cap; (void) causal; (void) n_q; (void) n_kv;
 #endif
 }
@@ -1470,14 +1605,15 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
     ::extensa::pdl_trigger();
 }
 
-// Phase 14B Decode Fusion #3: Fused MoE Combine (GPU hits + optional CPU misses + gated shared expert)
+// Phase 14B Decode Fusion #3: Fused MoE Combine (GPU hits + optional CPU misses [FP32 or FP16] + gated shared expert)
 // + HC Post-Residual + Optional Next Per-Stream RMSNorm (eliminates 40 launches & d_b_block_out_ R/W!).
+template <bool CpuF16>
 __global__ void __launch_bounds__(256)
 moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                          const float* __restrict__ routed_out,
                                          const float* __restrict__ shared_out,
                                          const float* __restrict__ shared_gate_scalars,
-                                         const float* __restrict__ cpu_out,
+                                         const void* __restrict__ cpu_out_raw,
                                          uint32_t has_gpu_mask,
                                          uint32_t has_cpu_mask,
                                          const float* __restrict__ inject,
@@ -1493,7 +1629,7 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
     const size_t bo_base = static_cast<size_t>(b) * hidden;
     const size_t gamma_base = static_cast<size_t>(c) * hidden;
     const bool has_gpu = (has_gpu_mask == 0xFFFFFFFFu) || (b < 32u && ((has_gpu_mask >> b) & 1u));
-    const bool has_cpu = (cpu_out != nullptr) &&
+    const bool has_cpu = (cpu_out_raw != nullptr) &&
                          ((has_cpu_mask == 0xFFFFFFFFu) || (b < 32u && ((has_cpu_mask >> b) & 1u)));
     const bool do_norm = (next_gamma != nullptr && xn_out != nullptr);
 
@@ -1508,10 +1644,23 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
         float4 v0 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 v1 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (has_cpu) {
-            const float4 c0 = *reinterpret_cast<const float4*>(cpu_out + bo_base + d0);
-            const float4 c1 = *reinterpret_cast<const float4*>(cpu_out + bo_base + d1);
-            v0.x += c0.x; v0.y += c0.y; v0.z += c0.z; v0.w += c0.w;
-            v1.x += c1.x; v1.y += c1.y; v1.z += c1.z; v1.w += c1.w;
+            if constexpr (CpuF16) {
+                const auto* cpu_h = static_cast<const __half*>(cpu_out_raw);
+                const uint2 u0 = *reinterpret_cast<const uint2*>(cpu_h + bo_base + d0);
+                const uint2 u1 = *reinterpret_cast<const uint2*>(cpu_h + bo_base + d1);
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+                v0.x += a0.x; v0.y += a0.y; v0.z += b0.x; v0.w += b0.y;
+                v1.x += a1.x; v1.y += a1.y; v1.z += b1.x; v1.w += b1.y;
+            } else {
+                const auto* cpu_f = static_cast<const float*>(cpu_out_raw);
+                const float4 c0 = *reinterpret_cast<const float4*>(cpu_f + bo_base + d0);
+                const float4 c1 = *reinterpret_cast<const float4*>(cpu_f + bo_base + d1);
+                v0.x += c0.x; v0.y += c0.y; v0.z += c0.z; v0.w += c0.w;
+                v1.x += c1.x; v1.y += c1.y; v1.z += c1.z; v1.w += c1.w;
+            }
         }
         const float4 s0 = *reinterpret_cast<const float4*>(shared_out + bo_base + d0);
         const float4 s1 = *reinterpret_cast<const float4*>(shared_out + bo_base + d1);
@@ -1552,7 +1701,13 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
     float sum_sq = 0.0f;
     for (uint32_t d = tid; d < hidden; d += 256u) {
         float v = has_gpu ? routed_out[bo_base + d] : 0.0f;
-        if (has_cpu) v += cpu_out[bo_base + d];
+        if (has_cpu) {
+            if constexpr (CpuF16) {
+                v += __half2float(static_cast<const __half*>(cpu_out_raw)[bo_base + d]);
+            } else {
+                v += static_cast<const float*>(cpu_out_raw)[bo_base + d];
+            }
+        }
         const float bo = fmaf(shared_out[bo_base + d], sg, v);
         const float rv = fmaf(bo, w, R[r_base + d]);
         R[r_base + d] = rv;
@@ -2330,12 +2485,20 @@ bool qk_rope_ring_write(const float* q_in,
                         void* stream,
                         std::string& err,
                         const int32_t* pos0_dev,
-                        uint32_t kv_row_stride) {
+                        uint32_t kv_row_stride,
+                        uint16_t* ring_k_sc,
+                        uint16_t* ring_v_sc) {
     const uint32_t actual_nq = (q_in != nullptr) ? n_q : 0u;
     const dim3 grid(actual_nq + n_kv, T);
-    return ::extensa::pdl_launch("qk_rope_ring_write", err, qk_rope_ring_write_kernel,
+    if (ring_k_sc != nullptr && ring_v_sc != nullptr) {
+        return ::extensa::pdl_launch("qk_rope_ring_write_i8", err, qk_rope_ring_write_kernel<true>,
+                                     grid, dim3(head_dim), 0, static_cast<cudaStream_t>(stream),
+                                     q_in, k_in, v_in, q_norm, k_norm, q_out, ring_k, ring_v, ring_k_sc, ring_v_sc,
+                                     pos0, pos0_dev, ring_cap, actual_nq, n_kv, head_dim, eps, rope_theta, kv_row_stride);
+    }
+    return ::extensa::pdl_launch("qk_rope_ring_write", err, qk_rope_ring_write_kernel<false>,
                                  grid, dim3(head_dim), 0, static_cast<cudaStream_t>(stream),
-                                 q_in, k_in, v_in, q_norm, k_norm, q_out, ring_k, ring_v,
+                                 q_in, k_in, v_in, q_norm, k_norm, q_out, ring_k, ring_v, ring_k_sc, ring_v_sc,
                                  pos0, pos0_dev, ring_cap, actual_nq, n_kv, head_dim, eps, rope_theta, kv_row_stride);
 }
 
@@ -2355,11 +2518,14 @@ bool sliding_window_gqa(const float* q_dev,
                         std::string& err,
                         const int32_t* pos0_dev,
                         float* split_scratch_dev,
-                        uint32_t split_scratch_floats) {
+                        uint32_t split_scratch_floats,
+                        const uint16_t* ring_k_sc,
+                        const uint16_t* ring_v_sc) {
     if (head_dim != 128u) {
         err = "sliding_window_gqa currently requires head_dim == 128";
         return false;
     }
+    const bool use_i8 = (ring_k_sc != nullptr && ring_v_sc != nullptr);
     static int s_swa_cc_major = -1;
     if (s_swa_cc_major < 0) {
         int dev = 0, maj = 0;
@@ -2382,12 +2548,22 @@ bool sliding_window_gqa(const float* q_dev,
         const uint32_t n_splits = (max_fit >= 2u) ? std::min<uint32_t>(want, std::min<uint32_t>(max_fit, 32u)) : 0u;
         if (n_splits >= 2u) {
             const dim3 grid(n_kv, n_splits);
-            if (!::extensa::pdl_launch("sliding_window_gqa_tc_split", err,
-                                       sliding_window_gqa_tc_split_kernel,
-                                       grid, dim3(128u), 0, cs,
-                                       q_dev, ring_k, ring_v, split_scratch_dev, T, pos0, pos0_dev,
-                                       window, ring_cap, causal, n_q, n_kv)) {
-                return false;
+            if (use_i8) {
+                if (!::extensa::pdl_launch("sliding_window_gqa_tc_split_i8", err,
+                                           sliding_window_gqa_tc_split_kernel<true>,
+                                           grid, dim3(128u), 0, cs,
+                                           q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, split_scratch_dev, T, pos0, pos0_dev,
+                                           window, ring_cap, causal, n_q, n_kv)) {
+                    return false;
+                }
+            } else {
+                if (!::extensa::pdl_launch("sliding_window_gqa_tc_split", err,
+                                           sliding_window_gqa_tc_split_kernel<false>,
+                                           grid, dim3(128u), 0, cs,
+                                           q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, split_scratch_dev, T, pos0, pos0_dev,
+                                           window, ring_cap, causal, n_q, n_kv)) {
+                    return false;
+                }
             }
             return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err, sliding_window_gqa_q4_merge_kernel,
                                          dim3(n_q, T), dim3(128u), 0, cs,
@@ -2408,11 +2584,22 @@ bool sliding_window_gqa(const float* q_dev,
             }
             if (n_splits >= 2u) {
                 const dim3 grid(n_q >> 2, T, n_splits);
-                if (!::extensa::pdl_launch("sliding_window_gqa_q4_split", err, sliding_window_gqa_q4_split_kernel,
-                                           grid, dim3(128u), 0, cs,
-                                           q_dev, ring_k, ring_v, split_scratch_dev, T, pos0, pos0_dev,
-                                           window, ring_cap, causal, n_q, n_kv, head_dim)) {
-                    return false;
+                if (use_i8) {
+                    if (!::extensa::pdl_launch("sliding_window_gqa_q4_split_i8", err,
+                                               sliding_window_gqa_q4_split_kernel<true>,
+                                               grid, dim3(128u), 0, cs,
+                                               q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, split_scratch_dev, T, pos0, pos0_dev,
+                                               window, ring_cap, causal, n_q, n_kv, head_dim)) {
+                        return false;
+                    }
+                } else {
+                    if (!::extensa::pdl_launch("sliding_window_gqa_q4_split", err,
+                                               sliding_window_gqa_q4_split_kernel<false>,
+                                               grid, dim3(128u), 0, cs,
+                                               q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, split_scratch_dev, T, pos0, pos0_dev,
+                                               window, ring_cap, causal, n_q, n_kv, head_dim)) {
+                        return false;
+                    }
                 }
                 return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err, sliding_window_gqa_q4_merge_kernel,
                                              dim3(n_q, T), dim3(128u), 0, cs,
@@ -2421,13 +2608,23 @@ bool sliding_window_gqa(const float* q_dev,
             }
         }
         const dim3 grid(n_q >> 2, T);
-        sliding_window_gqa_q4_kernel<<<grid, 128u, 0, cs>>>(
-            q_dev, ring_k, ring_v, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
+        if (use_i8) {
+            sliding_window_gqa_q4_kernel<true><<<grid, 128u, 0, cs>>>(
+                q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
+        } else {
+            sliding_window_gqa_q4_kernel<false><<<grid, 128u, 0, cs>>>(
+                q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
+        }
         return check_launch("sliding_window_gqa_q4", err);
     }
     const dim3 grid(n_q, T);
-    sliding_window_gqa_kernel<<<grid, 128u, 0, cs>>>(
-        q_dev, ring_k, ring_v, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
+    if (use_i8) {
+        sliding_window_gqa_kernel<true><<<grid, 128u, 0, cs>>>(
+            q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
+    } else {
+        sliding_window_gqa_kernel<false><<<grid, 128u, 0, cs>>>(
+            q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
+    }
     return check_launch("sliding_window_gqa", err);
 }
 
@@ -2632,7 +2829,7 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                        const float* routed_out_dev,
                                        const float* shared_out_dev,
                                        const float* shared_gate_scalars_dev,
-                                       const float* cpu_out_dev,
+                                       const void* cpu_out_dev,
                                        uint32_t has_gpu_mask,
                                        uint32_t has_cpu_mask,
                                        const float* inject_dev,
@@ -2643,9 +2840,19 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                        float eps,
                                        uint32_t batch,
                                        void* stream,
-                                       std::string& err) {
+                                       std::string& err,
+                                       bool cpu_out_f16) {
     if (batch == 0u) return true;
-    return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm", err, moe_combine_post_residual_rmsnorm_kernel,
+    if (cpu_out_f16) {
+        return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm_f16", err,
+                                     moe_combine_post_residual_rmsnorm_kernel<true>,
+                                     dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                     R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
+                                     has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
+                                     hidden, hc, eps);
+    }
+    return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm", err,
+                                 moe_combine_post_residual_rmsnorm_kernel<false>,
                                  dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                                  R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                  has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,

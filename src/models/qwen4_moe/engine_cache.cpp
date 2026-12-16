@@ -523,6 +523,11 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     ifs.read(reinterpret_cast<char*>(scores.data()), static_cast<std::streamsize>(scores.size() * sizeof(float)));
     if (!ifs) return true;
 
+    // Guard untrusted profile scores against NaN/Inf/negative before sorting (P1 #12).
+    for (float& s : scores) {
+        if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
+    }
+
     // Sort all 10,240 experts by descending historical frequency
     std::vector<uint32_t> order(S::kTotalExperts);
     std::iota(order.begin(), order.end(), 0u);
@@ -597,6 +602,13 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
         slot_to_expert_[slot] = static_cast<int32_t>(gid);
     }
     if (!cuda_stream_sync(copy_stream_, err)) return false;
+    // B5: Free duplicate OS page cache for all VRAM-resident experts (~5.45 GiB on 16 GB laptops).
+    if (file_backed) {
+        for (uint32_t slot = 0; slot < to_load; ++slot) {
+            w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(order[slot]) * S::kExpertSlotBytes,
+                                               S::kExpertSlotBytes);
+        }
+    }
     free_slot_cursor_ = to_load;
     device_expert_map_dirty_ = true;
     heap_rebuild();
@@ -761,6 +773,11 @@ int32_t Qwen4Engine::try_claim_inplace_victim(uint32_t layer_idx, float proj_sco
             skipped[n_skipped++] = static_cast<uint32_t>(cand);
             break;  // Heap is min-ordered: remaining resident slots have score >= old_sc.
         }
+        if (cache_policy_v2_ && static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
+            is_victim_slot_locked(slot_last_hit_round_[cand], round_bookkeep_counter_, 4u)) {
+            skipped[n_skipped++] = static_cast<uint32_t>(cand);
+            continue;
+        }
         const uint32_t old_layer = static_cast<uint32_t>(old_gid) / S::kNumExperts;
         if (old_layer < layer_idx) {
             victim = cand;
@@ -780,22 +797,201 @@ int32_t Qwen4Engine::try_claim_inplace_victim(uint32_t layer_idx, float proj_sco
     return victim;
 }
 
+void Qwen4Engine::apply_deferred_round_bookkeeping() {
+    using S = Qwen4A3BShape;
+    // Harvest asynchronous online GPU-arm probe if ready (zero stream sync!).
+    if (arm_probe_pending_ && ev_arm_start_ != nullptr && ev_arm_end_ != nullptr &&
+        cuda_event_query_ready(ev_arm_end_)) {
+        const double g_ms = static_cast<double>(cuda_event_elapsed_ms(ev_arm_start_, ev_arm_end_));
+        update_gpu_arm_ema(gpu_base_ms_, gpu_per_hit_ms_, arm_probe_hits_, g_ms);
+        arm_probe_pending_ = false;
+    }
+    if (!round_log_has_pending_) return;
+
+    ++round_bookkeep_counter_;
+    if (slot_last_hit_round_.size() < slot_to_expert_.size()) {
+        slot_last_hit_round_.resize(slot_to_expert_.size(), 0u);
+    }
+    if (expert_last_miss_step_.size() != S::kTotalExperts) {
+        expert_last_miss_step_.assign(S::kTotalExperts, 0u);
+    }
+
+    static const bool reuse_gate_enabled = []() {
+        const char* env = std::getenv("EXTENSA_CACHE_REUSE_GATE");
+        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
+    }();
+    const uint32_t cur_step = static_cast<uint32_t>(lrfu_step_counter_);
+    const bool cache_full = (free_slot_cursor_ >= active_expert_slots_);
+    const bool severe_spike = (decode_miss_ema_ >= 0.42f ||
+                               (rounds_since_prefill_ <= 4u && decode_miss_ema_ >= 0.30f));
+
+    for (uint32_t layer_idx = 0u; layer_idx < S::kNumLayers; ++layer_idx) {
+        auto& log = round_layer_log_[layer_idx];
+        if (!log.valid) continue;
+
+        const double est_gpu_ms = gpu_base_ms_ + gpu_per_hit_ms_ * static_cast<double>(log.n_hits);
+        const double exp_mult = (log.n_misses > 0u)
+                                    ? compute_exp_mult_v2(static_cast<double>(log.cpu_compute_ms), est_gpu_ms)
+                                    : 1.0;
+        const double scale = exp_mult * lrfu_inv_decay_;
+
+        for (uint32_t i = 0u; i < log.n_hits; ++i) {
+            const uint32_t gid = layer_idx * S::kNumExperts + static_cast<uint32_t>(log.hit_exp[i]);
+            expert_lrfu_[gid] +=
+                static_cast<float>(static_cast<double>(lrfu_sublinear_weight(log.hit_cnt[i])) * scale);
+            const int32_t slot = expert_to_slot_[gid];
+            if (slot >= 0) {
+                if (static_cast<size_t>(slot) < slot_last_hit_round_.size()) {
+                    slot_last_hit_round_[slot] = round_bookkeep_counter_;
+                }
+                heap_update(static_cast<uint32_t>(slot));
+            }
+        }
+
+        const float min_victim_sc = cache_full ? heap_min_score() : -1.0f;
+        const float legacy_thresh = min_victim_sc * (severe_spike ? 1.02f : 1.05f);
+        constexpr uint32_t kMaxLayerPromoCand = 2u;
+        uint32_t cand_gids[kMaxLayerPromoCand]{};
+        float cand_scores[kMaxLayerPromoCand]{};
+        uint32_t n_cand = 0u;
+
+        for (uint32_t i = 0u; i < log.n_misses; ++i) {
+            const uint32_t gid = layer_idx * S::kNumExperts + static_cast<uint32_t>(log.miss_exp[i]);
+            const uint32_t cnt = static_cast<uint32_t>(log.miss_cnt[i]);
+            expert_lrfu_[gid] += static_cast<float>(static_cast<double>(lrfu_sublinear_weight(cnt)) * scale);
+
+            if (active_expert_slots_ < S::kTopK || expert_to_slot_[gid] >= 0) continue;
+            const uint32_t prev_step = expert_last_miss_step_[gid];
+            expert_last_miss_step_[gid] = cur_step;
+            const uint32_t steps_since =
+                (prev_step > 0u && cur_step >= prev_step) ? (cur_step - prev_step) : 0xFFFFFFFFu;
+            const float sc = expert_lrfu_[gid];
+            if (promo_queued_bit_[gid] != 0u) continue;
+
+            if (cache_full) {
+                if (reuse_gate_enabled) {
+                    if (!should_admit_expert_swap_v2(sc, min_victim_sc, cnt, steps_since, severe_spike)) {
+                        miss_seen_bit_[gid] = 1;
+                        continue;
+                    }
+                } else {
+                    if (cnt < 3u && miss_seen_bit_[gid] == 0) {
+                        miss_seen_bit_[gid] = 1;
+                        continue;
+                    }
+                    if (sc < legacy_thresh) continue;
+                }
+            }
+
+            if (n_cand < kMaxLayerPromoCand) {
+                uint32_t pos = n_cand++;
+                while (pos > 0u && cand_scores[pos - 1u] < sc) {
+                    cand_scores[pos] = cand_scores[pos - 1u];
+                    cand_gids[pos] = cand_gids[pos - 1u];
+                    --pos;
+                }
+                cand_scores[pos] = sc;
+                cand_gids[pos] = gid;
+            } else if (sc > cand_scores[kMaxLayerPromoCand - 1u]) {
+                uint32_t pos = kMaxLayerPromoCand - 1u;
+                while (pos > 0u && cand_scores[pos - 1u] < sc) {
+                    cand_scores[pos] = cand_scores[pos - 1u];
+                    cand_gids[pos] = cand_gids[pos - 1u];
+                    --pos;
+                }
+                cand_scores[pos] = sc;
+                cand_gids[pos] = gid;
+            }
+        }
+
+        for (uint32_t ci = 0u; ci < n_cand; ++ci) {
+            const uint32_t gid = cand_gids[ci];
+            promo_queued_bit_[gid] = 1;
+            promo_backlog_.push_back(gid);
+        }
+
+        log.valid = 0u;
+    }
+    round_log_has_pending_ = false;
+
+    // Prune already-resident entries and bound persistent backlog to top-256 by descending LRFU score.
+    if (!promo_backlog_.empty()) {
+        size_t wr = 0u;
+        for (size_t i = 0u; i < promo_backlog_.size(); ++i) {
+            const uint32_t g = promo_backlog_[i];
+            if (expert_to_slot_[g] >= 0) {
+                promo_queued_bit_[g] = 0;
+            } else {
+                promo_backlog_[wr++] = g;
+            }
+        }
+        promo_backlog_.resize(wr);
+        std::sort(promo_backlog_.begin(), promo_backlog_.end(), [&](uint32_t a, uint32_t b) {
+            return expert_lrfu_[a] > expert_lrfu_[b];
+        });
+        if (promo_backlog_.size() > kMaxPromoBacklog) {
+            for (size_t i = kMaxPromoBacklog; i < promo_backlog_.size(); ++i) {
+                promo_queued_bit_[promo_backlog_[i]] = 0;
+            }
+            promo_backlog_.resize(kMaxPromoBacklog);
+        }
+    }
+}
+
+void Qwen4Engine::seed_promo_backlog(const std::vector<float>& prompt_hits) {
+    using S = Qwen4A3BShape;
+    for (uint32_t g : promo_backlog_) {
+        if (g < promo_queued_bit_.size()) promo_queued_bit_[g] = 0;
+    }
+    promo_backlog_.clear();
+    if (active_expert_slots_ < S::kTopK || active_expert_slots_ >= S::kTotalExperts) return;
+
+    std::vector<uint32_t> cand;
+    cand.reserve(512u);
+    for (uint32_t g = 0u; g < S::kTotalExperts; ++g) {
+        if (expert_to_slot_[g] < 0 && g < prompt_hits.size() && prompt_hits[g] > 0.0f && expert_lrfu_[g] > 0.0f) {
+            cand.push_back(g);
+        }
+    }
+    if (cand.empty()) return;
+    const size_t keep = std::min<size_t>(cand.size(), kMaxPromoBacklog);
+    std::partial_sort(cand.begin(), cand.begin() + static_cast<ptrdiff_t>(keep), cand.end(),
+                      [&](uint32_t a, uint32_t b) { return expert_lrfu_[a] > expert_lrfu_[b]; });
+    promo_backlog_.assign(cand.begin(), cand.begin() + static_cast<ptrdiff_t>(keep));
+    for (uint32_t g : promo_backlog_) {
+        promo_queued_bit_[g] = 1;
+    }
+}
+
 void Qwen4Engine::publish_in_place_promos() {
+    using S = Qwen4A3BShape;
     if (in_place_round_promos_.empty()) return;
+    const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
     for (const auto& pp : in_place_round_promos_) {
         promo_queued_bit_[pp.expert_gid] = 0;
         miss_seen_bit_[pp.expert_gid] = 0;
         if (pp.vram_slot < active_expert_slots_) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
             expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
+            if (pp.vram_slot < slot_last_hit_round_.size()) {
+                slot_last_hit_round_[pp.vram_slot] = round_bookkeep_counter_;
+            }
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
+            if (file_backed) {
+                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * S::kExpertSlotBytes,
+                                                   S::kExpertSlotBytes);
+            }
         }
     }
     in_place_round_promos_.clear();
 }
 
 bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
+    using S = Qwen4A3BShape;
+    if (blocking && round_log_has_pending_) {
+        apply_deferred_round_bookkeeping();
+    }
     if (!in_place_round_promos_.empty()) {
         if (blocking && copy_stream_ != nullptr) {
             if (!cuda_stream_sync(copy_stream_, err)) return false;
@@ -808,12 +1004,20 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
     } else if (!cuda_event_query_ready(ev_promo_batch_done_)) {
         return true;
     }
+    const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
     for (const auto& pp : pending_round_promos_) {
         if (pp.vram_slot < active_expert_slots_) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
             expert_to_slot_[pp.expert_gid] = static_cast<int32_t>(pp.vram_slot);
+            if (pp.vram_slot < slot_last_hit_round_.size()) {
+                slot_last_hit_round_[pp.vram_slot] = round_bookkeep_counter_;
+            }
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
+            if (file_backed) {
+                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * S::kExpertSlotBytes,
+                                                   S::kExpertSlotBytes);
+            }
         }
     }
     pending_round_promos_.clear();
@@ -835,32 +1039,64 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         (round_total > 0u) ? (static_cast<float>(round_decode_misses_) / static_cast<float>(round_total)) : decode_miss_ema_;
     decode_miss_ema_ = 0.70f * decode_miss_ema_ + 0.30f * round_miss_rate;
 
-    if (promo_queue_.empty()) return true;
-    auto clear_queue = [&]() {
-        for (uint32_t gid : promo_queue_) promo_queued_bit_[gid] = 0;
+    // B7: Apply deferred off-critical-path LRFU + heap updates + backlog admission during idle-DDR5 window!
+    if (cache_policy_v2_) {
+        apply_deferred_round_bookkeeping();
+        for (uint32_t gid : promo_queue_) {
+            if (expert_to_slot_[gid] < 0) promo_backlog_.push_back(gid);
+            else promo_queued_bit_[gid] = 0;
+        }
         promo_queue_.clear();
+    }
+
+    auto& active_q = cache_policy_v2_ ? promo_backlog_ : promo_queue_;
+    if (active_q.empty()) return true;
+    auto finalize_queue = [&](bool clear_all) {
+        if (!cache_policy_v2_ || clear_all) {
+            for (uint32_t gid : active_q) promo_queued_bit_[gid] = 0;
+            active_q.clear();
+            return;
+        }
+        // B7 persistent backlog: remove resident/launched entries, retain high-priority overflow up to 256!
+        size_t wr = 0u;
+        for (size_t i = 0u; i < active_q.size(); ++i) {
+            const uint32_t g = active_q[i];
+            if (promo_queued_bit_[g] == 0u || expert_to_slot_[g] >= 0) {
+                promo_queued_bit_[g] = 0;
+            } else {
+                active_q[wr++] = g;
+            }
+        }
+        active_q.resize(wr);
+        if (active_q.size() > kMaxPromoBacklog) {
+            for (size_t i = kMaxPromoBacklog; i < active_q.size(); ++i) {
+                promo_queued_bit_[active_q[i]] = 0;
+            }
+            active_q.resize(kMaxPromoBacklog);
+        }
     };
     if (!drain_round_promotions(/*blocking=*/false, err)) {
-        clear_queue();
+        finalize_queue(/*clear_all=*/!cache_policy_v2_);
         return false;
     }
     if (!pending_round_promos_.empty() || active_expert_slots_ < S::kTopK || !w_ ||
         !w_->expert_cache_vram.base() || !w_->pinned_experts.host_base()) {
-        clear_queue();
+        finalize_queue(/*clear_all=*/!cache_policy_v2_);
         return true;
     }
 
-    std::sort(promo_queue_.begin(), promo_queue_.end(), [&](uint32_t a, uint32_t b) {
+    std::sort(active_q.begin(), active_q.end(), [&](uint32_t a, uint32_t b) {
         return expert_lrfu_[a] > expert_lrfu_[b];
     });
 
-    // Miss-spike-aware round-boundary burst promoter:
-    // Steady-state 18-24/round fits inside the lm_head + DFlash2 draft overlap window (0 DDR5/PCIe spillover);
+    // Miss-spike-aware round-boundary burst promoter (PCIe-BW-calibrated under B7):
+    // Steady-state 12-24/round fits inside the lm_head + DFlash2 draft overlap window (0 DDR5/PCIe spillover);
     // bursts up to 54-72/round transiently during post-prefill cold warm-up or sudden miss spikes!
+    const uint32_t base_burst = cache_policy_v2_ ? pcie_base_burst_ : 18u;
     const uint32_t max_burst = compute_promo_burst_limit(
-        round_miss_rate, decode_miss_ema_, rounds_since_prefill_, /*base_burst=*/18u, promo_max_burst_);
+        round_miss_rate, decode_miss_ema_, rounds_since_prefill_, base_burst, promo_max_burst_);
     if (max_burst == 0u) {
-        clear_queue();
+        finalize_queue(/*clear_all=*/!cache_policy_v2_);
         return true;
     }
     static const bool reuse_gate_enabled = []() {
@@ -877,31 +1113,96 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
 
     bool waited_stream = false;
     uint32_t launched = 0u;
-    uint32_t bounce_cursor = 0u;
+    uint32_t bounce_seq = 0u;
+    const bool file_backed = w_->pinned_experts.is_file_backed();
+    // B5: Pipeline advise_willneed 4 slots ahead for mmap / unpinned candidates & recycle promo_ring_
+    // with CUDA event waits so mmap promotions are NOT capped at kPromoRing=8!
+    constexpr size_t kMmapLookahead = 4u;
+    if (file_backed) {
+        size_t adv_n = 0u;
+        for (size_t qi = 0; qi < active_q.size() && adv_n < kMmapLookahead; ++qi) {
+            const uint32_t g = active_q[qi];
+            if (expert_to_slot_[g] < 0) {
+                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(g) * S::kExpertSlotBytes,
+                                                           S::kExpertSlotBytes);
+                ++adv_n;
+            }
+        }
+    }
     std::vector<PinnedArena::H2DBatchCopy> pinned_batch;
-    pinned_batch.reserve(std::min<size_t>(promo_queue_.size(), max_burst));
-    for (uint32_t gid : promo_queue_) {
+    pinned_batch.reserve(std::min<size_t>(active_q.size(), max_burst));
+    for (size_t qi = 0; qi < active_q.size(); ++qi) {
+        const uint32_t gid = active_q[qi];
         if (launched >= max_burst) break;
-        if (expert_to_slot_[gid] >= 0) continue;
+        if (expert_to_slot_[gid] >= 0) {
+            promo_queued_bit_[gid] = 0;
+            continue;
+        }
+
+        if (file_backed && qi + kMmapLookahead < active_q.size()) {
+            const uint32_t fg = active_q[qi + kMmapLookahead];
+            if (expert_to_slot_[fg] < 0) {
+                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(fg) * S::kExpertSlotBytes,
+                                                           S::kExpertSlotBytes);
+            }
+        }
 
         const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
         const bool exp_pinned = w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes);
-        uint8_t* bounce_buf = nullptr;
+        uint32_t ring_idx = 0u;
         if (!exp_pinned) {
-            while (bounce_cursor < kPromoRing && promo_ring_[bounce_cursor].active) ++bounce_cursor;
-            if (bounce_cursor >= kPromoRing) continue;  // Bounce ring full; still allow remaining pinned candidates!
-            bounce_buf = promo_ring_[bounce_cursor].h_bounce;
+            bool found_ring = false;
+            for (uint32_t tries = 0u; tries < kPromoRing; ++tries) {
+                const uint32_t cand_r = (bounce_seq + tries) % kPromoRing;
+                if (!promo_ring_[cand_r].active) {
+                    ring_idx = cand_r;
+                    found_ring = true;
+                    break;
+                }
+            }
+            if (!found_ring) continue;
         }
 
         int32_t victim = -1;
         if (free_slot_cursor_ < active_expert_slots_) {
             victim = static_cast<int32_t>(free_slot_cursor_++);
         } else if (!heap_slot_.empty()) {
-            const float min_sc = heap_min_score();
-            if (expert_lrfu_[gid] < min_sc * hyst) {
-                break;
+            if (!cache_policy_v2_) {
+                const float min_sc = heap_min_score();
+                if (expert_lrfu_[gid] < min_sc * hyst) {
+                    break;
+                }
+                victim = heap_pop_min();
+            } else {
+                // B7 anti-thrashing victim lock: scan up to 64 coldest slots, never evicting a slot hit in the last 4 rounds.
+                constexpr size_t kMaxVictimScan = 64u;
+                uint32_t skipped[kMaxVictimScan];
+                size_t n_skipped = 0u;
+                const float cand_sc = expert_lrfu_[gid];
+                while (!heap_slot_.empty() && n_skipped < kMaxVictimScan) {
+                    const int32_t cand = heap_pop_min();
+                    if (cand < 0) break;
+                    const int32_t old_g = slot_to_expert_[cand];
+                    if (old_g < 0) {
+                        victim = cand;
+                        break;
+                    }
+                    if (cand_sc < expert_lrfu_[old_g] * hyst) {
+                        skipped[n_skipped++] = static_cast<uint32_t>(cand);
+                        break;
+                    }
+                    if (static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
+                        is_victim_slot_locked(slot_last_hit_round_[cand], round_bookkeep_counter_, 4u)) {
+                        skipped[n_skipped++] = static_cast<uint32_t>(cand);
+                        continue;
+                    }
+                    victim = cand;
+                    break;
+                }
+                for (size_t si = 0u; si < n_skipped; ++si) {
+                    heap_push(skipped[si]);
+                }
             }
-            victim = heap_pop_min();
             if (victim >= 0) {
                 const int32_t old_exp = slot_to_expert_[victim];
                 if (old_exp >= 0) expert_to_slot_[old_exp] = -1;
@@ -913,36 +1214,45 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
 
         if (!waited_stream) {
             if (!pre_recorded_wait) {
-                if (!cuda_event_record(ev_promo_wait_, stream_, err)) { clear_queue(); return false; }
+                if (!cuda_event_record(ev_promo_wait_, stream_, err)) { finalize_queue(true); return false; }
             }
-            if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { clear_queue(); return false; }
+            if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { finalize_queue(true); return false; }
             waited_stream = true;
         }
         uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
         if (exp_pinned) {
             pinned_batch.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
         } else {
-            std::memcpy(bounce_buf, host_base + exp_off, S::kExpertSlotBytes);
-            ++bounce_cursor;
-            if (!cuda_copy_h2d_async(dst_vram, bounce_buf, S::kExpertSlotBytes, copy_stream_, err)) {
-                clear_queue();
+            auto& ps = promo_ring_[ring_idx];
+            if (bounce_seq >= kPromoRing) {
+                if (!cuda_event_sync(ps.ev_done, err)) { finalize_queue(true); return false; }
+            }
+            std::memcpy(ps.h_bounce, host_base + exp_off, S::kExpertSlotBytes);
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, S::kExpertSlotBytes, copy_stream_, err)) {
+                finalize_queue(true);
                 return false;
             }
+            if (!cuda_event_record(ps.ev_done, copy_stream_, err)) {
+                finalize_queue(true);
+                return false;
+            }
+            ++bounce_seq;
         }
         miss_seen_bit_[gid] = 0;
+        promo_queued_bit_[gid] = 0;
         pending_round_promos_.push_back(PendingPromo{static_cast<uint32_t>(victim), gid});
         ++launched;
     }
     if (!pinned_batch.empty()) {
         if (!w_->pinned_experts.copy_h2d_batch_async(pinned_batch.data(), pinned_batch.size(), copy_stream_, err)) {
-            clear_queue();
+            finalize_queue(true);
             return false;
         }
     }
     if (!pending_round_promos_.empty()) {
-        if (!cuda_event_record(ev_promo_batch_done_, copy_stream_, err)) { clear_queue(); return false; }
+        if (!cuda_event_record(ev_promo_batch_done_, copy_stream_, err)) { finalize_queue(true); return false; }
     }
-    clear_queue();
+    finalize_queue(/*clear_all=*/false);
     return true;
 }
 

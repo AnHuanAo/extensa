@@ -2821,7 +2821,7 @@ __global__ void qsa_indexer_select_window_kernel(const float* __restrict__ idx_q
 // Grid: h_q (16 blocks), Block: 256 (8 warps per head).
 // Each warp processes 1/8 of the KV cells with ZERO __syncthreads() inside the KV loop!
 // Each lane owns 8 contiguous dims [lane*8 .. lane*8+7] -> single 64-bit (int2) coalesced load per cell!
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
 // sm_61 only helper: pack 4 pre-scaled floats into one int8x4 word (per-64-dim amax quantization for
 // the dp4a QSA Q*K dot). Values are quantized AFTER the log2(e)/sqrt(d) pre-scale fold.
 __device__ __forceinline__ int32_t pack_i8x4_f32(float a, float b, float c, float d, float inv) {
@@ -2860,7 +2860,7 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
     const float* q_ptr = q + static_cast<size_t>(qh) * head_dim + d0;
     const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
     const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
     // sm_61: per-64-dim-group q8 quantization on the SAME log2(e)/sqrt(d)-pre-scaled values as the
     // window/split2 kernels (bit-identical words -> exact cross-kernel parity); ln2 folds back into
     // q_sc so this kernel's natural-log expf softmax below stays domain-correct.
@@ -2959,7 +2959,7 @@ __global__ void qsa_gqa_decode_i8_gated_kernel(const float* __restrict__ q,
             }
             k_sc = f16_to_f32(ks_ptr[grp]);
             const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
             int32_t d = __dp4a(q_i8_0, kb.x, 0);
             d = __dp4a(q_i8_1, kb.y, d);
             d += __shfl_xor_sync(0xffffffffu, d, 4);
@@ -3088,7 +3088,7 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
     const float* q_ptr = q_all + (static_cast<size_t>(step) * h_q + qh) * head_dim + d0;
     const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
     const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4u);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
     // sm_61: same per-64-dim-group q8 quantization as qsa_gqa_decode_i8_gated_kernel (bit-identical
     // words -> exact parity); ln2 folds back for this kernel's natural-log expf softmax.
     const float q_pre = rsqrtf(static_cast<float>(head_dim)) * 1.4426950408889634f;
@@ -3186,7 +3186,7 @@ __global__ void qsa_gqa_decode_i8_gated_window_kernel(const float* __restrict__ 
             }
             k_sc = f16_to_f32(ks_ptr[grp]);
             const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
             int32_t d = __dp4a(q_i8_0, kb.x, 0);
             d = __dp4a(q_i8_1, kb.y, d);
             d += __shfl_xor_sync(0xffffffffu, d, 4);
@@ -3327,7 +3327,7 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
         q0[h] = a;
         q1[h] = b;
     }
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
     // sm_61: quantize each Q-head per 64-dim group (8 lanes = exactly one K scale group) so the
     // Q*K dot becomes 2 __dp4a per (cell, head) instead of 8 FP32 fmaf + full-warp reduce.
     int32_t q_i8_0[4], q_i8_1[4];
@@ -3385,7 +3385,7 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
         // Unpack K ONCE and reuse across all 4 Q-heads! (sm_61: raw int8 words feed __dp4a.)
         const float k_sc = f16_to_f32(ks_ptr[grp]);
         const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 610)
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 750)
         const float fk0 = static_cast<float>(static_cast<int8_t>(kb.x & 0xFF));
         const float fk1 = static_cast<float>(static_cast<int8_t>((kb.x >> 8) & 0xFF));
         const float fk2 = static_cast<float>(static_cast<int8_t>((kb.x >> 16) & 0xFF));
@@ -3410,7 +3410,7 @@ qsa_gqa_decode_i8_gated_q4_window_kernel(const float* __restrict__ q_all,
 
 #pragma unroll
         for (uint32_t h = 0u; h < 4u; ++h) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
             // sm_61: int8 Q x int8 K via 2 __dp4a + 8-lane group reduce; the 4 per-group partials
             // merge with 2 more shuffles (equivalent to the FP32 warp_sum below).
             int32_t d = __dp4a(q_i8_0[h], kb.x, 0);
@@ -3534,7 +3534,7 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
         q0[h] = a;
         q1[h] = b;
     }
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
     // sm_61: quantize each Q-head per 64-dim group (8 lanes = exactly one K scale group) so the
     // Q*K dot becomes 2 __dp4a per (cell, head) instead of 8 FP32 fmaf + full-warp reduce.
     int32_t q_i8_0[4], q_i8_1[4];
@@ -3590,7 +3590,7 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
 
         const float k_sc = f16_to_f32(ks_ptr[grp]);
         const int2 kb = *reinterpret_cast<const int2*>(k_row_ptr + d0);
-#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 610)
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ != 610 && __CUDA_ARCH__ != 750)
         const float fk0 = static_cast<float>(static_cast<int8_t>(kb.x & 0xFF));
         const float fk1 = static_cast<float>(static_cast<int8_t>((kb.x >> 8) & 0xFF));
         const float fk2 = static_cast<float>(static_cast<int8_t>((kb.x >> 16) & 0xFF));
@@ -3614,7 +3614,7 @@ qsa_gqa_decode_i8_gated_q4_split2_kernel(const float* __restrict__ q_all,
 
 #pragma unroll
         for (uint32_t h = 0u; h < 4u; ++h) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 750)
             // sm_61: int8 Q x int8 K via 2 __dp4a + 8-lane group reduce; the 4 per-group partials
             // merge with 2 more shuffles (equivalent to the FP32 warp_sum below).
             int32_t d = __dp4a(q_i8_0[h], kb.x, 0);
