@@ -1188,7 +1188,12 @@ bool DFlash2Drafter::defer_commit(uint32_t count,
     if (pending_commit_.count > 0u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
-    if (stoch_tree_enabled() && count <= 8u) {
+    static const bool fused_commit_on = []() {
+        const char* env = std::getenv("EXTENSA_DF2_FUSED_COMMIT");
+        if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+        return true;
+    }();
+    if (fused_commit_on && count <= 8u) {
         pending_commit_.count = count;
         pending_commit_.pos0 = pos0;
         pending_commit_.branch_b_start = branch_b_start;

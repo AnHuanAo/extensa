@@ -17,13 +17,13 @@ bool stoch_calib_enabled() {
 bool stoch_kcand32_enabled() {
     const char* env = std::getenv("EXTENSA_STOCH_KCAND32");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 bool stoch_tree_enabled() {
     const char* env = std::getenv("EXTENSA_STOCH_TREE");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 bool stoch_ema_enabled() {

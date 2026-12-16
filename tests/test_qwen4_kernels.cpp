@@ -3848,10 +3848,16 @@ void test_v08_b3_b7_vram_cache_parity() {
         const auto plan_off = compute_memory_plan(cfg, d5060, 131072u, true, true);
         set_env_var("EXTENSA_VRAM_RECLAIM", "1");
         const auto plan_on = compute_memory_plan(cfg, d5060, 131072u, true, true);
+        const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
+        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", "1");
+        const auto plan_on_w = compute_memory_plan(cfg, d5060, 131072u, true, true);
+        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);
         set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
-        EXTENSA_ASSERT(plan_on.expert_cache_slots >= plan_off.expert_cache_slots + 48u);
-        std::printf("[PASS] v08_b6_b7_policy_and_reclaim_plan (reclaim_gain=+%u slots, ema_ph=%.4f ms)\n",
-                    plan_on.expert_cache_slots - plan_off.expert_cache_slots, ph_ms);
+        EXTENSA_ASSERT(plan_on.expert_cache_slots >= plan_off.expert_cache_slots + 14u);
+        EXTENSA_ASSERT(plan_on_w.expert_cache_slots >= plan_off.expert_cache_slots + 48u);
+        std::printf("[PASS] v08_b6_b7_policy_and_reclaim_plan (reclaim_gain=+%u slots [weights=+%u], ema_ph=%.4f ms)\n",
+                    plan_on.expert_cache_slots - plan_off.expert_cache_slots,
+                    plan_on_w.expert_cache_slots - plan_off.expert_cache_slots, ph_ms);
     }
 
     // 2. B5 file-backed PinnedArena mincore + advise_willneed_if_cold + advise_dontneed test
@@ -4776,22 +4782,22 @@ void test_blackwell_graph_d3_d5_parity() {
             EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
                 d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out,
                 nullptr, nullptr, nullptr, nullptr, base_pos, B, HQ, HKV, HD, NROT, EPS, THETA,
-                stream, err, kv, 0u, 0, nullptr, d_base_e), err.c_str());
+                stream, err, kv, 0u, 0, nullptr, TreeSpecDesc{}, d_base_e), err.c_str());
             EXTENSA_ASSERT_MSG(kernels::qsa_indexer_append_k_window(
                 d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail, nullptr,
-                base_pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, err, kv, 0u, nullptr, 0, nullptr, d_base_e), err.c_str());
+                base_pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, err, kv, 0u, nullptr, 0, nullptr, TreeSpecDesc{}, 0ull, d_base_e), err.c_str());
             if (!is_sparse) {
                 EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
-                    base_pos, B, HQ, HKV, HD, stream, err, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, d_base_e), err.c_str());
+                    base_pos, B, HQ, HKV, HD, stream, err, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_base_e), err.c_str());
             } else {
                 EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
                     d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
                     d_idx_scores, 512u, d_idx_cells, base_pos, B, BUDGET, IH, ID, NROT, EPS, THETA,
-                    stream, err, kv, 0u, 0, nullptr, false, false, nullptr, d_base_e), err.c_str());
+                    stream, err, kv, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_base_e), err.c_str());
                 EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
-                    base_pos, B, HQ, HKV, HD, stream, err, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, d_base_e), err.c_str());
+                    base_pos, B, HQ, HKV, HD, stream, err, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_base_e), err.c_str());
             }
             if (n_hits > 0u) {
                 EXTENSA_ASSERT_MSG(kernels::rmsnorm_per_stream(d_moe_in, d_moe_gamma, d_moe_e, H, 1u, EPS, stream, err, B), err.c_str());

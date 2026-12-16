@@ -1219,7 +1219,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
             }
             StagingUploader up{ar, dense_vram, staging, dense_bf16, lora.is_loaded() ? &lora : nullptr, nullptr};
 
-            const bool reclaim = !dense_bf16 && vram_reclaim_enabled();
+            const bool reclaim = !dense_bf16 && vram_reclaim_enabled() && vram_reclaim_weights_enabled();
             auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
                 if (nvfp4.hc_nvfp4) {
                     if (!up.load_q6_as_nvfp4(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
@@ -1383,7 +1383,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
             t.dst_q6 = &dst;
             return add_dense(std::move(t));
         };
-        const bool reclaim = !dense_bf16 && vram_reclaim_enabled();
+        const bool reclaim = !dense_bf16 && vram_reclaim_enabled() && vram_reclaim_weights_enabled();
         auto add_fp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Fp8Matrix& dst,
                            bool as_nvfp4 = false, bool as_q6_256 = false) -> bool {
             DenseLoadTask t;

@@ -7042,7 +7042,7 @@ bool hc_1launch_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    return true;
+    return false;
 }
 
 void hc_1launch_set_override(int mode) {
@@ -7056,7 +7056,7 @@ bool lmhead_r2_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    return true;
+    return false;
 }
 
 void lmhead_r2_set_override(int mode) {
@@ -7083,7 +7083,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
             down, up, xn_dev, partial_dev, mixed_dev, batch, cs, err, block_inject_bf16, inject_out_dev);
     }
     // D5a: Wave-matched 1-launch fused decode HC (Q6 down + optional block_inject + FP8-TC up + gated mix + PDL).
-    if (!down.is_nvfp4() && !up.is_nvfp4() && down.bf16_ref == nullptr && up.bf16_ref == nullptr &&
+    if (!down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256() && down.bf16_ref == nullptr && up.bf16_ref == nullptr &&
         !detail::sm61_device() && hc_1launch_enabled()) {
         const uint32_t grid = hc_1launch_grid_for_current_device();
         if (grid > 0u) {

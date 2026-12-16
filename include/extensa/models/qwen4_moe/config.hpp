@@ -53,6 +53,15 @@ inline bool vram_reclaim_enabled() {
     return true;
 }
 
+// Opt-in dense weight compression (router_gate BF16->Q6_32, hc.up FP8->Q6_256).
+// Kept OFF by default to preserve zero-KLD exact routing and native FP8-TC 1-launch decode HC.
+inline bool vram_reclaim_weights_enabled() {
+    if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM_WEIGHTS"); v != nullptr && v[0] != '\0') {
+        return std::atoi(v) != 0;
+    }
+    return false;
+}
+
 inline bool cache_policy_v2_enabled() {
     if (const char* v = std::getenv("EXTENSA_CACHE_POLICY_V2"); v != nullptr && v[0] != '\0') {
         return std::atoi(v) != 0;

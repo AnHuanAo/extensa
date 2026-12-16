@@ -8665,7 +8665,7 @@ void test_track_bc_stoch_tree_gpu_parity() {
         EXTENSA_ASSERT(cuda_copy_h2d(d_rv, h_ring_init.data(), h_ring_init.size() * 2u, err));
         EXTENSA_ASSERT_MSG(D::qk_rope_ring_write(nullptr, d_kv, d_kv + kNKV * kHD, nullptr, d_kn, nullptr,
                                                  d_rk, d_rv, kMaxR, 0, kCap, 0u, kNKV, kHD, 1e-6f, 1e7,
-                                                 nullptr, err, &d_meta->pos0, 2u * kNKV * kHD, &d_meta->count),
+                                                 nullptr, err, &d_meta->pos0, 2u * kNKV * kHD, nullptr, nullptr, &d_meta->count),
                            err.c_str());
         std::vector<uint16_t> h_rk(kCap * kNKV * kHD);
         EXTENSA_ASSERT(cuda_copy_d2h(h_rk.data(), d_rk, h_rk.size() * 2u, err));

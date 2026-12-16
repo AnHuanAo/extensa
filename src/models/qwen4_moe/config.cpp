@@ -130,6 +130,7 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t nvfp4_den = 16ull;
     const uint64_t q_mult = fp8_dense ? 1 : 2;
     const bool reclaim = fp8_dense && vram_reclaim_enabled();
+    const bool reclaim_weights = reclaim && vram_reclaim_weights_enabled();
     const uint64_t gdn_mat = (static_cast<uint64_t>(S::kNumGdnLayers) *
                              (S::kGdnQkvDim + S::kGdnValDim + S::kGdnValDim) * S::kHiddenSize * q6_num) / q6_den;
     const uint64_t qsa_qo_weights = static_cast<uint64_t>(S::kNumQsaLayers) *
@@ -150,8 +151,8 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
                                      : ((hc_sites * hc_one * q6_num) / q6_den);
     const uint64_t hc_up_mat = (nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4)
                                    ? ((hc_sites * hc_one * nvfp4_num) / nvfp4_den)
-                                   : (reclaim ? ((hc_sites * hc_one * q6_num) / q6_den)
-                                              : (hc_sites * hc_one * q_mult));
+                                   : (reclaim_weights ? ((hc_sites * hc_one * q6_num) / q6_den)
+                                                      : (hc_sites * hc_one * q_mult));
     const uint64_t hc_mat = hc_down_mat + hc_up_mat;
     const uint64_t shared_weights = static_cast<uint64_t>(S::kNumLayers) *
                                     (3ull * S::kSharedInter * S::kHiddenSize);
@@ -162,7 +163,7 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t lm_head_mat = (static_cast<uint64_t>(S::kVocabSize) * S::kHiddenSize * q6_num) / q6_den;
     // Tightened small BF16/F32 tensors: 82 MiB baseline -> 58 MiB when router_gate is Q6_32 (-24.4 MiB = +14 slots!).
     const uint64_t nvfp4_align_slack = nvfp4.any() ? (256ull << 10) : 0ull;
-    const uint64_t small_bf16_and_scales = (fp8_dense ? (reclaim ? (58ull << 20) : (82ull << 20)) : (128ull << 20)) + nvfp4_align_slack;
+    const uint64_t small_bf16_and_scales = (fp8_dense ? (reclaim_weights ? (58ull << 20) : (82ull << 20)) : (128ull << 20)) + nvfp4_align_slack;
     p.dense_vram_bytes = gdn_mat + qsa_mat + hc_mat + shared_mat + lm_head_mat + small_bf16_and_scales;
 
     // Phase 9B GDN recurrent state: FP16 transposed (30 MiB across 30 layers) or FP32 fallback (60 MiB) + conv ring (4 MiB)

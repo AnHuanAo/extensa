@@ -17,7 +17,7 @@ bool decode_graph_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    return true;
+    return false;
 }
 
 void decode_graph_set_override(int mode) {
