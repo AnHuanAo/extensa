@@ -1,5 +1,7 @@
 #include "ops_common.cuh"
+#include "extensa/models/qwen4_moe/ops_gdn.hpp"
 
+#include <atomic>
 #include <cstdlib>
 
 namespace extensa::models::qwen4_moe::kernels {
@@ -1209,6 +1211,320 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
         const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
         reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
     }
+}
+
+// ============================================================================
+// qwengine 2.0 (b6cdace): Deferred GDN Fold with cp.async SMEM Staging
+// Overlaps 16B cp.async staging of prior round's accepted verify columns (K, V)
+// with the coalesced 128-bit FP16 state tile load ahead of pdl_wait(), folds
+// pending columns in-register, stores the committed state once (unless write_state
+// writes final post-window state), and proceeds directly into the current verify
+// window — eliminating a separate gdn_commit_all_layers HBM read pass!
+// ============================================================================
+__device__ __forceinline__ void gdn_cp_async_16(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(gmem_src));
+#else
+    *reinterpret_cast<float4*>(smem_dst) = *reinterpret_cast<const float4*>(gmem_src);
+#endif
+}
+
+__device__ __forceinline__ void gdn_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+
+__device__ __forceinline__ void gdn_cp_async_wait_all() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_all;\n" ::);
+#endif
+}
+
+__device__ __forceinline__ uint32_t gdn_deferred_row_idx(uint32_t t, uint32_t branch_b_start, uint64_t path_packed) {
+    if (path_packed != 0ull && t < 8u) {
+        return static_cast<uint32_t>((path_packed >> (8u * t)) & 0xFFu);
+    }
+    return (t == 0u || branch_b_start == 0u) ? t : (branch_b_start + t - 1u);
+}
+
+template <bool InlineConv>
+__global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_deferred_kernel(
+    uint16_t* __restrict__ state_f16,
+    const float* __restrict__ qkv,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    float* __restrict__ raw_out,
+    uint32_t batch,
+    uint32_t qkv_stride,
+    uint32_t key_dim,
+    uint32_t h_v,
+    uint32_t ratio_v_per_k,
+    bool write_state,
+    const float* __restrict__ pend_qkv,
+    const float* __restrict__ pend_conv_in,
+    const float* __restrict__ pend_conv_hist,
+    const float* __restrict__ pend_conv_w,
+    const float* __restrict__ pend_gate,
+    const float* __restrict__ pend_beta,
+    const uint32_t* __restrict__ pend_accepted_dev,
+    uint32_t pend_accepted,
+    uint32_t pend_branch_b_start,
+    uint64_t pend_path_packed,
+    float pend_conv_eps
+) {
+    constexpr uint32_t S = 128u;
+    constexpr uint32_t kMaxPend = 8u;
+    constexpr float kQScale = 0.08838834764831844f;
+
+    const uint32_t head = blockIdx.x >> 2;
+    const uint32_t vtile = blockIdx.x & 3u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t hwid = tid >> 4;
+    const uint32_t lane = tid & 31u;
+    const uint32_t hw_base = lane & 16u;
+    const uint32_t l16 = lane & 15u;
+    const uint32_t dv0 = vtile * 32u + hwid * 4u;
+    const uint32_t dk0 = l16 * 8u;
+    const uint32_t qh = head / ratio_v_per_k;
+
+    __shared__ alignas(16) float s_pk[kMaxPend][S];   // 4,096 B: staged pending K (or raw conv_in K)
+    __shared__ alignas(16) float s_pv[kMaxPend][32];  // 1,024 B: staged pending V (or raw conv_in V)
+    __shared__ float s_pg[kMaxPend];
+    __shared__ float s_pb[kMaxPend];
+    __shared__ float s_g[16];
+    __shared__ float s_b[16];
+    __shared__ alignas(16) float s_k_cur[InlineConv ? S : 1];
+    __shared__ float s_v_cur[InlineConv ? 32 : 1];
+    __shared__ float s_ksq[InlineConv ? 4 : 1];
+
+    uint16_t* row_base = state_f16 + (static_cast<size_t>(head) * S + dv0) * S;
+
+    // -------------------------------------------------------------------------
+    // Phase 1 (AHEAD of pdl_wait): Stage pending verify columns via 16B cp.async
+    // overlapped with the coalesced 128-bit FP16 state tile load, then fold!
+    // -------------------------------------------------------------------------
+    uint32_t pend_n = (pend_accepted_dev != nullptr) ? *pend_accepted_dev : pend_accepted;
+    if (pend_n > kMaxPend) pend_n = kMaxPend;
+
+    float4 s0[4], s1[4];
+    if (pend_n > 0u) {
+        const float* const src_qkv = InlineConv ? pend_conv_in : pend_qkv;
+        // 32 float4s (128 floats) per token for K -> at most 2 cp.async/thread for pend_n <= 8.
+        for (uint32_t task = tid; task < pend_n * 32u; task += 128u) {
+            const uint32_t t = task >> 5;
+            const uint32_t p4 = task & 31u;
+            const uint32_t row = gdn_deferred_row_idx(t, pend_branch_b_start, pend_path_packed);
+            const float* g_k = src_qkv + static_cast<size_t>(row) * qkv_stride + key_dim +
+                               static_cast<size_t>(qh) * S + p4 * 4u;
+            gdn_cp_async_16(&s_pk[t][p4 * 4u], g_k);
+        }
+        // 8 float4s (32 floats) per token for this CTA's V tile -> at most 1 cp.async/thread.
+        for (uint32_t task = tid; task < pend_n * 8u; task += 128u) {
+            const uint32_t t = task >> 3;
+            const uint32_t p4 = task & 7u;
+            const uint32_t row = gdn_deferred_row_idx(t, pend_branch_b_start, pend_path_packed);
+            const float* g_v = src_qkv + static_cast<size_t>(row) * qkv_stride + 2u * key_dim +
+                               static_cast<size_t>(head) * S + vtile * 32u + p4 * 4u;
+            gdn_cp_async_16(&s_pv[t][p4 * 4u], g_v);
+        }
+        gdn_cp_async_commit();
+
+        if (tid < pend_n) {
+            const uint32_t row = gdn_deferred_row_idx(tid, pend_branch_b_start, pend_path_packed);
+            s_pg[tid] = expf(pend_gate[static_cast<size_t>(row) * h_v + head]);
+            s_pb[tid] = pend_beta[static_cast<size_t>(row) * h_v + head];
+        }
+
+        // Overlap coalesced 128-bit FP16 state load with the in-flight cp.async group!
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint4 raw = reinterpret_cast<const uint4*>(row_base + static_cast<size_t>(r) * S)[l16];
+            s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+            s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+        }
+
+        // For InlineConv mode, also prefetch conv weights & pre-round conv history during cp.async!
+        float wk0 = 0.0f, wk1 = 0.0f, wk2 = 0.0f, wk3 = 0.0f;
+        float hk0 = 0.0f, hk1 = 0.0f, hk2 = 0.0f;
+        float wv0 = 0.0f, wv1 = 0.0f, wv2 = 0.0f, wv3 = 0.0f;
+        float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
+        if constexpr (InlineConv) {
+            const uint32_t c_k = key_dim + qh * S + tid;
+            const float* wk = pend_conv_w + static_cast<size_t>(c_k) * 4u;
+            wk0 = wk[0]; wk1 = wk[1]; wk2 = wk[2]; wk3 = wk[3];
+            const float* hkp = pend_conv_hist + static_cast<size_t>(c_k) * 3u;
+            hk0 = hkp[0]; hk1 = hkp[1]; hk2 = hkp[2];
+            if (tid < 32u) {
+                const uint32_t c_v = 2u * key_dim + head * S + vtile * 32u + tid;
+                const float* wv = pend_conv_w + static_cast<size_t>(c_v) * 4u;
+                wv0 = wv[0]; wv1 = wv[1]; wv2 = wv[2]; wv3 = wv[3];
+                const float* hvp = pend_conv_hist + static_cast<size_t>(c_v) * 3u;
+                hv0 = hvp[0]; hv1 = hvp[1]; hv2 = hvp[2];
+            }
+        }
+
+        gdn_cp_async_wait_all();
+        __syncthreads();
+
+#pragma unroll 1
+        for (uint32_t t = 0u; t < pend_n; ++t) {
+            float4 k0, k1;
+            float v_mine;
+            if constexpr (InlineConv) {
+                const float vk = s_pk[t][tid];
+                const float k_sum = fmaf(hk0, wk0, fmaf(hk1, wk1, fmaf(hk2, wk2, vk * wk3)));
+                const float ky = k_sum * sigmoidf(k_sum);
+                hk0 = hk1; hk1 = hk2; hk2 = vk;
+                const float ksq = warp_sum(ky * ky);
+                if (lane == 0u) s_ksq[tid >> 5] = ksq;
+                if (tid < 32u) {
+                    const float vv = s_pv[t][tid];
+                    const float v_sum = fmaf(hv0, wv0, fmaf(hv1, wv1, fmaf(hv2, wv2, vv * wv3)));
+                    s_v_cur[tid] = v_sum * sigmoidf(v_sum);
+                    hv0 = hv1; hv1 = hv2; hv2 = vv;
+                }
+                __syncthreads();
+                const float k_inv = rsqrtf(s_ksq[0] + s_ksq[1] + s_ksq[2] + s_ksq[3] + pend_conv_eps);
+                s_k_cur[tid] = ky * k_inv;
+                __syncthreads();
+                k0 = *reinterpret_cast<const float4*>(s_k_cur + dk0);
+                k1 = *reinterpret_cast<const float4*>(s_k_cur + dk0 + 4u);
+                v_mine = s_v_cur[hwid * 4u + (l16 >> 2)];
+            } else {
+                k0 = *reinterpret_cast<const float4*>(s_pk[t] + dk0);
+                k1 = *reinterpret_cast<const float4*>(s_pk[t] + dk0 + 4u);
+                v_mine = s_pv[t][hwid * 4u + (l16 >> 2)];
+            }
+            const float g_val = s_pg[t];
+            const float b_val = s_pb[t];
+
+            float kv_p[4];
+#pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                kv_p[r] = fmaf(s0[r].x, k0.x, fmaf(s0[r].y, k0.y, fmaf(s0[r].z, k0.z, fmaf(s0[r].w, k0.w,
+                          fmaf(s1[r].x, k1.x, fmaf(s1[r].y, k1.y, fmaf(s1[r].z, k1.z, s1[r].w * k1.w)))))));
+            }
+            const float kv_mine = reduce4_halfwarp(kv_p[0], kv_p[1], kv_p[2], kv_p[3], l16);
+            const float d_mine = (v_mine - g_val * kv_mine) * b_val;
+            float d_arr[4];
+            d_arr[0] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 0u));
+            d_arr[1] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 4u));
+            d_arr[2] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 8u));
+            d_arr[3] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 12u));
+#pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                const float dr = d_arr[r];
+                s0[r].x = fmaf(k0.x, dr, s0[r].x * g_val);
+                s0[r].y = fmaf(k0.y, dr, s0[r].y * g_val);
+                s0[r].z = fmaf(k0.z, dr, s0[r].z * g_val);
+                s0[r].w = fmaf(k0.w, dr, s0[r].w * g_val);
+                s1[r].x = fmaf(k1.x, dr, s1[r].x * g_val);
+                s1[r].y = fmaf(k1.y, dr, s1[r].y * g_val);
+                s1[r].z = fmaf(k1.z, dr, s1[r].z * g_val);
+                s1[r].w = fmaf(k1.w, dr, s1[r].w * g_val);
+            }
+            if constexpr (InlineConv) {
+                if (t + 1u < pend_n) __syncthreads();
+            }
+        }
+
+        // In verify mode (write_state == false), commit the post-fold base state back to GDDR7 once!
+        // In decode mode (write_state == true), keep s0/s1 in registers and write final post-window state once!
+        if (!write_state) {
+#pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+                const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+                reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            }
+        }
+    } else {
+        // No pending columns: prefetch FP16 state tile ahead of pdl_wait()!
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint4 raw = reinterpret_cast<const uint4*>(row_base + static_cast<size_t>(r) * S)[l16];
+            s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+            s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2 (AFTER pdl_wait): Run current window's `batch` tokens in-register!
+    // -------------------------------------------------------------------------
+    pdl_wait();
+    if (tid < 16u && tid < batch) {
+        s_g[tid] = expf(gate[static_cast<size_t>(tid) * h_v + head]);
+        s_b[tid] = beta[static_cast<size_t>(tid) * h_v + head];
+    }
+    __syncthreads();
+
+    for (uint32_t t = 0u; t < batch; ++t) {
+        const float* qt = qkv + static_cast<size_t>(t) * qkv_stride;
+        const float* kp = qt + key_dim + static_cast<size_t>(qh) * S + dk0;
+        const float4 k0 = *reinterpret_cast<const float4*>(kp);
+        const float4 k1 = *reinterpret_cast<const float4*>(kp + 4u);
+        const float v_mine = qt[2u * key_dim + static_cast<size_t>(head) * S + dv0 + (l16 >> 2)];
+        float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (raw_out != nullptr) {
+            const float* qp = qt + static_cast<size_t>(qh) * S + dk0;
+            q0 = *reinterpret_cast<const float4*>(qp);
+            q1 = *reinterpret_cast<const float4*>(qp + 4u);
+        }
+
+        const float g_val = (t < 16u) ? s_g[t] : expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float b_val = (t < 16u) ? s_b[t] : beta[static_cast<size_t>(t) * h_v + head];
+
+        float kv_p[4];
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            kv_p[r] = fmaf(s0[r].x, k0.x, fmaf(s0[r].y, k0.y, fmaf(s0[r].z, k0.z, fmaf(s0[r].w, k0.w,
+                      fmaf(s1[r].x, k1.x, fmaf(s1[r].y, k1.y, fmaf(s1[r].z, k1.z, s1[r].w * k1.w)))))));
+        }
+        const float kv_mine = reduce4_halfwarp(kv_p[0], kv_p[1], kv_p[2], kv_p[3], l16);
+        const float d_mine = (v_mine - g_val * kv_mine) * b_val;
+        float d_arr[4];
+        d_arr[0] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 0u));
+        d_arr[1] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 4u));
+        d_arr[2] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 8u));
+        d_arr[3] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 12u));
+
+        float o_p[4];
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const float dr = d_arr[r];
+            s0[r].x = fmaf(k0.x, dr, s0[r].x * g_val);
+            s0[r].y = fmaf(k0.y, dr, s0[r].y * g_val);
+            s0[r].z = fmaf(k0.z, dr, s0[r].z * g_val);
+            s0[r].w = fmaf(k0.w, dr, s0[r].w * g_val);
+            s1[r].x = fmaf(k1.x, dr, s1[r].x * g_val);
+            s1[r].y = fmaf(k1.y, dr, s1[r].y * g_val);
+            s1[r].z = fmaf(k1.z, dr, s1[r].z * g_val);
+            s1[r].w = fmaf(k1.w, dr, s1[r].w * g_val);
+            if (raw_out != nullptr) {
+                o_p[r] = fmaf(s0[r].x, q0.x, fmaf(s0[r].y, q0.y, fmaf(s0[r].z, q0.z, fmaf(s0[r].w, q0.w,
+                         fmaf(s1[r].x, q1.x, fmaf(s1[r].y, q1.y, fmaf(s1[r].z, q1.z, s1[r].w * q1.w)))))));
+            }
+        }
+        if (raw_out != nullptr) {
+            const float o_mine = reduce4_halfwarp(o_p[0], o_p[1], o_p[2], o_p[3], l16);
+            if ((l16 & 3u) == 0u) {
+                raw_out[(static_cast<size_t>(t) * h_v + head) * S + dv0 + (l16 >> 2)] = o_mine * kQScale;
+            }
+        }
+    }
+
+    if (write_state) {
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+            const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+            reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        }
+    }
+    pdl_trigger();
 }
 
 // 1 block of 128 threads per (value head h = blockIdx.x, token b = blockIdx.y).
@@ -3270,6 +3586,99 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
     }
     if (apply_norm_gate) {
         return pdl_launch("gdn_out_norm_gate_f16", err, gdn_out_norm_gate_kernel,
+                          dim3(h_v, batch), dim3(128u), 0, cs,
+                          raw_dst, z_dev, gamma_dev, out_dev, h_v, 128u, eps);
+    }
+    return true;
+}
+
+namespace {
+std::atomic<int> g_gdn_deferred_fold_override{-1};
+}  // namespace
+
+bool gdn_deferred_fold_enabled() {
+    const int ov = g_gdn_deferred_fold_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* env = std::getenv("EXTENSA_GDN_DEFERRED_FOLD");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+void gdn_deferred_fold_set_override(int mode) {
+    g_gdn_deferred_fold_override.store(mode, std::memory_order_relaxed);
+}
+
+bool gdn_recurrent_window_f16_deferred(uint16_t* state_f16_dev,
+                                       const float* qkv_dev,
+                                       const float* gate_dev,
+                                       const float* beta_dev,
+                                       float* out_dev,
+                                       uint32_t batch,
+                                       uint32_t qkv_stride,
+                                       uint32_t key_dim,
+                                       uint32_t h_k,
+                                       uint32_t h_v,
+                                       void* stream,
+                                       std::string& err,
+                                       const GdnDeferredFoldDesc* pending,
+                                       const float* z_dev,
+                                       const float* gamma_dev,
+                                       float eps,
+                                       bool write_state,
+                                       float* raw_out_scratch_dev,
+                                       uint32_t branch_split,
+                                       TreeSpecDesc tree) {
+    if (batch == 0u || h_v == 0u) return true;
+    const bool has_branch = tree.has_branch() || (branch_split > 0u);
+    const bool has_pending = (pending != nullptr) &&
+                             (pending->accepted_dev != nullptr || pending->accepted > 0u) &&
+                             (pending->gate_dev != nullptr && pending->beta_dev != nullptr) &&
+                             (pending->qkv_dev != nullptr ||
+                              (pending->conv_in_dev != nullptr && pending->conv_hist_dev != nullptr &&
+                               pending->conv_w_dev != nullptr));
+    // Exact fallback when deferred fold is disabled, tree/branching is active, or no pending columns exist.
+    if (!gdn_deferred_fold_enabled() || has_branch || !has_pending) {
+        return gdn_recurrent_window_f16(state_f16_dev, qkv_dev, gate_dev, beta_dev, out_dev,
+                                        batch, qkv_stride, key_dim, h_k, h_v, stream, err,
+                                        z_dev, gamma_dev, eps, write_state, raw_out_scratch_dev,
+                                        branch_split, tree);
+    }
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    const bool apply_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
+    if (apply_norm_gate && out_dev == z_dev && raw_out_scratch_dev == nullptr) {
+        err = "gdn_recurrent_window_f16_deferred: raw_out_scratch_dev required when out_dev == z_dev";
+        return false;
+    }
+    float* raw_dst = apply_norm_gate ? ((raw_out_scratch_dev != nullptr) ? raw_out_scratch_dev : out_dev) : out_dev;
+    const bool inline_conv = (pending->qkv_dev == nullptr);
+    if (inline_conv) {
+        if (!pdl_launch("gdn_recurrent_window_f16_deferred_inline", err,
+                        gdn_recurrent_window_f16_deferred_kernel<true>,
+                        dim3(4u * h_v), dim3(128u), 0, cs,
+                        state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state,
+                        pending->qkv_dev, pending->conv_in_dev, pending->conv_hist_dev, pending->conv_w_dev,
+                        pending->gate_dev, pending->beta_dev, pending->accepted_dev,
+                        pending->accepted, pending->branch_b_start, pending->path_packed, pending->conv_eps)) {
+            return false;
+        }
+    } else {
+        if (!pdl_launch("gdn_recurrent_window_f16_deferred", err,
+                        gdn_recurrent_window_f16_deferred_kernel<false>,
+                        dim3(4u * h_v), dim3(128u), 0, cs,
+                        state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state,
+                        pending->qkv_dev, pending->conv_in_dev, pending->conv_hist_dev, pending->conv_w_dev,
+                        pending->gate_dev, pending->beta_dev, pending->accepted_dev,
+                        pending->accepted, pending->branch_b_start, pending->path_packed, pending->conv_eps)) {
+            return false;
+        }
+    }
+    if (apply_norm_gate) {
+        return pdl_launch("gdn_out_norm_gate_f16_deferred", err, gdn_out_norm_gate_kernel,
                           dim3(h_v, batch), dim3(128u), 0, cs,
                           raw_dst, z_dev, gamma_dev, out_dev, h_v, 128u, eps);
     }

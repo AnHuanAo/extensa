@@ -41,13 +41,23 @@ struct DecodeGraphKey {
     bool use_sm61_q8{false};
     const void* idx_scores_ptr{nullptr};
     const void* stream_ptr{nullptr};
+    // Optional extended keying fields (default-initialized for aggregate-init compatibility):
+    // distinguishes KV page table bases, B6 null-vs-nonnull verify_gdn_qkv, Q8 CPU packet mode,
+    // and deferred GDN fold mode so pointer/mode changes trigger clean recapture instead of IMA.
+    const void* kv_page_ptrs{nullptr};
+    const void* idx_page_ptrs{nullptr};
+    const void* gdn_verify_qkv_ptr{nullptr};
+    bool use_gpu_q8_f16{false};
+    bool gdn_deferred_fold{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
                fuse_v2 == o.fuse_v2 && has_drafter == o.has_drafter && all_vram == o.all_vram &&
                pdl_active == o.pdl_active && hc_1launch == o.hc_1launch &&
                use_sm61_q8 == o.use_sm61_q8 && idx_scores_ptr == o.idx_scores_ptr &&
-               stream_ptr == o.stream_ptr;
+               stream_ptr == o.stream_ptr && kv_page_ptrs == o.kv_page_ptrs &&
+               idx_page_ptrs == o.idx_page_ptrs && gdn_verify_qkv_ptr == o.gdn_verify_qkv_ptr &&
+               use_gpu_q8_f16 == o.use_gpu_q8_f16 && gdn_deferred_fold == o.gdn_deferred_fold;
     }
 };
 
@@ -79,7 +89,11 @@ struct LayerPreMoeCallbacks {
 class DecodeGraphManager {
 public:
     static constexpr uint32_t kNumLayers = Qwen4A3BShape::kNumLayers;
-    static constexpr size_t kMaxCachedBuckets = 4u;  // e.g. V in {1, 2, 4, 8}
+    // Covers all Causal Verify Trimming widths V=1..8 (plus dense/sparse / all_vram variants)
+    // without LRU thrashing (~8 MiB max driver metadata).
+    static constexpr size_t kMaxCachedBuckets = 16u;
+    // Small pinned host ring prevents host overwrite races across back-to-back async H2D param updates.
+    static constexpr size_t kParamRingSlots = 4u;
 
     DecodeGraphManager() = default;
     ~DecodeGraphManager() { release(); }
@@ -98,8 +112,10 @@ public:
     bool uses_conditional_nodes() const { return use_conditionals_; }
     DecodeGraphParams* device_params() const { return d_params_; }
     const int32_t* device_base_pos_ptr() const { return d_params_ ? &d_params_->base_pos : nullptr; }
+    const uint32_t* device_n_tok_ptr() const { return d_params_ ? &d_params_->n_tok : nullptr; }
     const uint32_t* device_is_sparse_ptr() const { return d_params_ ? &d_params_->is_sparse : nullptr; }
     const uint32_t* device_has_hits_ptr() const { return d_params_ ? &d_params_->has_hits : nullptr; }
+    const int32_t* device_rope_delta_ptr() const { return d_params_ ? &d_params_->rope_delta : nullptr; }
 
     // Update dynamic per-round scalars via ONE 64-byte async H2D copy.
     bool update_round_params(const DecodeGraphParams& params, void* stream, std::string& err);
@@ -134,6 +150,7 @@ public:
     size_t cached_bucket_count() const { return buckets_.size(); }
     uint64_t total_captures() const { return total_captures_; }
     uint64_t total_replays() const { return total_replays_; }
+    uint64_t total_evictions() const { return total_evictions_; }
 
 private:
     struct LayerSlot {
@@ -149,7 +166,7 @@ private:
     };
 
     static void destroy_bucket(GraphBucket& b);
-    GraphBucket& find_or_create_bucket(const DecodeGraphKey& key);
+    GraphBucket* find_or_create_bucket(const DecodeGraphKey& key, void* stream, std::string& err);
 
     bool capture_layer_conditional(const LayerPreMoeCallbacks& cbs,
                                    void* stream,
@@ -163,11 +180,13 @@ private:
 
     VramArena params_vram_;
     DecodeGraphParams* d_params_{nullptr};
-    DecodeGraphParams* h_params_{nullptr};
+    DecodeGraphParams* h_params_{nullptr};  // kParamRingSlots contiguous 64 B pinned slots
+    uint32_t param_ring_idx_{0};
     bool use_conditionals_{false};
     uint64_t lru_tick_{0};
     uint64_t total_captures_{0};
     uint64_t total_replays_{0};
+    uint64_t total_evictions_{0};
     std::vector<GraphBucket> buckets_;
 };
 
