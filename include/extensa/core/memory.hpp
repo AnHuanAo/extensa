@@ -206,12 +206,25 @@ bool cuda_event_create(void*& out_event, std::string& err);
 bool cuda_event_create_disable_timing(void*& out_event, std::string& err);
 void cuda_event_destroy(void* event);
 bool cuda_event_record(void* event, void* stream, std::string& err);
+bool cuda_event_record_external(void* event, void* stream, std::string& err);
 bool cuda_event_sync(void* event, std::string& err);
 bool cuda_event_query_ready(void* event);
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev);
 bool cuda_stream_wait_event(void* stream, void* event, std::string& err);
 bool cuda_stream_begin_capture(void* stream, std::string& err);
 bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err);
+bool cuda_graph_conditionals_supported();
+bool cuda_graph_create(void*& out_graph, std::string& err);
+void cuda_graph_destroy(void* graph);
+bool cuda_graph_instantiate(void* graph, void*& out_graph_exec, std::string& err);
+bool cuda_stream_begin_capture_to_graph(void* stream, void* graph, std::string& err);
+bool cuda_stream_end_capture_to_graph(void* stream, std::string& err);
+bool cuda_graph_add_if_node(void* graph,
+                            const uint32_t* flag_u32_dev,
+                            bool want_else,
+                            void*& out_if_graph,
+                            void*& out_else_graph,
+                            std::string& err);
 bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err);
 void cuda_graph_exec_destroy(void* graph_exec);
 bool cuda_get_device(int& out_device, std::string& err);

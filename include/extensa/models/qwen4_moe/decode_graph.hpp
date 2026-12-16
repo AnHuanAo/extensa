@@ -1,0 +1,174 @@
+#pragma once
+
+#include "extensa/core/memory.hpp"
+#include "extensa/models/qwen4_moe/shape.hpp"
+
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace extensa::models::qwen4_moe {
+
+// Runtime toggle for D3 per-layer pre-MoE CUDA Graphs + all_vram 40L verify graph
+// (EXTENSA_DECODE_GRAPH=1/0, default 1). Override: <0 = env/default, 0 = eager, >0 = graph.
+bool decode_graph_enabled();
+void decode_graph_set_override(int mode);
+
+// Compact 64-byte per-round dynamic parameter block (updated ONCE per verify round via a single
+// 64 B H2D copy so captured graphs NEVER need recapture as `base_pos` increments or dense->sparse flips!).
+struct alignas(64) DecodeGraphParams {
+    int32_t base_pos{0};         // Dynamic token position (read by QSA kernels via *d_base_pos)
+    uint32_t n_tok{0};           // Active batch / verify window size V
+    uint32_t is_sparse{0};       // 0 = dense (base_pos + n_tok <= budget), 1 = sparse (> budget)
+    uint32_t has_hits{1};        // 1 = GPU MoE hits active, 0 = skip
+    int32_t rope_delta{0};       // Dynamic RoPE delta (0 for text-only)
+    uint32_t pad[11]{};          // Pad to 64 B (<= 256 B)
+};
+static_assert(sizeof(DecodeGraphParams) == 64);
+
+// Cache key for a set of 40 per-layer pre-MoE graphs (or a full 40L all_vram verify graph).
+struct DecodeGraphKey {
+    uint32_t batch{0};
+    bool q4_kv{false};
+    bool gdn_fp16{true};
+    bool fuse_v2{true};
+    bool has_drafter{false};
+    bool all_vram{false};
+    bool pdl_active{false};
+    bool hc_1launch{true};
+    bool use_sm61_q8{false};
+    const void* idx_scores_ptr{nullptr};
+    const void* stream_ptr{nullptr};
+
+    bool operator==(const DecodeGraphKey& o) const {
+        return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
+               fuse_v2 == o.fuse_v2 && has_drafter == o.has_drafter && all_vram == o.all_vram &&
+               pdl_active == o.pdl_active && hc_1launch == o.hc_1launch &&
+               use_sm61_q8 == o.use_sm61_q8 && idx_scores_ptr == o.idx_scores_ptr &&
+               stream_ptr == o.stream_ptr;
+    }
+};
+
+// Structured capture callbacks for one layer's pre-MoE execution segment.
+// Allows DecodeGraphManager to insert CUDA 12.8+ IF conditional nodes (QSA dense/sparse and
+// MoE hits > 0) cleanly without duplicating model kernel dispatch logic.
+struct LayerPreMoeCallbacks {
+    using StepFn = std::function<bool(std::string&)>;
+
+    bool is_qsa{false};
+    bool has_conditional_hits{false};
+    const uint32_t* d_num_unique_hits{nullptr};
+
+    // Non-QSA (GDN) layers: record_pre_branch holds everything up to router D2H + ev_router_ + shared_expert.
+    // QSA layers: record_pre_branch holds pre-attention up through qsa_indexer_append_k_window;
+    //             record_qsa_dense / record_qsa_sparse hold the two attention branches;
+    //             record_post_qsa_to_shared holds qsa_o + MLP HC + router + D2H + ev_router_ + shared_expert.
+    StepFn record_pre_branch;
+    StepFn record_qsa_dense;
+    StepFn record_qsa_sparse;
+    StepFn record_post_qsa_to_shared;
+    StepFn record_moe_hits;
+    StepFn record_moe_zero;
+};
+
+// Manages per-layer pre-MoE CUDA Graphs (40 graphs per cached V bucket, <= 4 buckets => < 4 MiB VRAM)
+// plus an all_vram 40-layer full verify graph hook for 24-96 GB GPUs.
+// Properly destroys all graph handles on release() (--idle-sleep teardown/wake safe!).
+class DecodeGraphManager {
+public:
+    static constexpr uint32_t kNumLayers = Qwen4A3BShape::kNumLayers;
+    static constexpr size_t kMaxCachedBuckets = 4u;  // e.g. V in {1, 2, 4, 8}
+
+    DecodeGraphManager() = default;
+    ~DecodeGraphManager() { release(); }
+
+    DecodeGraphManager(const DecodeGraphManager&) = delete;
+    DecodeGraphManager& operator=(const DecodeGraphManager&) = delete;
+
+    // Allocate the tiny 64 B pinned host + device DecodeGraphParams buffer (outside runtime_vram_).
+    bool init(std::string& err);
+    // Destroy all cached cudaGraphExec_t handles AND free DecodeGraphParams (safe across --idle-sleep!).
+    void release();
+    // Destroy all cached cudaGraphExec_t handles while keeping DecodeGraphParams allocated.
+    void invalidate_graphs();
+
+    bool is_initialized() const { return d_params_ != nullptr && h_params_ != nullptr; }
+    bool uses_conditional_nodes() const { return use_conditionals_; }
+    DecodeGraphParams* device_params() const { return d_params_; }
+    const int32_t* device_base_pos_ptr() const { return d_params_ ? &d_params_->base_pos : nullptr; }
+    const uint32_t* device_is_sparse_ptr() const { return d_params_ ? &d_params_->is_sparse : nullptr; }
+    const uint32_t* device_has_hits_ptr() const { return d_params_ ? &d_params_->has_hits : nullptr; }
+
+    // Update dynamic per-round scalars via ONE 64-byte async H2D copy.
+    bool update_round_params(const DecodeGraphParams& params, void* stream, std::string& err);
+
+    // Capture (on cache miss) and launch layer `layer_idx`'s pre-MoE CUDA Graph on `stream`.
+    // Uses CUDA 12.8+ IF conditional nodes when supported; otherwise caches dense/sparse graphs cleanly.
+    bool run_or_capture_layer_pre_moe(const DecodeGraphKey& key,
+                                      uint32_t layer_idx,
+                                      bool is_sparse_now,
+                                      const LayerPreMoeCallbacks& cbs,
+                                      void* stream,
+                                      std::string& err);
+
+    // Full 40-layer verify graph hook for all_vram (24-96 GB GPUs, 0 host router syncs, 0 D2H copies):
+    // `record_all_layers(is_sparse_variant, use_cond_if)` records all 40 layers + combines onto `stream`.
+    // When CUDA 12.8+ conditional nodes are supported, builds 1 unified graph with per-QSA-layer IF nodes;
+    // otherwise caches dense and sparse 40-layer graphs cleanly.
+    struct AllVramLayerCallbacks {
+        using LayerFn = std::function<bool(uint32_t layer_idx, std::string&)>;
+        using QsaBranchFn = std::function<bool(uint32_t layer_idx, bool sparse, std::string&)>;
+        LayerFn record_pre_qsa;      // For layer l: PLE (l==1) + Attn HC + tap + (GDN or QSA prep/append)
+        QsaBranchFn record_qsa_body; // For QSA layer l: dense (sparse=false) or sparse (sparse=true) attention
+        LayerFn record_post_qsa;     // For layer l: (qsa_o if QSA) + MLP HC + router/plan + shared + MoE + combine
+        std::function<bool(uint32_t layer_idx)> is_qsa_layer;
+    };
+    bool run_or_capture_all_vram_verify(const DecodeGraphKey& key,
+                                        bool is_sparse_now,
+                                        const AllVramLayerCallbacks& cbs,
+                                        void* stream,
+                                        std::string& err);
+
+    size_t cached_bucket_count() const { return buckets_.size(); }
+    uint64_t total_captures() const { return total_captures_; }
+    uint64_t total_replays() const { return total_replays_; }
+
+private:
+    struct LayerSlot {
+        void* unified_exec{nullptr};  // Used for GDN layers AND CUDA 12.8+ conditional QSA layers
+        void* sparse_exec{nullptr};   // Used for QSA sparse fallback when CUDA < 12.8
+    };
+    struct GraphBucket {
+        DecodeGraphKey key{};
+        uint64_t last_use{0};
+        std::array<LayerSlot, kNumLayers> layers{};
+        void* all_vram_unified_exec{nullptr};
+        void* all_vram_sparse_exec{nullptr};
+    };
+
+    static void destroy_bucket(GraphBucket& b);
+    GraphBucket& find_or_create_bucket(const DecodeGraphKey& key);
+
+    bool capture_layer_conditional(const LayerPreMoeCallbacks& cbs,
+                                   void* stream,
+                                   void*& out_exec,
+                                   std::string& err);
+    bool capture_layer_linear(const LayerPreMoeCallbacks& cbs,
+                              bool is_sparse,
+                              void* stream,
+                              void*& out_exec,
+                              std::string& err);
+
+    VramArena params_vram_;
+    DecodeGraphParams* d_params_{nullptr};
+    DecodeGraphParams* h_params_{nullptr};
+    bool use_conditionals_{false};
+    uint64_t lru_tick_{0};
+    uint64_t total_captures_{0};
+    uint64_t total_replays_{0};
+    std::vector<GraphBucket> buckets_;
+};
+
+}  // namespace extensa::models::qwen4_moe

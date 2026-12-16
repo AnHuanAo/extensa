@@ -156,7 +156,12 @@ void Qwen4Engine::release() {
         std::string ignore_err;
         (void) cuda_stream_sync(commit_stream_, ignore_err);
     }
+    if (stream_) {
+        std::string ignore_err;
+        (void) cuda_stream_sync(stream_, ignore_err);
+    }
     commit_pending_ = false;
+    decode_graphs_.release();
     vision_.release();
     cpu_pool_.shutdown();
     blas_.release();
@@ -279,6 +284,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     arm_probe_pending_ = false;
     arm_probe_hits_ = 0u;
     commit_pending_ = false;
+    if (!decode_graphs_.init(err)) return false;
     if (!blas_.init(stream_, err)) return false;
     for (auto& ps : promo_ring_) {
         if (!cuda_event_create(ps.ev_wait, err)) return false;

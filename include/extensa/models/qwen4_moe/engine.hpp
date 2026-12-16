@@ -3,6 +3,7 @@
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/sampling.hpp"
+#include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
@@ -489,7 +490,8 @@ private:
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
-    bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false);
+    bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
+                                   bool pre_moe_graphed = false);
     bool forward_chunk(const int32_t* token_ids,
                        uint32_t batch,
                        bool compute_last_logits,
@@ -637,6 +639,7 @@ private:
     uint32_t igpu_min_u_{8};
     float igpu_frac_{0.45f};
     ops::BlasContext blas_;
+    DecodeGraphManager decode_graphs_;
 
     VramArena runtime_vram_;
 

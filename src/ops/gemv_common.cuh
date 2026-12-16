@@ -197,6 +197,18 @@ __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4],
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+__device__ __forceinline__ void mma_m16n8k32_fp8(float (&d)[4],
+                                                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                 uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
+
 __device__ __forceinline__ uint16_t f32_to_f16_clamped(float v) {
     const float vc = fmaxf(-65504.0f, fminf(65504.0f, v));
     const __half h = __float2half_rn(vc);

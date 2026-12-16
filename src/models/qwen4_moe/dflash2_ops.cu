@@ -2747,7 +2747,7 @@ bool draft_lmhead_hi4_batch(const ops::Q6Matrix& w,
         }
     }
 
-    const bool can_hi4 = (s_cc_major >= 8 && ops::q6_is_bitplane(w) && w.bf16_ref == nullptr &&
+    const bool can_hi4 = (s_cc_major >= 8 && ops::q6_is_bitplane_hi4(w) && w.bf16_ref == nullptr &&
                           (w.cols & 1023u) == 0u && batch >= 2u && batch <= 8u);
     if (!can_hi4) {
         ops::Q6Matrix sub = w;

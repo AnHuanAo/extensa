@@ -643,7 +643,7 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
     return true;
 }
 
-bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode) {
+bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode, bool pre_moe_graphed) {
     using S = Qwen4A3BShape;
     const auto& lw = w_->layers[layer_idx];
 
@@ -768,78 +768,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const size_t q8_bias_off = q8_even_bytes * 2u;
     const size_t q8_scale_off = q8_bias_off + static_cast<size_t>(batch) * q8_ng * sizeof(int32_t);
     const size_t q8_total_bytes = q8_scale_off + static_cast<size_t>(batch) * q8_ng * sizeof(float);
-    const bool probe_gpu_arm = (cache_policy_v2_ && verify_mode && !all_vram && !join_prof && !arm_probe_pending_ &&
+    const bool probe_gpu_arm = (!pre_moe_graphed && cache_policy_v2_ && verify_mode && !all_vram && !join_prof && !arm_probe_pending_ &&
                                 ev_arm_start_ != nullptr && ev_arm_end_ != nullptr &&
                                 (layer_idx == (static_cast<uint32_t>(rounds_since_prefill_) % S::kNumLayers)));
-
-    // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE D2H!
-    if (lw.router_gate_q6.blocks != nullptr) {
-        if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err)) return false;
-    } else {
-        if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
-            return false;
-    }
-    if (fused_router_plan) {
-        if (!dflash2_kernels::moe_router_top8_and_plan_batch(
-                d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
-                d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
-                cache_base, S::kExpertSlotBytes, batch,
-                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
-                d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
-            return false;
-        }
-    } else {
-        if (!kernels::moe_router_top8(d_b_small_a_, d_b_router_ids_, d_b_router_weights_, stream_, err, batch)) {
-            return false;
-        }
-    }
-    if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
-    if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
-    if (!all_vram) {
-        if (use_gpu_q8_f16) {
-            if (!kernels::quantize_f32_to_q8_16_interleaved(
-                    d_b_mixed_,
-                    reinterpret_cast<int8_t*>(d_b_q8_pkt_),
-                    reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
-                    reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
-                    reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
-                    S::kHiddenSize, batch, stream_, err)) {
-                return false;
-            }
-            if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, stream_, err)) return false;
-        } else {
-            if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
-        }
-    }
-    if (!cuda_event_record(ev_router_, stream_, err)) return false;
-    if (probe_gpu_arm) {
-        if (!cuda_event_record(ev_arm_start_, stream_, err)) return false;
-    }
-
-    // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
-    //    Stage 5B: When use_device_plan is active, moe_plan_route_batch (or fused router+plan above) +
-    //    nvfp4_experts_batch_grouped launch IMMEDIATELY on stream_ right behind shared_expert with ZERO host ev_router_ sync!
-    if (use_device_plan && !fused_router_plan) {
-        if (!kernels::moe_plan_route_batch(d_b_router_ids_, d_b_router_weights_,
-                                           d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
-                                           cache_base, S::kExpertSlotBytes, batch,
-                                           d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
-                                           d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
-            return false;
-        }
-    }
-    for (uint32_t off = 0u; off < batch; off += 16u) {
-        const uint32_t b = std::min<uint32_t>(16u, batch - off);
-        if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
-                                                  lw.shared_expert_gate,
-                                                  d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                  d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                  reinterpret_cast<uint16_t*>(d_b_tmp512_),
-                                                  d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                  d_b_small_b_ + off, b, stream_, err)) {
-            return false;
-        }
-    }
     const bool use_sm61_q8 = blas_.is_sm61();
     auto* d_x_q8 = reinterpret_cast<uint8_t*>(d_x_bf16_scratch_);
     const size_t x_q8_bytes = ((static_cast<size_t>(batch) * S::kHiddenSize) + 255ull) & ~255ull;
@@ -848,38 +779,107 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const size_t inter_q8_bytes = ((static_cast<size_t>(batch) * S::kTopK * S::kMoeInter) + 255ull) & ~255ull;
     auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes);
 
-    if (use_device_plan) {
-        bool ok_hits = false;
-        if (use_sm61_q8) {
-            ok_hits = ops::nvfp4_experts_batch_grouped_q8(
-                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
-                batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
-                d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_b_block_out_,
-                batch, S::kHiddenSize, S::kMoeInter,
-                S::kGateDataOff, S::kGateScaleOff,
-                S::kUpDataOff, S::kUpScaleOff,
-                S::kDownDataOff, S::kDownScaleOff,
-                S::kMetaOff, stream_, err, /*zero_out=*/true,
-                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+    if (!pre_moe_graphed) {
+        // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE D2H!
+        if (lw.router_gate_q6.blocks != nullptr) {
+            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err)) return false;
         } else {
-            ok_hits = ops::nvfp4_experts_batch_grouped(
-                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
-                batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
-                d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
-                batch, S::kHiddenSize, S::kMoeInter,
-                S::kGateDataOff, S::kGateScaleOff,
-                S::kUpDataOff, S::kUpScaleOff,
-                S::kDownDataOff, S::kDownScaleOff,
-                S::kMetaOff, stream_, err, /*zero_out=*/true,
-                /*x_f16_dev=*/d_x_bf16_scratch_,
-                /*x_f16_ready=*/true,
-                /*num_unique_dev=*/d_num_unique_hits_);
+            if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
+                return false;
         }
-        if (!ok_hits) {
-            return false;
+        if (fused_router_plan) {
+            if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+                    d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
+                    d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                    cache_base, S::kExpertSlotBytes, batch,
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
+                return false;
+            }
+        } else {
+            if (!kernels::moe_router_top8(d_b_small_a_, d_b_router_ids_, d_b_router_weights_, stream_, err, batch)) {
+                return false;
+            }
         }
-        if (join_prof) {
-            if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
+        if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
+        if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
+        if (!all_vram) {
+            if (use_gpu_q8_f16) {
+                if (!kernels::quantize_f32_to_q8_16_interleaved(
+                        d_b_mixed_,
+                        reinterpret_cast<int8_t*>(d_b_q8_pkt_),
+                        reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
+                        reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
+                        reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
+                        S::kHiddenSize, batch, stream_, err)) {
+                    return false;
+                }
+                if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, stream_, err)) return false;
+            } else {
+                if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, err)) return false;
+            }
+        }
+        if (!cuda_event_record(ev_router_, stream_, err)) return false;
+        if (probe_gpu_arm) {
+            if (!cuda_event_record(ev_arm_start_, stream_, err)) return false;
+        }
+
+        // 2. Batched Shared Expert (overlaps with router D2H & CPU classification!)
+        if (use_device_plan && !fused_router_plan) {
+            if (!kernels::moe_plan_route_batch(d_b_router_ids_, d_b_router_weights_,
+                                               d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
+                                               cache_base, S::kExpertSlotBytes, batch,
+                                               d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                                               d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
+                return false;
+            }
+        }
+        for (uint32_t off = 0u; off < batch; off += 16u) {
+            const uint32_t b = std::min<uint32_t>(16u, batch - off);
+            if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                      lw.shared_expert_gate,
+                                                      d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                      d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                      reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                      d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                      d_b_small_b_ + off, b, stream_, err)) {
+                return false;
+            }
+        }
+
+        if (use_device_plan) {
+            bool ok_hits = false;
+            if (use_sm61_q8) {
+                ok_hits = ops::nvfp4_experts_batch_grouped_q8(
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                    d_b_mixed_, d_x_q8, d_x_sc, d_inter_q8, d_inter_sc, d_b_block_out_,
+                    batch, S::kHiddenSize, S::kMoeInter,
+                    S::kGateDataOff, S::kGateScaleOff,
+                    S::kUpDataOff, S::kUpScaleOff,
+                    S::kDownDataOff, S::kDownScaleOff,
+                    S::kMetaOff, stream_, err, /*zero_out=*/true,
+                    /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+            } else {
+                ok_hits = ops::nvfp4_experts_batch_grouped(
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                    d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+                    batch, S::kHiddenSize, S::kMoeInter,
+                    S::kGateDataOff, S::kGateScaleOff,
+                    S::kUpDataOff, S::kUpScaleOff,
+                    S::kDownDataOff, S::kDownScaleOff,
+                    S::kMetaOff, stream_, err, /*zero_out=*/true,
+                    /*x_f16_dev=*/d_x_bf16_scratch_,
+                    /*x_f16_ready=*/true,
+                    /*num_unique_dev=*/d_num_unique_hits_);
+            }
+            if (!ok_hits) {
+                return false;
+            }
+            if (join_prof) {
+                if (!cuda_event_record(ev_gpu_done_, stream_, err)) return false;
+            }
         }
         if (probe_gpu_arm) {
             if (!cuda_event_record(ev_arm_end_, stream_, err)) return false;
@@ -1674,8 +1674,422 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
     };
 
-    for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+    // Track D3: Per-layer pre-MoE CUDA Graphs (40 graphs + CUDA 12.8+ IF conditional nodes) +
+    // full 40-layer verify graph hook for all_vram (24-96 GB cards).
+    static const bool disable_dev_plan_g = (std::getenv("EXTENSA_DISABLE_DEV_PLAN") != nullptr &&
+                                            std::atoi(std::getenv("EXTENSA_DISABLE_DEV_PLAN")) != 0);
+    static const bool force_midround_g = (std::getenv("EXTENSA_MIDROUND_PROMO") != nullptr &&
+                                          std::atoi(std::getenv("EXTENSA_MIDROUND_PROMO")) != 0);
+    const bool all_vram_g = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts);
+    const bool dev_plan_ready_g = (!disable_dev_plan_g && !force_midround_g && verify_mode &&
+                                   d_expert_to_slot_ != nullptr && w_->expert_cache_vram.base() != nullptr &&
+                                   free_slot_cursor_ >= active_expert_slots_ && !device_expert_map_dirty_);
+    const bool use_decode_graph = (decode_graph_enabled() && decode_graphs_.is_initialized() &&
+                                   dev_plan_ready_g && batch >= 1u && batch <= 8u && branch_split == 0u &&
+                                   !profile_ && !has_nvme_spilled_kv() &&
+                                   d_mrope_pos3d_all == nullptr && rope_delta_ == 0 &&
+                                   d_idx_scores_ == d_idx_scores_static_ &&
+                                   static_cast<uint64_t>(base_pos + static_cast<int32_t>(batch)) <= kStaticIdxScoresMaxCtx);
+
+    bool run_layers_loop = true;
+    bool is_sparse_now_g = false;
+    DecodeGraphKey gkey{};
+    std::array<uint32_t, S::kNumLayers> layer_gdn_idx{};
+    std::array<uint32_t, S::kNumLayers> layer_qsa_idx{};
+    const int32_t budget_g = static_cast<int32_t>(w_->config.indexer_budget);
+    const int32_t* d_base_pos_g = decode_graphs_.device_base_pos_ptr();
+    const uint32_t static_scores_stride_g = static_cast<uint32_t>(d_idx_scores_cap_blocks_);
+    float* qsa_split_buf_g = (d_logits_ != nullptr) ? d_logits_ : d_b_xn_;
+    const uint32_t chunk_split_floats_g = (d_logits_ != nullptr)
+        ? (static_cast<uint32_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize)
+        : (static_cast<uint32_t>(kMaxPrefillBatch) * S::kHcStreamDim);
+    const bool use_sm61_q8_g = blas_.is_sm61();
+    auto* d_x_q8_g = reinterpret_cast<uint8_t*>(d_x_bf16_scratch_);
+    const size_t x_q8_bytes_g = ((static_cast<size_t>(batch) * S::kHiddenSize) + 255ull) & ~255ull;
+    auto* d_x_sc_g = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_x_bf16_scratch_) + x_q8_bytes_g);
+    auto* d_inter_q8_g = reinterpret_cast<uint8_t*>(d_b_moe_inter_);
+    const size_t inter_q8_bytes_g = ((static_cast<size_t>(batch) * S::kTopK * S::kMoeInter) + 255ull) & ~255ull;
+    auto* d_inter_sc_g = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes_g);
+    uint8_t* cache_base_g = w_->expert_cache_vram.base();
+
+    auto record_ple_and_pre_branch = [&](uint32_t l, std::string& rerr) -> bool {
         const auto& lw = w_->layers[l];
+        const bool layer_attn_xn_ready = (l >= 2u);
+        if (l == S::kPleLayerIndex) {
+            if (!kernels::ple_dequant_fp8(d_b_ple_fp8_, w_->ple.weight_scale, d_b_tmp2048_, batch * S::kPleEmbedDim, stream_, rerr))
+                return false;
+            if (!ops::gemv_q6_batch(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_, batch, stream_, rerr)) return false;
+            if (!ops::gemv_q6_batch(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_, batch, stream_, rerr)) return false;
+            float* ple_norm_buf = d_verify_ple_norm_;
+            if (fuse_v2) {
+                if (!kernels::ple_norm_gate_conv_norm(d_b_tmp8192_, d_b_R_, d_b_block_out_,
+                                                      w_->ple_norm_key, w_->ple_norm_query, w_->ple_norm_conv,
+                                                      ple_norm_buf, d_b_hc_inject_, S::kHiddenSize, S::kHcCount, eps,
+                                                      stream_, rerr, batch)) {
+                    return false;
+                }
+                if (!kernels::ple_dilated_conv_residual_gated_window(d_ple_hist_, ple_norm_buf, w_->ple_conv1d,
+                                                                     d_b_block_out_, d_b_hc_inject_, d_b_R_,
+                                                                     S::kHiddenSize, S::kHcCount, batch, stream_, rerr,
+                                                                     /*write_hist=*/false)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::rmsnorm_per_stream(d_b_tmp8192_, w_->ple_norm_key, d_b_xn_, S::kHiddenSize, S::kHcCount, eps,
+                                                 stream_, rerr, batch))
+                    return false;
+                if (!kernels::rmsnorm_per_stream(d_b_R_, w_->ple_norm_query, d_b_hc_gate_, S::kHiddenSize, S::kHcCount, eps,
+                                                 stream_, rerr, batch))
+                    return false;
+                if (!kernels::ple_gate_broadcast(d_b_xn_, d_b_hc_gate_, d_b_block_out_, d_b_tmp8192_, S::kHiddenSize,
+                                                 S::kHcCount, stream_, rerr, batch))
+                    return false;
+                if (!kernels::rmsnorm_per_stream(d_b_tmp8192_, w_->ple_norm_conv, ple_norm_buf, S::kHiddenSize, S::kHcCount, eps,
+                                                 stream_, rerr, batch))
+                    return false;
+                if (!kernels::ple_dilated_conv_residual_window(d_ple_hist_, ple_norm_buf, w_->ple_conv1d, d_b_tmp8192_, d_b_R_,
+                                                               S::kHcStreamDim, batch, stream_, rerr,
+                                                               nullptr, 0, 0, /*write_hist=*/false, 0u))
+                    return false;
+            }
+        }
+        if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, rerr, layer_attn_xn_ready)) return false;
+        if (drafter_ && l > 0u) {
+            const int slot = drafter_->tap_slot(l - 1u);
+            if (slot >= 0) {
+                if (!drafter_->record_tap_mixed(d_b_mixed_, batch, static_cast<uint32_t>(slot), stream_, rerr)) return false;
+            }
+        }
+        if (!lw.is_qsa) {
+            const uint32_t gi = layer_gdn_idx[l];
+            float* gdn_conv_in = d_verify_gdn_conv_in_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim;
+            if (!ops::gemv_q6_batch(lw.gdn_qkv, d_b_mixed_, gdn_conv_in, batch, stream_, rerr)) return false;
+            if (!ops::gemv_q6_batch(lw.gdn_z, d_b_mixed_, d_b_tmp4096_, batch, stream_, rerr)) return false;
+            if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b, d_b_mixed_,
+                                           d_b_small_a_, d_b_small_b_,
+                                           batch, S::kGdnValHeads, S::kHiddenSize, stream_, rerr)) {
+                return false;
+            }
+            float* qkv_base = d_verify_gdn_qkv_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim;
+            float* gate_base = d_verify_gdn_gate_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads;
+            float* beta_base = d_verify_gdn_beta_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads;
+            if (fuse_v2) {
+                if (!dflash2_kernels::gdn_conv_silu_preprocess_window(
+                        d_gdn_conv_hist_[gi], gdn_conv_in, lw.gdn_conv1d, qkv_base,
+                        d_b_small_a_, d_b_small_b_, lw.gdn_dt_bias, lw.gdn_a_negexp, gate_base, beta_base,
+                        batch, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
+                        eps, stream_, rerr, /*write_hist=*/false, 0u)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::gdn_conv_silu_window(d_gdn_conv_hist_[gi], gdn_conv_in, lw.gdn_conv1d, qkv_base,
+                                                   batch, S::kGdnQkvDim, nullptr, 0, 0,
+                                                   stream_, rerr, /*write_hist=*/false, 0u)) {
+                    return false;
+                }
+                if (!kernels::gdn_preprocess_window(qkv_base, d_b_small_a_, d_b_small_b_,
+                                                    lw.gdn_dt_bias, lw.gdn_a_negexp, gate_base, beta_base,
+                                                    batch, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                    S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
+                                                    eps, stream_, rerr)) {
+                    return false;
+                }
+            }
+            if (gdn_state_fp16_) {
+                if (!kernels::gdn_recurrent_window_f16(static_cast<uint16_t*>(d_gdn_state_[gi]),
+                                                       qkv_base, gate_base, beta_base, d_b_tmp4096_,
+                                                       batch, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                       S::kGdnKeyHeads, S::kGdnValHeads, stream_, rerr,
+                                                       d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/false,
+                                                       d_b_hc_gate_, 0u)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::gdn_recurrent_window(static_cast<float*>(d_gdn_state_[gi]),
+                                                   qkv_base, gate_base, beta_base, d_b_tmp4096_,
+                                                   batch, S::kGdnQkvDim, S::kGdnKeyDim,
+                                                   S::kGdnKeyHeads, S::kGdnValHeads, stream_, rerr,
+                                                   d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/false,
+                                                   d_b_hc_gate_, 0u)) {
+                    return false;
+                }
+            }
+            if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+        } else {
+            const uint32_t qi = layer_qsa_idx[l];
+            if (!ops::gemv_q6_batch(lw.qsa_q, d_b_mixed_, d_b_tmp8192_, batch, stream_, rerr)) return false;
+            if (!ops::gemv_q6_batch(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_, batch, stream_, rerr)) return false;
+            if (!ops::gemv_q6_batch(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_, batch, stream_, rerr)) return false;
+            if (!ops::gemv_q6_batch(lw.idx_qk, d_b_mixed_, d_b_tmp512_, batch, stream_, rerr)) return false;
+            const auto kv = kv_view(qi);
+            if (!kernels::qsa_prep_qkv_rope_i8_window(d_b_tmp8192_, d_b_tmp512_c_, d_b_tmp512_b_,
+                                                      lw.qsa_q_norm, lw.qsa_k_norm, d_b_hc_gate_,
+                                                      nullptr, nullptr, nullptr, nullptr,
+                                                      base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
+                                                      S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
+                                                      stream_, rerr, kv, 0u, 0, nullptr, d_base_pos_g)) {
+                return false;
+            }
+            if (!kernels::qsa_indexer_append_k_window(d_b_tmp512_, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
+                                                      lw.idx_k_ln, d_idx_tail_[qi], nullptr,
+                                                      base_pos, batch, S::kIdxHeadDim, S::kQsaRopeDim,
+                                                      eps, w_->config.rope_theta,
+                                                      d_verify_idx_tail_snaps_[0],
+                                                      idx_tail_snap_stride_bytes_, idx_tail_off_[qi],
+                                                      stream_, rerr, kv, 0u, nullptr, 0, nullptr, d_base_pos_g)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto record_qsa_branch = [&](uint32_t l, bool sparse, std::string& rerr) -> bool {
+        const auto& lw = w_->layers[l];
+        const uint32_t qi = layer_qsa_idx[l];
+        const auto kv = kv_view(qi);
+        if (!sparse) {
+            return kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
+                                                           d_b_tmp8192_, d_b_tmp4096_,
+                                                           base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
+                                                           S::kQsaHeadDim, stream_, rerr, nullptr, 0, kv,
+                                                           qsa_split_buf_g, 0u, chunk_split_floats_g, d_base_pos_g);
+        }
+        if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
+                                                d_idx_scores_, static_scores_stride_g, d_idx_cells_,
+                                                base_pos, batch, budget_g,
+                                                S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
+                                                eps, w_->config.rope_theta, stream_, rerr, kv, 0u,
+                                                0, nullptr, false, false, nullptr, d_base_pos_g)) {
+            return false;
+        }
+        return kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
+                                                       d_b_tmp8192_, d_b_tmp4096_,
+                                                       base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
+                                                       S::kQsaHeadDim, stream_, rerr,
+                                                       d_idx_cells_, budget_g, kv,
+                                                       qsa_split_buf_g, 0u, chunk_split_floats_g, d_base_pos_g);
+    };
+
+    auto record_post_attn_to_shared = [&](uint32_t l, bool emit_d2h_and_event, std::string& rerr) -> bool {
+        const auto& lw = w_->layers[l];
+        if (lw.is_qsa) {
+            if (!ops::gemv_q6_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
+        }
+        if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
+                                               d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
+            return false;
+        if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, rerr, /*xn_ready=*/true)) return false;
+        if (lw.router_gate_q6.blocks != nullptr) {
+            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, rerr)) return false;
+        } else {
+            if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, rerr))
+                return false;
+        }
+        if (fuse_v2) {
+            if (!dflash2_kernels::moe_router_top8_and_plan_batch(
+                    d_b_small_a_, d_b_router_ids_, d_b_router_weights_,
+                    d_expert_to_slot_ + static_cast<size_t>(l) * S::kNumExperts,
+                    cache_base_g, S::kExpertSlotBytes, batch,
+                    d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                    d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, rerr)) {
+                return false;
+            }
+        } else {
+            if (!kernels::moe_router_top8(d_b_small_a_, d_b_router_ids_, d_b_router_weights_, stream_, rerr, batch)) {
+                return false;
+            }
+            if (!kernels::moe_plan_route_batch(d_b_router_ids_, d_b_router_weights_,
+                                               d_expert_to_slot_ + static_cast<size_t>(l) * S::kNumExperts,
+                                               cache_base_g, S::kExpertSlotBytes, batch,
+                                               d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                                               d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, rerr)) {
+                return false;
+            }
+        }
+        if (emit_d2h_and_event) {
+            if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, rerr)) return false;
+            if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, rerr)) return false;
+            if (!all_vram_g) {
+                const bool use_gpu_q8_f16_g = (cache_policy_v2_ && verify_mode &&
+                                               d_b_q8_pkt_ != nullptr && h_b_q8_pkt_ != nullptr && h_b_cpu_out_f16_ != nullptr &&
+                                               cpu_pool_.moe_v2_enabled() && !(igpu_enabled_ && vk_igpu_.is_ready()));
+                if (use_gpu_q8_f16_g) {
+                    const uint32_t q8_ng_g = S::kHiddenSize >> 4;
+                    const size_t q8_even_g = static_cast<size_t>(batch) * q8_ng_g * 8u;
+                    const size_t q8_odd_g = q8_even_g;
+                    const size_t q8_bias_g = q8_even_g * 2u;
+                    const size_t q8_scale_g = q8_bias_g + static_cast<size_t>(batch) * q8_ng_g * sizeof(int32_t);
+                    const size_t q8_total_g = q8_scale_g + static_cast<size_t>(batch) * q8_ng_g * sizeof(float);
+                    if (!kernels::quantize_f32_to_q8_16_interleaved(
+                            d_b_mixed_,
+                            reinterpret_cast<int8_t*>(d_b_q8_pkt_),
+                            reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_g),
+                            reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_g),
+                            reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_g),
+                            S::kHiddenSize, batch, stream_, rerr)) {
+                        return false;
+                    }
+                    if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_g, stream_, rerr)) return false;
+                } else {
+                    if (!cuda_copy_d2h_async(h_b_mixed_, d_b_mixed_, batch * S::kHiddenSize * sizeof(float), stream_, rerr)) return false;
+                }
+            }
+            if (!cuda_event_record_external(ev_router_, stream_, rerr)) return false;
+        }
+        return ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                    lw.shared_expert_gate,
+                                                    d_b_mixed_, d_x_bf16_scratch_,
+                                                    reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                    d_b_tmp2048_, d_b_small_b_, batch, stream_, rerr);
+    };
+
+    auto record_moe_hits = [&](std::string& rerr) -> bool {
+        if (use_sm61_q8_g) {
+            return ops::nvfp4_experts_batch_grouped_q8(
+                d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+                batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+                d_b_mixed_, d_x_q8_g, d_x_sc_g, d_inter_q8_g, d_inter_sc_g, d_b_block_out_,
+                batch, S::kHiddenSize, S::kMoeInter,
+                S::kGateDataOff, S::kGateScaleOff,
+                S::kUpDataOff, S::kUpScaleOff,
+                S::kDownDataOff, S::kDownScaleOff,
+                S::kMetaOff, stream_, rerr, /*zero_out=*/true,
+                /*x_q8_ready=*/false, /*num_unique_dev=*/d_num_unique_hits_);
+        }
+        return ops::nvfp4_experts_batch_grouped(
+            d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
+            batch * S::kTopK, d_g_pair_tok_, d_g_pair_w_,
+            d_b_mixed_, d_b_moe_inter_, d_b_block_out_,
+            batch, S::kHiddenSize, S::kMoeInter,
+            S::kGateDataOff, S::kGateScaleOff,
+            S::kUpDataOff, S::kUpScaleOff,
+            S::kDownDataOff, S::kDownScaleOff,
+            S::kMetaOff, stream_, rerr, /*zero_out=*/true,
+            /*x_f16_dev=*/d_x_bf16_scratch_,
+            /*x_f16_ready=*/true,
+            /*num_unique_dev=*/d_num_unique_hits_);
+    };
+
+    if (use_decode_graph) {
+        uint32_t gi = 0u, qi = 0u;
+        for (uint32_t l = 0u; l < S::kNumLayers; ++l) {
+            layer_gdn_idx[l] = gi;
+            layer_qsa_idx[l] = qi;
+            if (w_->layers[l].is_qsa) {
+                ++qi;
+            } else {
+                ++gi;
+            }
+        }
+        is_sparse_now_g = (base_pos + static_cast<int32_t>(batch) > budget_g);
+        DecodeGraphParams gparams{};
+        gparams.base_pos = base_pos;
+        gparams.n_tok = batch;
+        gparams.is_sparse = is_sparse_now_g ? 1u : 0u;
+        gparams.has_hits = 1u;
+        gparams.rope_delta = rope_delta_;
+        if (!decode_graphs_.update_round_params(gparams, stream_, err)) return false;
+
+        gkey = DecodeGraphKey{batch,
+                              q4_kv_,
+                              gdn_state_fp16_,
+                              fuse_v2,
+                              drafter_ != nullptr,
+                              all_vram_g,
+                              pdl_enabled(),
+                              ops::hc_1launch_enabled(),
+                              blas_.is_sm61(),
+                              d_idx_scores_,
+                              stream_};
+
+        if (all_vram_g && fuse_v2) {
+            if (!ensure_ple_batch_ready()) return false;
+            DecodeGraphManager::AllVramLayerCallbacks av_cbs{};
+            av_cbs.is_qsa_layer = [&](uint32_t l) { return w_->layers[l].is_qsa; };
+            av_cbs.record_pre_qsa = [&](uint32_t l, std::string& rerr) {
+                return record_ple_and_pre_branch(l, rerr);
+            };
+            av_cbs.record_qsa_body = [&](uint32_t l, bool sparse, std::string& rerr) {
+                return record_qsa_branch(l, sparse, rerr);
+            };
+            av_cbs.record_post_qsa = [&](uint32_t l, std::string& rerr) -> bool {
+                if (!record_post_attn_to_shared(l, /*emit_d2h_and_event=*/false, rerr)) return false;
+                if (!record_moe_hits(rerr)) return false;
+                const uint32_t full_mask = (batch >= 32u) ? 0xFFFFFFFFu : ((1u << batch) - 1u);
+                const float* next_gamma = nullptr;
+                if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
+                    next_gamma = w_->layers[l + 1u].attn_hc.hc_norm;
+                } else if (l + 1u == S::kNumLayers) {
+                    next_gamma = w_->final_hc_mixer.hc_norm;
+                }
+                if (!dflash2_kernels::moe_combine_post_residual_rmsnorm(
+                        d_b_R_, d_b_block_out_, d_b_tmp2048_, d_b_small_b_,
+                        nullptr, full_mask, 0u, d_b_hc_inject_,
+                        next_gamma, next_gamma ? d_b_xn_ : nullptr,
+                        S::kHiddenSize, S::kHcCount, eps, batch, stream_, rerr)) {
+                    return false;
+                }
+                if (drafter_ && l + 1u == S::kNumLayers) {
+                    const int slot = drafter_->tap_slot(l);
+                    if (slot >= 0) {
+                        if (!drafter_->record_tap(d_b_R_, batch, static_cast<uint32_t>(slot), stream_, rerr)) return false;
+                    }
+                }
+                return true;
+            };
+            if (!decode_graphs_.run_or_capture_all_vram_verify(gkey, is_sparse_now_g, av_cbs, stream_, err)) {
+                return false;
+            }
+            if (!cuda_event_record(ev_promo_wait_, stream_, err)) return false;
+            promo_wait_recorded_ = true;
+            stats_.expert_cache_hits += static_cast<uint64_t>(S::kNumLayers) * batch * S::kTopK;
+            stats_.decode_expert_hits += static_cast<uint64_t>(S::kNumLayers) * batch * S::kTopK;
+            attn_xn_ready = true;
+            run_layers_loop = false;
+        }
+    }
+
+    for (uint32_t l = 0; run_layers_loop && l < S::kNumLayers; ++l) {
+        const auto& lw = w_->layers[l];
+
+        if (use_decode_graph) {
+            if (l == S::kPleLayerIndex) {
+                if (!ensure_ple_batch_ready()) return false;
+            }
+            LayerPreMoeCallbacks cbs{};
+            cbs.is_qsa = lw.is_qsa;
+            cbs.has_conditional_hits = !use_sm61_q8_g;
+            cbs.d_num_unique_hits = d_num_unique_hits_;
+            if (!lw.is_qsa) {
+                cbs.record_pre_branch = [&](std::string& rerr) -> bool {
+                    if (!record_ple_and_pre_branch(l, rerr)) return false;
+                    return record_post_attn_to_shared(l, /*emit_d2h_and_event=*/true, rerr);
+                };
+            } else {
+                cbs.record_pre_branch = [&](std::string& rerr) -> bool {
+                    return record_ple_and_pre_branch(l, rerr);
+                };
+                cbs.record_qsa_dense = [&](std::string& rerr) -> bool {
+                    return record_qsa_branch(l, /*sparse=*/false, rerr);
+                };
+                cbs.record_qsa_sparse = [&](std::string& rerr) -> bool {
+                    return record_qsa_branch(l, /*sparse=*/true, rerr);
+                };
+                cbs.record_post_qsa_to_shared = [&](std::string& rerr) -> bool {
+                    return record_post_attn_to_shared(l, /*emit_d2h_and_event=*/true, rerr);
+                };
+            }
+            cbs.record_moe_hits = record_moe_hits;
+            cbs.record_moe_zero = [&](std::string& rerr) -> bool {
+                return cuda_memset_zero_async(d_b_block_out_, batch * S::kHiddenSize * sizeof(float), stream_, rerr);
+            };
+            if (!decode_graphs_.run_or_capture_layer_pre_moe(gkey, l, is_sparse_now_g, cbs, stream_, err)) {
+                return false;
+            }
+            if (l == 0u) {
+                if (!ensure_ple_batch_ready()) return false;
+            }
+        } else {
 
         // Layer 1 PLE block (fully batched; fuses 4 norm/gate launches into 1 under EXTENSA_DECODE_FUSE_V2=1!)
         if (l == S::kPleLayerIndex) {
@@ -1944,12 +2358,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (l == 0) {
             if (!ensure_ple_batch_ready()) return false;
         }
+        }
 
         // Batched MoE (grouped GPU hits + grouped CPU misses)
         const bool defer_combine = (fuse_v2 && !(profile_ && verify_mode));
         tl_pending_moe_combine = PendingMoeCombine{this, 0u, 0u, defer_combine, false};
         prof_start();
-        if (!resolve_and_run_moe_batch(l, batch, err, verify_mode)) return false;
+        if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph)) return false;
         prof_end(stats_.prof_moe_gpu_ms);
 
         // Phase 9C: Record ev_promo_wait_ immediately after Layer 39 MoE finishes on stream_, then launch
