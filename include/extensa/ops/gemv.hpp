@@ -177,6 +177,126 @@ void q6_fuse_inputs_set_override(int mode);
 bool pdl_v2_enabled();
 void pdl_v2_set_override(int mode);
 
+// Wave 2 runtime toggles (all default 1; override <0 = env/default, 0 = off, >0 = on):
+bool redux_f32_enabled();
+void redux_f32_set_override(int mode);
+
+bool lmhead_cluster_enabled();
+void lmhead_cluster_set_override(int mode);
+
+bool hc_wave_align_enabled();
+void hc_wave_align_set_override(int mode);
+
+// Device-side verification & micro-benchmark helper for Blackwell REDUX.MAX vs shfl_xor.
+// Computes warp max and warp max-abs for `num_warps` warps of 32 floats each.
+bool redux_f32_reduce_warps(const float* in_dev,
+                            float* out_max_dev,
+                            float* out_max_abs_dev,
+                            uint32_t num_warps,
+                            bool use_redux,
+                            void* stream,
+                            std::string& err);
+
+// =============================================================================
+// Wave 2: 2-Stage Exact Clustered Cauchy-Schwarz lm_head + SpecVocab Draft Index
+// =============================================================================
+// Partitions V vocab rows into C clusters (default C=4096, ~60 rows/cluster):
+//   - centroids_q8_dev:     [C, H] INT8 quantized centroids (~8.0 MiB for C=4096, H=2048!)
+//   - centroid_scales_dev:  [C] FP32 per-centroid scale (c_k[j] = q8[k,j] * scale[k])
+//   - radii_dev:            [C] FP32 provable Cauchy-Schwarz residual L2 radius
+//                           r_k >= max_{i in C_k} ||dequant(w_i) - c_k||_2 (bumped for IEEE-754 safety!)
+//   - cluster_offsets_dev:  [C + 1] uint32 cluster boundaries in clustered row order [0..V]
+//   - perm_to_vocab_dev:    [V] int32 clustered-row-index -> original vocab token ID
+//   - q6_permuted:          when true, Q6Matrix rows have been permuted in-place into cluster order
+//                           (0 B extra VRAM, 100% sequential 128-byte coalesced GDDR7 reads!).
+//                           when false, Q6Matrix stays untouched in original vocab order (clean fallback).
+struct Q6LmHeadClusterIndex {
+    int8_t* centroids_q8_dev{nullptr};
+    float* centroid_scales_dev{nullptr};
+    float* radii_dev{nullptr};
+    uint32_t* cluster_offsets_dev{nullptr};
+    int32_t* perm_to_vocab_dev{nullptr};
+    uint32_t rows{0};
+    uint32_t cols{0};
+    uint32_t num_clusters{0};
+    uint64_t weight_fingerprint{0};
+    bool q6_permuted{false};
+
+    bool valid() const {
+        return centroids_q8_dev != nullptr && centroid_scales_dev != nullptr &&
+               radii_dev != nullptr && cluster_offsets_dev != nullptr &&
+               perm_to_vocab_dev != nullptr && rows > 0u && cols > 0u && num_clusters > 0u;
+    }
+
+    uint64_t vram_bytes() const {
+        if (!valid()) return 0ull;
+        return static_cast<uint64_t>(num_clusters) * cols +
+               static_cast<uint64_t>(num_clusters) * 2ull * sizeof(float) +
+               static_cast<uint64_t>(num_clusters + 1u) * sizeof(uint32_t) +
+               static_cast<uint64_t>(rows) * sizeof(int32_t);
+    }
+};
+
+// Build clustered Cauchy-Schwarz index for a Q6_32 lm_head matrix (fast 2-level GPU L2 k-means + exact L2 radii).
+// If `permute_inplace` is true, also permutes `w.blocks` and `w.row_scales` in-place into cluster order (0 B extra VRAM).
+bool q6_lmhead_cluster_build(Q6Matrix& w,
+                             uint32_t num_clusters,
+                             Q6LmHeadClusterIndex& out,
+                             void* stream,
+                             std::string& err,
+                             bool permute_inplace = false);
+
+// Permute a Q6Matrix in-place to match a loaded/built Q6LmHeadClusterIndex (sets idx.q6_permuted = true).
+bool q6_lmhead_cluster_permute_inplace(Q6Matrix& w,
+                                       Q6LmHeadClusterIndex& idx,
+                                       void* stream,
+                                       std::string& err);
+
+// Persist / load compact binary cache (e.g. lmhead_cs4096.bin, ~9 MiB on disk).
+// Note: loaded index has q6_permuted=false until q6_lmhead_cluster_permute_inplace() is called if desired.
+bool q6_lmhead_cluster_save(const Q6LmHeadClusterIndex& idx, const std::string& path, std::string& err);
+bool q6_lmhead_cluster_load(const std::string& path, Q6LmHeadClusterIndex& out, std::string& err);
+void q6_lmhead_cluster_free(Q6LmHeadClusterIndex& idx);
+
+// Scratch bytes required for clustered exact top-K or SpecVocab draft top-K (< 1.5 MiB for V=248K, C=4096, B=8, K=64).
+uint64_t gemv_q6_lmhead_cluster_scratch_bytes(uint32_t rows,
+                                              uint32_t cols,
+                                              uint32_t num_clusters,
+                                              uint32_t max_batch,
+                                              uint32_t max_top_k = 64u);
+
+// 2-Stage Exact Clustered Cauchy-Schwarz Q6_32 lm_head top-K (1 <= batch <= 8, 1 <= top_k <= 64):
+// 100% bit-exact (0-ULP, 0 rank/logit diffs, exact lowest-vocab-ID tie-break) vs full gemv_q6_lmhead_topk_batch!
+// Automatically falls back to unscreened persistent Q6 when EXTENSA_LMHEAD_CLUSTER=0 or surviving clusters > 55%.
+// Optional `out_eval_clusters_dev` receives the uint32 count of evaluated clusters (seed + surviving) for telemetry.
+bool gemv_q6_lmhead_clustered_topk_batch(const Q6Matrix& w,
+                                         const Q6LmHeadClusterIndex& idx,
+                                         const float* x_dev,
+                                         uint32_t batch,
+                                         uint32_t top_k,
+                                         void* scratch_dev,
+                                         int32_t* out_ids_dev,
+                                         float* out_vals_dev,
+                                         void* stream,
+                                         std::string& err,
+                                         uint32_t* out_eval_clusters_dev = nullptr);
+
+// SpecVocab Draft Cluster Pruning API (reuses the EXACT same Q6LmHeadClusterIndex, 0 B extra VRAM!):
+// Scores ONLY the top `keep_ratio` clusters (default 0.15 -> ~614 clusters / ~37K rows) for DFlash2 draft lm_head.
+// 100% lossless in speculative decoding because the 35B target verifies every draft token!
+bool gemv_q6_draft_specvocab_topk_batch(const Q6Matrix& w,
+                                        const Q6LmHeadClusterIndex& idx,
+                                        const float* x_dev,
+                                        uint32_t batch,
+                                        uint32_t top_k,
+                                        void* scratch_dev,
+                                        int32_t* out_ids_dev,
+                                        float* out_vals_dev,
+                                        void* stream,
+                                        std::string& err,
+                                        float keep_ratio = 0.15f,
+                                        uint32_t* out_eval_clusters_dev = nullptr);
+
 // Device-side bit-exactness check comparing full-rate QMMA.SF (kind::mxf8f6f4 unit scale) vs legacy QMMA.
 bool qmmsf_bitexact_check(float* max_abs_diff_out, void* stream, std::string& err);
 

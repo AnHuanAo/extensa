@@ -27,12 +27,60 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_max(float v) {
+__device__ __forceinline__ float warp_reduce_max_f32_shfl(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off, 32));
     }
     return v;
+}
+
+__device__ __forceinline__ float warp_reduce_max_abs_f32_shfl(float v) {
+    float a = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, off, 32));
+    }
+    return a;
+}
+
+// Blackwell sm_120a single-instruction hardware REDUX.MAX via IEEE-754 monotonic float<->u32 order isomorphism
+// (note: sm_120a ptxas reserves redux.f32 for sm_100a, while redux.sync.max.u32 emits single-cycle REDUX.MAX!).
+template <bool UseRedux = true>
+__device__ __forceinline__ float warp_reduce_max_f32(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (UseRedux) {
+        const uint32_t b = __float_as_uint(v);
+        const uint32_t abs_b = b & 0x7FFFFFFFu;
+        const uint32_t ordered = (abs_b > 0x7F800000u)
+                                     ? 0u
+                                     : ((b & 0x80000000u) ? ~b : (b ^ 0x80000000u));
+        uint32_t m;
+        asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(ordered));
+        if (m == 0u) return __uint_as_float(0x7FC00000u);
+        const uint32_t out_b = (m & 0x80000000u) ? (m ^ 0x80000000u) : ~m;
+        return __uint_as_float(out_b);
+    }
+#endif
+    return warp_reduce_max_f32_shfl(v);
+}
+
+template <bool UseRedux = true>
+__device__ __forceinline__ float warp_reduce_max_abs_f32(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (UseRedux) {
+        uint32_t u = __float_as_uint(v) & 0x7FFFFFFFu;
+        if (u > 0x7F800000u) u = 0u;
+        uint32_t m;
+        asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(m) : "r"(u));
+        return __uint_as_float(m);
+    }
+#endif
+    return warp_reduce_max_abs_f32_shfl(v);
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    return warp_reduce_max_f32<true>(v);
 }
 
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
