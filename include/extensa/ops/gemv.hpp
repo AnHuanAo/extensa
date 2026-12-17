@@ -62,7 +62,43 @@ bool gemv_q6_batch(const Q6Matrix& w,
                    float* y_dev,
                    uint32_t batch,
                    void* stream,
-                   std::string& err);
+                   std::string& err,
+                   const uint16_t* x_f16_dev = nullptr);
+
+// Fused multi-projection GDN input decode GEMV (1 launch instead of 3 -> -60 launches/round!):
+//   y_qkv = w_qkv @ x,  y_z = w_z @ x,  y_a = w_in_a_bf16 @ x,  y_b = w_in_b_bf16 @ x
+// Optional pre-converted FP16 `x_f16_dev` skips FP32->FP16 conversion in all Q6 CTAs.
+bool gemv_q6_gdn_inputs_fused(const Q6Matrix& w_qkv,
+                              const Q6Matrix& w_z,
+                              const uint16_t* w_in_a_bf16,
+                              const uint16_t* w_in_b_bf16,
+                              uint32_t ab_rows,
+                              const float* x_dev,
+                              float* y_qkv_dev,
+                              float* y_z_dev,
+                              float* y_a_dev,
+                              float* y_b_dev,
+                              uint32_t batch,
+                              void* stream,
+                              std::string& err,
+                              const uint16_t* x_f16_dev = nullptr);
+
+// Fused multi-projection QSA input decode GEMV (1 launch instead of 4 -> -30 launches/round!):
+//   y_q = w_q @ x,  y_k = w_k @ x,  y_v = w_v @ x,  y_idx = w_idx @ x
+// Optional pre-converted FP16 `x_f16_dev` skips FP32->FP16 conversion in all 616 CTAs.
+bool gemv_q6_qsa_inputs_fused(const Q6Matrix& w_q,
+                              const Q6Matrix& w_k,
+                              const Q6Matrix& w_v,
+                              const Q6Matrix& w_idx,
+                              const float* x_dev,
+                              float* y_q_dev,
+                              float* y_k_dev,
+                              float* y_v_dev,
+                              float* y_idx_dev,
+                              uint32_t batch,
+                              void* stream,
+                              std::string& err,
+                              const uint16_t* x_f16_dev = nullptr);
 
 // CUDA-Graph-safe indirect-row batched Q6_32 GEMV for dynamic draft-head supplements:
 //   y[b * max_rows + r] = W_q6[row_ids_dev[r], :] @ x[b, :]  for r < min(max_rows, *n_rows_dev).
@@ -119,9 +155,28 @@ bool lmhead_r2_enabled();
 void lmhead_r2_set_override(int mode);
 
 // Runtime toggle for D5a wave-matched 1-launch fused decode HC + FP8-TC + PDL
-// (EXTENSA_HC_1LAUNCH=1/0, default 1). Override: <0 = env/default, 0 = 2-launch, >0 = 1-launch.
+// (EXTENSA_HC_1LAUNCH=1/0, default 0). Override: <0 = env/default, 0 = 2-launch, >0 = 1-launch.
 bool hc_1launch_enabled();
 void hc_1launch_set_override(int mode);
+
+// Runtime toggles for Phase 2 Blackwell sm_120a dense/MoE/lm_head optimizations (all default 1 on sm_120a):
+bool lmhead_lo2_inc_enabled();
+void lmhead_lo2_inc_set_override(int mode);
+
+bool hc_up_fp8tc_enabled();
+void hc_up_fp8tc_set_override(int mode);
+
+bool stream_hints_enabled();
+void stream_hints_set_override(int mode);
+
+bool q6_fuse_inputs_enabled();
+void q6_fuse_inputs_set_override(int mode);
+
+bool pdl_v2_enabled();
+void pdl_v2_set_override(int mode);
+
+// Device-side bit-exactness check comparing full-rate QMMA.SF (kind::mxf8f6f4 unit scale) vs legacy QMMA.
+bool qmmsf_bitexact_check(float* max_abs_diff_out, void* stream, std::string& err);
 
 // Scratch bytes required for bit-exact screened Q6_32 lm_head argmax or top-K (chunked at min(max_batch, 8)).
 uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows,
@@ -194,7 +249,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 void* stream,
                                 std::string& err,
                                 const uint16_t* block_inject_bf16 = nullptr,
-                                float* inject_out_dev = nullptr);
+                                float* inject_out_dev = nullptr,
+                                uint16_t* mixed_f16_dev = nullptr);
 
 // Fused Split-K Hyper-Connection Read (2 kernels total instead of 5: eliminates gr_down_silu, gr_pre_gated_mix,
 // and fixes hc.down's 16-block SM under-utilization -> 128 blocks!):
@@ -323,7 +379,8 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
                                      uint32_t batch,
                                      void* stream,
                                      std::string& err,
-                                     bool apply_sigmoid_gate = false);
+                                     bool apply_sigmoid_gate = false,
+                                     bool x_f16_ready = false);
 
 // Phase 14A: Fused Blackwell NVFP4 Hyper-Connection Read (4-way Split-K NVFP4 hc.down + block_inject,
 // 2-tile 64-block NVFP4 hc.up + silu(x/4) + pre_gated_mix). Supports 1 <= batch <= 8, [256, 8192] & [8192, 256].
