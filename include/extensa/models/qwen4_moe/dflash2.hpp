@@ -83,10 +83,16 @@ struct alignas(16) DraftStochParams {
     float fixed_mult{0.0f};      // > 0 overrides adaptive beta_low_h/beta_high_h
     float beta_low_h_p1{0.75f};  // B1: separate p >= 1 low-entropy multiplier
     float beta_high_h_p1{0.85f}; // B1: separate p >= 1 high-entropy multiplier
-    uint32_t flags{0u};          // bit 0: kcand32_enabled, bit 1: tree_mode
-    uint32_t pad[2]{};
+    uint32_t flags{0u};          // bit 0: kcand32_enabled, bit 1: tree_mode, bit 2: legacy_noncausal_out_probs
+    float top_p_p0_high_h{0.0f}; // > 0 overrides top_p specifically on p=0 high-entropy (H >= 1.2)
+    uint32_t pad[1]{};
 };
 static_assert(sizeof(DraftStochParams) == 64u, "DraftStochParams must remain 64 bytes");
+
+// Widened 7-warp counterfactual draft shaping multiplier grid (EXTENSA_DUAL_SHAPING_EMA=1).
+inline constexpr float kDualShapingBetaGrid[kStochBetaGridSize] = {
+    0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f
+};
 
 // Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (EXTENSA_SPEC_COST_MODEL=1/0, default 1).
 // Tracks live EMA per-slot conditional acceptance probabilities sigma[j] (calibrated against drafter probs)
@@ -104,6 +110,8 @@ struct SpecCostModel {
     float verify_fixed_ms{14.0f};
     float verify_var_unit_ms{2.2f};
     uint32_t cost_obs{0u};
+    float dflash2_acc_ema{0.0f};
+    uint32_t dflash2_acc_obs{0u};
 
     SpecCostModel();
     void reset_acceptance();
@@ -113,6 +121,8 @@ struct SpecCostModel {
 
     float predict_step_ms(uint32_t W) const;
     float calibrated_slot_prob(uint32_t j, float raw_p) const;
+    float expected_accepted_drafts(uint32_t max_drafts = 7u) const;
+    float expected_accepted_ema() const;
     uint32_t choose_verify_window(const float* draft_probs,
                                   uint32_t max_V,
                                   uint32_t min_V = 3u,
@@ -232,6 +242,13 @@ bool df2_nvfp4_all_enabled();
 bool df2_hi4_lmhead_enabled();
 bool decode_fuse_v2_enabled();
 
+// Operation Shatterhorizon Wave 1 strictly-lossless runtime toggles (default 1, toggleable for A/B/B/A gating):
+bool causal_alpha_fix_enabled();       // EXTENSA_CAUSAL_ALPHA_FIX (default 1): causal alpha_hat + pin V=8 when CAUSAL_TRIM=0
+bool no_det_branch_b_stoch_enabled();  // EXTENSA_NO_DET_BRANCH_B_STOCH (default 1): disable 1-tok det Branch B at T>0
+bool dual_shaping_ema_enabled();       // EXTENSA_DUAL_SHAPING_EMA (default 1): 7-warp EMA alongside DRAFT_SHAPING=1
+bool suffix_stoch_guard_enabled();     // EXTENSA_SUFFIX_STOCH_GUARD (default 1): guard T>0 suffix hijack + isolate cost model
+bool ple_early_submit_enabled();       // EXTENSA_PLE_EARLY_SUBMIT (default 1): async PLE io_uring submit before Layer 0
+
 class DFlash2Drafter {
 public:
     DFlash2Drafter() = default;
@@ -305,7 +322,8 @@ public:
                const DraftTreeConfig* tree_cfg = nullptr,
                TreeSpecDesc* out_tree = nullptr,
                float* out_conf = nullptr,
-               float* out_conf_exp = nullptr);
+               float* out_conf_exp = nullptr,
+               float top_p_p0_high_h = 0.0f);
 
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
     const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }

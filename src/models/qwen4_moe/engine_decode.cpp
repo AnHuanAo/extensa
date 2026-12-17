@@ -1554,6 +1554,101 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         return false;
     }
 
+    // 0. Validate token IDs & compute PLE row IDs upfront at round entry so NVMe io_uring PLE reads
+    //    can launch asynchronously BEFORE round housekeeping + Layer 0 (hiding ~0.6-0.7 ms/round!).
+    uint64_t ple_rows_stack[kMaxPrefillBatch * S::kPleNumHeads];
+    std::vector<uint64_t> ple_rows_vec;
+    uint64_t* ple_rows_ptr = ple_rows_stack;
+    if (batch > kMaxPrefillBatch) {
+        ple_rows_vec.resize(static_cast<size_t>(batch) * S::kPleNumHeads);
+        ple_rows_ptr = ple_rows_vec.data();
+    }
+    const int32_t init_prev1 = prev_tok1_;
+    const int32_t init_prev2 = prev_tok2_;
+    int32_t cur_p1 = init_prev1;
+    int32_t cur_p2 = init_prev2;
+    int32_t next_prev1 = init_prev1;
+    int32_t next_prev2 = init_prev2;
+    for (uint32_t t = 0; t < batch; ++t) {
+        const int32_t tok = token_ids[t];
+        if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
+            err = "token_id out of vocab range: " + std::to_string(tok);
+            return false;
+        }
+        if (tree.has_branch() && t < tree.n_nodes) {
+            int32_t tp1 = init_prev1;
+            int32_t tp2 = init_prev2;
+            if (t > 0u) {
+                const uint32_t p = tree.parent[t];
+                tp1 = token_ids[p];
+                tp2 = (p == 0u) ? init_prev1 : token_ids[tree.parent[p]];
+            }
+            compute_ple_row_ids(tok, tp1, tp2, w_->ple, ple_rows_ptr + static_cast<size_t>(t) * S::kPleNumHeads);
+        } else {
+            if (branch_split > 0u && t == branch_split) {
+                cur_p2 = init_prev1;
+                cur_p1 = token_ids[0];
+            }
+            compute_ple_row_ids(tok, cur_p1, cur_p2, w_->ple, ple_rows_ptr + static_cast<size_t>(t) * S::kPleNumHeads);
+            cur_p2 = cur_p1;
+            cur_p1 = tok;
+            if (branch_split == 0u || t < branch_split) {
+                next_prev2 = next_prev1;
+                next_prev1 = tok;
+            }
+        }
+    }
+
+    struct AsyncPleJobCtx {
+        Qwen4Engine* engine;
+        const uint64_t* rows;
+        uint32_t n_tok;
+        uint8_t* dst;
+    };
+    AsyncPleJobCtx ple_job_ctx{this, ple_rows_ptr, batch, h_b_ple_fp8_};
+    bool ple_host_ready = false;
+    bool ple_async_submitted = false;
+    struct ScopedPleWorkerWait {
+        AsyncPleWorker* worker;
+        bool* active;
+        ~ScopedPleWorkerWait() {
+            if (worker && active && *active) {
+                worker->wait_ignore();
+                *active = false;
+            }
+        }
+    } ple_wait_guard{&ple_worker_, &ple_async_submitted};
+
+    if (verify_mode && ple_early_submit_enabled() && h_b_ple_fp8_ != nullptr && !ple_cache_tags_.empty()) {
+        const uint32_t total_ple = batch * S::kPleNumHeads;
+        bool any_ple_miss = false;
+        for (uint32_t i = 0u; i < total_ple; ++i) {
+            const uint64_t gid = ple_rows_ptr[i];
+            if (ple_cache_tags_[ple_cache_layout_.index(gid)] != gid) {
+                any_ple_miss = true;
+                break;
+            }
+        }
+        if (!any_ple_miss) {
+            for (uint32_t i = 0u; i < total_ple; ++i) {
+                const uint32_t idx = ple_cache_layout_.index(ple_rows_ptr[i]);
+                std::memcpy(h_b_ple_fp8_ + static_cast<size_t>(i) * S::kPleRowDim,
+                            ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim,
+                            S::kPleRowDim);
+            }
+            stats_.ple_ram_hits += total_ple;
+            ple_host_ready = true;
+        } else {
+            ple_async_submitted = true;
+            ple_worker_.submit(
+                [](void* raw, std::string& jerr) -> bool {
+                    auto* c = static_cast<AsyncPleJobCtx*>(raw);
+                    return c->engine->fetch_ple_batch_with_cache(c->rows, c->n_tok, c->dst, jerr);
+                },
+                &ple_job_ctx);
+        }
+    }
+
     static const bool promo_nowait = []() {
         const char* env = std::getenv("EXTENSA_PROMO_NOWAIT");
         return !(env != nullptr && env[0] == '0' && env[1] == '\0');
@@ -1616,41 +1711,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         return true;
     };
 
-    // 1. Compute all PLE row IDs & gather embeddings into persistent pinned host buffers
-    //    When tree.has_branch() or branch_split > 0, each node resolves its exact tree ancestor bigram/trigram!
-    std::vector<uint64_t> ple_rows(batch * S::kPleNumHeads);
-    const int32_t init_prev1 = prev_tok1_;
-    const int32_t init_prev2 = prev_tok2_;
-    int32_t cur_p1 = prev_tok1_;
-    int32_t cur_p2 = prev_tok2_;
+    // 1. Advance n-gram predecessors & gather embeddings into persistent pinned host buffers
+    prev_tok1_ = next_prev1;
+    prev_tok2_ = next_prev2;
     for (uint32_t t = 0; t < batch; ++t) {
         const int32_t tok = token_ids[t];
-        if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
-            err = "token_id out of vocab range: " + std::to_string(tok);
-            return false;
-        }
-        if (tree.has_branch() && t < tree.n_nodes) {
-            int32_t tp1 = init_prev1;
-            int32_t tp2 = init_prev2;
-            if (t > 0u) {
-                const uint32_t p = tree.parent[t];
-                tp1 = token_ids[p];
-                tp2 = (p == 0u) ? init_prev1 : token_ids[tree.parent[p]];
-            }
-            compute_ple_row_ids(tok, tp1, tp2, w_->ple, ple_rows.data() + t * S::kPleNumHeads);
-        } else {
-            if (branch_split > 0u && t == branch_split) {
-                cur_p2 = init_prev1;
-                cur_p1 = token_ids[0];
-            }
-            compute_ple_row_ids(tok, cur_p1, cur_p2, w_->ple, ple_rows.data() + t * S::kPleNumHeads);
-            cur_p2 = cur_p1;
-            cur_p1 = tok;
-            if (branch_split == 0u || t < branch_split) {
-                prev_tok2_ = prev_tok1_;
-                prev_tok1_ = tok;
-            }
-        }
         if (vision_embs_bf16 != nullptr && vision_cursor != nullptr &&
             tok == vision_.config().image_token_id) {
             if (*vision_cursor >= vision_emb_count) {
@@ -1672,13 +1737,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         return false;
     }
 
-    // Defer PLE NVMe io_uring batch fetch until after Layer 0's GPU attention + HC work is queued
-    // so NVMe I/O overlaps with Layer 0 on the GPU (PLE is not consumed until Layer 1)!
+    // Reap early async PLE NVMe io_uring fetch right before Layer 1 PLE consumption (or fetch synchronously
+    // when EXTENSA_PLE_EARLY_SUBMIT=0 / non-verify chunk).
     bool ple_batch_fetched = false;
     auto ensure_ple_batch_ready = [&]() -> bool {
         if (ple_batch_fetched) return true;
         ple_batch_fetched = true;
-        if (!fetch_ple_batch_with_cache(ple_rows.data(), batch, h_b_ple_fp8_, err)) return false;
+        if (ple_async_submitted) {
+            ple_async_submitted = false;
+            if (!ple_worker_.wait(err)) return false;
+        } else if (!ple_host_ready) {
+            if (!fetch_ple_batch_with_cache(ple_rows_ptr, batch, h_b_ple_fp8_, err)) return false;
+        }
         return cuda_copy_h2d_async(d_b_ple_fp8_, h_b_ple_fp8_, batch * S::kPleEmbedDim, stream_, err);
     };
 
@@ -2121,7 +2191,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!decode_graphs_.run_or_capture_layer_pre_moe(gkey, l, is_sparse_now_g, cbs, stream_, err)) {
                 return false;
             }
-            if (l == 0u) {
+            if (l == 0u && !ple_async_submitted) {
                 if (!ensure_ple_batch_ready()) return false;
             }
         } else {
@@ -2389,8 +2459,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err, /*xn_ready=*/true)) return false;
         prof_end(stats_.prof_hc_ms);
 
-        // Overlap PLE NVMe io_uring fetch with Layer 0's GPU attention + hyper-connection work!
-        if (l == 0) {
+        // Legacy synchronous PLE NVMe fetch between Layer 0 attn and MoE (skipped when early async PLE is in flight;
+        // reaped cleanly at Layer 1 right before PLE consumption so Layer 0 MoE overlaps NVMe I/O!).
+        if (l == 0 && !ple_async_submitted) {
             if (!ensure_ple_batch_ready()) return false;
         }
         }
@@ -2735,8 +2806,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             if (max_out >= 3u) {
                 suffix_prop = suffix_cache_.propose(
                     suffix_ctx, tail_hist + 1u, suffix_cand, max_out, S::kEosTokenId, S::kEotTokenId);
-                if (!ngram_hit && suffix_prop.count >= 3u &&
-                    (suffix_prop.match_len >= 8u || suffix_prop.expected_accepted >= 1.5f)) {
+                const float df2_ema_acc = drafter_->cost_model(is_stoch_req).expected_accepted_ema();
+                const bool suffix_beats_df2 =
+                    (is_stoch_req && suffix_stoch_guard_enabled())
+                        ? (suffix_prop.expected_accepted > std::max(2.0f, df2_ema_acc))
+                        : (suffix_prop.match_len >= 8u || suffix_prop.expected_accepted >= 1.5f);
+                if (!ngram_hit && suffix_prop.count >= 3u && suffix_beats_df2) {
                     const uint32_t take_cap =
                         (!is_stoch_req && suffix_prop.match_len >= 8u && suffix_prop.expected_accepted >= 5.0f)
                             ? max_out
@@ -2809,9 +2884,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (const char* env_s = std::getenv("EXTENSA_STOCH_DRAFT")) {
             use_stoch = (std::atoi(env_s) != 0) && (params.temperature > 0.0f);
         }
-        // Per-Slot Draft Shaping (qwengine 2.0 0.6/0.9 on k_cand=16, EXTENSA_DRAFT_SHAPING=1 default):
-        // Composes cleanly without double-sharpening (overrides stoch_beta_* unless EXTENSA_DRAFT_T_MULT is explicit).
+        // Dual-Stratum Counterfactual Draft Shaping EMA (EXTENSA_DUAL_SHAPING_EMA=1 default):
+        // Re-enables 7-warp parallel counterfactual overlap EMA ({0.45..1.05}) alongside DRAFT_SHAPING=1,
+        // keeping params.top_p on high-entropy p=0 (H >= 1.2) and 0.90 on low-entropy / p>=1, while
+        // seeding sensible initial betas (p=0 low-H=0.60, p=0 high-H=0.85, p>=1=0.60).
+        // Explicit EXTENSA_DRAFT_T_MULT / EXTENSA_DRAFT_SCALE overrides still win.
         const bool shaping_on = use_stoch && draft_shaping_enabled();
+        const bool dual_ema_on = use_stoch && dual_shaping_ema_enabled() && stoch_ema_enabled();
         float fixed_mult = 0.0f;
         bool fixed_mult_explicit = false;
         if (const char* env_m = std::getenv("EXTENSA_DRAFT_T_MULT")) {
@@ -2820,11 +2899,33 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 fixed_mult_explicit = true;
             }
         }
+        const char* env_sc = std::getenv("EXTENSA_DRAFT_SCALE");
+        const bool draft_scale_explicit = (env_sc != nullptr && env_sc[0] != '\0');
         if (!fixed_mult_explicit && shaping_on) {
-            fixed_mult = draft_shaping_scale();
+            if (draft_scale_explicit || !dual_ema_on) {
+                fixed_mult = draft_shaping_scale();
+                fixed_mult_explicit = draft_scale_explicit;
+            }
         }
+        const bool use_dual_shaping = (shaping_on && dual_ema_on && !fixed_mult_explicit);
         const float eff_draft_top_p =
             use_stoch ? (shaping_on ? std::min<float>(params.top_p, draft_shaping_top_p()) : params.top_p) : 1.0f;
+        const float eff_top_p_p0_high_h = use_dual_shaping ? params.top_p : 0.0f;
+        // Seed dual-shaping initial betas for any stratum that has not yet received an EMA observation since reset.
+        auto stratum_observed = [&](uint32_t s) {
+            for (float v : stoch_beta_ema_[s]) {
+                if (v > 0.0f) return true;
+            }
+            return false;
+        };
+        const float eff_beta_low =
+            (use_dual_shaping && !stratum_observed(0u)) ? 0.60f : stoch_beta_low_;
+        const float eff_beta_high =
+            (use_dual_shaping && !stratum_observed(1u)) ? 0.85f : stoch_beta_high_;
+        const float eff_beta_low_p1 =
+            (use_dual_shaping && !stratum_observed(2u)) ? 0.60f : stoch_beta_low_p1_;
+        const float eff_beta_high_p1 =
+            (use_dual_shaping && !stratum_observed(3u)) ? 0.60f : stoch_beta_high_p1_;
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
@@ -2870,29 +2971,36 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                              base_pen_on_gpu ? d_pen_ids_ : nullptr,
                              base_pen_on_gpu ? d_pen_counts_ : nullptr,
                              base_pen_on_gpu ? static_cast<uint32_t>(base_pen_ids.size()) : 0u,
-                             stoch_beta_low_,
-                             stoch_beta_high_,
+                             eff_beta_low,
+                             eff_beta_high,
                              fixed_mult,
                              &gpu_stoch_used,
                              &pos0_alt_tok,
                              &pos0_alt_prob,
-                             stoch_beta_low_p1_,
-                             stoch_beta_high_p1_,
+                             eff_beta_low_p1,
+                             eff_beta_high_p1,
                              use_stoch ? &stoch_tree_cfg : nullptr,
                              use_stoch ? &stoch_tree : nullptr,
                              draft_conf,
-                             draft_conf_exp)) {
+                             draft_conf_exp,
+                             eff_top_p_p0_high_h)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
         round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
         stats_.prof_dflash_draft_ms += round_draft_ms;
 
-        // Causal Confidence Verify Trimming (qwengine 2.0, EXTENSA_CAUSAL_TRIM=1 default):
-        // Trims V before the target forward pass using ONLY prefix d_{<j} (prod_{i<j} q_i(d_i) * sum_x q_j(x)^2 >= tau),
-        // strictly 0% lookahead bias / 100% lossless! Honors explicit EXTENSA_SPEC_CONF override.
+        // Causal Confidence Verify Trimming (EXTENSA_CAUSAL_TRIM=0 default on 8 GB MOE_STREAM8=1):
+        // With EXTENSA_CAUSAL_ALPHA_FIX=1 (default) and EXTENSA_CAUSAL_TRIM=0, pin V = max_V (<= 8) on
+        // stochastic DFlash2 rounds unless EXTENSA_SPEC_COST_MODEL or EXTENSA_SPEC_CONF is explicitly set,
+        // preventing silent window collapse on creative prose (DEAD_ENDS.md #7) and ensuring 0% TVD bias.
+        const char* env_cm = std::getenv("EXTENSA_SPEC_COST_MODEL");
+        const bool explicit_cost_model_on = (env_cm != nullptr && env_cm[0] != '\0' && std::atoi(env_cm) != 0);
         if (causal_trim_enabled() && !spec_conf_override_) {
             V = compute_causal_trim_window(draft_conf, draft_conf_exp, max_V, params.temperature <= 0.0f);
+        } else if (causal_alpha_fix_enabled() && has_stochastic_draft && !spec_conf_override_ &&
+                   !explicit_cost_model_on && max_V <= 8u) {
+            V = max_V;
         } else if (SpecCostModel::enabled() && !spec_conf_override_) {
             const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
             V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
@@ -3034,6 +3142,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                     }
                 }
             } else if (!is_greedy && has_stochastic_draft && gpu_stoch_used && eff_k_cfg <= 64u &&
+                       !no_det_branch_b_stoch_enabled() &&
                        draft_probs[0] < 0.72f && pos0_alt_prob >= 0.12f) {
                 // Lossless T>0: preserve full Block Verification chain (only cap V_A <= 7 so V <= 8!)
                 if (V_A >= max_total_V) V_A = max_total_V - 1u;
@@ -3504,13 +3613,16 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             win_leaf = h_verify_res_->win_leaf;
             win_path_packed = h_verify_res_->win_path_packed;
 
-            // Track B1: Dual-stratum 7-warp parallel counterfactual online calibration (when EXTENSA_DRAFT_SHAPING=0).
-            // Updates BOTH H < 1.2 and H >= 1.2 strata, and tracks separate p = 0 vs p >= 1 multipliers!
-            if (!draft_shaping_enabled() && stoch_ema_enabled() && h_verify_res_->has_ov_grid) {
+            // Track B1 + Shatterhorizon: Dual-stratum 7-warp parallel counterfactual online calibration.
+            // Enabled alongside DRAFT_SHAPING=1 when EXTENSA_DUAL_SHAPING_EMA=1 (default) over widened {0.45..1.05};
+            // falls back to legacy (!DRAFT_SHAPING) over {0.55..1.15} when EXTENSA_DUAL_SHAPING_EMA=0.
+            const bool dual_ema_active = dual_shaping_ema_enabled();
+            if ((!draft_shaping_enabled() || dual_ema_active) && stoch_ema_enabled() && h_verify_res_->has_ov_grid) {
+                const float* beta_grid = dual_ema_active ? kDualShapingBetaGrid : kStochBetaGrid;
                 const uint32_t s0 = (h_verify_res_->pos0_entropy < 1.2f) ? 0u : 1u;
                 auto& ema0 = stoch_beta_ema_[s0];
                 float best_v0 = -1.0f;
-                uint32_t best_m0 = (s0 == 0u) ? 2u : 3u;  // default 0.75 / 0.85
+                uint32_t best_m0 = dual_ema_active ? ((s0 == 0u) ? 2u : 4u) : ((s0 == 0u) ? 2u : 3u);
                 for (uint32_t m = 0u; m < kStochBetaGridSize; ++m) {
                     const float ov = h_verify_res_->ov_grid[m];
                     ema0[m] = (ema0[m] <= 0.0f) ? ov : (0.92f * ema0[m] + 0.08f * ov);
@@ -3519,14 +3631,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                         best_m0 = m;
                     }
                 }
-                if (s0 == 0u) stoch_beta_low_ = kStochBetaGrid[best_m0];
-                else stoch_beta_high_ = kStochBetaGrid[best_m0];
+                if (s0 == 0u) stoch_beta_low_ = beta_grid[best_m0];
+                else stoch_beta_high_ = beta_grid[best_m0];
 
                 if (h_verify_res_->has_ov_grid_p1) {
                     const uint32_t s1 = (h_verify_res_->pos1_entropy < 1.2f) ? 2u : 3u;
                     auto& ema1 = stoch_beta_ema_[s1];
                     float best_v1 = -1.0f;
-                    uint32_t best_m1 = (s1 == 2u) ? 2u : 3u;
+                    uint32_t best_m1 = dual_ema_active ? 2u : ((s1 == 2u) ? 2u : 3u);
                     for (uint32_t m = 0u; m < kStochBetaGridSize; ++m) {
                         const float ov = h_verify_res_->ov_grid_p1[m];
                         ema1[m] = (ema1[m] <= 0.0f) ? ov : (0.92f * ema1[m] + 0.08f * ov);
@@ -3535,8 +3647,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                             best_m1 = m;
                         }
                     }
-                    if (s1 == 2u) stoch_beta_low_p1_ = kStochBetaGrid[best_m1];
-                    else stoch_beta_high_p1_ = kStochBetaGrid[best_m1];
+                    if (s1 == 2u) stoch_beta_low_p1_ = beta_grid[best_m1];
+                    else stoch_beta_high_p1_ = beta_grid[best_m1];
                 }
             }
         } else {
@@ -3967,16 +4079,24 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
             obs_probs = path_probs;
         }
-        drafter_->cost_model(has_stochastic_draft).observe_round(
-            V, obs_drafts, matched_drafts,
-            update_acc ? obs_probs : nullptr,
-            ngram_hit ? 0.0f : draft_ov_ms,
-            static_cast<float>(round_verify_ms),
-            static_cast<float>(round_cpu_ms),
-            update_acc);
+        // Isolate DFlash2 SpecCostModel from wide V=16 SAM-skip / suffix-cache lookup rounds so
+        // lookup verify timings never pollute DFlash2 cost slopes (and T>0 lookups never pollute greedy!).
+        const bool isolate_cost_model = (ngram_hit && suffix_stoch_guard_enabled());
+        if (!isolate_cost_model) {
+            drafter_->cost_model(has_stochastic_draft).observe_round(
+                V, obs_drafts, matched_drafts,
+                update_acc ? obs_probs : nullptr,
+                ngram_hit ? 0.0f : draft_ov_ms,
+                static_cast<float>(round_verify_ms),
+                static_cast<float>(round_cpu_ms),
+                update_acc);
+        }
         const bool is_stoch_req = (params.temperature > 0.0f);
         if (sam_skip_used) {
             drafter_->sam_skip(is_stoch_req).observe_skip(n_draft_verify, matched_drafts);
+        } else if (suffix_cache_used && suffix_stoch_guard_enabled()) {
+            // Feed skipped suffix-cache rounds cleanly into adaptive cooldown/momentum accounting.
+            drafter_->sam_skip(is_stoch_req).tick_dflash_round();
         } else if (!ngram_hit) {
             if (win_branch == 1u && sam_alt_len > 0u && matched_drafts >= 2u) {
                 drafter_->sam_skip(is_stoch_req).observe_branch_b_win(matched_drafts);

@@ -16,10 +16,13 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace extensa::server {
@@ -295,6 +298,104 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
                                        float env_cpu_share,
                                        bool fp4_tc_active = false,
                                        bool experts_pinned = true);
+
+// Persistent lightweight background worker for early async PLE NVMe io_uring submission
+// before Layer 0 (zero per-round thread spawn / heap allocation; RAII join on destruction).
+struct AsyncPleWorker {
+    using JobFn = bool (*)(void*, std::string&);
+
+    std::mutex mu;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    std::thread th;
+    JobFn fn{nullptr};
+    void* ctx{nullptr};
+    uint64_t job_gen{0u};
+    uint64_t done_gen{0u};
+    bool in_flight{false};
+    bool stop{false};
+    bool last_ok{true};
+    std::string last_err;
+
+    AsyncPleWorker() = default;
+    ~AsyncPleWorker() { shutdown(); }
+    AsyncPleWorker(const AsyncPleWorker&) = delete;
+    AsyncPleWorker& operator=(const AsyncPleWorker&) = delete;
+
+    void submit(JobFn f, void* c) {
+        if (!th.joinable()) {
+            stop = false;
+            th = std::thread([this]() { run_loop(); });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = f;
+            ctx = c;
+            last_ok = true;
+            last_err.clear();
+            in_flight = true;
+            ++job_gen;
+        }
+        cv_start.notify_one();
+    }
+
+    bool wait(std::string& err) {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!in_flight) return true;
+        cv_done.wait(lk, [&]() { return done_gen == job_gen; });
+        in_flight = false;
+        const bool ok = last_ok;
+        if (!ok && err.empty()) err = last_err;
+        return ok;
+    }
+
+    void wait_ignore() {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!in_flight) return;
+        cv_done.wait(lk, [&]() { return done_gen == job_gen; });
+        in_flight = false;
+    }
+
+    void shutdown() {
+        if (!th.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+            ++job_gen;
+        }
+        cv_start.notify_one();
+        th.join();
+        in_flight = false;
+    }
+
+private:
+    void run_loop() {
+        uint64_t seen = 0u;
+        for (;;) {
+            JobFn cur_fn = nullptr;
+            void* cur_ctx = nullptr;
+            uint64_t cur_gen = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_start.wait(lk, [&]() { return job_gen != seen; });
+                if (stop) break;
+                seen = job_gen;
+                cur_gen = seen;
+                cur_fn = fn;
+                cur_ctx = ctx;
+            }
+            std::string jerr;
+            const bool ok = (cur_fn != nullptr) ? cur_fn(cur_ctx, jerr) : true;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                last_ok = ok;
+                last_err = std::move(jerr);
+                done_gen = cur_gen;
+            }
+            cv_done.notify_one();
+        }
+    }
+};
 
 class Qwen4Engine {
 public:
@@ -647,12 +748,14 @@ private:
     float decode_miss_ema_{0.25f};
     uint32_t draft_oov_rej_{0};
     uint32_t draft_oov_rounds_{0};
-    // Track B1: Dual-stratum 7-warp online calibration ({0.55..1.15}) for (p=0, H<1.2 / H>=1.2) and (p>=1, H<1.2 / H>=1.2)
+    // Track B1: Dual-stratum 7-warp online calibration ({0.45..1.05} dual / {0.55..1.15} legacy)
+    // for (p=0, H<1.2 / H>=1.2) and (p>=1, H<1.2 / H>=1.2)
     std::array<std::array<float, kStochBetaGridSize>, 4> stoch_beta_ema_{};
     float stoch_beta_low_{0.75f};
     float stoch_beta_high_{0.85f};
     float stoch_beta_low_p1_{0.75f};
     float stoch_beta_high_p1_{0.85f};
+    AsyncPleWorker ple_worker_;
     std::mt19937_64 rng_{42};
     EngineStats stats_{};
     ops::CpuNvfp4Pool cpu_pool_;
