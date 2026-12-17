@@ -247,6 +247,9 @@ void Qwen4Engine::release() {
     in_place_round_promos_.clear();
     d_decode_pcie_stage_ = nullptr;
     d_p_unique_slots_ = nullptr;
+    ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
+    lmhead_cluster_scratch_vram_.release();
+    if (drafter_) drafter_->set_lmhead_cluster_index(nullptr, nullptr);
     runtime_vram_.release();
     vk_igpu_.release();
     w_ = nullptr;
@@ -455,6 +458,68 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (w_ != nullptr && w_->lm_head.blocks != nullptr && w_->lm_head.bf16_ref == nullptr &&
         ops::screened_lmhead_enabled() && !blas_.is_sm61()) {
         if (!ops::q6_repack_bitplane_inplace(w_->lm_head, stream_, err)) return false;
+    }
+
+    // 1c. Wave 2: Exact Clustered Cauchy-Schwarz lm_head index (~9 MiB VRAM + ~1.5 MiB scratch),
+    //     allocated cleanly BEFORE w_->allocate_expert_cache() so VRAM budget accounts for it automatically!
+    if (w_ != nullptr && w_->lm_head.blocks != nullptr && w_->lm_head.bf16_ref == nullptr &&
+        ops::lmhead_cluster_enabled() && !blas_.is_sm61()) {
+        std::string cs_path;
+        if (const char* env_cs = std::getenv("EXTENSA_LMHEAD_CLUSTER_CACHE"); env_cs && env_cs[0] != '\0') {
+            cs_path = env_cs;
+        } else {
+            const std::string pcd = default_prefix_cache_dir();
+            if (!pcd.empty()) {
+                std::error_code ec;
+                const auto cache_parent = std::filesystem::path(pcd).parent_path();
+                std::filesystem::create_directories(cache_parent, ec);
+                cs_path = (cache_parent / "lmhead_cs4096.bin").string();
+            }
+        }
+        bool loaded_cs = false;
+        if (!cs_path.empty()) {
+            std::string lerr;
+            if (ops::q6_lmhead_cluster_load(cs_path, lmhead_cluster_idx_, lerr)) {
+                if (lmhead_cluster_idx_.rows == w_->lm_head.rows &&
+                    lmhead_cluster_idx_.cols == w_->lm_head.cols &&
+                    lmhead_cluster_idx_.num_clusters == 4096u) {
+                    loaded_cs = true;
+                } else {
+                    ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
+                }
+            }
+        }
+        if (!loaded_cs) {
+            const auto t_cs0 = std::chrono::steady_clock::now();
+            std::string berr;
+            if (ops::q6_lmhead_cluster_build(w_->lm_head, 4096u, lmhead_cluster_idx_, stream_, berr,
+                                             /*permute_inplace=*/false)) {
+                const double cs_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cs0).count();
+                if (!cs_path.empty()) {
+                    std::string serr;
+                    (void) ops::q6_lmhead_cluster_save(lmhead_cluster_idx_, cs_path, serr);
+                }
+                std::fprintf(stderr, "[extensa] lm_head clustered CS index built: C=%u (%.2f MiB VRAM, %.0f ms)\n",
+                             lmhead_cluster_idx_.num_clusters,
+                             static_cast<double>(lmhead_cluster_idx_.vram_bytes()) / (1024.0 * 1024.0), cs_ms);
+            } else {
+                std::fprintf(stderr, "[extensa] lm_head clustered CS build skipped: %s\n", berr.c_str());
+            }
+        }
+        if (lmhead_cluster_idx_.valid()) {
+            const uint64_t sb = ops::gemv_q6_lmhead_cluster_scratch_bytes(
+                w_->lm_head.rows, w_->lm_head.cols, lmhead_cluster_idx_.num_clusters, kMaxLogitsRows, 64u);
+            std::string serr;
+            if (lmhead_cluster_scratch_vram_.init(sb, serr)) {
+                if (drafter_) {
+                    drafter_->set_lmhead_cluster_index(&lmhead_cluster_idx_, lmhead_cluster_scratch_vram_.base());
+                }
+            } else {
+                ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
+                std::fprintf(stderr, "[extensa] lm_head clustered CS scratch skipped: %s\n", serr.c_str());
+            }
+        }
     }
 
     // 2. Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated!

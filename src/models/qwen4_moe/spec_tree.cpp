@@ -101,19 +101,19 @@ uint32_t causal_trim_kmin() {
 bool df2_p0_kcand40_enabled() {
     const char* env = std::getenv("EXTENSA_DF2_P0_KCAND40");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 bool df2_slot_shaping_enabled() {
     const char* env = std::getenv("EXTENSA_DF2_SLOT_SHAPING");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 bool causal_6p2_tree_enabled() {
     const char* env = std::getenv("EXTENSA_CAUSAL_6P2_TREE");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 float causal_6p2_entropy_thresh() {
@@ -131,7 +131,7 @@ float causal_6p2_entropy_thresh() {
 bool online_spec_bias_enabled() {
     const char* env = std::getenv("EXTENSA_ONLINE_SPEC_BIAS");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 float online_spec_alpha() {
@@ -155,7 +155,7 @@ bool sam_shadow_view_enabled() {
 bool moe_tail_mask_enabled() {
     const char* env = std::getenv("EXTENSA_MOE_TAIL_MASK");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 float moe_tail_mask_tau() {

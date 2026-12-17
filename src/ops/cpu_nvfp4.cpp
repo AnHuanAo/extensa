@@ -2891,7 +2891,7 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
     }
     {
         const char* env_k43 = std::getenv("EXTENSA_CPU_K43_MICRO");
-        k43_micro_ = !(env_k43 != nullptr && env_k43[0] == '0' && env_k43[1] == '\0');
+        k43_micro_ = (env_k43 != nullptr && env_k43[0] != '\0' && std::atoi(env_k43) != 0);
     }
     bool hybrid_auto_env = true;
     if (const char* env_ha = std::getenv("EXTENSA_CPU_HYBRID_AUTO"); env_ha != nullptr && env_ha[0] != '\0') {

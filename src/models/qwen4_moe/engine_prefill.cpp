@@ -106,7 +106,8 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
                                               uint32_t indexer_budget,
                                               uint32_t drafter_window,
                                               uint32_t drafter_num_taps,
-                                              bool pf_f32 = false) {
+                                              bool pf_f32 = false,
+                                              uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes) {
     using S = Qwen4A3BShape;
     PrefillVramLayout L{};
     L.T = std::min<uint32_t>(batch, PrefillMegaBatchPlan::kDenseTile);
@@ -123,7 +124,7 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
     };
 
     for (uint32_t s = 0u; s < L.n_stage_bufs; ++s) {
-        L.off_stage[s] = bump(static_cast<uint64_t>(PrefillMegaBatchPlan::kStageHalf) * S::kExpertSlotBytes);
+        L.off_stage[s] = bump(static_cast<uint64_t>(PrefillMegaBatchPlan::kStageHalf) * expert_slot_bytes);
     }
     L.off_R = bump(static_cast<uint64_t>(batch) * S::kHcStreamDim * sizeof(float));
     L.off_mixed = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(float));
@@ -189,7 +190,7 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
         : 0u;
 
     L.total_bytes = b_off;
-    L.n_borrow_slots = static_cast<uint32_t>((b_off + S::kExpertSlotBytes - 1ull) / S::kExpertSlotBytes);
+    L.n_borrow_slots = static_cast<uint32_t>((b_off + expert_slot_bytes - 1ull) / expert_slot_bytes);
     return L;
 }
 
@@ -224,7 +225,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t drafter_num_taps,
                                                     bool hybrid_cpu_enabled,
                                                     uint32_t max_batch_cap,
-                                                    bool pf_f32) {
+                                                    bool pf_f32,
+                                                    uint64_t expert_slot_bytes) {
     PrefillMegaBatchPlan plan{};
     const uint32_t cap = std::min<uint32_t>(max_batch_cap, PrefillMegaBatchPlan::kHardMaxBatch);
     const uint32_t req = std::min<uint32_t>(requested_batch, cap);
@@ -254,7 +256,7 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
             const uint32_t nsb = candidates[ci];
             if (ci > 0u && nsb == candidates[ci - 1u]) continue;
             const PrefillVramLayout lay = compute_prefill_vram_layout(
-                b, nsb, cur_pos, indexer_budget, drafter_window, drafter_num_taps, pf_f32);
+                b, nsb, cur_pos, indexer_budget, drafter_window, drafter_num_taps, pf_f32, expert_slot_bytes);
             if (lay.n_borrow_slots <= borrow_limit) {
                 out_lay = lay;
                 return true;
@@ -427,9 +429,9 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
         deferred_active_slots_ = 0xFFFFFFFFu;
         return true;
     }
-    using S = Qwen4A3BShape;
     const uint8_t* host_base = w_->pinned_experts.host_base();
     uint8_t* cache_base = w_->expert_cache_vram.base();
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
     const bool file_backed = w_->pinned_experts.is_file_backed();
     if (host_base == nullptr || cache_base == nullptr) {
         deferred_active_slots_ = 0xFFFFFFFFu;
@@ -441,12 +443,12 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
     for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
         const int32_t gid = slot_to_expert_[s];
         if (gid < 0) continue;
-        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
         if (file_backed) {
-            w_->pinned_experts.advise_willneed(exp_off, S::kExpertSlotBytes);
+            w_->pinned_experts.advise_willneed(exp_off, slot_bytes);
         }
-        uint8_t* dst = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-        if (!w_->pinned_experts.copy_h2d_async(dst, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
+        uint8_t* dst = cache_base + static_cast<uint64_t>(s) * slot_bytes;
+        if (!w_->pinned_experts.copy_h2d_async(dst, exp_off, slot_bytes, copy_stream_, err)) return false;
     }
     device_expert_map_dirty_ = true;
     deferred_active_slots_ = 0xFFFFFFFFu;
@@ -602,15 +604,17 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const bool auto_disable_hybrid_pinned_fp4 =
         (env_cpu_share < 0.0f) && !pf_f32 && (batch >= 1024u) &&
         w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
+    const bool has_sc6_outliers = (w_->sc6_outlier_count > 0u);
     const uint32_t hybrid_min_batch = (env_cpu_share > 0.0f) ? 96u : 256u;
     bool hybrid_cpu_enabled = (env_cpu_share != 0.0f) && !auto_disable_hybrid_pinned_fp4 &&
                               (cpu_pool_.num_threads() > 0u) &&
                               (w_->pinned_experts.host_base() != nullptr) && (batch >= hybrid_min_batch);
-    if (hybrid_cpu_enabled && h_prefill_cpu_cap_toks_ < batch) {
+    const bool need_cpu_bufs = hybrid_cpu_enabled || has_sc6_outliers;
+    if (need_cpu_bufs && h_prefill_cpu_cap_toks_ < batch) {
         const uint64_t each_bytes = static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(uint16_t);
         uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
         compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-        if (mem_avail < each_bytes * 2ull + (1ull << 30)) {
+        if (!has_sc6_outliers && mem_avail < each_bytes * 2ull + (1ull << 30)) {
             hybrid_cpu_enabled = false;
         } else {
             if (h_prefill_cpu_mixed_) {
@@ -637,12 +641,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
     }
 
+    const auto& el = w_->expert_layout;
     const uint32_t NT = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
     const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
     const uint32_t n_slots = active_expert_slots_;
     const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
         batch, n_slots, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-        drafter_win, NT, hybrid_cpu_enabled, kMaxMegaBatch, pf_f32);
+        drafter_win, NT, hybrid_cpu_enabled, kMaxMegaBatch, pf_f32, el.slot_bytes);
 
     if (plan.mega_batch < batch || plan.n_borrow_slots + 64u > n_slots ||
         (w_->pinned_experts.host_base() == nullptr && n_slots >= S::kTotalExperts &&
@@ -667,7 +672,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     }
 
     const PrefillVramLayout L = compute_prefill_vram_layout(
-        batch, plan.n_stage_bufs, static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT, pf_f32);
+        batch, plan.n_stage_bufs, static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT, pf_f32, el.slot_bytes);
     const uint32_t T = L.T;
     const uint32_t n_stage_bufs = L.n_stage_bufs;
     const uint32_t keep_taps = L.keep_taps;
@@ -731,7 +736,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint32_t eff_borrow = n_slots - active_slots;
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
-    uint8_t* borrow_base = cache_base + static_cast<uint64_t>(n_slots - n_borrow) * S::kExpertSlotBytes;
+    uint8_t* borrow_base = cache_base + static_cast<uint64_t>(n_slots - n_borrow) * el.slot_bytes;
     // --expert-store mmap maps experts with MADV_RANDOM; bulk H2D copies below queue readahead first.
     const bool file_backed_experts = w_->pinned_experts.is_file_backed();
 
@@ -819,8 +824,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 for (uint32_t s = active_slots; s < n_slots; ++s) {
                     const int32_t gid = slot_to_expert_[s];
                     if (gid >= 0) {
-                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
-                                                           S::kExpertSlotBytes);
+                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * el.slot_bytes,
+                                                           el.slot_bytes);
                     }
                 }
             }
@@ -829,9 +834,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             for (uint32_t s = active_slots; s < n_slots; ++s) {
                 const int32_t gid = slot_to_expert_[s];
                 if (gid >= 0) {
-                    const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-                    uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                    restore_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
+                    const uint64_t exp_off = static_cast<uint64_t>(gid) * el.slot_bytes;
+                    uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * el.slot_bytes;
+                    restore_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
                 }
             }
             if (!restore_copies.empty()) {
@@ -880,7 +885,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         std::vector<uint32_t> cand_nonres;
         cand_nonres.reserve(S::kTotalExperts);
         for (uint32_t g = 0; g < S::kTotalExperts; ++g) {
-            if (expert_to_slot_[g] < 0 && expert_lrfu_[g] > 0.0f) cand_nonres.push_back(g);
+            if (expert_to_slot_[g] < 0 && !w_->is_expert_cpu_only(g) && expert_lrfu_[g] > 0.0f) cand_nonres.push_back(g);
         }
 
         if (free_slot_cursor_ < n_slots) {
@@ -896,8 +901,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                   [&](uint32_t a, uint32_t b) { return expert_lrfu_[a] > expert_lrfu_[b]; });
                 if (file_backed_experts) {
                     for (uint32_t i = 0u; i < fill_n; ++i) {
-                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(cand_nonres[i]) * S::kExpertSlotBytes,
-                                                           S::kExpertSlotBytes);
+                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(cand_nonres[i]) * el.slot_bytes,
+                                                           el.slot_bytes);
                     }
                 }
                 std::vector<PinnedArena::H2DBatchCopy> fill_copies;
@@ -907,9 +912,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     const uint32_t gid = cand_nonres[i];
                     slot_to_expert_[s] = static_cast<int32_t>(gid);
                     expert_to_slot_[gid] = static_cast<int32_t>(s);
-                    const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-                    uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                    fill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
+                    const uint64_t exp_off = static_cast<uint64_t>(gid) * el.slot_bytes;
+                    uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * el.slot_bytes;
+                    fill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
                 }
                 if (!fill_copies.empty()) {
                     if (!w_->pinned_experts.copy_h2d_batch_async(fill_copies.data(), fill_copies.size(), copy_stream_, rerr))
@@ -926,8 +931,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             }
             if (file_backed_experts) {
                 for (uint32_t i = 0u; i < want_top && active_slots + i < n_slots; ++i) {
-                    w_->pinned_experts.advise_willneed(static_cast<uint64_t>(cand_nonres[i]) * S::kExpertSlotBytes,
-                                                       S::kExpertSlotBytes);
+                    w_->pinned_experts.advise_willneed(static_cast<uint64_t>(cand_nonres[i]) * el.slot_bytes,
+                                                       el.slot_bytes);
                 }
             }
             uint32_t c_idx = 0u;
@@ -937,9 +942,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 const uint32_t gid = cand_nonres[c_idx];
                 slot_to_expert_[s] = static_cast<int32_t>(gid);
                 expert_to_slot_[gid] = static_cast<int32_t>(s);
-                const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-                uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                refill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
+                const uint64_t exp_off = static_cast<uint64_t>(gid) * el.slot_bytes;
+                uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * el.slot_bytes;
+                refill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
             }
             if (!refill_copies.empty()) {
                 if (!w_->pinned_experts.copy_h2d_batch_async(refill_copies.data(), refill_copies.size(), copy_stream_, rerr))
@@ -1307,12 +1312,23 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     std::vector<uint32_t> cpu_ucnt;
     std::vector<uint32_t> cpu_ptok;
     std::vector<float> cpu_pw;
-    if (hybrid_cpu_enabled) {
+    if (hybrid_cpu_enabled || has_sc6_outliers) {
         cpu_slots.reserve(S::kNumExperts);
         cpu_uoff.reserve(S::kNumExperts);
         cpu_ucnt.reserve(S::kNumExperts);
         cpu_ptok.reserve(total_pairs_cap);
         cpu_pw.reserve(total_pairs_cap);
+    }
+    std::array<uint8_t, S::kNumLayers> layer_has_cpu_only{};
+    if (has_sc6_outliers) {
+        for (uint32_t l = 0u; l < S::kNumLayers; ++l) {
+            for (uint32_t e = 0u; e < S::kNumExperts; ++e) {
+                if (w_->is_expert_cpu_only(l * S::kNumExperts + e)) {
+                    layer_has_cpu_only[l] = 1u;
+                    break;
+                }
+            }
+        }
     }
 
     void* ev_h2d[kMaxStageBufs] = {promo_ring_[0].ev_done, promo_ring_[1].ev_done, promo_ring_[2].ev_done,
@@ -1369,8 +1385,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (file_backed_experts) {
             // --expert-store mmap (MADV_RANDOM): queue readahead for the whole wave before the copies fault it in.
             for (uint32_t j = 0; j < count; ++j) {
-                w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gids[j]) * S::kExpertSlotBytes,
-                                                   S::kExpertSlotBytes);
+                w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gids[j]) * el.slot_bytes,
+                                                   el.slot_bytes);
             }
         }
         PinnedArena::H2DBatchCopy copies[kStageHalf];
@@ -1380,9 +1396,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             uint32_t run_end = i + 1u;
             while (run_end < count && gids[run_end] == gids[run_end - 1u] + 1u) ++run_end;
             const uint32_t run_len = run_end - i;
-            const uint64_t bytes = static_cast<uint64_t>(run_len) * S::kExpertSlotBytes;
-            const uint64_t off0 = static_cast<uint64_t>(gids[i]) * S::kExpertSlotBytes;
-            uint8_t* dst = dst_base + static_cast<uint64_t>(i) * S::kExpertSlotBytes;
+            const uint64_t bytes = static_cast<uint64_t>(run_len) * el.slot_bytes;
+            const uint64_t off0 = static_cast<uint64_t>(gids[i]) * el.slot_bytes;
+            uint8_t* dst = dst_base + static_cast<uint64_t>(i) * el.slot_bytes;
             copies[n_copies++] = PinnedArena::H2DBatchCopy{dst, off0, bytes};
             total_streamed_bytes += bytes;
             i = run_end;
@@ -1403,14 +1419,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (chunk_idx >= 2u) {
                 if (!cuda_event_sync(ev_bounce[half], err)) return false;
             }
-            uint8_t* hb = h_promo_bounce_ + static_cast<size_t>(half) * kBounceHalf * S::kExpertSlotBytes;
+            uint8_t* hb = h_promo_bounce_ + static_cast<size_t>(half) * kBounceHalf * el.slot_bytes;
             for (uint32_t j = 0u; j < n; ++j) {
-                const uint64_t exp_off = static_cast<uint64_t>(gids[i + j]) * S::kExpertSlotBytes;
-                std::memcpy(hb + static_cast<size_t>(j) * S::kExpertSlotBytes,
-                            host_base + exp_off, S::kExpertSlotBytes);
+                const uint64_t exp_off = static_cast<uint64_t>(gids[i + j]) * el.slot_bytes;
+                std::memcpy(hb + static_cast<size_t>(j) * el.slot_bytes,
+                            host_base + exp_off, el.slot_bytes);
             }
-            const size_t cbytes = static_cast<size_t>(n) * S::kExpertSlotBytes;
-            uint8_t* dst = dst_base + static_cast<size_t>(i) * S::kExpertSlotBytes;
+            const size_t cbytes = static_cast<size_t>(n) * el.slot_bytes;
+            uint8_t* dst = dst_base + static_cast<size_t>(i) * el.slot_bytes;
             if (!cuda_copy_h2d_async(dst, hb, cbytes, copy_stream_, err)) return false;
             if (!cuda_event_record(ev_bounce[half], copy_stream_, err)) return false;
             total_streamed_bytes += cbytes;
@@ -1467,7 +1483,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     const bool use_fp4_tc = !pf_f32 && (batch >= 1024u) && ops::prefill_fp4_tc_enabled();
     const bool use_fp4_2term =
-        use_fp4_tc && ops::moe_prefill_fp4_2term_enabled() &&
+        use_fp4_tc && !el.sc6 && ops::moe_prefill_fp4_2term_enabled() &&
         ((S::kHiddenSize & 127u) == 0u) && ((S::kMoeInter & 127u) == 0u) &&
         (ops::nvfp4_2term_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20)) &&
         (ops::nvfp4_2term_inter_scratch_bytes(kMaxWavePairs, S::kMoeInter, 1024u) <= (32ull << 20));
@@ -1499,8 +1515,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     auto build_layer_prefetch_plan = [&](uint32_t layer_idx, LayerPrefetchPlan& out) {
         out.layer_pinned = w_->pinned_experts.is_range_fully_pinned(
-            static_cast<uint64_t>(layer_idx) * S::kNumExperts * S::kExpertSlotBytes,
-            static_cast<uint64_t>(S::kNumExperts) * S::kExpertSlotBytes);
+            static_cast<uint64_t>(layer_idx) * S::kNumExperts * el.slot_bytes,
+            static_cast<uint64_t>(S::kNumExperts) * el.slot_bytes);
         out.layer_hybrid_cpu =
             hybrid_cpu_enabled && !(env_cpu_share < 0.0f && out.layer_pinned && use_fp4_tc && batch >= 1024u);
         out.use_bounce = (!out.layer_pinned && can_unpinned_bounce);
@@ -1521,6 +1537,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         bool any_warm_score = false;
         for (uint32_t e = 0; e < S::kNumExperts; ++e) {
             const uint32_t gid = layer_idx * S::kNumExperts + e;
+            if (w_->is_expert_cpu_only(gid)) continue;
             const int32_t slot = expert_to_slot_[gid];
             if (slot >= 0 && static_cast<uint32_t>(slot) < active_slots) continue;
             nonres_e[n_nonres++] = e;
@@ -1579,7 +1596,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             if (cur_plan.use_bounce) {
                 uint64_t bounce_bytes = 0u;
                 for (uint32_t b_idx = 0u; b_idx < layer_pref_bufs; ++b_idx) {
-                    bounce_bytes += static_cast<uint64_t>(pref_n[b_idx]) * S::kExpertSlotBytes;
+                    bounce_bytes += static_cast<uint64_t>(pref_n[b_idx]) * el.slot_bytes;
                 }
                 if (bounce_bytes > 0u) {
                     total_streamed_bytes += bounce_bytes;
@@ -1607,15 +1624,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                     }
                                 }
                                 uint8_t* hb = h_promo_bounce_ +
-                                              static_cast<size_t>(half) * kBounceHalf * S::kExpertSlotBytes;
+                                              static_cast<size_t>(half) * kBounceHalf * el.slot_bytes;
                                 for (uint32_t j = 0u; j < n; ++j) {
                                     const uint64_t exp_off =
-                                        static_cast<uint64_t>(pref_gids[b_idx][i + j]) * S::kExpertSlotBytes;
-                                    std::memcpy(hb + static_cast<size_t>(j) * S::kExpertSlotBytes,
-                                                host_base + exp_off, S::kExpertSlotBytes);
+                                        static_cast<uint64_t>(pref_gids[b_idx][i + j]) * el.slot_bytes;
+                                    std::memcpy(hb + static_cast<size_t>(j) * el.slot_bytes,
+                                                host_base + exp_off, el.slot_bytes);
                                 }
-                                const size_t cbytes = static_cast<size_t>(n) * S::kExpertSlotBytes;
-                                uint8_t* dst = dst_base + static_cast<size_t>(i) * S::kExpertSlotBytes;
+                                const size_t cbytes = static_cast<size_t>(n) * el.slot_bytes;
+                                uint8_t* dst = dst_base + static_cast<size_t>(i) * el.slot_bytes;
                                 if (!cuda_copy_h2d_async(dst, hb, cbytes, copy_stream_, bounce_pref_err)) {
                                     bounce_pref_ok = false;
                                     return;
@@ -2634,13 +2651,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         // Mega-Batch Layerwise Hybrid CPU + GPU Streaming MoE!
         const auto tm0 = pf_t0();
         // Only run standalone F32->BF16 conversion on sm_61 FP32 hybrid CPU (non-pf_f32 already emitted it fused above!).
-        if (pf_f32 && layer_hybrid_cpu) {
+        const bool need_cpu_d2h = layer_hybrid_cpu || (layer_has_cpu_only[l] != 0u && h_prefill_cpu_mixed_ != nullptr);
+        if (pf_f32 && need_cpu_d2h) {
             if (!blas_.convert_f32_to_bf16(d_m_mixed, d_m_mixed_bf16, batch * S::kHiddenSize, stream_, err)) return fail();
         }
 
         // Start async BF16 D2H of d_m_mixed_bf16 on idle commit_stream_ (2x smaller PCIe transfer, overlaps Router + Shared!)
         bool d2h_mixed_in_flight = false;
-        if (layer_hybrid_cpu) {
+        if (need_cpu_d2h) {
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return fail();
             if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return fail();
             if (!cuda_copy_d2h_async(h_prefill_cpu_mixed_, d_m_mixed_bf16,
@@ -2834,6 +2852,31 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         uint8_t is_cpu_miss[S::kNumExperts]{};
         uint32_t n_cpu_exps = 0u;
         uint32_t cpu_total_pairs = 0u;
+        cpu_slots.clear();
+        cpu_uoff.clear();
+        cpu_ucnt.clear();
+        cpu_ptok.clear();
+        cpu_pw.clear();
+        if (layer_has_cpu_only[l] != 0u && host_base != nullptr) {
+            for (uint32_t e = 0u; e < S::kNumExperts; ++e) {
+                const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
+                if (cnt == 0u) continue;
+                const uint32_t gid = l * S::kNumExperts + e;
+                if (!w_->is_expert_cpu_only(gid)) continue;
+                is_cpu_miss[e] = 1u;
+                prompt_hits[gid] += static_cast<float>(cnt);
+                expert_session_hits_[gid] += static_cast<double>(cnt);
+                stats_.expert_cache_misses += cnt;
+                cpu_slots.push_back(host_base + static_cast<uint64_t>(gid) * el.slot_bytes);
+                cpu_uoff.push_back(cpu_total_pairs);
+                cpu_ucnt.push_back(cnt);
+                cpu_ptok.insert(cpu_ptok.end(), exp_toks[e].begin(), exp_toks[e].end());
+                cpu_pw.insert(cpu_pw.end(), exp_ws[e].begin(), exp_ws[e].end());
+                cpu_total_pairs += cnt;
+                ++n_cpu_exps;
+                ++total_cpu_miss_exps;
+            }
+        }
         if (layer_hybrid_cpu) {
             struct MissCand {
                 uint32_t cnt;
@@ -2843,6 +2886,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             uint32_t n_miss_cands = 0u;
             uint32_t resident_pairs = 0u;
             for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                if (is_cpu_miss[e]) continue;
                 const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
                 if (cnt == 0u) continue;
                 const uint32_t gid = l * S::kNumExperts + e;
@@ -2867,13 +2911,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     sorted_cnts.data(), n_miss_cands, batch, resident_pairs, env_cpu_share,
                     /*fp4_tc_active=*/use_fp4_tc, /*experts_pinned=*/layer_pinned,
                     /*s57_cpu_pace=*/s57_pace_on ? s57_pacer.pace_scale : 1.0f);
-                n_cpu_exps = split.cpu_experts;
-                cpu_slots.clear();
-                cpu_uoff.clear();
-                cpu_ucnt.clear();
-                cpu_ptok.clear();
-                cpu_pw.clear();
-                for (uint32_t i = 0u; i < n_cpu_exps; ++i) {
+                const uint32_t n_split_cpu = split.cpu_experts;
+                for (uint32_t i = 0u; i < n_split_cpu; ++i) {
                     const uint32_t e = miss_cands[i].e;
                     const uint32_t cnt = miss_cands[i].cnt;
                     const uint32_t gid = l * S::kNumExperts + e;
@@ -2881,11 +2920,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     prompt_hits[gid] += static_cast<float>(cnt);
                     expert_session_hits_[gid] += static_cast<double>(cnt);
                     stats_.expert_cache_misses += cnt;
-                    cpu_slots.push_back(host_base + static_cast<uint64_t>(gid) * S::kExpertSlotBytes);
+                    cpu_slots.push_back(host_base + static_cast<uint64_t>(gid) * el.slot_bytes);
                     if (file_backed_experts) {
                         // --expert-store mmap: queue async readahead for CPU-routed prefill misses before GPU waves run.
-                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
-                                                           S::kExpertSlotBytes);
+                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * el.slot_bytes,
+                                                           el.slot_bytes);
                     }
                     cpu_uoff.push_back(cpu_total_pairs);
                     cpu_ucnt.push_back(cnt);
@@ -2893,7 +2932,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     cpu_pw.insert(cpu_pw.end(), exp_ws[e].begin(), exp_ws[e].end());
                     cpu_total_pairs += cnt;
                 }
-                total_cpu_miss_exps += n_cpu_exps;
+                n_cpu_exps += n_split_cpu;
+                total_cpu_miss_exps += n_split_cpu;
                 total_gpu_miss_exps += split.gpu_experts;
             }
         }
@@ -2939,7 +2979,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     cur.u0 = u_cur;
                     cur.p0 = p_cur;
                 }
-                h_all_slots[u_cur] = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
+                h_all_slots[u_cur] = cache_base + static_cast<uint64_t>(slot) * el.slot_bytes;
                 h_all_uoff[u_cur] = cur.np;  // 0-based within this wave's pair slice!
                 h_all_ucnt[u_cur] = cnt;
                 std::memcpy(h_all_ptok + p_cur, exp_toks[e].data(), cnt * sizeof(uint32_t));
@@ -3001,7 +3041,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     cur.first_for_buf = false;
                     cur.h2d_enqueued = true;
                 }
-                h_all_slots[u_cur] = d_stage[b_idx] + static_cast<uint64_t>(pi) * S::kExpertSlotBytes;
+                h_all_slots[u_cur] = d_stage[b_idx] + static_cast<uint64_t>(pi) * el.slot_bytes;
                 h_all_uoff[u_cur] = cur.np;
                 h_all_ucnt[u_cur] = cnt;
                 std::memcpy(h_all_ptok + p_cur, exp_toks[e].data(), cnt * sizeof(uint32_t));
@@ -3056,7 +3096,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     const uint32_t slot_pos = local_ord[oi];
                     const uint32_t e = cur.gids[slot_pos] - l * S::kNumExperts;
                     const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
-                    h_all_slots[u_cur] = d_stage[cur.stage_buf] + static_cast<uint64_t>(slot_pos) * S::kExpertSlotBytes;
+                    h_all_slots[u_cur] = d_stage[cur.stage_buf] + static_cast<uint64_t>(slot_pos) * el.slot_bytes;
                     h_all_uoff[u_cur] = local_np;
                     h_all_ucnt[u_cur] = cnt;
                     std::memcpy(h_all_ptok + p_cur, exp_toks[e].data(), cnt * sizeof(uint32_t));
@@ -3163,10 +3203,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                          d_all_ptok + w.p0, d_all_pw + w.p0,
                                                          d_m_mixed, d_m_x_q8, d_m_x_sc, d_m_inter_q8, d_m_inter_sc, d_m_block_out,
                                                          batch, S::kHiddenSize, S::kMoeInter,
-                                                         S::kGateDataOff, S::kGateScaleOff,
-                                                         S::kUpDataOff, S::kUpScaleOff,
-                                                         S::kDownDataOff, S::kDownScaleOff,
-                                                         S::kMetaOff, stream_, err,
+                                                         el.gate_data_off, el.gate_scale_off,
+                                                         el.up_data_off, el.up_scale_off,
+                                                         el.down_data_off, el.down_scale_off,
+                                                         el.meta_off, stream_, err,
                                                          /*zero_out=*/!out_zeroed,
                                                          /*x_q8_ready=*/x_q8_ready)) {
                     return false;
@@ -3181,10 +3221,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         d_all_ptok + w.p0, d_all_pw + w.p0,
                         d_m_mixed, d_m_block_out,
                         batch, S::kHiddenSize, S::kMoeInter,
-                        S::kGateDataOff, S::kGateScaleOff,
-                        S::kUpDataOff, S::kUpScaleOff,
-                        S::kDownDataOff, S::kDownScaleOff,
-                        S::kMetaOff, stream_, err,
+                        el.gate_data_off, el.gate_scale_off,
+                        el.up_data_off, el.up_scale_off,
+                        el.down_data_off, el.down_scale_off,
+                        el.meta_off, stream_, err,
                         /*zero_out=*/!out_zeroed,
                         /*gate_softcap=*/0.0f,
                         /*up_softcap=*/0.0f,
@@ -3204,10 +3244,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         d_all_ptok + w.p0, d_all_pw + w.p0,
                         d_m_mixed, d_m_block_out,
                         batch, S::kHiddenSize, S::kMoeInter,
-                        S::kGateDataOff, S::kGateScaleOff,
-                        S::kUpDataOff, S::kUpScaleOff,
-                        S::kDownDataOff, S::kDownScaleOff,
-                        S::kMetaOff, stream_, err,
+                        el.gate_data_off, el.gate_scale_off,
+                        el.up_data_off, el.up_scale_off,
+                        el.down_data_off, el.down_scale_off,
+                        el.meta_off, stream_, err,
                         /*zero_out=*/!out_zeroed,
                         /*gate_softcap=*/0.0f,
                         /*up_softcap=*/0.0f,
@@ -3225,10 +3265,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                   d_all_ptok + w.p0, d_all_pw + w.p0,
                                                   d_m_mixed, d_m_moe_inter, d_m_block_out,
                                                   batch, S::kHiddenSize, S::kMoeInter,
-                                                  S::kGateDataOff, S::kGateScaleOff,
-                                                  S::kUpDataOff, S::kUpScaleOff,
-                                                  S::kDownDataOff, S::kDownScaleOff,
-                                                  S::kMetaOff, stream_, err,
+                                                  el.gate_data_off, el.gate_scale_off,
+                                                  el.up_data_off, el.up_scale_off,
+                                                  el.down_data_off, el.down_scale_off,
+                                                  el.meta_off, stream_, err,
                                                   /*zero_out=*/!out_zeroed,
                                                   /*x_f16_dev=*/d_m_mixed_f16,
                                                   /*x_f16_ready=*/x_f16_ready,
@@ -3351,10 +3391,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                   cpu_ptok.data(), cpu_pw.data(), cpu_total_pairs,
                                                   h_prefill_cpu_mixed_, h_prefill_cpu_out_,
                                                   batch, S::kHiddenSize, S::kMoeInter,
-                                                  S::kGateDataOff, S::kGateScaleOff,
-                                                  S::kUpDataOff, S::kUpScaleOff,
-                                                  S::kDownDataOff, S::kDownScaleOff,
-                                                  S::kMetaOff);
+                                                  el.gate_data_off, el.gate_scale_off,
+                                                  el.up_data_off, el.up_scale_off,
+                                                  el.down_data_off, el.down_scale_off,
+                                                  el.meta_off);
             if (time_cpu) {
                 const double c_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
                 if (profile_) pf_cpu_moe_ms += c_ms;
@@ -3473,10 +3513,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         std::vector<uint32_t> cand_nonres;
         cand_nonres.reserve(S::kTotalExperts);
         for (uint32_t g = 0; g < S::kTotalExperts; ++g) {
-            if (expert_to_slot_[g] < 0 && expert_lrfu_[g] > 0.0f) cand_nonres.push_back(g);
+            if (expert_to_slot_[g] < 0 && !w_->is_expert_cpu_only(g) && expert_lrfu_[g] > 0.0f) cand_nonres.push_back(g);
         }
 
-        const uint64_t borrow_byte_off = static_cast<uint64_t>(n_slots - n_borrow) * S::kExpertSlotBytes;
+        const uint64_t borrow_byte_off = static_cast<uint64_t>(n_slots - n_borrow) * el.slot_bytes;
         const uint64_t taps_lo = (drafter_ && keep_taps > 0u) ? (borrow_byte_off + L.off_taps) : 0ull;
         const uint64_t taps_hi = (drafter_ && keep_taps > 0u)
             ? (taps_lo + static_cast<uint64_t>(keep_taps) * NT * S::kHiddenSize * sizeof(float))
@@ -3489,15 +3529,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         auto push_slot_copy = [&](uint32_t s, uint32_t gid) {
             slot_to_expert_[s] = static_cast<int32_t>(gid);
             expert_to_slot_[gid] = static_cast<int32_t>(s);
-            const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-            const uint64_t s_lo = static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-            const uint64_t s_hi = s_lo + S::kExpertSlotBytes;
+            const uint64_t exp_off = static_cast<uint64_t>(gid) * el.slot_bytes;
+            const uint64_t s_lo = static_cast<uint64_t>(s) * el.slot_bytes;
+            const uint64_t s_hi = s_lo + el.slot_bytes;
             uint8_t* dst_vram = cache_base + s_lo;
             const bool overlaps_taps = (taps_hi > taps_lo) && (s_lo < taps_hi) && (s_hi > taps_lo);
             if (overlaps_taps) {
-                late_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
+                late_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
             } else {
-                early_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
+                early_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
             }
         };
 
@@ -3724,7 +3764,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                                     !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
                 rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61());
+                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
@@ -3974,7 +4014,6 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
                                 VisionEmbeddingBatch& out,
                                 std::string& err,
                                 bool allow_npu) {
-    using S = Qwen4A3BShape;
     out = VisionEmbeddingBatch{};
     if (images.empty()) return true;
     if (!vision_.is_available()) {
@@ -3995,8 +4034,9 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
     uint32_t total_patches = 0;
     for (const auto& im : images) total_patches += im.grid.num_patches();
     const uint64_t need_bytes = vision_.estimate_workspace_bytes(total_patches);
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
     const uint32_t n_slots = active_expert_slots_;
-    const uint32_t n_borrow = static_cast<uint32_t>((need_bytes + S::kExpertSlotBytes - 1ull) / S::kExpertSlotBytes);
+    const uint32_t n_borrow = static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
 
     // Drain any in-flight promotions before touching tail expert slots!
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
@@ -4020,8 +4060,8 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
 
     if (cache_base != nullptr && host_base != nullptr && n_borrow + 64u <= n_slots) {
         const uint32_t active_slots = n_slots - n_borrow;
-        uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * S::kExpertSlotBytes;
-        const uint64_t borrow_bytes = static_cast<uint64_t>(n_borrow) * S::kExpertSlotBytes;
+        uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * slot_bytes;
+        const uint64_t borrow_bytes = static_cast<uint64_t>(n_borrow) * slot_bytes;
 
         const bool ok = vision_.encode_images(images, out, &blas_, stream_, copy_stream_, borrow_base, borrow_bytes, err);
 
@@ -4032,17 +4072,17 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
             for (uint32_t s = active_slots; s < n_slots; ++s) {
                 const int32_t gid = slot_to_expert_[s];
                 if (gid >= 0) {
-                    w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * S::kExpertSlotBytes,
-                                                       S::kExpertSlotBytes);
+                    w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * slot_bytes,
+                                                       slot_bytes);
                 }
             }
         }
         for (uint32_t s = active_slots; s < n_slots; ++s) {
             const int32_t gid = slot_to_expert_[s];
             if (gid >= 0) {
-                const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-                uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * S::kExpertSlotBytes;
-                if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, rerr)) {
+                const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
+                uint8_t* dst_vram = cache_base + static_cast<uint64_t>(s) * slot_bytes;
+                if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, slot_bytes, copy_stream_, rerr)) {
                     restore_ok = false;
                     break;
                 }
@@ -4144,7 +4184,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                                     !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
                 rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61());
+                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
@@ -4233,7 +4273,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     uint64_t max_px_cap = std::min<uint64_t>(vcfg.max_pixels, ctx_tok_budget * px_per_tok);
     // Keep peak vision workspace comfortably inside borrowed VRAM (up to ~4 MP / 4096 vision tokens per request)
     const uint64_t avail_vram = (active_expert_slots_ > 128u)
-        ? (static_cast<uint64_t>(active_expert_slots_ - 64u) * Qwen4A3BShape::kExpertSlotBytes)
+        ? (static_cast<uint64_t>(active_expert_slots_ - 64u) * w_->expert_layout.slot_bytes)
         : (256ull << 20);
     // ~42 KB/patch + 164 MiB weights/workspace -> derive safe total patch budget
     const uint64_t usable_act = (avail_vram > (180ull << 20)) ? (avail_vram - (180ull << 20)) : (64ull << 20);

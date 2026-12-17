@@ -792,14 +792,17 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
         if (!std::isfinite(s) || s < 0.0f) s = 0.0f;
     }
 
-    // Sort all 10,240 experts by descending historical frequency
-    std::vector<uint32_t> order(S::kTotalExperts);
-    std::iota(order.begin(), order.end(), 0u);
+    // Sort all 10,240 experts by descending historical frequency (skipping rare SC6 CPU-only outliers!)
+    std::vector<uint32_t> order;
+    order.reserve(S::kTotalExperts);
+    for (uint32_t gid = 0; gid < S::kTotalExperts; ++gid) {
+        if (!w_->is_expert_cpu_only(gid)) order.push_back(gid);
+    }
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return scores[a] > scores[b]; });
 
     const uint32_t n_slots = active_expert_slots_;
     uint32_t to_load = 0;
-    while (to_load < n_slots && to_load < S::kTotalExperts && scores[order[to_load]] > 0.0f) ++to_load;
+    while (to_load < n_slots && to_load < order.size() && scores[order[to_load]] > 0.0f) ++to_load;
     if (to_load == 0) return true;
 
     const float max_sc = scores[order[0]];
@@ -825,6 +828,7 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
 
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
 
     // --expert-store mmap (MADV_RANDOM): pipeline readahead with a bounded sliding window (~54 MiB)
     // so large warm caches do not over-prefetch and evict early pages before the copy loop reaches them.
@@ -833,8 +837,8 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     if (file_backed) {
         const uint32_t init_n = std::min(to_load, kWarmLookahead);
         for (uint32_t slot = 0; slot < init_n; ++slot) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
+                                               slot_bytes);
         }
     }
 
@@ -843,22 +847,22 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     uint32_t bounce_seq = 0u;
     for (uint32_t slot = 0; slot < to_load; ++slot) {
         if (file_backed && slot + kWarmLookahead < to_load) {
-            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(order[slot + kWarmLookahead]) * slot_bytes,
+                                               slot_bytes);
         }
         const uint32_t gid = order[slot];
-        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
         const uint8_t* src_host = host_base + exp_off;
-        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(slot) * S::kExpertSlotBytes;
-        if (w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes)) {
-            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, S::kExpertSlotBytes, copy_stream_, err)) return false;
+        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+        if (w_->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes)) {
+            if (!w_->pinned_experts.copy_h2d_async(dst_vram, exp_off, slot_bytes, copy_stream_, err)) return false;
         } else {
             auto& ps = promo_ring_[bounce_seq % kPromoRing];
             if (bounce_seq >= kPromoRing) {
                 if (!cuda_event_sync(ps.ev_done, err)) return false;
             }
-            std::memcpy(ps.h_bounce, src_host, S::kExpertSlotBytes);
-            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, S::kExpertSlotBytes, copy_stream_, err)) return false;
+            std::memcpy(ps.h_bounce, src_host, slot_bytes);
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, copy_stream_, err)) return false;
             if (!cuda_event_record(ps.ev_done, copy_stream_, err)) return false;
             ++bounce_seq;
         }
@@ -869,8 +873,8 @@ bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, u
     // B5: Free duplicate OS page cache for all VRAM-resident experts (~5.45 GiB on 16 GB laptops).
     if (file_backed) {
         for (uint32_t slot = 0; slot < to_load; ++slot) {
-            w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(order[slot]) * S::kExpertSlotBytes,
-                                               S::kExpertSlotBytes);
+            w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(order[slot]) * slot_bytes,
+                                               slot_bytes);
         }
     }
     free_slot_cursor_ = to_load;
@@ -1124,7 +1128,7 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
             const uint32_t cnt = static_cast<uint32_t>(log.miss_cnt[i]);
             expert_lrfu_[gid] += static_cast<float>(static_cast<double>(lrfu_sublinear_weight(cnt)) * scale);
 
-            if (active_expert_slots_ < S::kTopK || expert_to_slot_[gid] >= 0) continue;
+            if (active_expert_slots_ < S::kTopK || expert_to_slot_[gid] >= 0 || (w_ && w_->is_expert_cpu_only(gid))) continue;
             const uint32_t prev_step = expert_last_miss_step_[gid];
             expert_last_miss_step_[gid] = cur_step;
             const uint32_t steps_since =
@@ -1213,7 +1217,8 @@ void Qwen4Engine::seed_promo_backlog(const std::vector<float>& prompt_hits) {
     std::vector<uint32_t> cand;
     cand.reserve(512u);
     for (uint32_t g = 0u; g < S::kTotalExperts; ++g) {
-        if (expert_to_slot_[g] < 0 && g < prompt_hits.size() && prompt_hits[g] > 0.0f && expert_lrfu_[g] > 0.0f) {
+        if (expert_to_slot_[g] < 0 && !(w_ && w_->is_expert_cpu_only(g)) &&
+            g < prompt_hits.size() && prompt_hits[g] > 0.0f && expert_lrfu_[g] > 0.0f) {
             cand.push_back(g);
         }
     }
@@ -1231,6 +1236,7 @@ void Qwen4Engine::publish_in_place_promos() {
     using S = Qwen4A3BShape;
     if (in_place_round_promos_.empty()) return;
     const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
+    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
     for (const auto& pp : in_place_round_promos_) {
         promo_queued_bit_[pp.expert_gid] = 0;
         miss_seen_bit_[pp.expert_gid] = 0;
@@ -1243,8 +1249,8 @@ void Qwen4Engine::publish_in_place_promos() {
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
-                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * S::kExpertSlotBytes,
-                                                   S::kExpertSlotBytes);
+                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
+                                                   slot_bytes);
             }
         }
     }
@@ -1269,6 +1275,7 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
         return true;
     }
     const bool file_backed = (w_ != nullptr && w_->pinned_experts.is_file_backed());
+    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
     for (const auto& pp : pending_round_promos_) {
         if (pp.vram_slot < active_expert_slots_) {
             slot_to_expert_[pp.vram_slot] = static_cast<int32_t>(pp.expert_gid);
@@ -1279,8 +1286,8 @@ bool Qwen4Engine::drain_round_promotions(bool blocking, std::string& err) {
             heap_push(pp.vram_slot);
             device_expert_map_dirty_ = true;
             if (file_backed) {
-                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * S::kExpertSlotBytes,
-                                                   S::kExpertSlotBytes);
+                w_->pinned_experts.advise_dontneed(static_cast<uint64_t>(pp.expert_gid) * slot_bytes,
+                                                   slot_bytes);
             }
         }
     }
@@ -1374,6 +1381,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
                                           : (severe_spike ? 1.02f : 1.05f);
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
+    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
 
     bool waited_stream = false;
     uint32_t launched = 0u;
@@ -1386,9 +1394,9 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         size_t adv_n = 0u;
         for (size_t qi = 0; qi < active_q.size() && adv_n < kMmapLookahead; ++qi) {
             const uint32_t g = active_q[qi];
-            if (expert_to_slot_[g] < 0) {
-                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(g) * S::kExpertSlotBytes,
-                                                           S::kExpertSlotBytes);
+            if (expert_to_slot_[g] < 0 && !w_->is_expert_cpu_only(g)) {
+                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(g) * slot_bytes,
+                                                           slot_bytes);
                 ++adv_n;
             }
         }
@@ -1398,21 +1406,21 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
     for (size_t qi = 0; qi < active_q.size(); ++qi) {
         const uint32_t gid = active_q[qi];
         if (launched >= max_burst) break;
-        if (expert_to_slot_[gid] >= 0) {
+        if (expert_to_slot_[gid] >= 0 || w_->is_expert_cpu_only(gid)) {
             promo_queued_bit_[gid] = 0;
             continue;
         }
 
         if (file_backed && qi + kMmapLookahead < active_q.size()) {
             const uint32_t fg = active_q[qi + kMmapLookahead];
-            if (expert_to_slot_[fg] < 0) {
-                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(fg) * S::kExpertSlotBytes,
-                                                           S::kExpertSlotBytes);
+            if (expert_to_slot_[fg] < 0 && !w_->is_expert_cpu_only(fg)) {
+                w_->pinned_experts.advise_willneed_if_cold(static_cast<uint64_t>(fg) * slot_bytes,
+                                                           slot_bytes);
             }
         }
 
-        const uint64_t exp_off = static_cast<uint64_t>(gid) * S::kExpertSlotBytes;
-        const bool exp_pinned = w_->pinned_experts.is_range_fully_pinned(exp_off, S::kExpertSlotBytes);
+        const uint64_t exp_off = static_cast<uint64_t>(gid) * slot_bytes;
+        const bool exp_pinned = w_->pinned_experts.is_range_fully_pinned(exp_off, slot_bytes);
         uint32_t ring_idx = 0u;
         if (!exp_pinned) {
             bool found_ring = false;
@@ -1483,16 +1491,16 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
             if (!cuda_stream_wait_event(copy_stream_, ev_promo_wait_, err)) { finalize_queue(true); return false; }
             waited_stream = true;
         }
-        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * S::kExpertSlotBytes;
+        uint8_t* dst_vram = cache_base + static_cast<uint64_t>(victim) * slot_bytes;
         if (exp_pinned) {
-            pinned_batch.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, S::kExpertSlotBytes});
+            pinned_batch.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, slot_bytes});
         } else {
             auto& ps = promo_ring_[ring_idx];
             if (bounce_seq >= kPromoRing) {
                 if (!cuda_event_sync(ps.ev_done, err)) { finalize_queue(true); return false; }
             }
-            std::memcpy(ps.h_bounce, host_base + exp_off, S::kExpertSlotBytes);
-            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, S::kExpertSlotBytes, copy_stream_, err)) {
+            std::memcpy(ps.h_bounce, host_base + exp_off, slot_bytes);
+            if (!cuda_copy_h2d_async(dst_vram, ps.h_bounce, slot_bytes, copy_stream_, err)) {
                 finalize_queue(true);
                 return false;
             }

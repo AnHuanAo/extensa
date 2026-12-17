@@ -280,7 +280,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t drafter_num_taps,
                                                     bool hybrid_cpu_enabled = false,
                                                     uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
-                                                    bool pf_f32 = false);
+                                                    bool pf_f32 = false,
+                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes);
 
 struct PrefillMoeSplit {
     uint32_t cpu_experts{0u};
@@ -708,7 +709,7 @@ private:
                                     std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false,
-                                   uint16_t* mixed_f16_out = nullptr);
+                                   uint16_t* mixed_f16_out = nullptr, bool inject_ready = false);
     bool resolve_and_run_moe(uint32_t layer_idx, std::string& err);
     bool resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode = false,
                                    bool pre_moe_graphed = false, bool mlp_x_f16_ready = false);
@@ -1201,6 +1202,10 @@ private:
     std::vector<uint64_t> ple_cache_tags_;
     std::vector<uint8_t> ple_cache_data_;
     std::vector<uint8_t> ple_mega_buf_;
+
+    // Wave 2: Exact Clustered Cauchy-Schwarz lm_head index (~9 MiB VRAM, allocated before expert cache)
+    ops::Q6LmHeadClusterIndex lmhead_cluster_idx_{};
+    VramArena lmhead_cluster_scratch_vram_;
 
     // Reusable host logits buffer (only used when temperature > 0)
     std::vector<float> h_logits_;

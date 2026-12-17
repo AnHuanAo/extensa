@@ -2577,9 +2577,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 const int32_t chosen_id = dist_ids[pick];
                 out_tokens[p] = chosen_id;
                 if (out_probs != nullptr) {
-                    // Strictly causal entropy-calibrated expected acceptance alpha_hat(H_p) (0% TVD lookahead bias,
-                    // matching CPU selector; bit 2 restores legacy non-causal exp(s_lp[pick]) only when all Wave 2 levers are off).
-                    out_probs[p] = (!legacy_noncausal_probs || kcand32 || p0_kcand40 || slot_shaping || online_bias_on)
+                    // Preserve Wave 1 adaptive V=4..8 calibration (exp(s_lp[pick])) unless EXTENSA_CAUSAL_ALPHA_FIX=1
+                    // or kcand32=1 explicitly requests alpha_hat (DEAD_ENDS.md #12).
+                    out_probs[p] = (!legacy_noncausal_probs || kcand32)
                                        ? alpha_hat
                                        : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
                 }
@@ -2678,7 +2678,11 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                             const uint32_t orig_i = orig_map[pick];
                             s_node_tok[c] = chosen_id;
                             out_tokens[d_idx] = chosen_id;
-                            if (out_probs != nullptr) out_probs[d_idx] = alpha_hat;
+                            if (out_probs != nullptr) {
+                                out_probs[d_idx] = (!legacy_noncausal_probs || kcand32)
+                                                       ? alpha_hat
+                                                       : expf(fminf(0.0f, s_lp[min(orig_i, eff_k - 1u)]));
+                            }
                             if (out_conf != nullptr) out_conf[d_idx] = qk_probs[pick];
                             if (out_conf_exp != nullptr) {
                                 float q2 = 0.0f;
@@ -3547,6 +3551,56 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                  R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                  has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
                                  hidden, hc, eps);
+}
+
+__global__ void __launch_bounds__(64, 4)
+topk_vals_to_logprobs_kernel(float* __restrict__ vals,
+                             float* __restrict__ out_lse,
+                             uint32_t k) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    float* r = vals + static_cast<size_t>(row) * k;
+    __shared__ float s_v[64];
+    float v = (tid < k) ? r[tid] : -1e30f;
+    if (tid < 64u) s_v[tid] = v;
+    __syncthreads();
+
+    float mx = -1e30f;
+    if (tid == 0u) {
+        for (uint32_t i = 0u; i < k; ++i) mx = fmaxf(mx, s_v[i]);
+        double sum = 0.0;
+        for (uint32_t i = 0u; i < k; ++i) sum += exp(static_cast<double>(s_v[i] - mx));
+        const float lse = mx + static_cast<float>(log(fmax(sum, 1e-30)));
+        s_v[63] = lse;
+        if (out_lse != nullptr) out_lse[row] = lse;
+    }
+    (void) lane;
+    __syncthreads();
+    if (tid < k) {
+        r[tid] = v - s_v[63];
+    }
+}
+
+bool topk_vals_to_logprobs(float* vals_inplace_dev,
+                           float* out_lse_dev,
+                           uint32_t batch,
+                           uint32_t k,
+                           void* stream,
+                           std::string& err) {
+    if (batch == 0u || k == 0u) return true;
+    if (k > 63u) {
+        err = "topk_vals_to_logprobs requires k <= 63";
+        return false;
+    }
+    topk_vals_to_logprobs_kernel<<<batch, 64u, 0, static_cast<cudaStream_t>(stream)>>>(
+        vals_inplace_dev, out_lse_dev, k);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("topk_vals_to_logprobs: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace extensa::models::qwen4_moe::dflash2_kernels

@@ -4,6 +4,7 @@
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
 #include "extensa/ops/fp8_pack.hpp"
+#include "extensa/ops/gemv.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -254,6 +255,7 @@ bool no_det_branch_b_stoch_enabled();  // EXTENSA_NO_DET_BRANCH_B_STOCH (default
 bool dual_shaping_ema_enabled();       // EXTENSA_DUAL_SHAPING_EMA (default 1): 7-warp EMA alongside DRAFT_SHAPING=1
 bool suffix_stoch_guard_enabled();     // EXTENSA_SUFFIX_STOCH_GUARD (default 1): guard T>0 suffix hijack + isolate cost model
 bool ple_early_submit_enabled();       // EXTENSA_PLE_EARLY_SUBMIT (default 1): async PLE io_uring submit before Layer 0
+bool df2_specvocab_enabled();          // EXTENSA_DF2_SPECVOCAB (default 0): use Clustered CS SpecVocab for DFlash2 draft lm_head
 
 class DFlash2Drafter {
 public:
@@ -368,6 +370,10 @@ public:
 
     // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + dynamic 1024-token supplement (64 specials + 1024 context).
     void set_draft_vocab_limit(uint32_t limit);
+    void set_lmhead_cluster_index(const ops::Q6LmHeadClusterIndex* idx, void* scratch_dev) {
+        lmhead_cluster_idx_ = idx;
+        lmhead_cluster_scratch_dev_ = scratch_dev;
+    }
     uint32_t draft_vocab_limit() const { return draft_vocab_limit_; }
     void reset_supplement();
     void add_supplement_tokens(const int32_t* ids, uint32_t count);
@@ -408,6 +414,7 @@ private:
         uint32_t row0_k_cand{0u};
         bool fused_commit{false};
         bool tree_mode{false};
+        bool specvocab{false};
     };
 
     DFlash2Config cfg_{};
@@ -515,6 +522,8 @@ private:
     const void* mask_init_emb_key_{nullptr};
     uint32_t draft_vocab_limit_{kDefaultDraftVocabLimit};  // Pruned [0..40960) + dynamic 1024-token supplement
     float* d_sp_logits_{nullptr};                          // [block, kMaxSuppTokens] dynamic supplement logits scratch
+    const ops::Q6LmHeadClusterIndex* lmhead_cluster_idx_{nullptr};
+    void* lmhead_cluster_scratch_dev_{nullptr};
 
     // Phase 10A online cost models & Phase 10B opt-in re-anchor / Markov Branch-B continuation state
     SpecCostModel cost_model_greedy_{};
@@ -843,6 +852,14 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                        void* stream,
                                        std::string& err,
                                        bool cpu_out_f16 = false);
+
+// Convert per-row top-K raw logits into normalized top-K log-probabilities + optional log-sum-exp (for SpecVocab).
+bool topk_vals_to_logprobs(float* vals_inplace_dev,
+                           float* out_lse_dev,
+                           uint32_t batch,
+                           uint32_t k,
+                           void* stream,
+                           std::string& err);
 
 }  // namespace dflash2_kernels
 

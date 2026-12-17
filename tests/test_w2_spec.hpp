@@ -137,15 +137,27 @@ inline void test_w2_env_toggles_and_slot_shaping() {
         EnvGuard g8("EXTENSA_MOE_TAIL_MASK", nullptr);
         EnvGuard g9("EXTENSA_MOE_TAIL_TAU", nullptr);
 
+        EXTENSA_ASSERT(!df2_p0_kcand40_enabled());
+        EXTENSA_ASSERT(!df2_slot_shaping_enabled());
+        EXTENSA_ASSERT(!causal_6p2_tree_enabled());
+        EXTENSA_ASSERT(std::fabs(causal_6p2_entropy_thresh() - 2.0f) < 1e-6f);
+        EXTENSA_ASSERT(!online_spec_bias_enabled());
+        EXTENSA_ASSERT(std::fabs(online_spec_alpha() - 0.35f) < 1e-6f);
+        EXTENSA_ASSERT(sam_shadow_view_enabled());
+        EXTENSA_ASSERT(!moe_tail_mask_enabled());
+        EXTENSA_ASSERT(std::fabs(moe_tail_mask_tau() - 0.10f) < 1e-6f);
+    }
+    {
+        EnvGuard g1("EXTENSA_DF2_P0_KCAND40", "1");
+        EnvGuard g2("EXTENSA_DF2_SLOT_SHAPING", "1");
+        EnvGuard g3("EXTENSA_CAUSAL_6P2_TREE", "1");
+        EnvGuard g5("EXTENSA_ONLINE_SPEC_BIAS", "1");
+        EnvGuard g8("EXTENSA_MOE_TAIL_MASK", "1");
         EXTENSA_ASSERT(df2_p0_kcand40_enabled());
         EXTENSA_ASSERT(df2_slot_shaping_enabled());
         EXTENSA_ASSERT(causal_6p2_tree_enabled());
-        EXTENSA_ASSERT(std::fabs(causal_6p2_entropy_thresh() - 2.0f) < 1e-6f);
         EXTENSA_ASSERT(online_spec_bias_enabled());
-        EXTENSA_ASSERT(std::fabs(online_spec_alpha() - 0.35f) < 1e-6f);
-        EXTENSA_ASSERT(sam_shadow_view_enabled());
         EXTENSA_ASSERT(moe_tail_mask_enabled());
-        EXTENSA_ASSERT(std::fabs(moe_tail_mask_tau() - 0.10f) < 1e-6f);
     }
     {
         EnvGuard g1("EXTENSA_DF2_P0_KCAND40", "0");

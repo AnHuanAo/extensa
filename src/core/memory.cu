@@ -1556,14 +1556,7 @@ bool l2_pin_enabled() {
     if (const char* env = std::getenv("EXTENSA_L2_PIN"); env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    // Default ON on Blackwell (cc >= 10 / sm_120a, 32 MB L2); opt-in via EXTENSA_L2_PIN=1 on Ampere/Ada/Hopper.
-    int dev = 0;
-    int cc_major = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-        return cc_major >= 10;
-    }
-    (void) cudaGetLastError();
+    // Culled to default OFF after live RTX 5060 A/B/B/A (+0.14 ms/r at 4 MiB; DEAD_ENDS.md #25).
     return false;
 }
 

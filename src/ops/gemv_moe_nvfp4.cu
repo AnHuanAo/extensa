@@ -4515,7 +4515,7 @@ int moe_stream8_wave_align_mode() {
         if (v == 2) return 2;
         return 1;
     }
-    return 1;
+    return 0;
 }
 }  // namespace
 

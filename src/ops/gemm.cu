@@ -4586,11 +4586,52 @@ constexpr int kOptScABytes = kOptTM * (kOptBK / 16);  // 1024 B
 constexpr int kOptScWBytes = kOptTN * (kOptBK / 16);  // 1024 B
 #endif
 
+inline bool w2_is_sc6_scale_layout(uint32_t hidden_size,
+                                   uint32_t inter_size,
+                                   uint64_t gate_scale_off,
+                                   uint64_t up_data_off,
+                                   uint64_t up_scale_off,
+                                   uint64_t down_data_off,
+                                   uint64_t down_scale_off,
+                                   uint64_t meta_off) {
+    if (((hidden_size >> 4) & 3u) != 0u || ((inter_size >> 4) & 3u) != 0u) return false;
+    const uint64_t gu_u8 = static_cast<uint64_t>(inter_size) * (hidden_size >> 4);
+    const uint64_t dn_u8 = static_cast<uint64_t>(hidden_size) * (inter_size >> 4);
+    const uint64_t gu_sc6 = (gu_u8 * 3ull) >> 2;
+    const uint64_t dn_sc6 = (dn_u8 * 3ull) >> 2;
+    const uint64_t gu_sc6_aln = (gu_sc6 + 255ull) & ~255ull;
+    const uint64_t dn_sc6_aln = (dn_sc6 + 255ull) & ~255ull;
+    return (up_data_off > gate_scale_off) && (down_data_off > up_scale_off) && (meta_off > down_scale_off) &&
+           ((up_data_off - gate_scale_off) < gu_u8) && ((up_data_off - gate_scale_off) >= gu_sc6) &&
+           ((up_data_off - gate_scale_off) <= gu_sc6_aln) &&
+           ((down_data_off - up_scale_off) < gu_u8) && ((down_data_off - up_scale_off) >= gu_sc6) &&
+           ((down_data_off - up_scale_off) <= gu_sc6_aln) &&
+           ((meta_off - down_scale_off) < dn_u8) && ((meta_off - down_scale_off) >= dn_sc6) &&
+           ((meta_off - down_scale_off) <= dn_sc6_aln);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+__device__ __forceinline__ uint32_t w2_sc6_load_4_u32(const uint8_t* p3, uint32_t base_u8) {
+    const uint32_t w24 = static_cast<uint32_t>(__ldg(p3))
+                       | (static_cast<uint32_t>(__ldg(p3 + 1u)) << 8)
+                       | (static_cast<uint32_t>(__ldg(p3 + 2u)) << 16);
+    const uint32_t p = (w24 & 0x3Fu)
+                     | (((w24 >> 6) & 0x3Fu) << 8)
+                     | (((w24 >> 12) & 0x3Fu) << 16)
+                     | (((w24 >> 18) & 0x3Fu) << 24);
+    return p + base_u8 * 0x01010101u;
+}
+
+__device__ __forceinline__ uint2 w2_sc6_load_8_u2(const uint8_t* p6, uint32_t base_u8) {
+    return make_uint2(w2_sc6_load_4_u32(p6, base_u8), w2_sc6_load_4_u32(p6 + 3u, base_u8));
+}
+#endif
+
 // 1-Term Blackwell sm_120a mxf4nvf4 Grouped Gate+Up+SwiGLU+Fused Quantize (TM=128, TN=128, BK=128, 2 CTAs/SM):
 // - 2x weight reuse over TM=64; 32 OMMAs per warp per barrier (256 OMMAs/CTA/barrier)!
 // - Exact GPU tile table: 0 empty CTAs, uniform cnt >= 1 handling (no small-cnt F16 fallback!).
 // - ldmatrix.x4/x2 + L2 Evict::first weights + opaque register pin + 2-half zero-extra-SMEM epilogue!
-template <bool HasSoftcap>
+template <bool HasSoftcap, bool Sc6 = false>
 __global__ void __launch_bounds__(256, 2)
 wgemm_nvfp4_1term_gate_up_kernel(const uint8_t* const* __restrict__ unique_slots,
                                  const uint32_t* __restrict__ pair_tok,
@@ -4658,13 +4699,17 @@ wgemm_nvfp4_1term_gate_up_kernel(const uint8_t* const* __restrict__ unique_slots
 
     const uint32_t code_row = opaque_u32(hidden_size >> 1);
     const uint32_t scale_row = opaque_u32(hidden_size >> 4);
+    const uint32_t scale_row_sc6 = opaque_u32(((hidden_size >> 4) * 3u) >> 2);
     const int ks_total = static_cast<int>(hidden_size >> 7);
 
     const uint8_t* slot = unique_slots[u_idx];
+    const uint32_t sc6_bases = Sc6 ? *reinterpret_cast<const uint32_t*>(slot + meta_off + 28u) : 0u;
+    const uint32_t g_base = sc6_bases & 0xFFu;
+    const uint32_t u_base = (sc6_bases >> 8) & 0xFFu;
     const uint8_t* wg_tile = slot + gate_data_off + static_cast<size_t>(m0) * code_row;
     const uint8_t* wu_tile = slot + up_data_off + static_cast<size_t>(m0) * code_row;
-    const uint8_t* sg_tile = slot + gate_scale_off + static_cast<size_t>(m0) * scale_row;
-    const uint8_t* su_tile = slot + up_scale_off + static_cast<size_t>(m0) * scale_row;
+    const uint8_t* sg_tile = slot + gate_scale_off + static_cast<size_t>(m0) * (Sc6 ? scale_row_sc6 : scale_row);
+    const uint8_t* su_tile = slot + up_scale_off + static_cast<size_t>(m0) * (Sc6 ? scale_row_sc6 : scale_row);
 
     const int ar = tid >> 2;  // 0..63
     const int ac = tid & 3;   // 0..3
@@ -4693,10 +4738,20 @@ wgemm_nvfp4_1term_gate_up_kernel(const uint8_t* const* __restrict__ unique_slots
                            (tid < n) ? 8 : 0);
         } else if (tid < 192) {
             const int r = tid - 128;
-            moe2_cp_async8(scws + r * 8, sg_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+            if constexpr (Sc6) {
+                *reinterpret_cast<uint2*>(scws + r * 8) =
+                    w2_sc6_load_8_u2(sg_tile + static_cast<size_t>(r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u, g_base);
+            } else {
+                moe2_cp_async8(scws + r * 8, sg_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+            }
         } else {
             const int r = tid - 192;
-            moe2_cp_async8(scws + (r + 64) * 8, su_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+            if constexpr (Sc6) {
+                *reinterpret_cast<uint2*>(scws + (r + 64) * 8) =
+                    w2_sc6_load_8_u2(su_tile + static_cast<size_t>(r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u, u_base);
+            } else {
+                moe2_cp_async8(scws + (r + 64) * 8, su_tile + static_cast<size_t>(r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+            }
         }
         moe2_cp_commit();
     };
@@ -4855,6 +4910,7 @@ wgemm_nvfp4_1term_gate_up_kernel(const uint8_t* const* __restrict__ unique_slots
 }
 
 // 1-Term Blackwell sm_120a mxf4nvf4 Grouped Down + Coalesced float2 Atomic Accumulate (TM=128, TN=128, BK=128):
+template <bool Sc6 = false>
 __global__ void __launch_bounds__(256, 2)
 wgemm_nvfp4_1term_down_accum_kernel(const uint8_t* const* __restrict__ unique_slots,
                                     const uint32_t* __restrict__ pair_tok,
@@ -4920,11 +4976,14 @@ wgemm_nvfp4_1term_down_accum_kernel(const uint8_t* const* __restrict__ unique_sl
 
     const uint32_t code_row = opaque_u32(inter_size >> 1);
     const uint32_t scale_row = opaque_u32(inter_size >> 4);
+    const uint32_t scale_row_sc6 = opaque_u32(((inter_size >> 4) * 3u) >> 2);
     const uint32_t num_k64 = opaque_u32(inter_size >> 6);
     const int ks_total = static_cast<int>(inter_size >> 7);
 
+    const uint32_t sc6_bases = Sc6 ? *reinterpret_cast<const uint32_t*>(slot + meta_off + 28u) : 0u;
+    const uint32_t d_base = (sc6_bases >> 16) & 0xFFu;
     const uint8_t* w_code_tile = slot + down_data_off + static_cast<size_t>(n0) * code_row;
-    const uint8_t* w_scale_tile = slot + down_scale_off + static_cast<size_t>(n0) * scale_row;
+    const uint8_t* w_scale_tile = slot + down_scale_off + static_cast<size_t>(n0) * (Sc6 ? scale_row_sc6 : scale_row);
 
     const int ar = tid >> 2;  // 0..63
     const int ac = tid & 3;   // 0..3
@@ -4955,8 +5014,13 @@ wgemm_nvfp4_1term_down_accum_kernel(const uint8_t* const* __restrict__ unique_sl
             moe2_cp_async8(&smem.pipe.s2_blk[stage][tid][0],
                            inter_s2_blk + static_cast<size_t>(sc_a_p) * num_k64 + static_cast<size_t>(ks) * 2u, sb);
         } else {
-            moe2_cp_async8(scws + sc_w_r * 8,
-                           w_scale_tile + static_cast<size_t>(sc_w_r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+            if constexpr (Sc6) {
+                *reinterpret_cast<uint2*>(scws + sc_w_r * 8) =
+                    w2_sc6_load_8_u2(w_scale_tile + static_cast<size_t>(sc_w_r) * scale_row_sc6 + static_cast<size_t>(ks) * 6u, d_base);
+            } else {
+                moe2_cp_async8(scws + sc_w_r * 8,
+                               w_scale_tile + static_cast<size_t>(sc_w_r) * scale_row + static_cast<size_t>(ks) * 8u, 8);
+            }
         }
         moe2_cp_commit();
     };
@@ -5283,7 +5347,7 @@ bool prefill_hc_qmma_sf_enabled() {
         if (std::atoi(env_v) == 0) return false;
         return query_device_cc() >= 89;
     }
-    return query_device_cc() >= 120;  // Default ON on Blackwell sm_120a!
+    return false;  // Culled to default OFF after live 9.36K A/B/B/A (+15 ms / -40.4 tok/s; DEAD_ENDS.md #29).
 }
 
 bool hc_up_mix_quant_prefill_qmma_sf(const Fp8Matrix& up,
@@ -5446,15 +5510,34 @@ bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
 
     const uint32_t grid_gu = (inter_size >> 6) * max_tiles;
     const bool has_softcap = (gate_softcap > 0.0f || up_softcap > 0.0f);
-    if (has_softcap) {
-        wgemm_nvfp4_1term_gate_up_kernel<true><<<grid_gu, 256u, 0, cs>>>(
+    const bool use_sc6 = w2_is_sc6_scale_layout(hidden_size, inter_size,
+                                                gate_scale_off, up_data_off, up_scale_off,
+                                                down_data_off, down_scale_off, meta_off);
+    if (use_sc6) {
+        if (has_softcap) {
+            wgemm_nvfp4_1term_gate_up_kernel<true, true><<<grid_gu, 256u, 0, cs>>>(
+                unique_slots_dev, pair_tok_dev, tiles_dev, tiles_n_dev,
+                x_c, x_s, x_s2, inter_c, inter_s, inter_s2_blk,
+                hidden_size, inter_size,
+                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
+                gate_softcap, up_softcap);
+        } else {
+            wgemm_nvfp4_1term_gate_up_kernel<false, true><<<grid_gu, 256u, 0, cs>>>(
+                unique_slots_dev, pair_tok_dev, tiles_dev, tiles_n_dev,
+                x_c, x_s, x_s2, inter_c, inter_s, inter_s2_blk,
+                hidden_size, inter_size,
+                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
+                0.0f, 0.0f);
+        }
+    } else if (has_softcap) {
+        wgemm_nvfp4_1term_gate_up_kernel<true, false><<<grid_gu, 256u, 0, cs>>>(
             unique_slots_dev, pair_tok_dev, tiles_dev, tiles_n_dev,
             x_c, x_s, x_s2, inter_c, inter_s, inter_s2_blk,
             hidden_size, inter_size,
             gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
             gate_softcap, up_softcap);
     } else {
-        wgemm_nvfp4_1term_gate_up_kernel<false><<<grid_gu, 256u, 0, cs>>>(
+        wgemm_nvfp4_1term_gate_up_kernel<false, false><<<grid_gu, 256u, 0, cs>>>(
             unique_slots_dev, pair_tok_dev, tiles_dev, tiles_n_dev,
             x_c, x_s, x_s2, inter_c, inter_s, inter_s2_blk,
             hidden_size, inter_size,
@@ -5468,10 +5551,17 @@ bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
     }
 
     const uint32_t grid_dn = (hidden_size >> 7) * max_tiles;
-    wgemm_nvfp4_1term_down_accum_kernel<<<grid_dn, 256u, 0, cs>>>(
-        unique_slots_dev, pair_tok_dev, pair_w_dev, tiles_dev, tiles_n_dev,
-        inter_c, inter_s, inter_s2_blk, out_dev, hidden_size, inter_size,
-        down_data_off, down_scale_off, meta_off);
+    if (use_sc6) {
+        wgemm_nvfp4_1term_down_accum_kernel<true><<<grid_dn, 256u, 0, cs>>>(
+            unique_slots_dev, pair_tok_dev, pair_w_dev, tiles_dev, tiles_n_dev,
+            inter_c, inter_s, inter_s2_blk, out_dev, hidden_size, inter_size,
+            down_data_off, down_scale_off, meta_off);
+    } else {
+        wgemm_nvfp4_1term_down_accum_kernel<false><<<grid_dn, 256u, 0, cs>>>(
+            unique_slots_dev, pair_tok_dev, pair_w_dev, tiles_dev, tiles_n_dev,
+            inter_c, inter_s, inter_s2_blk, out_dev, hidden_size, inter_size,
+            down_data_off, down_scale_off, meta_off);
+    }
     ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("wgemm_nvfp4_1term_down_accum_kernel: ") + cudaGetErrorString(ce);

@@ -9231,7 +9231,7 @@ bool redux_f32_enabled() {
     if (ov >= 0) return ov != 0;
     const char* env = std::getenv("EXTENSA_REDUX_F32");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return current_device_cc() >= 120;
+    return false;
 }
 
 void redux_f32_set_override(int mode) {
@@ -9243,7 +9243,7 @@ bool lmhead_cluster_enabled() {
     if (ov >= 0) return ov != 0;
     const char* env = std::getenv("EXTENSA_LMHEAD_CLUSTER");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
+    return false;
 }
 
 void lmhead_cluster_set_override(int mode) {
@@ -9255,7 +9255,7 @@ bool hc_wave_align_enabled() {
     if (ov >= 0) return ov != 0;
     const char* env = std::getenv("EXTENSA_HC_WAVE_ALIGN");
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return current_device_cc() >= 120;
+    return false;
 }
 
 void hc_wave_align_set_override(int mode) {

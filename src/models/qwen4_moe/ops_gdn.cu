@@ -3708,7 +3708,7 @@ bool gdn_fuse_tail_norm_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    return true;
+    return false;
 }
 
 void gdn_fuse_tail_norm_set_override(int mode) {

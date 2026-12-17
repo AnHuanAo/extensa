@@ -139,6 +139,75 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
 - **Root Cause:** On 8 GB VRAM, every sacrificed expert slot raises CPU MoE misses while NVFP4+INT8 DFlash2 already matches FP8+FP16 acceptance within noise.
 - **Rule:** Keep default `EXTENSA_DF2_NVFP4_ALL=1` and `EXTENSA_DF2_KV_INT8=1` (`3,252` VRAM slots).
 
+## 19. Clustered Cauchy-Schwarz `lm_head` (`EXTENSA_LMHEAD_CLUSTER=1`) & Draft `SpecVocab` (`EXTENSA_DF2_SPECVOCAB=1`) on Live 248K `T>0`
+
+- **Idea:** Partition `lm_head` (`V=248,320, H=2048`) into `C=4096` INT8 clusters with provable Cauchy-Schwarz residual radii (`9.0 MiB` VRAM, `2.61×` synthetic microbench) for target `T>0` top-K and DFlash2 `SpecVocab` draft `lm_head` (`sh/w2-lmhead-cluster`).
+- **Observed Result:** On live RTX 5060 35B `T=0.7`, `EXTENSA_LMHEAD_CLUSTER=1` regressed **`+1.27 ms/r`** on Creative (`16.88 → 18.15 ms/r`, `107.42 → 93.34 tok/s`), **`+1.54 ms/r`** on Coding (`18.57 → 20.11 ms/r`), and cost **`-6` VRAM slots** (`3,346 → 3,340`). Adding `EXTENSA_DF2_SPECVOCAB=1` regressed an additional **`+1.52 ms/r`** (`18.15 → 19.67 ms/r`).
+- **Root Cause:** Real Qwen4-35B `lm_head` weights have large intra-cluster residual L2 radii at `C=4096`, inflating surviving cluster counts at `B=8, top_k=40..64`, while non-permuted scatter reads break GDDR7 coalescing vs the sequential persistent Q6 top-K kernel (`1.56 ms/r`). For DFlash2, the frequency-sorted `40,960 + 1,024` shortlist already runs in `~0.15 ms`.
+- **Rule:** Keep `EXTENSA_LMHEAD_CLUSTER=0` and `EXTENSA_DF2_SPECVOCAB=0` (opt-in) by default.
+
+## 20. `DownPar=1` Wave-Aligned `stream8` Down (`EXTENSA_MOE_S8_WAVE_ALIGN=1`) on Live 35B Decode
+
+- **Idea:** Change `nvfp4_grouped_down_stream8` from `DownPar=4` (512 thr, 2.46 waves) to `DownPar=1` (128 thr, 1-wave fit) to eliminate 26-SM wave quantization (`sh/w2-sc6-cpu`).
+- **Observed Result:** Standalone `U=8, B=1` microbench won `+8.7%`, but live 35B deterministic `T=0` `A/B/B/A` regressed **`+0.67 ms/r`** (`17.65 → 18.31 ms/r`, `-14.94 tok/s`).
+- **Root Cause:** On live batched decode (`U=12..18`, `B=4..8`), `DownPar=1` reduces per-CTA parallel expert throughput and increases CTA scheduling / activation reload overhead compared to `DownPar=4`.
+- **Rule:** Keep `EXTENSA_MOE_S8_WAVE_ALIGN=0` (`DownPar=4`) by default (keeping the `STACK:0` spill fix in `gate_up_stream8`).
+
+## 21. Single-Pass `K=4+3` AVX2 Microkernel (`EXTENSA_CPU_K43_MICRO=1`) on Live Hybrid Decode
+
+- **Idea:** Use a fused 1-pass `K=4+(K-4)` AVX2 microkernel for `K=5..8` CPU MoE misses (`+7.7%` vs Wave 1 in cold 108 MiB `K=7` synthetic sweep, `sh/w2-sc6-cpu`).
+- **Observed Result:** Live 35B deterministic `T=0` `A/B/B/A` regressed **`+0.40 ms/r`** (`17.43 → 17.83 ms/r`, `-6.09 tok/s`).
+- **Root Cause:** Live speculative decode misses are dominated by `K <= 4` and small `K=5..6` groups where the larger `K=4+3` code/register footprint increases front-end / spill pressure on hybrid Arrow Lake-H cores vs Wave 1's compact `K=2..4` passes.
+- **Rule:** Keep `EXTENSA_CPU_K43_MICRO=0` (opt-in) by default.
+
+## 22. Fused GDN Tail Norm-Gate (`EXTENSA_GDN_FUSE_TAIL_NORM=1`) via Cross-CTA Atomic Arrival
+
+- **Idea:** Fuse `gdn_out_norm_gate_v2` into `gdn_recurrent_window_f16` epilogue using `atom.acq_rel.gpu` last-CTA arrival + `ld.global.cg` (`-30` launches/r, `sh/w2-lmhead-cluster`).
+- **Observed Result:** Live 35B deterministic `T=0` `A/B/B/A` regressed **`+0.37 ms/r`** (`17.36 → 17.73 ms/r`, `-8.09 tok/s`).
+- **Root Cause:** Cross-CTA atomic synchronization and uncached `ld.global.cg` reloads across 4 CTAs/head stall the tail warp longer than launching the 100%-occupancy standalone `gdn_out_norm_gate_v2` (`0.055 ms` for 30L).
+- **Rule:** Keep `EXTENSA_GDN_FUSE_TAIL_NORM=0` (opt-in) by default.
+
+## 23. Blackwell `redux.sync.max.u32` Float-Isomorphism Warp Reductions (`EXTENSA_REDUX_F32=1`)
+
+- **Idea:** Replace 5-step `shfl_xor` FP32 warp max reductions with IEEE-754 float↔u32 order-isomorphic `redux.sync.max.u32` (`1.36×` standalone microbench, `sh/w2-lmhead-cluster`).
+- **Observed Result:** Live 35B deterministic `T=0` `A/B/B/A` regressed **`+0.29 ms/r`** (`17.50 → 17.79 ms/r`).
+- **Root Cause:** On `sm_120a` (which lacks native `redux.f32`), the bit-flip `u32` sign-mask conversion instructions before and after `redux.sync.max.u32` add register/ALU overhead in hot kernels that outweighs saving 4 warp shuffles.
+- **Rule:** Keep `EXTENSA_REDUX_F32=0` (opt-in) by default.
+
+## 24. Blackwell L2 Persistence Pinning (`EXTENSA_L2_PIN=1`) for Decode Activation Arena
+
+- **Idea:** Pin the `~4.5 MiB` decode activation arena via `cudaAccessPolicyWindow` inside RTX 5060's 32 MiB L2 (`sh/w2-sc6-cpu`).
+- **Observed Result:** Live 35B deterministic `T=0` `A/B/B/A` regressed **`+0.14 ms/r`** at `4 MiB` (`17.55 → 17.70 ms/r`) and Creative was neutral/worse at `8 MiB`.
+- **Root Cause:** Reserving a persistent L2 partition reduces available dynamic L2 capacity for streaming Q6/NVFP4 weights and KV pages without measurably improving hits on activations that already stay hot in L2 naturally.
+- **Rule:** Keep `EXTENSA_L2_PIN=0` (opt-in) by default.
+
+## 25. 78-CTA Wave-Aligned `hc_up` (`EXTENSA_HC_WAVE_ALIGN=1`)
+
+- **Idea:** Change decode `hc_up` from 64 CTAs to `3 * 26 = 78` CTAs (`-0.007 ms/r` standalone, `sh/w2-lmhead-cluster`).
+- **Observed Result:** Neutral/slight regression on live 35B (`+0.03 ms/r` `T=0`, `+0.19 ms/r` Creative).
+- **Rule:** Keep `EXTENSA_HC_WAVE_ALIGN=0` (opt-in) by default.
+
+## 26. `p=0 k_cand=40` Bilinear Expansion (`EXTENSA_DF2_P0_KCAND40=1`) & Causal `5+2` Tree (`EXTENSA_CAUSAL_6P2_TREE=1`)
+
+- **Idea:** Expand DFlash2 `p=0` bilinear scoring from 16→40 candidates and branch to a `5+2` SpecTr-GBV tree when `H_0 > 2.0` (`sh/w2-spec-creative`).
+- **Observed Result:** After fixing the `alpha_hat` `V=8` inflation bug, `EXTENSA_DF2_P0_KCAND40=1` regressed **`-3.56 tok/s`** on Creative (`107.20 → 103.64`) and **`-10.48 tok/s`** on Coding when stacked with `DF2_SLOT_SHAPING`; `EXTENSA_CAUSAL_6P2_TREE=1` regressed **`-3.44 tok/s` (`+1.13 ms/r`)** on Creative (`16.42 → 17.55 ms/r`, lifting `AL` only `+0.06` while forcing `V=8` on high-entropy rounds).
+- **Root Cause:** On high-entropy creative prose (`H_0 > 2.0`), paying `+1.13 ms/r` to verify 8 tree nodes beats neither linear adaptive `V` nor `v0.7.3`'s `0.60 / 0.90` draft shaping; widening `p=0` to 40 candidates dilutes probability mass on short turns.
+- **Rule:** Keep `EXTENSA_DF2_P0_KCAND40=0` and `EXTENSA_CAUSAL_6P2_TREE=0` (opt-in) by default.
+
+## 27. `T_hc=512` Fused `QMMA.SF` Prefill `hc.up` (`EXTENSA_PREFILL_HC_QMMA_SF=1`) on Cold 9.36K Prefill
+
+- **Idea:** Replace `cublasLt` FP8 `hc.up` with a custom `T_hc=512` `BM=128, BD=32` `QMMA.SF` fused `hc.up` kernel (`1.76×` standalone L2-hot microbench, `sh/w2-prefill-prefix`).
+- **Observed Result:** Live 9.36K 35B prefill `A/B/B/A` regressed **`+15.0 ms` (`-40.4 tok/s`)** (`1.835s / 5100.1 → 1.850s / 5059.8 tok/s`).
+- **Root Cause:** Same power-capped cold-L2 40-layer phenomenon as Dead End #10: `cublasLt` FP8 heuristics outperform the custom fused `hc.up` schedule on live streaming 9.36K prefill.
+- **Rule:** Keep `EXTENSA_PREFILL_HC_QMMA_SF=0` (opt-in) by default (while keeping `EXTENSA_PREFILL_MOE_OPT=1`, which delivered `-70.0 ms` / `+192.0 tok/s` on the exact same 9.36K A/B/B/A!).
+
+## 28. Stochastic Spec-Shaping Perturbations (`EXTENSA_ONLINE_SPEC_BIAS`, `EXTENSA_MOE_TAIL_MASK`, `EXTENSA_DF2_SLOT_SHAPING`)
+
+- **Idea:** Layer 32 KB `OnlineSPEC` acceptance bias, lossless MoE tail masking (`tau=0.10`), and monotonic per-slot shaping on top of `v0.7.3`'s `0.60 / 0.90` `EXTENSA_DRAFT_SHAPING=1` (`sh/w2-spec-creative`).
+- **Observed Result:** While isolated 2-run `T=0.7` probes showed trajectory variance spikes, full stacked 6-prompt and 3-prompt isolation (`CR/CO/C2`) showed every single lever regressed vs `KERNELS_ONLY` (`144.08 tok/s` 3-prompt mean): `+BIAS` `135.85` (`-8.23`), `+TAIL` `131.22` (`-12.86`), `+SHAPING` `138.93` (`-5.15`), all 3 stacked `136.51` (`-7.57`; 6-prompt mean `135.97` vs Wave 1 `148.90`).
+- **Root Cause:** Under stochastic `T=0.7` rejection sampling, perturbing draft logits/tail masks changes the random trajectory and slightly degrades mean `AL` across diverse prompts compared to `v0.7.3`'s tuned `0.60 / 0.90` shaping. Also beware evaluating stochastic spec levers on 1–2 single-prompt runs because rejection-history trajectory drift creates `±10 tok/s` variance.
+- **Rule:** Keep `EXTENSA_ONLINE_SPEC_BIAS=0`, `EXTENSA_MOE_TAIL_MASK=0`, and `EXTENSA_DF2_SLOT_SHAPING=0` (opt-in) by default; always gate stochastic spec levers across >= 6 prompts AND verify `ms/round` on deterministic `T=0`.
+
 ---
 
 ## Logging Future Dead Ends
