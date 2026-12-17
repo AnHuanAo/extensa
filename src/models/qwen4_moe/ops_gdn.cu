@@ -1560,6 +1560,74 @@ __global__ void gdn_out_norm_gate_kernel(const float* __restrict__ attn,
     pdl_trigger();
 }
 
+// Vectorized zero-barrier 1-warp/head float4 GDN output RMSNorm * sigmoid(z) (head_dim == 128).
+// Eliminates both __syncthreads(), SMEM traffic, and scalar 32-bit loads/stores (4x wider 128-bit LDG/STG).
+// Packs 4 warps/CTA (128 threads = 4 heads/CTA) at B>=4 (64 CTAs on 26 SMs -> 4x lower CTA launch overhead)
+// and 1 warp/CTA at B<4 (32..96 CTAs -> full 26-SM coverage!).
+__global__ void __launch_bounds__(128)
+gdn_out_norm_gate_v2_kernel(const float* __restrict__ attn,
+                            const float* __restrict__ z,
+                            const float* __restrict__ gamma,
+                            float* __restrict__ out,
+                            uint32_t total_heads,
+                            float eps) {
+    const uint32_t head_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint32_t lane = threadIdx.x & 31u;  // 0..31 (4 floats/lane = 128 floats/head)
+    // Preload read-only gamma weights before pdl_wait() to hide launch/tail latency.
+    const float4 g = reinterpret_cast<const float4*>(gamma)[lane];
+    pdl_wait();
+    if (head_idx < total_heads) {
+        const size_t base4 = static_cast<size_t>(head_idx) * 32u + lane;
+        const float4 a = reinterpret_cast<const float4*>(attn)[base4];
+        const float4 zv = reinterpret_cast<const float4*>(z)[base4];
+        float sum_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, a.w * a.w)));
+        sum_sq = warp_sum(sum_sq);
+        const float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
+        float4 outv;
+        outv.x = (a.x * inv_rms * g.x) * sigmoidf(zv.x);
+        outv.y = (a.y * inv_rms * g.y) * sigmoidf(zv.y);
+        outv.z = (a.z * inv_rms * g.z) * sigmoidf(zv.z);
+        outv.w = (a.w * inv_rms * g.w) * sigmoidf(zv.w);
+        reinterpret_cast<float4*>(out)[base4] = outv;
+    }
+    pdl_trigger();
+}
+
+static bool use_gdn_norm_v2() {
+    if (const char* env = std::getenv("EXTENSA_GDN_NORM_V2"); env && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+static bool launch_gdn_out_norm_gate(const char* name,
+                                     const float* attn_dev,
+                                     const float* z_dev,
+                                     const float* gamma_dev,
+                                     float* out_dev,
+                                     uint32_t h_v,
+                                     uint32_t head_dim,
+                                     float eps,
+                                     uint32_t batch,
+                                     cudaStream_t cs,
+                                     std::string& err) {
+    if (batch == 0u || h_v == 0u) return true;
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(attn_dev) | reinterpret_cast<uintptr_t>(z_dev) |
+          reinterpret_cast<uintptr_t>(gamma_dev) | reinterpret_cast<uintptr_t>(out_dev)) & 15u) == 0u;
+    if (head_dim == 128u && aligned16 && use_gdn_norm_v2()) {
+        const uint32_t total_heads = h_v * batch;
+        const uint32_t warps_per_cta = (total_heads >= 128u) ? 4u : 1u;
+        const uint32_t grid_x = (total_heads + warps_per_cta - 1u) / warps_per_cta;
+        return pdl_launch(name, err, gdn_out_norm_gate_v2_kernel,
+                          dim3(grid_x), dim3(warps_per_cta * 32u), 0, cs,
+                          attn_dev, z_dev, gamma_dev, out_dev, total_heads, eps);
+    }
+    return pdl_launch(name, err, gdn_out_norm_gate_kernel,
+                      dim3(h_v, batch), dim3(128u), 0, cs,
+                      attn_dev, z_dev, gamma_dev, out_dev, h_v, head_dim, eps);
+}
+
 // Phase 7C: Fused GDN output RMSNorm * sigmoid(z) -> per-token FP8-E4M3 + scale.
 // 1 CTA of 256 threads (8 warps) per token b = blockIdx.x; handles head_dim == 128, h_v <= 32.
 // Keeps gamma[128] and all gated outputs in registers (0 SMEM spills, 100% coalesced loads + uint32 stores).
@@ -3526,9 +3594,8 @@ bool gdn_recurrent_window(float* state_dev,
             }
         }
         if (fuse_norm_gate) {
-            return pdl_launch("gdn_out_norm_gate_4cta", err, gdn_out_norm_gate_kernel,
-                              dim3(h_v, batch), dim3(128u), 0, cs,
-                              raw_dst, z_dev, gamma_dev, out_dev, h_v, 128u, eps);
+            return launch_gdn_out_norm_gate("gdn_out_norm_gate_4cta", raw_dst, z_dev, gamma_dev, out_dev,
+                                            h_v, 128u, eps, batch, cs, err);
         }
         return true;
     }
@@ -3586,9 +3653,8 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
         }
     }
     if (apply_norm_gate) {
-        return pdl_launch("gdn_out_norm_gate_f16", err, gdn_out_norm_gate_kernel,
-                          dim3(h_v, batch), dim3(128u), 0, cs,
-                          raw_dst, z_dev, gamma_dev, out_dev, h_v, 128u, eps);
+        return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
+                                        h_v, 128u, eps, batch, cs, err);
     }
     return true;
 }
@@ -3679,9 +3745,8 @@ bool gdn_recurrent_window_f16_deferred(uint16_t* state_f16_dev,
         }
     }
     if (apply_norm_gate) {
-        return pdl_launch("gdn_out_norm_gate_f16_deferred", err, gdn_out_norm_gate_kernel,
-                          dim3(h_v, batch), dim3(128u), 0, cs,
-                          raw_dst, z_dev, gamma_dev, out_dev, h_v, 128u, eps);
+        return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16_deferred", raw_dst, z_dev, gamma_dev, out_dev,
+                                        h_v, 128u, eps, batch, cs, err);
     }
     return true;
 }
@@ -3799,9 +3864,8 @@ bool gdn_commit_all_layers_f16_inline(uint16_t* state_base_f16_dev,
 bool gdn_out_norm_gate(const float* attn_dev, const float* z_dev, const float* gamma_dev,
                        float* out_dev, uint32_t h_v, uint32_t head_dim, float eps,
                        void* stream, std::string& err, uint32_t batch) {
-    return pdl_launch("gdn_out_norm_gate", err, gdn_out_norm_gate_kernel,
-                      dim3(h_v, batch), dim3(128u), 0, static_cast<cudaStream_t>(stream),
-                      attn_dev, z_dev, gamma_dev, out_dev, h_v, head_dim, eps);
+    return launch_gdn_out_norm_gate("gdn_out_norm_gate", attn_dev, z_dev, gamma_dev, out_dev,
+                                    h_v, head_dim, eps, batch, static_cast<cudaStream_t>(stream), err);
 }
 
 bool gdn_out_norm_gate_to_fp8(const float* attn_dev,
