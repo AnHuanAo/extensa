@@ -6,11 +6,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -66,6 +68,54 @@ bool check_cuda(cudaError_t st, const char* op, std::string& err) {
     err = std::string(op) + " failed: " + cudaGetErrorString(st);
     return false;
 }
+
+#ifndef _WIN32
+void query_pcie_link_sysfs(int device_id, int& out_gen, int& out_width) {
+    out_gen = 0;
+    out_width = 0;
+    if (const char* env = std::getenv("EXTENSA_PCIE_SYSFS"); env != nullptr && env[0] == '0' && env[1] == '\0') {
+        return;
+    }
+    char bus_id[32]{};
+    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device_id) != cudaSuccess || bus_id[0] == '\0') {
+        (void) cudaGetLastError();
+        return;
+    }
+    std::string pci_id(bus_id);
+    for (char& ch : pci_id) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    const std::string base = "/sys/bus/pci/devices/" + pci_id + "/";
+
+    {
+        std::ifstream ifs(base + "current_link_speed");
+        std::string line;
+        if (ifs.is_open() && std::getline(ifs, line)) {
+            char* end = nullptr;
+            const double gts = std::strtod(line.c_str(), &end);
+            if (end != line.c_str() && gts > 0.0) {
+                if (gts >= 60.0) out_gen = 6;
+                else if (gts >= 30.0) out_gen = 5;
+                else if (gts >= 15.0) out_gen = 4;
+                else if (gts >= 7.5) out_gen = 3;
+                else if (gts >= 4.5) out_gen = 2;
+                else if (gts >= 2.0) out_gen = 1;
+            }
+        }
+    }
+    {
+        std::ifstream ifs(base + "current_link_width");
+        std::string line;
+        if (ifs.is_open() && std::getline(ifs, line)) {
+            char* end = nullptr;
+            const long w = std::strtol(line.c_str(), &end, 10);
+            if (end != line.c_str() && w >= 1l && w <= 32l) {
+                out_width = static_cast<int>(w);
+            }
+        }
+    }
+}
+#endif
 }  // namespace
 
 bool cuda_is_healthy() {
@@ -104,6 +154,9 @@ bool query_device_info(int device_id, DeviceInfo& out, std::string& err) {
     out.max_persisting_l2_bytes = static_cast<uint64_t>(prop.persistingL2CacheMaxSize);
     out.pcie_gen = 0;
     out.pcie_width = 0;
+#ifndef _WIN32
+    query_pcie_link_sysfs(device_id, out.pcie_gen, out.pcie_width);
+#endif
     return true;
 }
 
