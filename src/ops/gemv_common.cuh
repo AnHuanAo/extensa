@@ -284,6 +284,36 @@ __device__ __forceinline__ uint32_t ld_coherent_u32(const uint32_t* p) {
 #endif
 }
 
+__device__ __forceinline__ int32_t ld_coherent_i32(const int32_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    int32_t v;
+    asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint16_t ld_coherent_u16(const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint16_t v;
+    asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint64_t ld_coherent_u64(const uint64_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint64_t v;
+    asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
 template <bool StreamHints>
 __device__ __forceinline__ uint64_t stream_evict_policy() {
     if constexpr (StreamHints) {

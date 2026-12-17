@@ -1,4 +1,7 @@
 #include "test_common.hpp"
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "test_w1_cpu.hpp"
+#endif
 
 #include <cstring>
 
@@ -46,6 +49,7 @@ int main(int argc, char** argv) {
     test_stage3_serial_gpu_kernels();
     test_stage4_r4_immutable_conv_ple_and_blas_ws();
     test_stage5_cpu_moe_and_device_plan();
+    extensa::tests::run_w1_cpu_tests_and_microbench();
     test_stage6_sam_v16_and_vram_idx_pool();
     test_top3_vk_igpu_nvfp4_parity();
     test_top3_branching_tree_verify();

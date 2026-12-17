@@ -626,7 +626,8 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
     return true;
 }
 
-bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready) {
+bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready,
+                                            uint16_t* mixed_f16_out) {
     using S = Qwen4A3BShape;
     const float eps = w_->config.rms_norm_eps;
     if (!xn_ready) {
@@ -636,7 +637,7 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
     }
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = std::min<uint32_t>(8u, batch - off);
-        // Fused 4-way Split-K Q6 hc.down + block_inject (68 blocks) + 2-tile 64-block hc.up + silu + pre_gated_mix -> 2 kernels!
+        // Fused 4-way Split-K Q6 hc.down + block_inject (68 blocks) + 2-tile 64/52-block hc.up + silu + pre_gated_mix -> 2 kernels!
         // Uses d_b_hc_gate_ (completely free here!) for the 32 KB split-K partial. Zero d_w_bf16_scratch_ needed!
         if (!ops::hc_read_fused_q6_fp8_batch(hc.down, hc.up,
                                              d_b_xn_ + static_cast<size_t>(off) * S::kHcStreamDim,
@@ -644,14 +645,16 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
                                              d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
                                              b, stream_, err,
                                              has_inject ? hc.block_inject : nullptr,
-                                             has_inject ? (d_b_hc_inject_ + static_cast<size_t>(off) * S::kHcCount) : nullptr)) {
+                                             has_inject ? (d_b_hc_inject_ + static_cast<size_t>(off) * S::kHcCount) : nullptr,
+                                             (mixed_f16_out != nullptr) ? (mixed_f16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr)) {
             return false;
         }
     }
     return true;
 }
 
-bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode, bool pre_moe_graphed) {
+bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, std::string& err, bool verify_mode, bool pre_moe_graphed,
+                                            bool mlp_x_f16_ready) {
     using S = Qwen4A3BShape;
     const auto& lw = w_->layers[layer_idx];
 
@@ -678,8 +681,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
             }
             device_expert_map_dirty_ = false;
         }
+        const uint16_t* router_x_f16 = (mlp_x_f16_ready && !blas_.is_sm61()) ? d_x_bf16_scratch_ : nullptr;
         if (lw.router_gate_q6.blocks != nullptr) {
-            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err)) return false;
+            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err, router_x_f16)) return false;
         } else {
             if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
                 return false;
@@ -712,7 +716,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                                       d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
                                                       reinterpret_cast<uint16_t*>(d_b_tmp512_),
                                                       d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                      d_b_small_b_ + off, b, stream_, err)) {
+                                                      d_b_small_b_ + off, b, stream_, err,
+                                                      /*x_f16_ready=*/mlp_x_f16_ready && !blas_.is_sm61())) {
                 return false;
             }
         }
@@ -789,8 +794,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
 
     if (!pre_moe_graphed) {
         // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE D2H!
+        const uint16_t* router_x_f16 = (mlp_x_f16_ready && !use_sm61_q8) ? d_x_bf16_scratch_ : nullptr;
         if (lw.router_gate_q6.blocks != nullptr) {
-            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err)) return false;
+            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err, router_x_f16)) return false;
         } else {
             if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, err))
                 return false;
@@ -850,7 +856,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                                       d_x_bf16_scratch_ + static_cast<size_t>(off) * S::kHiddenSize,
                                                       reinterpret_cast<uint16_t*>(d_b_tmp512_),
                                                       d_b_tmp2048_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                                      d_b_small_b_ + off, b, stream_, err)) {
+                                                      d_b_small_b_ + off, b, stream_, err,
+                                                      /*x_f16_ready=*/mlp_x_f16_ready && !blas_.is_sm61())) {
                 return false;
             }
         }
@@ -1847,7 +1854,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     return false;
             }
         }
-        if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, rerr, layer_attn_xn_ready)) return false;
+        uint16_t* attn_mixed_f16 = (!use_sm61_q8_g && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
+        if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, rerr, layer_attn_xn_ready, attn_mixed_f16)) return false;
         if (drafter_ && l > 0u) {
             const int slot = drafter_->tap_slot(l - 1u);
             if (slot >= 0) {
@@ -1857,12 +1865,20 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (!lw.is_qsa) {
             const uint32_t gi = layer_gdn_idx[l];
             float* gdn_conv_in = d_verify_gdn_conv_in_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim;
-            if (!ops::gemv_q6_batch(lw.gdn_qkv, d_b_mixed_, gdn_conv_in, batch, stream_, rerr)) return false;
-            if (!ops::gemv_q6_batch(lw.gdn_z, d_b_mixed_, d_b_tmp4096_, batch, stream_, rerr)) return false;
-            if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b, d_b_mixed_,
-                                           d_b_small_a_, d_b_small_b_,
-                                           batch, S::kGdnValHeads, S::kHiddenSize, stream_, rerr)) {
-                return false;
+            if (batch <= 8u) {
+                if (!ops::gemv_q6_gdn_inputs_fused(lw.gdn_qkv, lw.gdn_z, lw.gdn_in_a, lw.gdn_in_b, S::kGdnValHeads,
+                                                   d_b_mixed_, gdn_conv_in, d_b_tmp4096_, d_b_small_a_, d_b_small_b_,
+                                                   batch, stream_, rerr, attn_mixed_f16)) {
+                    return false;
+                }
+            } else {
+                if (!ops::gemv_q6_batch(lw.gdn_qkv, d_b_mixed_, gdn_conv_in, batch, stream_, rerr)) return false;
+                if (!ops::gemv_q6_batch(lw.gdn_z, d_b_mixed_, d_b_tmp4096_, batch, stream_, rerr)) return false;
+                if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b, d_b_mixed_,
+                                               d_b_small_a_, d_b_small_b_,
+                                               batch, S::kGdnValHeads, S::kHiddenSize, stream_, rerr)) {
+                    return false;
+                }
             }
             float* qkv_base = (d_verify_gdn_qkv_ != nullptr)
                                   ? (d_verify_gdn_qkv_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim)
@@ -1913,10 +1929,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!ops::gemv_q6_batch(lw.gdn_out, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
         } else {
             const uint32_t qi = layer_qsa_idx[l];
-            if (!ops::gemv_q6_batch(lw.qsa_q, d_b_mixed_, d_b_tmp8192_, batch, stream_, rerr)) return false;
-            if (!ops::gemv_q6_batch(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_, batch, stream_, rerr)) return false;
-            if (!ops::gemv_q6_batch(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_, batch, stream_, rerr)) return false;
-            if (!ops::gemv_q6_batch(lw.idx_qk, d_b_mixed_, d_b_tmp512_, batch, stream_, rerr)) return false;
+            if (batch <= 8u) {
+                if (!ops::gemv_q6_qsa_inputs_fused(lw.qsa_q, lw.qsa_k, lw.qsa_v, lw.idx_qk,
+                                                   d_b_mixed_, d_b_tmp8192_, d_b_tmp512_c_, d_b_tmp512_b_, d_b_tmp512_,
+                                                   batch, stream_, rerr, attn_mixed_f16)) {
+                    return false;
+                }
+            } else {
+                if (!ops::gemv_q6_batch(lw.qsa_q, d_b_mixed_, d_b_tmp8192_, batch, stream_, rerr)) return false;
+                if (!ops::gemv_q6_batch(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_, batch, stream_, rerr)) return false;
+                if (!ops::gemv_q6_batch(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_, batch, stream_, rerr)) return false;
+                if (!ops::gemv_q6_batch(lw.idx_qk, d_b_mixed_, d_b_tmp512_, batch, stream_, rerr)) return false;
+            }
             const auto kv = kv_view(qi);
             if (!kernels::qsa_prep_qkv_rope_i8_window(d_b_tmp8192_, d_b_tmp512_c_, d_b_tmp512_b_,
                                                       lw.qsa_q_norm, lw.qsa_k_norm, d_b_hc_gate_,
@@ -1974,9 +1998,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
                                                d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch))
             return false;
-        if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, rerr, /*xn_ready=*/true)) return false;
+        uint16_t* mlp_mixed_f16 = (!use_sm61_q8_g && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
+        if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, rerr, /*xn_ready=*/true, mlp_mixed_f16)) return false;
         if (lw.router_gate_q6.blocks != nullptr) {
-            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, rerr)) return false;
+            if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, rerr, mlp_mixed_f16)) return false;
         } else {
             if (!ops::gemv_bf16_batch(lw.router_gate, d_b_mixed_, d_b_small_a_, batch, S::kNumExperts, S::kHiddenSize, stream_, rerr))
                 return false;
@@ -2036,7 +2061,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                     lw.shared_expert_gate,
                                                     d_b_mixed_, d_x_bf16_scratch_,
                                                     reinterpret_cast<uint16_t*>(d_b_tmp512_),
-                                                    d_b_tmp2048_, d_b_small_b_, batch, stream_, rerr);
+                                                    d_b_tmp2048_, d_b_small_b_, batch, stream_, rerr,
+                                                    /*x_f16_ready=*/(mlp_mixed_f16 != nullptr));
     };
 
     auto record_moe_hits = [&](std::string& rerr) -> bool {
@@ -2240,8 +2266,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
 
         // Attention Hyper-Connection Read
+        uint16_t* attn_mixed_f16 = (!blas_.is_sm61() && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
         prof_start();
-        if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, err, attn_xn_ready)) return false;
+        if (!run_hyper_conn_read_batch(lw.attn_hc, batch, /*has_inject=*/true, err, attn_xn_ready, attn_mixed_f16)) return false;
         attn_xn_ready = false;
         prof_end(stats_.prof_hc_ms);
         // Qwen4-DFlash2 expects the learned HC mixed attention input entering layer l (for target_layer_id = l-1)!
@@ -2258,16 +2285,24 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             float* gdn_conv_in = verify_mode
                 ? (d_verify_gdn_conv_in_ + static_cast<size_t>(gdn_idx) * kMaxVerifyWindow * S::kGdnQkvDim)
                 : d_b_tmp8192_;
-            if (!q6_proj(lw.gdn_qkv, d_b_mixed_, gdn_conv_in)) return false;
-            if (!q6_proj(lw.gdn_z, d_b_mixed_, d_b_tmp4096_)) return false;
-            for (uint32_t off = 0u; off < batch; off += 8u) {
-                const uint32_t b = std::min<uint32_t>(8u, batch - off);
-                if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b,
-                                               d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
-                                               d_b_small_a_ + static_cast<size_t>(off) * S::kGdnValHeads,
-                                               d_b_small_b_ + static_cast<size_t>(off) * S::kGdnValHeads,
-                                               b, S::kGdnValHeads, S::kHiddenSize, stream_, err)) {
+            if (batch <= 8u) {
+                if (!ops::gemv_q6_gdn_inputs_fused(lw.gdn_qkv, lw.gdn_z, lw.gdn_in_a, lw.gdn_in_b, S::kGdnValHeads,
+                                                   d_b_mixed_, gdn_conv_in, d_b_tmp4096_, d_b_small_a_, d_b_small_b_,
+                                                   batch, stream_, err, attn_mixed_f16)) {
                     return false;
+                }
+            } else {
+                if (!q6_proj(lw.gdn_qkv, d_b_mixed_, gdn_conv_in)) return false;
+                if (!q6_proj(lw.gdn_z, d_b_mixed_, d_b_tmp4096_)) return false;
+                for (uint32_t off = 0u; off < batch; off += 8u) {
+                    const uint32_t b = std::min<uint32_t>(8u, batch - off);
+                    if (!ops::gemv_bf16_pair_batch(lw.gdn_in_a, lw.gdn_in_b,
+                                                   d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                                   d_b_small_a_ + static_cast<size_t>(off) * S::kGdnValHeads,
+                                                   d_b_small_b_ + static_cast<size_t>(off) * S::kGdnValHeads,
+                                                   b, S::kGdnValHeads, S::kHiddenSize, stream_, err)) {
+                        return false;
+                    }
                 }
             }
 
@@ -2334,10 +2369,18 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         } else {
             // QSA (batched prep + batched indexer append + batched dense GQA window when <= budget!)
             prof_start();
-            if (!q6_proj(lw.qsa_q, d_b_mixed_, d_b_tmp8192_)) return false;
-            if (!q6_proj(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_)) return false;
-            if (!q6_proj(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_)) return false;
-            if (!q6_proj(lw.idx_qk, d_b_mixed_, d_b_tmp512_)) return false;
+            if (batch <= 8u) {
+                if (!ops::gemv_q6_qsa_inputs_fused(lw.qsa_q, lw.qsa_k, lw.qsa_v, lw.idx_qk,
+                                                   d_b_mixed_, d_b_tmp8192_, d_b_tmp512_c_, d_b_tmp512_b_, d_b_tmp512_,
+                                                   batch, stream_, err, attn_mixed_f16)) {
+                    return false;
+                }
+            } else {
+                if (!q6_proj(lw.qsa_q, d_b_mixed_, d_b_tmp8192_)) return false;
+                if (!q6_proj(lw.qsa_k, d_b_mixed_, d_b_tmp512_c_)) return false;
+                if (!q6_proj(lw.qsa_v, d_b_mixed_, d_b_tmp512_b_)) return false;
+                if (!q6_proj(lw.idx_qk, d_b_mixed_, d_b_tmp512_)) return false;
+            }
 
             // Reuse d_b_hc_gate_ (32 x 8192 free during QSA!) to store batched q_out [batch, 4096]
             const auto kv = kv_view(qsa_idx);
@@ -2452,11 +2495,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
 
         // Fused Attention HC Write + MLP HC RMSNorm + Fused MLP HC Read!
+        uint16_t* mlp_mixed_f16 = (!blas_.is_sm61() && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
         prof_start();
         if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_, lw.mlp_hc.hc_norm,
                                                d_b_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
             return false;
-        if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err, /*xn_ready=*/true)) return false;
+        if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, err, /*xn_ready=*/true, mlp_mixed_f16)) return false;
         prof_end(stats_.prof_hc_ms);
 
         // Legacy synchronous PLE NVMe fetch between Layer 0 attn and MoE (skipped when early async PLE is in flight;
@@ -2470,7 +2514,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         const bool defer_combine = (fuse_v2 && !(profile_ && verify_mode));
         tl_pending_moe_combine = PendingMoeCombine{this, 0u, 0u, defer_combine, false};
         prof_start();
-        if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph)) return false;
+        if (!resolve_and_run_moe_batch(l, batch, err, verify_mode, use_decode_graph, (!blas_.is_sm61() && batch <= 8u))) return false;
         prof_end(stats_.prof_moe_gpu_ms);
 
         // Phase 9C: Record ev_promo_wait_ immediately after Layer 39 MoE finishes on stream_, then launch
@@ -2558,7 +2602,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
         } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
                    verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
-            if (can_screen) {
+            if (can_screen && ops::screened_lmhead_topk_enabled()) {
                 if (!ops::gemv_q6_lmhead_screened_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k,
                                                              d_logits_, verify_topk_ids_dev, verify_topk_vals_dev,
                                                              stream_, err)) {

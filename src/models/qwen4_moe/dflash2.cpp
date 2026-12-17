@@ -629,7 +629,7 @@ bool causal_alpha_fix_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    return true;
+    return false;
 }
 
 bool no_det_branch_b_stoch_enabled() {
@@ -645,7 +645,7 @@ bool dual_shaping_ema_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    return true;
+    return false;
 }
 
 bool suffix_stoch_guard_enabled() {
@@ -661,7 +661,7 @@ bool ple_early_submit_enabled() {
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
-    return true;
+    return false;
 }
 
 DFlash2Drafter::~DFlash2Drafter() { release(); }

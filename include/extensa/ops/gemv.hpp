@@ -146,8 +146,10 @@ bool q6_is_bitplane_hi3(const Q6Matrix& w);
 void q6_unregister_bitplane(const void* blocks_ptr);
 void q6_clear_bitplane_registry();
 
-// Runtime toggle for Phase 9A bit-exact screened lm_head (EXTENSA_SCREENED_LMHEAD=1/0, default 1).
+// Runtime toggle for Phase 9A bit-exact screened lm_head (EXTENSA_SCREENED_LMHEAD=1/0, default 1 for greedy T==0).
 bool screened_lmhead_enabled();
+// Runtime toggle for screened lm_head on T>0 top-K (EXTENSA_SCREENED_LMHEAD_TOPK=1/0, default 0: unscreened wins at T>0).
+bool screened_lmhead_topk_enabled();
 
 // Runtime toggle for D5b exact ||r||_2 Cauchy-Schwarz 3-bit (hi3+gs / lo3) screened lm_head
 // (EXTENSA_LMHEAD_R2=1/0, default 1). Override: <0 = env/default, 0 = legacy hi4, >0 = hi3 + R_err.
@@ -361,7 +363,8 @@ bool shared_expert_fused_mxfp8_batch(const MxFp8Matrix& gate_w,
                                      float* gate_scalar_dev,
                                      uint32_t batch,
                                      void* stream,
-                                     std::string& err);
+                                     std::string& err,
+                                     bool x_f16_ready = false);
 
 // Phase 14A: Fused Blackwell NVFP4 Shared Expert (Gate+Up+SwiGLU + shared_expert_gate + x->FP16 + Down,
 // optionally fusing `* sigmoid(gate_scalar[b])` into the Down store epilogue when apply_sigmoid_gate == true).

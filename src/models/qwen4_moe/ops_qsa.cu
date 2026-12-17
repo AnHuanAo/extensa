@@ -10622,7 +10622,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
         const bool all_dense =
             (selected_cells_batch == nullptr) || (budget <= 0) ||
             (base_pos + static_cast<int32_t>(batch) <= budget);
-        if (all_dense) {
+        if (all_dense && (base_pos + static_cast<int32_t>(batch) >= 48)) {
             const uint32_t max_cells = static_cast<uint32_t>(std::max<int32_t>(1, base_pos + static_cast<int32_t>(batch)));
             const uint32_t n_pairs = (batch + 1u) >> 1;
             uint32_t n_splits = 1u;

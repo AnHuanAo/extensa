@@ -8397,22 +8397,22 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             compat::unset_env("EXTENSA_DUAL_SHAPING_EMA");
             compat::unset_env("EXTENSA_SUFFIX_STOCH_GUARD");
             compat::unset_env("EXTENSA_PLE_EARLY_SUBMIT");
-            EXTENSA_ASSERT(causal_alpha_fix_enabled());
-            EXTENSA_ASSERT(no_det_branch_b_stoch_enabled());
-            EXTENSA_ASSERT(dual_shaping_ema_enabled());
-            EXTENSA_ASSERT(suffix_stoch_guard_enabled());
-            EXTENSA_ASSERT(ple_early_submit_enabled());
-
-            compat::set_env("EXTENSA_CAUSAL_ALPHA_FIX", "0");
-            compat::set_env("EXTENSA_NO_DET_BRANCH_B_STOCH", "0");
-            compat::set_env("EXTENSA_DUAL_SHAPING_EMA", "0");
-            compat::set_env("EXTENSA_SUFFIX_STOCH_GUARD", "0");
-            compat::set_env("EXTENSA_PLE_EARLY_SUBMIT", "0");
             EXTENSA_ASSERT(!causal_alpha_fix_enabled());
-            EXTENSA_ASSERT(!no_det_branch_b_stoch_enabled());
+            EXTENSA_ASSERT(no_det_branch_b_stoch_enabled());
             EXTENSA_ASSERT(!dual_shaping_ema_enabled());
-            EXTENSA_ASSERT(!suffix_stoch_guard_enabled());
+            EXTENSA_ASSERT(suffix_stoch_guard_enabled());
             EXTENSA_ASSERT(!ple_early_submit_enabled());
+
+            compat::set_env("EXTENSA_CAUSAL_ALPHA_FIX", "1");
+            compat::set_env("EXTENSA_NO_DET_BRANCH_B_STOCH", "0");
+            compat::set_env("EXTENSA_DUAL_SHAPING_EMA", "1");
+            compat::set_env("EXTENSA_SUFFIX_STOCH_GUARD", "0");
+            compat::set_env("EXTENSA_PLE_EARLY_SUBMIT", "1");
+            EXTENSA_ASSERT(causal_alpha_fix_enabled());
+            EXTENSA_ASSERT(!no_det_branch_b_stoch_enabled());
+            EXTENSA_ASSERT(dual_shaping_ema_enabled());
+            EXTENSA_ASSERT(!suffix_stoch_guard_enabled());
+            EXTENSA_ASSERT(ple_early_submit_enabled());
         }
 
         // (a) 60k-draw Monte-Carlo TVD 0% bias for causal alpha_hat + dual-stratum shaping

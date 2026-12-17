@@ -88,6 +88,57 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
 - **Root Cause:** Computing two NVFP4 activation terms doubles FP4 MMA instructions and activation quantization traffic across all 40 layers' routed MoE waves for negligible end-to-end KLD benefit when 1-term `fp4tc` is already well under `0.025`.
 - **Rule:** Keep `EXTENSA_MOE_PREFILL_FP4_2TERM=0` by default (available as an opt-in high-precision prefill mode via `EXTENSA_MOE_PREFILL_FP4_2TERM=1`).
 
+## 12. Pinning Fixed `V=8` via `EXTENSA_CAUSAL_ALPHA_FIX=1` on High-Entropy `T=0.7` Creative Decode
+
+- **Idea:** Emit causal `alpha_hat(H_p)` in `dflash2_lazy_sample_kernel` and pin `V = max_V = 8` on stochastic rounds when `EXTENSA_CAUSAL_TRIM=0` (`sh/w1-spec-bugs`).
+- **Observed Result:** Interleaved `A/B/B/A` on live RTX 5060 8 GB Creative `T=0.7` (`256 tok`) regressed **`-19.12 tok/s`** (`104.44 → 85.32 tok/s`, **`+3.52 ms/r`**: `17.56 → 21.09 ms/r`, `miss_cpu: 2.53 → 3.95 ms/r`, `AL: 1.82 → 1.79 t/r`).
+- **Root Cause:** On high-entropy creative prose where acceptance is ~1.8 tok/round, pinning `V=8` on every round forces 8 tokens through MoE routing on low-confidence rounds where `SpecCostModel` otherwise trims `V=4..6`, adding `+1.42 ms/r` of extra CPU MoE misses and `+2.10 ms/r` of extra GPU/verify cost without raising accepted tokens/round.
+- **Rule:** Keep `EXTENSA_CAUSAL_ALPHA_FIX=0` (opt-in) by default; never pin `V=8` unconditionally on high-entropy `T>0` rounds under CPU-offloaded MoE.
+
+## 13. Dual-Stratum Counterfactual Shaping EMA (`EXTENSA_DUAL_SHAPING_EMA=1`) Over Fixed `0.60 / 0.90` Draft Shaping
+
+- **Idea:** Re-enable the 7-warp counterfactual overlap EMA alongside `EXTENSA_DRAFT_SHAPING=1` over `{0.45..1.05}` stratified by `(p=0 vs p>=1) x (H<1.2 vs H>=1.2)` (`sh/w1-spec-bugs`).
+- **Observed Result:** Interleaved `A/B/B/A` on live RTX 5060 Creative `T=0.7` showed **`-0.51 tok/s`** (`109.67 → 109.16 tok/s`, `1.93 → 1.92 tok/r`, `-0.08 ms/r`) — zero acceptance gain over fixed `0.60 / 0.90`.
+- **Root Cause:** On short/medium interactive turns (256 tokens, ~130 rounds), the 4-cell EMA converges too slowly and adds per-round variance compared to fixed `0.60 / 0.90` shaping.
+- **Rule:** Keep `EXTENSA_DUAL_SHAPING_EMA=0` (opt-in) by default unless a future controller proves `>= +0.08 tok/r` on live 6-prompt `T=0.7` `A/B/B/A`.
+
+## 14. Early Async PLE Worker Thread (`EXTENSA_PLE_EARLY_SUBMIT=1`) During Short Decode Rounds
+
+- **Idea:** Submit the PLE `io_uring` batch on a persistent worker thread before Layer 0 and reap before Layer 1 (`sh/w1-spec-bugs`).
+- **Observed Result:** Interleaved `A/B/B/A` on live RTX 5060 Creative `T=0.7` regressed **`-1.09 tok/s`** (`110.93 → 109.84 tok/s`, **`+0.23 ms/r`**: `17.63 → 17.86 ms/r`, `ple_io: 0.61 → 0.64 ms/r`).
+- **Root Cause:** Worker thread mutex/condvar wake latency plus contention with the 10-thread CPU MoE pool exceeded the small (~0.6 ms) NVMe PLE overlap window on warm decode turns.
+- **Rule:** Keep `EXTENSA_PLE_EARLY_SUBMIT=0` (opt-in) by default; only revisit async PLE submission via zero-thread direct `io_uring_submit` on the main thread (no condvar wake).
+
+## 15. Screened `T>0` Top-K `lm_head` & `lo2`-Only Incremental Rescore (`EXTENSA_LMHEAD_LO2_INC=1`, `EXTENSA_SCREENED_LMHEAD_TOPK=1`)
+
+- **Idea:** Keep bit-exact screened `lm_head` (and a new `lo2`-only incremental rescore `EXTENSA_LMHEAD_LO2_INC=1`) enabled for `T>0` (`top_k > 1`) verification (`sh/w1-bw-dense`).
+- **Observed Result:**
+  - `EXTENSA_LMHEAD_LO2_INC=1` hit a 248K-vocab top-K corruption / segfault (`anchor_tok` out of range) on live 35B and was already slower than unscreened in microbench (`570.1 vs 556.1 us`).
+  - Unscreened persistent 104-CTA `gemv_q6_lmhead_topk_batch` (`EXTENSA_SCREENED_LMHEAD_TOPK=0`) beat legacy screened `T>0` `lm_head` on live RTX 5060 `A/B/B/A` by **`-0.38 ms/r`** on Creative (`17.77 → 17.39 ms/r`, `+4.19 tok/s`) and **`-0.14 ms/r`** on Coding (`18.92 → 18.78 ms/r`), whereas greedy `T==0` argmax screened stayed slightly faster (`-0.09 ms/r`).
+- **Root Cause:** For `top_k=40..64` at `T=0.7` across `B=8` tokens, survivor rates (~30%+) plus multi-kernel screening launch/scratch overhead cost more than a single streaming persistent pass over the 248K vocab.
+- **Rule:** Default `EXTENSA_LMHEAD_LO2_INC=0` and `EXTENSA_SCREENED_LMHEAD_TOPK=0` (unscreened persistent top-K for `T>0`), while keeping `EXTENSA_SCREENED_LMHEAD=1` for greedy `T==0` argmax.
+
+## 16. Blackwell `L1::no_allocate.L2::evict_first` Streaming Hints (`EXTENSA_STREAM_HINTS=1`) on Decode Q6/NVFP4 GEMVs
+
+- **Idea:** Replace standard `ld.global` weight loads in `gemv_q6.cu`, `gemv_dense_nvfp4.cu`, and `gemv_moe_nvfp4.cu` with `L1::no_allocate.L2::evict_first` (`769` `LDG.E.NA` sites) to reduce L2 cache pollution (`sh/w1-bw-dense`).
+- **Observed Result:** Interleaved `A/B/B/A` regressed **`+0.25 ms/r` GPU** (`13.81 → 14.06 ms/r`, `+0.20 ms/r` total) on deterministic `T=0` Coding and **`+0.13 ms/r`** on `T=0.7` Creative (`16.93 → 17.06 ms/r`).
+- **Root Cause:** Bypassing L1 (`L1::no_allocate`) and adding per-load L2 cache-hint descriptors increases instruction pressure and drops intra-SM cache-line reuse across concurrent warps/CTAs on 26-SM `sm_120a`.
+- **Rule:** Keep `EXTENSA_STREAM_HINTS=0` (opt-in) by default; verify any future cache-hint changes on deterministic `T=0` 40-layer live runs.
+
+## 17. 52-CTA Dual-Residual FP8-TC Decode `hc_up` (`EXTENSA_HC_UP_FP8TC=1`)
+
+- **Idea:** Replace the 64-CTA FP16-TC decode `hc.up` kernel with a 52-CTA dual-residual `QMMA.SF` FP8-TC kernel (`13.4 → 12.3 us` standalone microbench, `sh/w1-bw-dense`).
+- **Observed Result:** Interleaved `A/B/B/A` on live 35B regressed GPU time on BOTH workloads: **`+0.07 ms/r` GPU** (`+0.52 ms/r` total) on `T=0.7` Creative and **`+0.04 ms/r` GPU** (`13.76 → 13.80 ms/r`) on deterministic `T=0` Coding.
+- **Root Cause:** Dual-residual FP8 quantization (`amax_hi`/`amax_lo` + two `QMMA.SF` passes) across 80 cold-L2 calls/round on live 35B adds more SMEM/ALU overhead than 52-CTA wave alignment saves over the simpler FP16-TC `hc.up`.
+- **Rule:** Keep `EXTENSA_HC_UP_FP8TC=0` (opt-in) by default.
+
+## 18. Raising DFlash2 Drafter Precision to FP8 + FP16 KV (`EXTENSA_DF2_NVFP4_ALL=0 EXTENSA_DF2_KV_INT8=0`) on 8 GB VRAM
+
+- **Idea:** Trade NVFP4/INT8 drafter compression for higher-precision FP8 weights + FP16 KV in DFlash2 to boost creative `T=0.7` acceptance.
+- **Observed Result:** Costs **`-9` VRAM expert slots** (`3,252 → 3,243`) and regressed **`-3.65 tok/s`** (`107.97 → 104.32 tok/s`, `1.83 → 1.76 t/r`) on Part 2A Creative `A/B/B/A` (with Part 1's small positive delta within `T=0.7` seed variance).
+- **Root Cause:** On 8 GB VRAM, every sacrificed expert slot raises CPU MoE misses while NVFP4+INT8 DFlash2 already matches FP8+FP16 acceptance within noise.
+- **Rule:** Keep default `EXTENSA_DF2_NVFP4_ALL=1` and `EXTENSA_DF2_KV_INT8=1` (`3,252` VRAM slots).
+
 ---
 
 ## Logging Future Dead Ends
