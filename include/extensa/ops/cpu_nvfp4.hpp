@@ -40,6 +40,50 @@ inline constexpr uint32_t kExpertScaleFastGate       = 1u << 0;
 inline constexpr uint32_t kExpertScaleFastUp         = 1u << 1;
 inline constexpr uint32_t kExpertScaleFastDown       = 1u << 2;
 inline constexpr uint32_t kExpertScaleFastAll        = kExpertScaleFastGate | kExpertScaleFastUp | kExpertScaleFastDown;
+inline constexpr uint32_t kExpertScalePackedSc6      = 1u << 3;  // Scales at gate/up/down_scale_off are 6-bit SC6 packed
+inline constexpr uint32_t kExpertScaleOutlierCpuOnly = 1u << 4;  // Outlier (span > 63): raw 8-bit scales at pad[2..3] ptr
+inline constexpr uint32_t kExpertSc6BasesTag         = 0xC6000000u;
+
+struct Sc6ScanResult {
+    uint8_t min_val{0};
+    uint8_t max_val{0};
+    bool fits_sc6{false};    // (max_val - min_val) <= 63
+    bool all_normal{false};  // min_val >= 0x08 && max_val <= 0x7E
+};
+
+// Scan UE4M3 scale tensor to find exact [min, max] and check SC6 (span <= 63) + normal [0x08..0x7E] eligibility.
+Sc6ScanResult sc6_scan_scales(const uint8_t* scales, size_t nbytes);
+
+// Bit-exact 6-bit offset packing: 4 scales [base..base+63] -> 3 bytes (little-endian 24-bit word).
+// `n_scales` must be a multiple of 4.
+void sc6_pack_scales(const uint8_t* src_u8, size_t n_scales, uint8_t base_u8, uint8_t* dst_sc6);
+
+// Bit-exact inverse of sc6_pack_scales(): `(n_scales * 3) / 4` SC6 bytes -> `n_scales` raw UE4M3 bytes.
+void sc6_unpack_scales(const uint8_t* src_sc6, size_t n_scales, uint8_t base_u8, uint8_t* dst_u8);
+
+// Pack one expert's gate/up/down 8-bit scale tensors into SC6 inside `sc6_slot` and stamp ExpertMeta::pad[0..1].
+// Returns true if all 3 tensors fit in 6-bit offset range (span <= 63).
+// Returns false if any tensor exceeds span 63 (outlier: caller keeps raw 8-bit scales and calls stamp_expert_sc6_outlier).
+bool pack_expert_slot_sc6(uint8_t* sc6_slot,
+                          const uint8_t* gate_scales_u8,
+                          uint64_t gate_scale_u8_bytes,
+                          uint64_t sc6_gate_scale_off,
+                          const uint8_t* up_scales_u8,
+                          uint64_t up_scale_u8_bytes,
+                          uint64_t sc6_up_scale_off,
+                          const uint8_t* down_scales_u8,
+                          uint64_t down_scale_u8_bytes,
+                          uint64_t sc6_down_scale_off,
+                          uint64_t sc6_meta_off);
+
+// Stamp a rare outlier expert (span > 63) in an SC6 arena to point to its persistent contiguous raw 8-bit scale table
+// `[gate_u8, up_u8, down_u8]` in host RAM (CPU-only, 100% bit-exact!).
+void stamp_expert_sc6_outlier(uint8_t* sc6_slot,
+                              uint64_t sc6_meta_off,
+                              const uint8_t* outlier_scales_u8_contiguous,
+                              uint64_t gate_scale_u8_bytes,
+                              uint64_t up_scale_u8_bytes,
+                              uint64_t down_scale_u8_bytes);
 
 // Returns true iff every UE4M3 scale byte in [scales, scales + nbytes) lies strictly in [0x08..0x7E]
 // (zero 0x00, zero subnormals 0x01..0x07, zero NaN 0x7F, zero >=0x80), proving the 3-instruction F16C
@@ -277,6 +321,7 @@ public:
     bool fast_scales_enabled() const { return fast_scales_; }
     bool hybrid_auto_enabled() const { return hybrid_auto_eligible_; }
     bool micro_v3_enabled() const { return micro_v3_; }
+    bool k43_micro_enabled() const { return k43_micro_; }
 
 private:
     struct Job {
@@ -331,6 +376,7 @@ private:
     bool moe_v2_{true};
     bool fast_scales_{true};
     bool micro_v3_{true};
+    bool k43_micro_{true};
     bool explicit_threads_{false};
     bool hybrid_auto_eligible_{false};
     uint32_t hybrid_low_threads_{0};

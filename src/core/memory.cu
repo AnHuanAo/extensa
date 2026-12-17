@@ -589,11 +589,18 @@ bool PinnedArena::init(uint64_t capacity_bytes,
     // fit leaving ~2.5 GiB OS headroom!
     const bool disable_thp_pin = (std::getenv("EXTENSA_DISABLE_THP_PIN") != nullptr &&
                                   std::atoi(std::getenv("EXTENSA_DISABLE_THP_PIN")) != 0);
+    const bool want_thp = cpu_thp_enabled();
     if (!disable_thp_pin && capacity_bytes >= (4ull << 20)) {
         const uint64_t aligned_cap = plan.total_bytes;
         void* p = compat::aligned_alloc_bytes(2ull << 20, aligned_cap);
         if (p != nullptr) {
-            compat::advise_hugepage(p, aligned_cap);
+            if (want_thp) {
+                compat::advise_hugepage(p, aligned_cap);
+            } else {
+#if !defined(_WIN32) && defined(MADV_NOHUGEPAGE)
+                (void) ::madvise(p, static_cast<size_t>(aligned_cap), MADV_NOHUGEPAGE);
+#endif
+            }
             host_base_ = static_cast<uint8_t*>(p);
             dev_base_ = nullptr;
             capacity_ = aligned_cap;
@@ -686,7 +693,11 @@ bool PinnedArena::init(uint64_t capacity_bytes,
     }
 
     // Laptop-safe fallback: 2 MiB-aligned THP host RAM (huge pages cut CPU TLB misses on 17.6 GiB expert arena!).
-    void* p = compat::aligned_alloc_bytes(2ull << 20, capacity_bytes);
+    constexpr uint64_t kThpFallback = 2ull << 20;
+    const uint64_t fallback_cap = (want_thp && capacity_bytes >= kThpFallback)
+                                      ? align_up(capacity_bytes, kThpFallback)
+                                      : capacity_bytes;
+    void* p = compat::aligned_alloc_bytes(kThpFallback, fallback_cap);
     if (p == nullptr) {
         p = compat::aligned_alloc_bytes(4096, capacity_bytes);
         if (p == nullptr) {
@@ -694,7 +705,14 @@ bool PinnedArena::init(uint64_t capacity_bytes,
             return false;
         }
     } else {
-        compat::advise_hugepage(p, capacity_bytes);
+        capacity_bytes = fallback_cap;
+        if (want_thp) {
+            compat::advise_hugepage(p, capacity_bytes);
+        } else {
+#if !defined(_WIN32) && defined(MADV_NOHUGEPAGE)
+            (void) ::madvise(p, static_cast<size_t>(capacity_bytes), MADV_NOHUGEPAGE);
+#endif
+        }
     }
     host_base_ = static_cast<uint8_t*>(p);
     dev_base_ = nullptr;
@@ -710,6 +728,7 @@ bool PinnedArena::reserve_thp_host(uint64_t capacity_bytes, std::string& err) {
     release();
     if (capacity_bytes == 0) return true;
     constexpr uint64_t kThp = 2ull << 20;
+    const bool want_thp = cpu_thp_enabled();
     const bool thp_eligible = (capacity_bytes >= (4ull << 20));
     const uint64_t aligned_cap = thp_eligible ? align_up(capacity_bytes, kThp) : align_up(capacity_bytes, 4096);
     pre_fault_mem_avail_ = query_host_mem_available();
@@ -718,7 +737,13 @@ bool PinnedArena::reserve_thp_host(uint64_t capacity_bytes, std::string& err) {
     if (thp_eligible) {
         p = compat::aligned_alloc_bytes(kThp, aligned_cap);
         if (p != nullptr) {
-            compat::advise_hugepage(p, aligned_cap);
+            if (want_thp) {
+                compat::advise_hugepage(p, aligned_cap);
+            } else {
+#if !defined(_WIN32) && defined(MADV_NOHUGEPAGE)
+                (void) ::madvise(p, static_cast<size_t>(aligned_cap), MADV_NOHUGEPAGE);
+#endif
+            }
         }
     }
     if (p == nullptr) {
@@ -968,6 +993,22 @@ void PinnedArena::advise_willneed_if_cold(uint64_t, uint64_t) const {}
 void PinnedArena::advise_dontneed(uint64_t, uint64_t) const {}
 bool PinnedArena::is_range_resident(uint64_t, uint64_t) const { return true; }
 #endif
+
+bool PinnedArena::apply_cpu_thp(bool enable) const {
+    if (file_backed_ || host_base_ == nullptr || capacity_ == 0u) return false;
+#if !defined(_WIN32) && defined(MADV_HUGEPAGE)
+    const int advice = enable ? MADV_HUGEPAGE
+#ifdef MADV_NOHUGEPAGE
+                              : MADV_NOHUGEPAGE;
+#else
+                              : MADV_NORMAL;
+#endif
+    return ::madvise(host_base_, static_cast<size_t>(capacity_), advice) == 0;
+#else
+    (void) enable;
+    return false;
+#endif
+}
 
 void PinnedArena::release() {
     if (host_base_ != nullptr) {
@@ -1468,6 +1509,167 @@ bool pdl_enabled() {
 
 void pdl_set_override(int mode) {
     g_pdl_override.store(mode, std::memory_order_relaxed);
+}
+
+namespace {
+std::atomic<int> g_cpu_thp_override{-1};  // <0: env/default, 0: off, >0: on
+std::atomic<int> g_l2_pin_override{-1};   // <0: env/default, 0: off, >0: on
+}  // namespace
+
+bool cpu_thp_enabled() {
+    const int ov = g_cpu_thp_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return true;
+    if (const char* env = std::getenv("EXTENSA_CPU_THP"); env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;  // Default ON (2 MiB Transparent Hugepages on CPU MoE expert arena)
+}
+
+void cpu_thp_set_override(int mode) {
+    g_cpu_thp_override.store(mode, std::memory_order_relaxed);
+}
+
+bool l2_pin_supported() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return prop.persistingL2CacheMaxSize > 0;
+#else
+    return false;
+#endif
+}
+
+bool l2_pin_enabled() {
+    if (!l2_pin_supported()) return false;
+    const int ov = g_l2_pin_override.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return true;
+    if (const char* env = std::getenv("EXTENSA_L2_PIN"); env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    // Default ON on Blackwell (cc >= 10 / sm_120a, 32 MB L2); opt-in via EXTENSA_L2_PIN=1 on Ampere/Ada/Hopper.
+    int dev = 0;
+    int cc_major = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+        return cc_major >= 10;
+    }
+    (void) cudaGetLastError();
+    return false;
+}
+
+void l2_pin_set_override(int mode) {
+    g_l2_pin_override.store(mode, std::memory_order_relaxed);
+}
+
+uint64_t l2_pin_requested_bytes() {
+    if (const char* env = std::getenv("EXTENSA_L2_PIN_MB"); env != nullptr && env[0] != '\0') {
+        const long mb = std::atol(env);
+        if (mb <= 0l) return 0ull;
+        return static_cast<uint64_t>(std::min<long>(mb, 64l)) << 20;
+    }
+    return 10ull << 20;  // Default 10 MiB (fits ~6.5 MiB hot decode workspace + router tables inside 32 MB L2)
+}
+
+bool cuda_set_persisting_l2_size(uint64_t requested_bytes, uint64_t* out_actual_bytes, std::string& err) {
+    if (out_actual_bytes) *out_actual_bytes = 0ull;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    int dev = 0;
+    if (!check_cuda(cudaGetDevice(&dev), "cudaGetDevice(l2_pin)", err)) return false;
+    cudaDeviceProp prop{};
+    if (!check_cuda(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties(l2_pin)", err)) return false;
+    const uint64_t max_persist = static_cast<uint64_t>(std::max(0, prop.persistingL2CacheMaxSize));
+    if (max_persist == 0ull) {
+        err = "device does not support persisting L2 cache";
+        return false;
+    }
+    const uint64_t actual = std::min(requested_bytes, max_persist);
+    if (!check_cuda(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, static_cast<size_t>(actual)),
+                    "cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize)", err)) {
+        return false;
+    }
+    if (out_actual_bytes) *out_actual_bytes = actual;
+    return true;
+#else
+    (void) requested_bytes;
+    err = "persisting L2 cache requires CUDA >= 11.0";
+    return false;
+#endif
+}
+
+bool set_stream_l2_persist_window(void* stream, const void* base_ptr, uint64_t bytes, float hit_ratio, std::string& err) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    if (stream == nullptr || base_ptr == nullptr || bytes == 0ull) {
+        return reset_stream_l2_persist_window(stream, err);
+    }
+    int dev = 0;
+    if (!check_cuda(cudaGetDevice(&dev), "cudaGetDevice(l2_window)", err)) return false;
+    int max_win = 0;
+    if (!check_cuda(cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev),
+                    "cudaDeviceGetAttribute(MaxAccessPolicyWindowSize)", err)) {
+        return false;
+    }
+    if (max_win <= 0) {
+        err = "device reports MaxAccessPolicyWindowSize == 0";
+        return false;
+    }
+    const uint64_t eff_bytes = std::min<uint64_t>(bytes, static_cast<uint64_t>(max_win));
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
+    attr.accessPolicyWindow.num_bytes = static_cast<size_t>(eff_bytes);
+    attr.accessPolicyWindow.hitRatio = std::clamp(hit_ratio, 0.0f, 1.0f);
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    return check_cuda(cudaStreamSetAttribute(static_cast<cudaStream_t>(stream),
+                                             cudaStreamAttributeAccessPolicyWindow,
+                                             &attr),
+                      "cudaStreamSetAttribute(AccessPolicyWindow)", err);
+#else
+    (void) stream;
+    (void) base_ptr;
+    (void) bytes;
+    (void) hit_ratio;
+    err = "cudaAccessPolicyWindow requires CUDA >= 11.0";
+    return false;
+#endif
+}
+
+bool reset_stream_l2_persist_window(void* stream, std::string& err) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    if (stream == nullptr) return true;
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = nullptr;
+    attr.accessPolicyWindow.num_bytes = 0u;
+    attr.accessPolicyWindow.hitRatio = 0.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    return check_cuda(cudaStreamSetAttribute(static_cast<cudaStream_t>(stream),
+                                             cudaStreamAttributeAccessPolicyWindow,
+                                             &attr),
+                      "cudaStreamSetAttribute(ResetAccessPolicyWindow)", err);
+#else
+    (void) stream;
+    (void) err;
+    return true;
+#endif
+}
+
+bool cuda_reset_persisting_l2_cache(std::string& err) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    return check_cuda(cudaCtxResetPersistingL2Cache(), "cudaCtxResetPersistingL2Cache", err);
+#else
+    (void) err;
+    return true;
+#endif
 }
 
 }  // namespace extensa

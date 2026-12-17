@@ -28,13 +28,101 @@ struct ExpertMetaPod {
     float up_weight_scale2;
     float down_input_scale;
     float down_weight_scale2;
-    uint32_t scale_flags;  // ExpertMeta::pad[0]: kExpertScaleFlagsMagic | {Gate,Up,Down} verified [0x08..0x7E]
+    uint32_t scale_flags;        // ExpertMeta::pad[0]: kExpertScaleFlagsMagic | {FastGate,Up,Down,PackedSc6,Outlier}
+    uint32_t sc6_bases;          // ExpertMeta::pad[1]: gate_base | (up_base<<8) | (down_base<<16) | kExpertSc6BasesTag
+    uint64_t outlier_scales_ptr; // ExpertMeta::pad[2..3]: contiguous raw 8-bit [gate,up,down] scales when outlier
 };
 
 EXTENSA_FORCEINLINE bool expert_has_fast_scales(const ExpertMetaPod* meta, uint32_t mask, bool enabled) {
     return enabled &&
            ((meta->scale_flags & kExpertScaleFlagsMagicMask) == kExpertScaleFlagsMagic) &&
            ((meta->scale_flags & mask) == mask);
+}
+
+EXTENSA_FORCEINLINE bool expert_is_sc6_packed(const ExpertMetaPod* meta) {
+    return ((meta->scale_flags & kExpertScaleFlagsMagicMask) == kExpertScaleFlagsMagic) &&
+           ((meta->scale_flags & kExpertScalePackedSc6) != 0u);
+}
+
+EXTENSA_FORCEINLINE bool expert_is_sc6_outlier(const ExpertMetaPod* meta) {
+    return ((meta->scale_flags & kExpertScaleFlagsMagicMask) == kExpertScaleFlagsMagic) &&
+           ((meta->scale_flags & kExpertScaleOutlierCpuOnly) != 0u) &&
+           (meta->outlier_scales_ptr != 0ull);
+}
+
+struct ResolvedExpertScales {
+    const uint8_t* gate_base_ptr{nullptr};
+    const uint8_t* up_base_ptr{nullptr};
+    const uint8_t* down_base_ptr{nullptr};
+    uint32_t gu_row_stride{0};
+    uint32_t dn_row_stride{0};
+    uint8_t gate_base_u8{0};
+    uint8_t up_base_u8{0};
+    uint8_t down_base_u8{0};
+    bool is_sc6{false};
+};
+
+EXTENSA_FORCEINLINE ResolvedExpertScales resolve_expert_scales(const uint8_t* slot,
+                                                               const ExpertMetaPod* meta,
+                                                               uint64_t gate_scale_off,
+                                                               uint64_t up_scale_off,
+                                                               uint64_t down_scale_off,
+                                                               uint32_t ng_in,
+                                                               uint32_t inter_size,
+                                                               uint32_t ng_dn) {
+    ResolvedExpertScales r{};
+    if (expert_is_sc6_outlier(meta)) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(meta->outlier_scales_ptr));
+        const uint64_t gu_bytes = static_cast<uint64_t>(inter_size) * ng_in;
+        r.gate_base_ptr = raw;
+        r.up_base_ptr = raw + gu_bytes;
+        r.down_base_ptr = raw + 2ull * gu_bytes;
+        r.gu_row_stride = ng_in;
+        r.dn_row_stride = ng_dn;
+        r.is_sc6 = false;
+    } else if (expert_is_sc6_packed(meta)) {
+        r.gate_base_ptr = slot + gate_scale_off;
+        r.up_base_ptr = slot + up_scale_off;
+        r.down_base_ptr = slot + down_scale_off;
+        r.gu_row_stride = (ng_in * 3u) >> 2;
+        r.dn_row_stride = (ng_dn * 3u) >> 2;
+        r.gate_base_u8 = static_cast<uint8_t>(meta->sc6_bases & 0xFFu);
+        r.up_base_u8 = static_cast<uint8_t>((meta->sc6_bases >> 8) & 0xFFu);
+        r.down_base_u8 = static_cast<uint8_t>((meta->sc6_bases >> 16) & 0xFFu);
+        r.is_sc6 = true;
+    } else {
+        r.gate_base_ptr = slot + gate_scale_off;
+        r.up_base_ptr = slot + up_scale_off;
+        r.down_base_ptr = slot + down_scale_off;
+        r.gu_row_stride = ng_in;
+        r.dn_row_stride = ng_dn;
+        r.is_sc6 = false;
+    }
+    return r;
+}
+
+template <typename Fn>
+EXTENSA_FORCEINLINE void dispatch_fast_sc6(bool fast, bool sc6, Fn&& fn) {
+    if (sc6) {
+        if (fast) fn(std::true_type{}, std::true_type{});
+        else      fn(std::false_type{}, std::true_type{});
+    } else {
+        if (fast) fn(std::true_type{}, std::false_type{});
+        else      fn(std::false_type{}, std::false_type{});
+    }
+}
+
+EXTENSA_FORCEINLINE const uint8_t* resolve_row_u8_scales(const uint8_t* base_ptr,
+                                                         uint32_t row,
+                                                         uint32_t row_stride,
+                                                         uint32_t num_groups,
+                                                         bool is_sc6,
+                                                         uint8_t base_u8,
+                                                         uint8_t* scratch_u8) {
+    const uint8_t* p = base_ptr + static_cast<size_t>(row) * row_stride;
+    if (!is_sc6) return p;
+    sc6_unpack_scales(p, num_groups, base_u8, scratch_u8);
+    return scratch_u8;
 }
 
 // Exact FP8-E4M3 -> FP32 table (used only for rare tail groups when num_groups % 8 != 0).
@@ -162,24 +250,174 @@ EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_interleaved_fast_avx2(const uint8_t* 
 #endif
 }
 
-template <bool FastScales>
-EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_interleaved_t(const uint8_t* EXTENSA_RESTRICT p) {
-    if constexpr (FastScales) {
-        return decode_ue4m3_x8_interleaved_fast_avx2(p);
+// Safe 6-byte (48-bit) load for 8 SC6 scales (zero overread even at exact end-of-buffer).
+EXTENSA_FORCEINLINE __m128i load_sc6_6bytes(const uint8_t* EXTENSA_RESTRICT p) {
+    uint32_t lo = 0;
+    uint16_t hi = 0;
+    std::memcpy(&lo, p, 4);
+    std::memcpy(&hi, p + 4, 2);
+    const uint64_t w48 = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+    return _mm_cvtsi64_si128(static_cast<long long>(w48));
+}
+
+// Bit-exact scalar SC6 scale load for arbitrary group index `g`.
+EXTENSA_FORCEINLINE uint8_t load_sc6_scalar(const uint8_t* EXTENSA_RESTRICT s_row, uint32_t g, uint8_t base_u8) {
+    const uint8_t* p = s_row + (g >> 2) * 3u;
+    const uint32_t w24 = static_cast<uint32_t>(p[0])
+                       | (static_cast<uint32_t>(p[1]) << 8)
+                       | (static_cast<uint32_t>(p[2]) << 16);
+    return static_cast<uint8_t>(((w24 >> ((g & 3u) * 6u)) & 0x3Fu) + base_u8);
+}
+
+// Unpack 16 SC6 6-bit offsets (6 bytes per row -> 2 x 8 uint16_t lanes) directly into interleaved
+// lane order [0, 4, 1, 5, 2, 6, 3, 7] per 128-bit lane in 3 SIMD ops (vpshufb + vpmullw + vpsrlw 10).
+EXTENSA_FORCEINLINE __m256i unpack_sc6_x16_interleaved_v6(__m128i b6_0, __m128i b6_1) {
+    const __m256i b6 = _mm256_inserti128_si256(_mm256_castsi128_si256(b6_0), b6_1, 1);
+    const __m256i kShuf = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1,  3, 4,  0, 1,  3, 4,  1, 2,  4, 5,  2, -1,  5, -1));
+    const __m256i kMult = _mm256_broadcastsi128_si256(_mm_setr_epi16(
+        0x0400, 0x0400, 0x0010, 0x0010, 0x0040, 0x0040, 0x0100, 0x0100));
+    const __m256i pairs = _mm256_shuffle_epi8(b6, kShuf);
+    return _mm256_srli_epi16(_mm256_mullo_epi16(pairs, kMult), 10);
+}
+
+EXTENSA_FORCEINLINE __m128i unpack_sc6_x8_interleaved_v6(__m128i b6) {
+    const __m128i kShuf = _mm_setr_epi8(
+        0, 1,  3, 4,  0, 1,  3, 4,  1, 2,  4, 5,  2, -1,  5, -1);
+    const __m128i kMult = _mm_setr_epi16(
+        0x0400, 0x0400, 0x0010, 0x0010, 0x0040, 0x0040, 0x0100, 0x0100);
+    const __m128i pairs = _mm_shuffle_epi8(b6, kShuf);
+    return _mm_srli_epi16(_mm_mullo_epi16(pairs, kMult), 10);
+}
+
+EXTENSA_FORCEINLINE void decode_sc6_x16_interleaved_avx2(const uint8_t* EXTENSA_RESTRICT p0,
+                                                         const uint8_t* EXTENSA_RESTRICT p1,
+                                                         uint8_t base0,
+                                                         uint8_t base1,
+                                                         __m256& out0,
+                                                         __m256& out1) {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    const __m256i v6 = unpack_sc6_x16_interleaved_v6(load_sc6_6bytes(p0), load_sc6_6bytes(p1));
+    const __m256i vbase = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_set1_epi16(static_cast<short>(base0))),
+        _mm_set1_epi16(static_cast<short>(base1)), 1);
+    const __m256i u16 = _mm256_and_si256(_mm256_add_epi16(v6, vbase), _mm256_set1_epi16(0x007F));
+    __m256i h16 = _mm256_add_epi16(_mm256_slli_epi16(u16, 7), _mm256_set1_epi16(0x2000));
+    const __m256i is_sub = _mm256_cmpgt_epi16(_mm256_set1_epi16(8), u16);
+    const __m256i kSubHiLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0x00, 0x18, 0x1C, 0x1E, 0x20, 0x21, 0x22, 0x23,
+        0, 0, 0, 0, 0, 0, 0, 0));
+    const __m256i sub_h = _mm256_slli_epi16(_mm256_shuffle_epi8(kSubHiLut, u16), 8);
+    h16 = _mm256_blendv_epi8(h16, sub_h, is_sub);
+    h16 = _mm256_andnot_si256(_mm256_cmpeq_epi16(u16, _mm256_set1_epi16(127)), h16);
+    out0 = _mm256_cvtph_ps(_mm256_castsi256_si128(h16));
+    out1 = _mm256_cvtph_ps(_mm256_extracti128_si256(h16, 1));
+#else
+    uint8_t u0[8], u1[8];
+    sc6_unpack_scales(p0, 8u, base0, u0);
+    sc6_unpack_scales(p1, 8u, base1, u1);
+    out0 = decode_ue4m3_x8_interleaved_avx2(u0);
+    out1 = decode_ue4m3_x8_interleaved_avx2(u1);
+#endif
+}
+
+EXTENSA_FORCEINLINE void decode_sc6_x16_interleaved_fast_avx2(const uint8_t* EXTENSA_RESTRICT p0,
+                                                              const uint8_t* EXTENSA_RESTRICT p1,
+                                                              uint8_t base0,
+                                                              uint8_t base1,
+                                                              __m256& out0,
+                                                              __m256& out1) {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    const __m256i v6 = unpack_sc6_x16_interleaved_v6(load_sc6_6bytes(p0), load_sc6_6bytes(p1));
+    // Fuse base_u8 into FP16 exponent bias: ((v6 + base) << 7) + 0x2000 = (v6 << 7) + ((base << 7) + 0x2000)!
+    const short bias0 = static_cast<short>((static_cast<uint16_t>(base0) << 7) + 0x2000u);
+    const short bias1 = static_cast<short>((static_cast<uint16_t>(base1) << 7) + 0x2000u);
+    const __m256i vbias = _mm256_inserti128_si256(
+        _mm256_castsi128_si256(_mm_set1_epi16(bias0)),
+        _mm_set1_epi16(bias1), 1);
+    const __m256i h16 = _mm256_add_epi16(_mm256_slli_epi16(v6, 7), vbias);
+    out0 = _mm256_cvtph_ps(_mm256_castsi256_si128(h16));
+    out1 = _mm256_cvtph_ps(_mm256_extracti128_si256(h16, 1));
+#else
+    decode_sc6_x16_interleaved_avx2(p0, p1, base0, base1, out0, out1);
+#endif
+}
+
+EXTENSA_FORCEINLINE __m256 decode_sc6_x8_interleaved_avx2(const uint8_t* EXTENSA_RESTRICT p, uint8_t base_u8) {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    const __m128i v6 = unpack_sc6_x8_interleaved_v6(load_sc6_6bytes(p));
+    const __m128i u16 = _mm_and_si128(_mm_add_epi16(v6, _mm_set1_epi16(static_cast<short>(base_u8))), _mm_set1_epi16(0x007F));
+    __m128i h8 = _mm_add_epi16(_mm_slli_epi16(u16, 7), _mm_set1_epi16(0x2000));
+    const __m128i is_sub = _mm_cmpgt_epi16(_mm_set1_epi16(8), u16);
+    const __m128i kSubHiLut = _mm_setr_epi8(
+        0x00, 0x18, 0x1C, 0x1E, 0x20, 0x21, 0x22, 0x23,
+        0, 0, 0, 0, 0, 0, 0, 0);
+    const __m128i sub_h = _mm_slli_epi16(_mm_shuffle_epi8(kSubHiLut, u16), 8);
+    h8 = _mm_blendv_epi8(h8, sub_h, is_sub);
+    h8 = _mm_andnot_si128(_mm_cmpeq_epi16(u16, _mm_set1_epi16(127)), h8);
+    return _mm256_cvtph_ps(h8);
+#else
+    uint8_t u0[8];
+    sc6_unpack_scales(p, 8u, base_u8, u0);
+    return decode_ue4m3_x8_interleaved_avx2(u0);
+#endif
+}
+
+EXTENSA_FORCEINLINE __m256 decode_sc6_x8_interleaved_fast_avx2(const uint8_t* EXTENSA_RESTRICT p, uint8_t base_u8) {
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
+    const __m128i v6 = unpack_sc6_x8_interleaved_v6(load_sc6_6bytes(p));
+    const short bias = static_cast<short>((static_cast<uint16_t>(base_u8) << 7) + 0x2000u);
+    const __m128i h8 = _mm_add_epi16(_mm_slli_epi16(v6, 7), _mm_set1_epi16(bias));
+    return _mm256_cvtph_ps(h8);
+#else
+    return decode_sc6_x8_interleaved_avx2(p, base_u8);
+#endif
+}
+
+template <bool FastScales, bool Sc6 = false>
+EXTENSA_FORCEINLINE __m256 decode_ue4m3_x8_interleaved_t(const uint8_t* EXTENSA_RESTRICT s_row,
+                                                         uint32_t g,
+                                                         uint8_t base_u8 = 0u) {
+    if constexpr (Sc6) {
+        const uint8_t* p = s_row + (g >> 2) * 3u;
+        if constexpr (FastScales) {
+            return decode_sc6_x8_interleaved_fast_avx2(p, base_u8);
+        } else {
+            return decode_sc6_x8_interleaved_avx2(p, base_u8);
+        }
     } else {
-        return decode_ue4m3_x8_interleaved_avx2(p);
+        (void) base_u8;
+        if constexpr (FastScales) {
+            return decode_ue4m3_x8_interleaved_fast_avx2(s_row + g);
+        } else {
+            return decode_ue4m3_x8_interleaved_avx2(s_row + g);
+        }
     }
 }
 
-template <bool FastScales>
-EXTENSA_FORCEINLINE void decode_ue4m3_x16_interleaved_t(const uint8_t* EXTENSA_RESTRICT p0,
-                                                        const uint8_t* EXTENSA_RESTRICT p1,
+template <bool FastScales, bool Sc6 = false>
+EXTENSA_FORCEINLINE void decode_ue4m3_x16_interleaved_t(const uint8_t* EXTENSA_RESTRICT s0,
+                                                        const uint8_t* EXTENSA_RESTRICT s1,
+                                                        uint32_t g,
                                                         __m256& out0,
-                                                        __m256& out1) {
-    if constexpr (FastScales) {
-        decode_ue4m3_x16_interleaved_fast_avx2(p0, p1, out0, out1);
+                                                        __m256& out1,
+                                                        uint8_t base0 = 0u,
+                                                        uint8_t base1 = 0u) {
+    if constexpr (Sc6) {
+        const uint32_t off = (g >> 2) * 3u;
+        if constexpr (FastScales) {
+            decode_sc6_x16_interleaved_fast_avx2(s0 + off, s1 + off, base0, base1, out0, out1);
+        } else {
+            decode_sc6_x16_interleaved_avx2(s0 + off, s1 + off, base0, base1, out0, out1);
+        }
     } else {
-        decode_ue4m3_x16_interleaved_avx2(p0, p1, out0, out1);
+        (void) base0;
+        (void) base1;
+        if constexpr (FastScales) {
+            decode_ue4m3_x16_interleaved_fast_avx2(s0 + g, s1 + g, out0, out1);
+        } else {
+            decode_ue4m3_x16_interleaved_avx2(s0 + g, s1 + g, out0, out1);
+        }
     }
 }
 
@@ -473,14 +711,16 @@ void quantize_split_q8_16_interleaved(const float* EXTENSA_RESTRICT x,
 }
 
 // Phase 12C V2 1-Row interleaved dot (handles arbitrary num_groups and linear tail when num_groups % 8 != 0)
-template <bool FastScales = false>
+template <bool FastScales = false, bool Sc6 = false>
 inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
                                    const uint8_t* EXTENSA_RESTRICT w_scales,
                                    const int8_t* EXTENSA_RESTRICT x_even,
                                    const int8_t* EXTENSA_RESTRICT x_odd,
                                    const int32_t* EXTENSA_RESTRICT x_bias12,
                                    const float* EXTENSA_RESTRICT x_scales,
-                                   uint32_t num_groups) {
+                                   uint32_t num_groups,
+                                   uint8_t base_u8 = 0u,
+                                   uint32_t scale_g_off = 0u) {
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -501,7 +741,7 @@ inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
         const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_odd + g * 8u + 32u));
         const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g));
         const __m256i d8 = dot8_v2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
-        const __m256 wsc = decode_ue4m3_x8_interleaved_t<FastScales>(w_scales + g);
+        const __m256 wsc = decode_ue4m3_x8_interleaved_t<FastScales, Sc6>(w_scales, scale_g_off + g, base_u8);
         const __m256 xsc = _mm256_loadu_ps(x_scales + g);
         acc8 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc, xsc), acc8);
     }
@@ -520,13 +760,14 @@ inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
             dot += static_cast<int32_t>(kE2M1x2[b & 0xFu]) * static_cast<int32_t>(xe[j]);
             dot += static_cast<int32_t>(kE2M1x2[b >> 4]) * static_cast<int32_t>(xo[j]);
         }
-        total += static_cast<float>(dot) * (f8[w_scales[g]] * x_scales[g]);
+        const uint8_t sc_byte = Sc6 ? load_sc6_scalar(w_scales, scale_g_off + g, base_u8) : w_scales[scale_g_off + g];
+        total += static_cast<float>(dot) * (f8[sc_byte] * x_scales[g]);
     }
     return total;
 }
 
 // Phase 12C V2 4-Row ILP dot: 16-wide F16C scale decode + zero-Port-5 interleaved dot + software prefetch + hsum4!
-template <bool FastScales = false>
+template <bool FastScales = false, bool Sc6 = false>
 inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
                                    const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
                                    const uint8_t* EXTENSA_RESTRICT w2, const uint8_t* EXTENSA_RESTRICT s2,
@@ -536,7 +777,11 @@ inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uin
                                    const int32_t* EXTENSA_RESTRICT x_bias12,
                                    const float* EXTENSA_RESTRICT x_scales,
                                    uint32_t num_groups,
-                                   float out[4]) {
+                                   float out[4],
+                                   uint8_t base0 = 0u,
+                                   uint8_t base1 = 0u,
+                                   uint8_t base2 = 0u,
+                                   uint8_t base3 = 0u) {
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -563,8 +808,8 @@ inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uin
         const __m256 xsc = _mm256_loadu_ps(x_scales + g);
 
         __m256 wsc0, wsc1, wsc2, wsc3;
-        decode_ue4m3_x16_interleaved_t<FastScales>(s0 + g, s1 + g, wsc0, wsc1);
-        decode_ue4m3_x16_interleaved_t<FastScales>(s2 + g, s3 + g, wsc2, wsc3);
+        decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s0, s1, g, wsc0, wsc1, base0, base1);
+        decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s2, s3, g, wsc2, wsc3, base2, base3);
 
 #define DOT8_V2_STEP(W, WSC, ACC) do { \
         const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
@@ -585,15 +830,15 @@ inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uin
     _mm_storeu_ps(out, hsum4_m256(a0, a1, a2, a3));
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
-        out[0] += nvfp4_row_dot_v2_avx2<FastScales>(w0 + g * 8u, s0 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
-        out[1] += nvfp4_row_dot_v2_avx2<FastScales>(w1 + g * 8u, s1 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
-        out[2] += nvfp4_row_dot_v2_avx2<FastScales>(w2 + g * 8u, s2 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
-        out[3] += nvfp4_row_dot_v2_avx2<FastScales>(w3 + g * 8u, s3 + g, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem);
+        out[0] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w0 + g * 8u, s0, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base0, g);
+        out[1] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w1 + g * 8u, s1, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base1, g);
+        out[2] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w2 + g * 8u, s2, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base2, g);
+        out[3] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w3 + g * 8u, s3, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base3, g);
     }
 }
 
 // Phase 12C V2 2-Row x K-Token microkernel (K in {1,2,3,4}) with 16-wide F16C scale decode + interleaved dot!
-template <uint32_t K, bool FastScales = false>
+template <uint32_t K, bool FastScales = false, bool Sc6 = false>
 inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
                                      const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
                                      const int8_t* EXTENSA_RESTRICT x_even_base,
@@ -603,7 +848,9 @@ inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const u
                                      const uint32_t* EXTENSA_RESTRICT tok_ids,
                                      uint32_t num_groups,
                                      float* EXTENSA_RESTRICT out0,
-                                     float* EXTENSA_RESTRICT out1) {
+                                     float* EXTENSA_RESTRICT out1,
+                                     uint8_t base0 = 0u,
+                                     uint8_t base1 = 0u) {
     static_assert(K >= 1u && K <= 4u);
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
@@ -636,7 +883,7 @@ inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const u
             _mm_prefetch(reinterpret_cast<const char*>(w1 + (g + 24u) * 8u), _MM_HINT_T0);
         }
         __m256 wsc0, wsc1;
-        decode_ue4m3_x16_interleaved_t<FastScales>(s0 + g, s1 + g, wsc0, wsc1);
+        decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s0, s1, g, wsc0, wsc1, base0, base1);
 
         const __m256i r0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + g * 8u));
         const __m256i r0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + g * 8u + 32u));
@@ -688,17 +935,16 @@ inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const u
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
         for (uint32_t k = 0; k < K; ++k) {
-            out0[k] += nvfp4_row_dot_v2_avx2<FastScales>(w0 + g * 8u, s0 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
-                                                         xb_p[k] + g, xs_p[k] + g, rem);
-            out1[k] += nvfp4_row_dot_v2_avx2<FastScales>(w1 + g * 8u, s1 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
-                                                         xb_p[k] + g, xs_p[k] + g, rem);
+            out0[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w0 + g * 8u, s0, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+                                                              xb_p[k] + g, xs_p[k] + g, rem, base0, g);
+            out1[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w1 + g * 8u, s1, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+                                                              xb_p[k] + g, xs_p[k] + g, rem, base1, g);
         }
     }
 }
 
-// 1-Pass 1-Row x K-Token (K in {5,6,7,8}) V2 microkernel: keeps all K <= 8 YMM accumulators in registers
-// with zero spills and reads DDR5 weights + scales ONCE instead of twice (eliminates 2-pass <4>+<rem>!).
-template <uint32_t K, bool FastScales = false>
+// Wave 1 1-Pass 1-Row x K-Token (K in {5,6,7,8}) V2 microkernel (kept for A/B comparison against K=4+3).
+template <uint32_t K, bool FastScales = false, bool Sc6 = false>
 inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
                                      const uint8_t* EXTENSA_RESTRICT s0,
                                      const int8_t* EXTENSA_RESTRICT x_even_base,
@@ -707,7 +953,8 @@ inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
                                      const float* EXTENSA_RESTRICT x_scales_base,
                                      const uint32_t* EXTENSA_RESTRICT tok_ids,
                                      uint32_t num_groups,
-                                     float* EXTENSA_RESTRICT out0) {
+                                     float* EXTENSA_RESTRICT out0,
+                                     uint8_t base0 = 0u) {
     static_assert(K >= 5u && K <= 8u);
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
@@ -737,7 +984,7 @@ inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
         if (g + 24u < num_groups) {
             _mm_prefetch(reinterpret_cast<const char*>(w0 + (g + 24u) * 8u), _MM_HINT_T0);
         }
-        const __m256 wsc0 = decode_ue4m3_x8_interleaved_t<FastScales>(s0 + g);
+        const __m256 wsc0 = decode_ue4m3_x8_interleaved_t<FastScales, Sc6>(s0, g, base0);
         const __m256i r0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + g * 8u));
         const __m256i r0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + g * 8u + 32u));
         const __m256i u0a_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r0a, kMask0F));
@@ -767,13 +1014,130 @@ inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
         for (uint32_t k = 0; k < K; ++k) {
-            out0[k] += nvfp4_row_dot_v2_avx2<FastScales>(w0 + g * 8u, s0 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
-                                                         xb_p[k] + g, xs_p[k] + g, rem);
+            out0[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w0 + g * 8u, s0, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+                                                              xb_p[k] + g, xs_p[k] + g, rem, base0, g);
         }
     }
 }
 
-template <bool FastScales = false>
+// Single-row EXTENSA_FORCEINLINE 1-pass K in {5,6,7,8} core:
+// Keeps kMask0F as memory operand & kLut256 live ONLY during nibble unpack so ALL 4 unpacked weight regs + wsc +
+// K accumulators + 3 VNNI scratch regs fit inside 16 YMM registers (ZERO YMM stack spills on K=5,6,7,8!).
+template <uint32_t K, bool FastScales, bool Sc6>
+EXTENSA_FORCEINLINE void nvfp4_row_dot1_k43_single_v2_avx2(
+    const uint8_t* EXTENSA_RESTRICT w_row,
+    const uint8_t* EXTENSA_RESTRICT w_next,
+    const uint8_t* EXTENSA_RESTRICT s_row,
+    uint8_t base_u8,
+    const int8_t* const* EXTENSA_RESTRICT xe_p,
+    const int8_t* const* EXTENSA_RESTRICT xo_p,
+    const int32_t* const* EXTENSA_RESTRICT xb_p,
+    const float* const* EXTENSA_RESTRICT xs_p,
+    uint32_t num_groups,
+    float* EXTENSA_RESTRICT out_row) {
+    static_assert(K >= 5u && K <= 8u);
+    alignas(32) static const int8_t kLutData[32] = {
+        12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0,
+        12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+    alignas(32) static const int8_t kMask0FData[32] = {
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15};
+
+    __m256 acc[K];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+    for (uint32_t k = 0; k < K; ++k) acc[k] = _mm256_setzero_ps();
+
+    const uint32_t ng_vec = num_groups & ~7u;
+    for (uint32_t g = 0; g < ng_vec; g += 8u) {
+        if (g + 24u < ng_vec) {
+            _mm_prefetch(reinterpret_cast<const char*>(w_row + (g + 24u) * 8u), _MM_HINT_T0);
+        } else if (w_next != nullptr) {
+            _mm_prefetch(reinterpret_cast<const char*>(w_next + (g + 24u - ng_vec) * 8u), _MM_HINT_T0);
+        }
+        const __m256 wsc = decode_ue4m3_x8_interleaved_t<FastScales, Sc6>(s_row, g, base_u8);
+        const __m256i r0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_row + g * 8u));
+        const __m256i r0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_row + g * 8u + 32u));
+        const __m256i kMask = _mm256_load_si256(reinterpret_cast<const __m256i*>(kMask0FData));
+        const __m256i kLut = _mm256_load_si256(reinterpret_cast<const __m256i*>(kLutData));
+        const __m256i u0a_ev = _mm256_shuffle_epi8(kLut, _mm256_and_si256(r0a, kMask));
+        const __m256i u0a_od = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r0a, 4), kMask));
+        const __m256i u0b_ev = _mm256_shuffle_epi8(kLut, _mm256_and_si256(r0b, kMask));
+        const __m256i u0b_od = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r0b, 4), kMask));
+
+        // Tile 1: k = 0..3, immediately followed by Tile 2: k = 4..K-1 on the exact same live YMM weight regs.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+        for (uint32_t k = 0; k < K; ++k) {
+            const __m256i xe0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u));
+            const __m256i xo0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u));
+            const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xe_p[k] + g * 8u + 32u));
+            const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
+            const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
+            const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
+            const __m256i d8 = dot8_v2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
+            acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc, xsc), acc[k]);
+        }
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+    for (uint32_t k = 0; k < K; ++k) {
+        out_row[k] = hsum_m256(acc[k]);
+    }
+    if (ng_vec < num_groups) {
+        const uint32_t rem = num_groups - ng_vec;
+        for (uint32_t k = 0; k < K; ++k) {
+            out_row[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(
+                w_row + ng_vec * 8u, s_row, xe_p[k] + ng_vec * 8u, xo_p[k] + ng_vec * 8u,
+                xb_p[k] + ng_vec, xs_p[k] + ng_vec, rem, base_u8, ng_vec);
+        }
+    }
+}
+
+// Wave 2 Register-Tiled K = 4 + (K - 4) 1-Pass AVX2 Microkernel (EXTENSA_CPU_K43_MICRO=1, K in {5,6,7,8}):
+// 1) Computes K token pointers ONCE for BOTH rows (eliminates Wave 1's 2x 35-op pointer setup!).
+// 2) Runs w0 (prefetching w1) then w1 in 1 pass over DDR5 with 0 scratch buffers, 0 lambda calls, 0 YMM spills!
+// 3) 100% bit-exact (0.00e+00 diff) vs 2-pass and Wave 1 K=5..8!
+template <uint32_t K, bool FastScales = false, bool Sc6 = false>
+inline void nvfp4_row_dot2_k43_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
+                                       const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
+                                       const int8_t* EXTENSA_RESTRICT x_even_base,
+                                       const int8_t* EXTENSA_RESTRICT x_odd_base,
+                                       const int32_t* EXTENSA_RESTRICT x_bias12_base,
+                                       const float* EXTENSA_RESTRICT x_scales_base,
+                                       const uint32_t* EXTENSA_RESTRICT tok_ids,
+                                       uint32_t num_groups,
+                                       float* EXTENSA_RESTRICT out0,
+                                       float* EXTENSA_RESTRICT out1,
+                                       uint8_t base0 = 0u,
+                                       uint8_t base1 = 0u) {
+    static_assert(K >= 5u && K <= 8u);
+    const uint32_t x_stride_b = num_groups * 8u;
+    const int8_t* xe_p[K];
+    const int8_t* xo_p[K];
+    const int32_t* xb_p[K];
+    const float* xs_p[K];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+    for (uint32_t k = 0; k < K; ++k) {
+        const uint32_t tok = tok_ids[k];
+        xe_p[k] = x_even_base + static_cast<size_t>(tok) * x_stride_b;
+        xo_p[k] = x_odd_base + static_cast<size_t>(tok) * x_stride_b;
+        xb_p[k] = x_bias12_base + static_cast<size_t>(tok) * num_groups;
+        xs_p[k] = x_scales_base + static_cast<size_t>(tok) * num_groups;
+    }
+
+    nvfp4_row_dot1_k43_single_v2_avx2<K, FastScales, Sc6>(
+        w0, w1, s0, base0, xe_p, xo_p, xb_p, xs_p, num_groups, out0);
+    nvfp4_row_dot1_k43_single_v2_avx2<K, FastScales, Sc6>(
+        w1, nullptr, s1, base1, xe_p, xo_p, xb_p, xs_p, num_groups, out1);
+}
+
+template <bool FastScales = false, bool Sc6 = false>
 inline void nvfp4_row_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
                                          const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
                                          const int8_t* EXTENSA_RESTRICT x_even_base,
@@ -785,60 +1149,89 @@ inline void nvfp4_row_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, con
                                          uint32_t num_groups,
                                          float* EXTENSA_RESTRICT out0,
                                          float* EXTENSA_RESTRICT out1,
-                                         bool allow_onepass_k58 = true) {
+                                         bool allow_onepass_k58 = true,
+                                         bool allow_k43 = true,
+                                         uint8_t base0 = 0u,
+                                         uint8_t base1 = 0u) {
     uint32_t k = 0;
-    if (allow_onepass_k58 && cnt >= 5u) {
+    if (allow_k43 && cnt >= 5u) {
         while (k + 8u <= cnt) {
-            nvfp4_row_dot1_k_v2_avx2<8u, FastScales>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out0 + k);
-            nvfp4_row_dot1_k_v2_avx2<8u, FastScales>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out1 + k);
+            nvfp4_row_dot2_k43_v2_avx2<8u, FastScales, Sc6>(
+                w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
             k += 8u;
         }
         const uint32_t rem = cnt - k;
         if (rem == 7u) {
-            nvfp4_row_dot1_k_v2_avx2<7u, FastScales>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out0 + k);
-            nvfp4_row_dot1_k_v2_avx2<7u, FastScales>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out1 + k);
+            nvfp4_row_dot2_k43_v2_avx2<7u, FastScales, Sc6>(
+                w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
             return;
         }
         if (rem == 6u) {
-            nvfp4_row_dot1_k_v2_avx2<6u, FastScales>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out0 + k);
-            nvfp4_row_dot1_k_v2_avx2<6u, FastScales>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out1 + k);
+            nvfp4_row_dot2_k43_v2_avx2<6u, FastScales, Sc6>(
+                w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
             return;
         }
         if (rem == 5u) {
-            nvfp4_row_dot1_k_v2_avx2<5u, FastScales>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out0 + k);
-            nvfp4_row_dot1_k_v2_avx2<5u, FastScales>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                     tok_ids + k, num_groups, out1 + k);
+            nvfp4_row_dot2_k43_v2_avx2<5u, FastScales, Sc6>(
+                w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
+            return;
+        }
+    } else if (allow_onepass_k58 && cnt >= 5u) {
+        while (k + 8u <= cnt) {
+            nvfp4_row_dot1_k_v2_avx2<8u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out0 + k, base0);
+            nvfp4_row_dot1_k_v2_avx2<8u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out1 + k, base1);
+            k += 8u;
+        }
+        const uint32_t rem = cnt - k;
+        if (rem == 7u) {
+            nvfp4_row_dot1_k_v2_avx2<7u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out0 + k, base0);
+            nvfp4_row_dot1_k_v2_avx2<7u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out1 + k, base1);
+            return;
+        }
+        if (rem == 6u) {
+            nvfp4_row_dot1_k_v2_avx2<6u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out0 + k, base0);
+            nvfp4_row_dot1_k_v2_avx2<6u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out1 + k, base1);
+            return;
+        }
+        if (rem == 5u) {
+            nvfp4_row_dot1_k_v2_avx2<5u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out0 + k, base0);
+            nvfp4_row_dot1_k_v2_avx2<5u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                          tok_ids + k, num_groups, out1 + k, base1);
             return;
         }
     }
     while (k + 4u <= cnt) {
-        nvfp4_row_dot2_k_v2_avx2<4u, FastScales>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                 tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_row_dot2_k_v2_avx2<4u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                      tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
         k += 4u;
     }
     const uint32_t rem = cnt - k;
     if (rem == 3u) {
-        nvfp4_row_dot2_k_v2_avx2<3u, FastScales>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                 tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_row_dot2_k_v2_avx2<3u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                      tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 2u) {
-        nvfp4_row_dot2_k_v2_avx2<2u, FastScales>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                 tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_row_dot2_k_v2_avx2<2u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                      tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 1u) {
-        nvfp4_row_dot2_k_v2_avx2<1u, FastScales>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                                 tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_row_dot2_k_v2_avx2<1u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                      tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     }
 }
 
 // Phase 12C specialized Stage 6 down_proj for inter_size == 512 (ng == 32, 256B/row, 4 rows = 1 KB contiguous):
 // Hoists constants across [r0, r1), fully unrolls g = 0,8,16,24, prefetches 8 rows ahead, uses hsum4 + FMADD!
-template <bool FastScales = false>
+template <bool FastScales = false, bool Sc6 = false>
 inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     const uint8_t* EXTENSA_RESTRICT s_base,
                                     const int8_t* EXTENSA_RESTRICT ie,
@@ -849,7 +1242,8 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     uint32_t r0,
                                     uint32_t r1,
                                     float w,
-                                    uint32_t out_row_off = 0u) {
+                                    uint32_t out_row_off = 0u,
+                                    uint8_t base_u8 = 0u) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -857,6 +1251,7 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     const __m128 vw = _mm_set1_ps(w);
     constexpr uint32_t kRowBytes = 256u;
     constexpr uint32_t kNg = 32u;
+    constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
     for (; row + 3u < r1; row += 4u) {
@@ -864,10 +1259,10 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* w1 = w0 + kRowBytes;
         const uint8_t* w2 = w1 + kRowBytes;
         const uint8_t* w3 = w2 + kRowBytes;
-        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
-        const uint8_t* s1 = s0 + kNg;
-        const uint8_t* s2 = s1 + kNg;
-        const uint8_t* s3 = s2 + kNg;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
+        const uint8_t* s1 = s0 + kScStride;
+        const uint8_t* s2 = s1 + kScStride;
+        const uint8_t* s3 = s2 + kScStride;
         if (row + 8u < r1) {
             const uint8_t* pf = w0 + 8u * kRowBytes;
             _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
@@ -878,8 +1273,8 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
             _mm_prefetch(reinterpret_cast<const char*>(pf + 640u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 768u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 896u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kNg), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kNg + 64u), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride + 64u), _MM_HINT_T0);
         }
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(),
                a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
@@ -894,8 +1289,8 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib + g));
             const __m256 xsc = _mm256_loadu_ps(is + g);
             __m256 ws0, ws1, ws2, ws3;
-            decode_ue4m3_x16_interleaved_t<FastScales>(s0 + g, s1 + g, ws0, ws1);
-            decode_ue4m3_x16_interleaved_t<FastScales>(s2 + g, s3 + g, ws2, ws3);
+            decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s0, s1, g, ws0, ws1, base_u8, base_u8);
+            decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s2, s3, g, ws2, ws3, base_u8, base_u8);
 #define DOWN1_STEP(W, WS, A) do { \
             const __m256i r0v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
             const __m256i r1v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u + 32u)); \
@@ -918,13 +1313,13 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     }
     for (; row < r1; ++row) {
         const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
-        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
-        dst[row - out_row_off] += nvfp4_row_dot_v2_avx2<FastScales>(d0, s0, ie, io, ib, is, kNg) * w;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
+        dst[row - out_row_off] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie, io, ib, is, kNg, base_u8) * w;
     }
 }
 
 // Phase 12C specialized Stage 6 down_proj for cnt == 2, inter_size == 512 (4 rows x 2 tokens = 8 YMM accs, zero spills!).
-template <bool FastScales = false>
+template <bool FastScales = false, bool Sc6 = false>
 inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     const uint8_t* EXTENSA_RESTRICT s_base,
                                     const int8_t* EXTENSA_RESTRICT ie0,
@@ -941,7 +1336,8 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     uint32_t r1,
                                     float wt0,
                                     float wt1,
-                                    uint32_t out_row_off = 0u) {
+                                    uint32_t out_row_off = 0u,
+                                    uint8_t base_u8 = 0u) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -950,6 +1346,7 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     const __m128 vw1 = _mm_set1_ps(wt1);
     constexpr uint32_t kRowBytes = 256u;
     constexpr uint32_t kNg = 32u;
+    constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
     for (; row + 3u < r1; row += 4u) {
@@ -957,17 +1354,17 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* w1 = w0 + kRowBytes;
         const uint8_t* w2 = w1 + kRowBytes;
         const uint8_t* w3 = w2 + kRowBytes;
-        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
-        const uint8_t* s1 = s0 + kNg;
-        const uint8_t* s2 = s1 + kNg;
-        const uint8_t* s3 = s2 + kNg;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
+        const uint8_t* s1 = s0 + kScStride;
+        const uint8_t* s2 = s1 + kScStride;
+        const uint8_t* s3 = s2 + kScStride;
         if (row + 8u < r1) {
             const uint8_t* pf = w0 + 8u * kRowBytes;
             _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 512u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 768u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kNg), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride), _MM_HINT_T0);
         }
         __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
         __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
@@ -976,8 +1373,8 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
 #endif
         for (uint32_t g = 0u; g < 32u; g += 8u) {
             __m256 ws0, ws1, ws2, ws3;
-            decode_ue4m3_x16_interleaved_t<FastScales>(s0 + g, s1 + g, ws0, ws1);
-            decode_ue4m3_x16_interleaved_t<FastScales>(s2 + g, s3 + g, ws2, ws3);
+            decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s0, s1, g, ws0, ws1, base_u8, base_u8);
+            decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s2, s3, g, ws2, ws3, base_u8, base_u8);
 #define DOWN2_STEP(W, WS, A0, A1) do { \
             const __m256i r0v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
             const __m256i r1v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u + 32u)); \
@@ -1012,25 +1409,23 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
             DOWN2_STEP(w3, ws3, a03, a13);
 #undef DOWN2_STEP
         }
-        // Note: dst0 and dst1 may alias only if the same token appeared twice for the same expert (never in valid routing),
-        // sequential load-fmadd-store handles both distinct and aliased dst pointers safely!
         const uint32_t dr = row - out_row_off;
         _mm_storeu_ps(dst0 + dr, _mm_fmadd_ps(hsum4_m256(a00, a01, a02, a03), vw0, _mm_loadu_ps(dst0 + dr)));
         _mm_storeu_ps(dst1 + dr, _mm_fmadd_ps(hsum4_m256(a10, a11, a12, a13), vw1, _mm_loadu_ps(dst1 + dr)));
     }
     for (; row < r1; ++row) {
         const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
-        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
         const uint32_t dr = row - out_row_off;
-        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales>(d0, s0, ie0, io0, ib0, is0, kNg) * wt0;
-        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales>(d0, s0, ie1, io1, ib1, is1, kNg) * wt1;
+        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie0, io0, ib0, is0, kNg, base_u8) * wt0;
+        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie1, io1, ib1, is1, kNg, base_u8) * wt1;
     }
 }
 
 // Specialized Stage 6 down_proj for cnt == 3, inter_size == 512 (heaviest CPU verify multiplicity when
 // decode_pcie_min_cnt_ == 4!): 2 rows x 3 tokens = 6 YMM accumulators (zero spills!), unrolled ng==32,
 // 16-wide F16C scale decode, 8-row software prefetch, vectorized hsum4 + scalar-safe aliased accum!
-template <bool FastScales = false>
+template <bool FastScales = false, bool Sc6 = false>
 inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     const uint8_t* EXTENSA_RESTRICT s_base,
                                     const int8_t* EXTENSA_RESTRICT ie0,
@@ -1053,27 +1448,29 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     float wt0,
                                     float wt1,
                                     float wt2,
-                                    uint32_t out_row_off = 0u) {
+                                    uint32_t out_row_off = 0u,
+                                    uint8_t base_u8 = 0u) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
     const __m256i kMask0F = _mm256_set1_epi8(0x0F);
     constexpr uint32_t kRowBytes = 256u;
     constexpr uint32_t kNg = 32u;
+    constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
     for (; row + 1u < r1; row += 2u) {
         const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* w1 = w0 + kRowBytes;
-        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
-        const uint8_t* s1 = s0 + kNg;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
+        const uint8_t* s1 = s0 + kScStride;
         if (row + 8u < r1) {
             const uint8_t* pf = w0 + 8u * kRowBytes;
             _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 384u), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kNg), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(s0 + 8u * kScStride), _MM_HINT_T0);
         }
         __m256 a00 = _mm256_setzero_ps(), a10 = _mm256_setzero_ps(), a20 = _mm256_setzero_ps();
         __m256 a01 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
@@ -1082,7 +1479,7 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
 #endif
         for (uint32_t g = 0u; g < 32u; g += 8u) {
             __m256 ws0, ws1;
-            decode_ue4m3_x16_interleaved_t<FastScales>(s0 + g, s1 + g, ws0, ws1);
+            decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(s0, s1, g, ws0, ws1, base_u8, base_u8);
 #define DOWN3_STEP(W, WS, A0, A1, A2) do { \
             const __m256i r0v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u)); \
             const __m256i r1v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>((W) + g * 8u + 32u)); \
@@ -1135,11 +1532,11 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     }
     for (; row < r1; ++row) {
         const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
-        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kNg;
+        const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
         const uint32_t dr = row - out_row_off;
-        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales>(d0, s0, ie0, io0, ib0, is0, kNg) * wt0;
-        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales>(d0, s0, ie1, io1, ib1, is1, kNg) * wt1;
-        dst2[dr] += nvfp4_row_dot_v2_avx2<FastScales>(d0, s0, ie2, io2, ib2, is2, kNg) * wt2;
+        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie0, io0, ib0, is0, kNg, base_u8) * wt0;
+        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie1, io1, ib1, is1, kNg, base_u8) * wt1;
+        dst2[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie2, io2, ib2, is2, kNg, base_u8) * wt2;
     }
 }
 
@@ -1608,7 +2005,7 @@ inline void nvfp4_preunpacked_dot2_multi_avx2(const uint8_t* EXTENSA_RESTRICT u0
 }
 
 // Stage 57 V2 pre-unpack (2 rows at once with 16-wide F16C / fast scale decode + zero-Port-5 interleaved dot!)
-template <bool FastScales = false>
+template <bool FastScales = false, bool Sc6 = false>
 inline void unpack_nvfp4_row2_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0_data,
                                       const uint8_t* EXTENSA_RESTRICT w0_scales,
                                       const uint8_t* EXTENSA_RESTRICT w1_data,
@@ -1619,14 +2016,16 @@ inline void unpack_nvfp4_row2_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0_data,
                                       float* EXTENSA_RESTRICT wsc0,
                                       uint8_t* EXTENSA_RESTRICT u1_ev,
                                       uint8_t* EXTENSA_RESTRICT u1_od,
-                                      float* EXTENSA_RESTRICT wsc1) {
+                                      float* EXTENSA_RESTRICT wsc1,
+                                      uint8_t base0 = 0u,
+                                      uint8_t base1 = 0u) {
     const __m256i kLut256 = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
     const __m256i kMask0F = _mm256_set1_epi8(0x0F);
     for (uint32_t g = 0; g + 7u < num_groups; g += 8u) {
         __m256 ws0, ws1;
-        decode_ue4m3_x16_interleaved_t<FastScales>(w0_scales + g, w1_scales + g, ws0, ws1);
+        decode_ue4m3_x16_interleaved_t<FastScales, Sc6>(w0_scales, w1_scales, g, ws0, ws1, base0, base1);
         _mm256_store_ps(wsc0 + g, ws0);
         _mm256_store_ps(wsc1 + g, ws1);
 
@@ -1654,7 +2053,7 @@ inline void unpack_nvfp4_row2_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0_data,
     }
 }
 
-template <uint32_t K>
+template <uint32_t K, bool Sc6 = false>
 inline void nvfp4_preunpacked_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_ev,
                                              const uint8_t* EXTENSA_RESTRICT u0_od,
                                              const float* EXTENSA_RESTRICT wsc0,
@@ -1672,7 +2071,9 @@ inline void nvfp4_preunpacked_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_
                                              const uint32_t* EXTENSA_RESTRICT tok_ids,
                                              uint32_t num_groups,
                                              float* EXTENSA_RESTRICT out0,
-                                             float* EXTENSA_RESTRICT out1) {
+                                             float* EXTENSA_RESTRICT out1,
+                                             uint8_t base0 = 0u,
+                                             uint8_t base1 = 0u) {
     static_assert(K >= 1u && K <= 4u);
     const uint32_t x_stride_b = num_groups * 8u;
     const int8_t* xe_p[K];
@@ -1745,14 +2146,15 @@ inline void nvfp4_preunpacked_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
         for (uint32_t k = 0; k < K; ++k) {
-            out0[k] += nvfp4_row_dot_v2_avx2<false>(w0_raw + g * 8u, s0_raw + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
-                                                    xb_p[k] + g, xs_p[k] + g, rem);
-            out1[k] += nvfp4_row_dot_v2_avx2<false>(w1_raw + g * 8u, s1_raw + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
-                                                    xb_p[k] + g, xs_p[k] + g, rem);
+            out0[k] += nvfp4_row_dot_v2_avx2<false, Sc6>(w0_raw + g * 8u, s0_raw, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+                                                         xb_p[k] + g, xs_p[k] + g, rem, base0, g);
+            out1[k] += nvfp4_row_dot_v2_avx2<false, Sc6>(w1_raw + g * 8u, s1_raw, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+                                                         xb_p[k] + g, xs_p[k] + g, rem, base1, g);
         }
     }
 }
 
+template <bool Sc6 = false>
 inline void nvfp4_preunpacked_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_ev,
                                                  const uint8_t* EXTENSA_RESTRICT u0_od,
                                                  const float* EXTENSA_RESTRICT wsc0,
@@ -1771,31 +2173,33 @@ inline void nvfp4_preunpacked_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT
                                                  uint32_t cnt,
                                                  uint32_t num_groups,
                                                  float* EXTENSA_RESTRICT out0,
-                                                 float* EXTENSA_RESTRICT out1) {
+                                                 float* EXTENSA_RESTRICT out1,
+                                                 uint8_t base0 = 0u,
+                                                 uint8_t base1 = 0u) {
     uint32_t k = 0;
     while (k + 4u <= cnt) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<4u>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
-                                             w0_raw, s0_raw, w1_raw, s1_raw,
-                                             x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                             tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_preunpacked_dot2_k_v2_avx2<4u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+                                                  w0_raw, s0_raw, w1_raw, s1_raw,
+                                                  x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                  tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
         k += 4u;
     }
     const uint32_t rem = cnt - k;
     if (rem == 3u) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<3u>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
-                                             w0_raw, s0_raw, w1_raw, s1_raw,
-                                             x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                             tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_preunpacked_dot2_k_v2_avx2<3u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+                                                  w0_raw, s0_raw, w1_raw, s1_raw,
+                                                  x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                  tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 2u) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<2u>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
-                                             w0_raw, s0_raw, w1_raw, s1_raw,
-                                             x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                             tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_preunpacked_dot2_k_v2_avx2<2u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+                                                  w0_raw, s0_raw, w1_raw, s1_raw,
+                                                  x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                  tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 1u) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<1u>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
-                                             w0_raw, s0_raw, w1_raw, s1_raw,
-                                             x_even_base, x_odd_base, x_bias12_base, x_scales_base,
-                                             tok_ids + k, num_groups, out0 + k, out1 + k);
+        nvfp4_preunpacked_dot2_k_v2_avx2<1u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+                                                  w0_raw, s0_raw, w1_raw, s1_raw,
+                                                  x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+                                                  tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     }
 }
 
@@ -1998,6 +2402,138 @@ bool ue4m3_scales_all_normal(const uint8_t* scales, size_t nbytes) {
         if (b < 0x08u || b > 0x7Eu) return false;
     }
     return true;
+}
+
+Sc6ScanResult sc6_scan_scales(const uint8_t* scales, size_t nbytes) {
+    Sc6ScanResult res{};
+    if (scales == nullptr || nbytes == 0u) {
+        res.fits_sc6 = true;
+        res.all_normal = true;
+        return res;
+    }
+    size_t i = 0u;
+    __m256i vmin = _mm256_set1_epi8(static_cast<char>(0xFFu));
+    __m256i vmax = _mm256_setzero_si256();
+    for (; i + 31u < nbytes; i += 32u) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scales + i));
+        vmin = _mm256_min_epu8(vmin, v);
+        vmax = _mm256_max_epu8(vmax, v);
+    }
+    alignas(32) uint8_t mn_arr[32], mx_arr[32];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(mn_arr), vmin);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(mx_arr), vmax);
+    uint8_t mn = 0xFFu;
+    uint8_t mx = 0x00u;
+    if (i > 0u) {
+        for (int k = 0; k < 32; ++k) {
+            if (mn_arr[k] < mn) mn = mn_arr[k];
+            if (mx_arr[k] > mx) mx = mx_arr[k];
+        }
+    }
+    for (; i < nbytes; ++i) {
+        if (scales[i] < mn) mn = scales[i];
+        if (scales[i] > mx) mx = scales[i];
+    }
+    res.min_val = mn;
+    res.max_val = mx;
+    res.fits_sc6 = (static_cast<uint32_t>(mx) - static_cast<uint32_t>(mn)) <= 63u;
+    res.all_normal = (mn >= 0x08u && mx <= 0x7Eu);
+    return res;
+}
+
+void sc6_pack_scales(const uint8_t* src_u8, size_t n_scales, uint8_t base_u8, uint8_t* dst_sc6) {
+    if (src_u8 == nullptr || dst_sc6 == nullptr || n_scales == 0u) return;
+    size_t i = 0u;
+    size_t o = 0u;
+    for (; i + 3u < n_scales; i += 4u, o += 3u) {
+        const uint32_t v0 = static_cast<uint32_t>(static_cast<uint8_t>(src_u8[i + 0u] - base_u8)) & 0x3Fu;
+        const uint32_t v1 = static_cast<uint32_t>(static_cast<uint8_t>(src_u8[i + 1u] - base_u8)) & 0x3Fu;
+        const uint32_t v2 = static_cast<uint32_t>(static_cast<uint8_t>(src_u8[i + 2u] - base_u8)) & 0x3Fu;
+        const uint32_t v3 = static_cast<uint32_t>(static_cast<uint8_t>(src_u8[i + 3u] - base_u8)) & 0x3Fu;
+        const uint32_t w24 = v0 | (v1 << 6) | (v2 << 12) | (v3 << 18);
+        dst_sc6[o + 0u] = static_cast<uint8_t>(w24 & 0xFFu);
+        dst_sc6[o + 1u] = static_cast<uint8_t>((w24 >> 8) & 0xFFu);
+        dst_sc6[o + 2u] = static_cast<uint8_t>((w24 >> 16) & 0xFFu);
+    }
+}
+
+void sc6_unpack_scales(const uint8_t* src_sc6, size_t n_scales, uint8_t base_u8, uint8_t* dst_u8) {
+    if (src_sc6 == nullptr || dst_u8 == nullptr || n_scales == 0u) return;
+    size_t i = 0u;
+    size_t o = 0u;
+    for (; o + 3u < n_scales; i += 3u, o += 4u) {
+        const uint32_t w24 = static_cast<uint32_t>(src_sc6[i + 0u])
+                           | (static_cast<uint32_t>(src_sc6[i + 1u]) << 8)
+                           | (static_cast<uint32_t>(src_sc6[i + 2u]) << 16);
+        dst_u8[o + 0u] = static_cast<uint8_t>((w24 & 0x3Fu) + base_u8);
+        dst_u8[o + 1u] = static_cast<uint8_t>(((w24 >> 6) & 0x3Fu) + base_u8);
+        dst_u8[o + 2u] = static_cast<uint8_t>(((w24 >> 12) & 0x3Fu) + base_u8);
+        dst_u8[o + 3u] = static_cast<uint8_t>(((w24 >> 18) & 0x3Fu) + base_u8);
+    }
+}
+
+bool pack_expert_slot_sc6(uint8_t* sc6_slot,
+                          const uint8_t* gate_scales_u8,
+                          uint64_t gate_scale_u8_bytes,
+                          uint64_t sc6_gate_scale_off,
+                          const uint8_t* up_scales_u8,
+                          uint64_t up_scale_u8_bytes,
+                          uint64_t sc6_up_scale_off,
+                          const uint8_t* down_scales_u8,
+                          uint64_t down_scale_u8_bytes,
+                          uint64_t sc6_down_scale_off,
+                          uint64_t sc6_meta_off) {
+    if ((gate_scale_u8_bytes & 3ull) != 0ull || (up_scale_u8_bytes & 3ull) != 0ull ||
+        (down_scale_u8_bytes & 3ull) != 0ull) {
+        return false;
+    }
+    const Sc6ScanResult sg = sc6_scan_scales(gate_scales_u8, static_cast<size_t>(gate_scale_u8_bytes));
+    const Sc6ScanResult su = sc6_scan_scales(up_scales_u8, static_cast<size_t>(up_scale_u8_bytes));
+    const Sc6ScanResult sd = sc6_scan_scales(down_scales_u8, static_cast<size_t>(down_scale_u8_bytes));
+    if (!sg.fits_sc6 || !su.fits_sc6 || !sd.fits_sc6) {
+        return false;
+    }
+    sc6_pack_scales(gate_scales_u8, static_cast<size_t>(gate_scale_u8_bytes), sg.min_val, sc6_slot + sc6_gate_scale_off);
+    sc6_pack_scales(up_scales_u8, static_cast<size_t>(up_scale_u8_bytes), su.min_val, sc6_slot + sc6_up_scale_off);
+    sc6_pack_scales(down_scales_u8, static_cast<size_t>(down_scale_u8_bytes), sd.min_val, sc6_slot + sc6_down_scale_off);
+    auto* meta = reinterpret_cast<ExpertMetaPod*>(sc6_slot + sc6_meta_off);
+    uint32_t flags = kExpertScaleFlagsMagic | kExpertScalePackedSc6;
+    if (sg.all_normal) flags |= kExpertScaleFastGate;
+    if (su.all_normal) flags |= kExpertScaleFastUp;
+    if (sd.all_normal) flags |= kExpertScaleFastDown;
+    meta->scale_flags = flags;
+    meta->sc6_bases = static_cast<uint32_t>(sg.min_val)
+                    | (static_cast<uint32_t>(su.min_val) << 8)
+                    | (static_cast<uint32_t>(sd.min_val) << 16)
+                    | kExpertSc6BasesTag;
+    meta->outlier_scales_ptr = 0ull;
+    return true;
+}
+
+void stamp_expert_sc6_outlier(uint8_t* sc6_slot,
+                              uint64_t sc6_meta_off,
+                              const uint8_t* outlier_scales_u8_contiguous,
+                              uint64_t gate_scale_u8_bytes,
+                              uint64_t up_scale_u8_bytes,
+                              uint64_t down_scale_u8_bytes) {
+    auto* meta = reinterpret_cast<ExpertMetaPod*>(sc6_slot + sc6_meta_off);
+    uint32_t flags = kExpertScaleFlagsMagic | kExpertScaleOutlierCpuOnly;
+    if (outlier_scales_u8_contiguous != nullptr) {
+        if (ue4m3_scales_all_normal(outlier_scales_u8_contiguous, static_cast<size_t>(gate_scale_u8_bytes))) {
+            flags |= kExpertScaleFastGate;
+        }
+        if (ue4m3_scales_all_normal(outlier_scales_u8_contiguous + gate_scale_u8_bytes,
+                                    static_cast<size_t>(up_scale_u8_bytes))) {
+            flags |= kExpertScaleFastUp;
+        }
+        if (ue4m3_scales_all_normal(outlier_scales_u8_contiguous + gate_scale_u8_bytes + up_scale_u8_bytes,
+                                    static_cast<size_t>(down_scale_u8_bytes))) {
+            flags |= kExpertScaleFastDown;
+        }
+    }
+    meta->scale_flags = flags;
+    meta->sc6_bases = 0u;
+    meta->outlier_scales_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(outlier_scales_u8_contiguous));
 }
 
 uint32_t stamp_expert_scale_flags(uint8_t* host_slot,
@@ -2352,6 +2888,10 @@ void CpuNvfp4Pool::init(uint32_t num_threads) {
     {
         const char* env_m3 = std::getenv("EXTENSA_CPU_MICRO_V3");
         micro_v3_ = !(env_m3 != nullptr && env_m3[0] == '0' && env_m3[1] == '\0');
+    }
+    {
+        const char* env_k43 = std::getenv("EXTENSA_CPU_K43_MICRO");
+        k43_micro_ = !(env_k43 != nullptr && env_k43[0] == '0' && env_k43[1] == '\0');
     }
     bool hybrid_auto_env = true;
     if (const char* env_ha = std::getenv("EXTENSA_CPU_HYBRID_AUTO"); env_ha != nullptr && env_ha[0] != '\0') {
@@ -2741,8 +3281,17 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
     if (job.stage == 1) {
         const uint32_t total_rows = job.num_experts * job.inter_size;
         const uint32_t num_groups = job.hidden_size >> 4;
+        const uint32_t inter_groups = job.inter_size >> 4;
         const uint32_t row_data_bytes = job.hidden_size >> 1;
         constexpr uint32_t kChunk = 16u;
+        ResolvedExpertScales sc_arr[kMaxExperts];
+        for (uint32_t k = 0; k < job.num_experts; ++k) {
+            const uint8_t* slot = job.host_slots[k];
+            const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+            sc_arr[k] = resolve_expert_scales(slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                                              num_groups, job.inter_size, inter_groups);
+        }
+        uint8_t gs_tmp[kMaxGroups], us_tmp[kMaxGroups];
 
         while (true) {
             const uint32_t r0 = next_work_.fetch_add(kChunk, std::memory_order_relaxed);
@@ -2753,10 +3302,13 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                 const uint32_t row = flat % job.inter_size;
                 const uint8_t* slot = job.host_slots[k];
                 const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+                const ResolvedExpertScales& sc = sc_arr[k];
                 const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(row) * row_data_bytes;
-                const uint8_t* g_scale = slot + job.gate_scale_off + static_cast<size_t>(row) * num_groups;
+                const uint8_t* g_scale = resolve_row_u8_scales(sc.gate_base_ptr, row, sc.gu_row_stride, num_groups,
+                                                               sc.is_sc6, sc.gate_base_u8, gs_tmp);
                 const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(row) * row_data_bytes;
-                const uint8_t* u_scale = slot + job.up_scale_off + static_cast<size_t>(row) * num_groups;
+                const uint8_t* u_scale = resolve_row_u8_scales(sc.up_base_ptr, row, sc.gu_row_stride, num_groups,
+                                                               sc.is_sc6, sc.up_base_u8, us_tmp);
                 float gv = 0.0f, uv = 0.0f;
                 nvfp4_gate_up_dot_avx2(g_data, g_scale, u_data, u_scale,
                                        x_q8_even_, x_q8_odd_, x_bias12_, x_scales_, num_groups, gv, uv);
@@ -2770,14 +3322,20 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         }
     } else if (job.stage == 2) {
         const uint32_t num_groups = job.inter_size >> 4;
+        const uint32_t ng_in = job.hidden_size >> 4;
         const uint32_t row_data_bytes = job.inter_size >> 1;
         constexpr uint32_t kChunk = 64u;
 
         float ws[kMaxExperts];
+        ResolvedExpertScales sc_arr[kMaxExperts];
         for (uint32_t k = 0; k < job.num_experts; ++k) {
-            const auto* meta = reinterpret_cast<const ExpertMetaPod*>(job.host_slots[k] + job.meta_off);
+            const uint8_t* slot = job.host_slots[k];
+            const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
             ws[k] = meta->down_weight_scale2 * job.weights[k];
+            sc_arr[k] = resolve_expert_scales(slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                                              ng_in, job.inter_size, num_groups);
         }
+        uint8_t ds_tmp[kMaxGroups];
 
         while (true) {
             const uint32_t r0 = next_work_.fetch_add(kChunk, std::memory_order_relaxed);
@@ -2787,8 +3345,10 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                 float acc = 0.0f;
                 for (uint32_t k = 0; k < job.num_experts; ++k) {
                     const uint8_t* slot = job.host_slots[k];
+                    const ResolvedExpertScales& sc = sc_arr[k];
                     const uint8_t* d_data = slot + job.down_data_off + static_cast<size_t>(row) * row_data_bytes;
-                    const uint8_t* d_scale = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups;
+                    const uint8_t* d_scale = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups,
+                                                                   sc.is_sc6, sc.down_base_u8, ds_tmp);
                     const float dv = nvfp4_row_dot_avx2(
                         d_data, d_scale,
                         inter_q8_even_.data() + k * num_groups * 8u,
@@ -2803,10 +3363,15 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         }
     } else if (job.stage == 3) {
         const uint32_t num_groups = job.hidden_size >> 4;
+        const uint32_t inter_groups = job.inter_size >> 4;
         const uint32_t row_data_bytes = job.hidden_size >> 1;
         const uint8_t* slot = job.single_slot;
         const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+        const ResolvedExpertScales sc = resolve_expert_scales(
+            slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+            num_groups, job.inter_size, inter_groups);
         constexpr uint32_t kChunk = 16u;
+        uint8_t gs_tmp[kMaxGroups], us_tmp[kMaxGroups];
 
         while (true) {
             const uint32_t r0 = next_work_.fetch_add(kChunk, std::memory_order_relaxed);
@@ -2814,9 +3379,11 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             const uint32_t r1 = std::min(r0 + kChunk, job.inter_size);
             for (uint32_t row = r0; row < r1; ++row) {
                 const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(row) * row_data_bytes;
-                const uint8_t* g_scale = slot + job.gate_scale_off + static_cast<size_t>(row) * num_groups;
+                const uint8_t* g_scale = resolve_row_u8_scales(sc.gate_base_ptr, row, sc.gu_row_stride, num_groups,
+                                                               sc.is_sc6, sc.gate_base_u8, gs_tmp);
                 const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(row) * row_data_bytes;
-                const uint8_t* u_scale = slot + job.up_scale_off + static_cast<size_t>(row) * num_groups;
+                const uint8_t* u_scale = resolve_row_u8_scales(sc.up_base_ptr, row, sc.gu_row_stride, num_groups,
+                                                               sc.is_sc6, sc.up_base_u8, us_tmp);
                 for (uint32_t b = 0; b < job.batch_toks; ++b) {
                     float gv = 0.0f, uv = 0.0f;
                     nvfp4_gate_up_dot_avx2(g_data, g_scale, u_data, u_scale,
@@ -2836,11 +3403,16 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         }
     } else if (job.stage == 4) {
         const uint32_t num_groups = job.inter_size >> 4;
+        const uint32_t ng_in = job.hidden_size >> 4;
         const uint32_t row_data_bytes = job.inter_size >> 1;
         const uint8_t* slot = job.single_slot;
         const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+        const ResolvedExpertScales sc = resolve_expert_scales(
+            slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+            ng_in, job.inter_size, num_groups);
         const float ds2 = meta->down_weight_scale2;
         constexpr uint32_t kChunk = 64u;
+        uint8_t ds_tmp[kMaxGroups];
 
         while (true) {
             const uint32_t r0 = next_work_.fetch_add(kChunk, std::memory_order_relaxed);
@@ -2848,7 +3420,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             const uint32_t r1 = std::min(r0 + kChunk, job.hidden_size);
             for (uint32_t row = r0; row < r1; ++row) {
                 const uint8_t* d_data = slot + job.down_data_off + static_cast<size_t>(row) * row_data_bytes;
-                const uint8_t* d_scale = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups;
+                const uint8_t* d_scale = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups,
+                                                               sc.is_sc6, sc.down_base_u8, ds_tmp);
                 for (uint32_t b = 0; b < job.batch_toks; ++b) {
                     const float dv = nvfp4_row_dot_avx2(
                         d_data, d_scale,
@@ -2884,6 +3457,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         const uint32_t inter_groups = job.inter_size >> 4;  // 512 / 16 = 32 groups per expert
         const uint32_t total_chunks5 = job.num_experts * inter_groups;
         const uint32_t row_bytes_in = job.hidden_size >> 1;
+        uint8_t gs_tmp0[kMaxGroups], gs_tmp1[kMaxGroups], us_tmp0[kMaxGroups], us_tmp1[kMaxGroups];
 
         while (true) {
             const uint32_t chunk_id = next_work_.fetch_add(1u, std::memory_order_relaxed);
@@ -2894,6 +3468,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             const uint32_t r0 = g_idx * 16u;
             const uint8_t* slot = job.host_slots[u];
             const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+            const ResolvedExpertScales sc = resolve_expert_scales(
+                slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                num_groups_in, job.inter_size, inter_groups);
             const uint32_t off = job.unique_off[u];
             const uint32_t cnt = job.unique_cnt[u];
             const __m256 v_gsc = _mm256_set1_ps(meta->gate_weight_scale2);
@@ -2910,17 +3487,23 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                 for (uint32_t dr = 0; dr < 16u; dr += 2u) {
                     const uint32_t r = r0 + dr;
                     const uint8_t* g0 = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* gs0 = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    const uint8_t* gs0 = resolve_row_u8_scales(sc.gate_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                               sc.is_sc6, sc.gate_base_u8, gs_tmp0);
+                    const uint8_t* gs1 = resolve_row_u8_scales(sc.gate_base_ptr, r + 1u, sc.gu_row_stride, num_groups_in,
+                                                               sc.is_sc6, sc.gate_base_u8, gs_tmp1);
                     const uint8_t* u0 = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* us0 = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    const uint8_t* us0 = resolve_row_u8_scales(sc.up_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                               sc.is_sc6, sc.up_base_u8, us_tmp0);
+                    const uint8_t* us1 = resolve_row_u8_scales(sc.up_base_ptr, r + 1u, sc.gu_row_stride, num_groups_in,
+                                                               sc.is_sc6, sc.up_base_u8, us_tmp1);
                     if (dr + 2u < 16u) {
                         _mm_prefetch(reinterpret_cast<const char*>(g0 + 2u * row_bytes_in), _MM_HINT_T0);
                         _mm_prefetch(reinterpret_cast<const char*>(u0 + 2u * row_bytes_in), _MM_HINT_T0);
                     }
                     float out4[4];
                     nvfp4_row_dot4_avx2(g0, gs0, u0, us0,
-                                        g0 + row_bytes_in, gs0 + num_groups_in,
-                                        u0 + row_bytes_in, us0 + num_groups_in,
+                                        g0 + row_bytes_in, gs1,
+                                        u0 + row_bytes_in, us1,
                                         xe, xo, xb, xs, num_groups_in, out4);
                     g16[dr] = out4[0];
                     u16[dr] = out4[1];
@@ -2954,9 +3537,11 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                 for (uint32_t dr = 0; dr < 16u; ++dr) {
                     const uint32_t r = r0 + dr;
                     const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* g_scale = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    const uint8_t* g_scale = resolve_row_u8_scales(sc.gate_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                                   sc.is_sc6, sc.gate_base_u8, gs_tmp0);
                     const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* u_scale = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
+                    const uint8_t* u_scale = resolve_row_u8_scales(sc.up_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                                   sc.is_sc6, sc.up_base_u8, us_tmp0);
                     if (dr + 1u < 16u) {
                         _mm_prefetch(reinterpret_cast<const char*>(g_data + row_bytes_in), _MM_HINT_T0);
                         _mm_prefetch(reinterpret_cast<const char*>(u_data + row_bytes_in), _MM_HINT_T0);
@@ -3009,6 +3594,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         const uint32_t num_groups_down = inter_groups;
         const uint32_t row_bytes_down = job.inter_size >> 1;
         const uint32_t kChunk6 = (job.active_threads <= 6u) ? 64u : 16u;
+        uint8_t ds_tmp0[kMaxGroups], ds_tmp1[kMaxGroups], ds_tmp2[kMaxGroups], ds_tmp3[kMaxGroups];
 
         while (true) {
             const uint32_t r0 = next_work6_.fetch_add(kChunk6, std::memory_order_relaxed);
@@ -3020,6 +3606,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             for (uint32_t u = 0; u < job.num_experts; ++u) {
                 const uint8_t* slot = job.host_slots[u];
                 const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+                const ResolvedExpertScales sc = resolve_expert_scales(
+                    slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                    num_groups_in, job.inter_size, num_groups_down);
                 const float ds2 = meta->down_weight_scale2;
                 const uint32_t off = job.unique_off[u];
                 const uint32_t cnt = job.unique_cnt[u];
@@ -3036,16 +3625,23 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     uint32_t row = r0;
                     for (; row + 3u < r1; row += 4u) {
                         const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                        const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp0);
+                        const uint8_t* s1 = resolve_row_u8_scales(sc.down_base_ptr, row + 1u, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp1);
+                        const uint8_t* s2 = resolve_row_u8_scales(sc.down_base_ptr, row + 2u, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp2);
+                        const uint8_t* s3 = resolve_row_u8_scales(sc.down_base_ptr, row + 3u, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp3);
                         if (row + 4u < r1) {
                             _mm_prefetch(reinterpret_cast<const char*>(d0 + 4u * row_bytes_down), _MM_HINT_T0);
                             _mm_prefetch(reinterpret_cast<const char*>(d0 + 5u * row_bytes_down), _MM_HINT_T0);
                         }
                         float out4[4];
                         nvfp4_row_dot4_avx2(d0, s0,
-                                            d0 + row_bytes_down, s0 + num_groups_down,
-                                            d0 + 2u * row_bytes_down, s0 + 2u * num_groups_down,
-                                            d0 + 3u * row_bytes_down, s0 + 3u * num_groups_down,
+                                            d0 + row_bytes_down, s1,
+                                            d0 + 2u * row_bytes_down, s2,
+                                            d0 + 3u * row_bytes_down, s3,
                                             ie, io, ib, is, num_groups_down, out4);
                         dst[row + 0u] += out4[0] * w;
                         dst[row + 1u] += out4[1] * w;
@@ -3054,7 +3650,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     }
                     for (; row < r1; ++row) {
                         const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                        const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp0);
                         dst[row] += nvfp4_row_dot_avx2(d0, s0, ie, io, ib, is, num_groups_down) * w;
                     }
                 } else {
@@ -3063,12 +3660,15 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     uint32_t row = r0;
                     for (; row + 1u < r1; row += 2u) {
                         const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                        const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp0);
+                        const uint8_t* s1 = resolve_row_u8_scales(sc.down_base_ptr, row + 1u, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp1);
                         if (row + 2u < r1) {
                             _mm_prefetch(reinterpret_cast<const char*>(d0 + 2u * row_bytes_down), _MM_HINT_T0);
                         }
                         float v0[kMaxBatchTok], v1[kMaxBatchTok];
-                        nvfp4_row_dot2_multi_avx2(d0, s0, d0 + row_bytes_down, s0 + num_groups_down,
+                        nvfp4_row_dot2_multi_avx2(d0, s0, d0 + row_bytes_down, s1,
                                                   inter_q8_even_.data(), inter_q8_odd_.data(),
                                                   inter_bias12_.data(), inter_scales_.data(),
                                                   pair_indices, cnt, num_groups_down, v0, v1);
@@ -3082,7 +3682,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     }
                     for (; row < r1; ++row) {
                         const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                        const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                  sc.is_sc6, sc.down_base_u8, ds_tmp0);
                         for (uint32_t k = 0; k < cnt; ++k) {
                             const uint32_t p = off + k;
                             const uint32_t tok = job.pair_tok[p];
@@ -3106,6 +3707,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         const uint32_t num_groups_in = job.hidden_size >> 4;
         const bool use_v2_pf = moe_v2_;
         const bool allow_onepass_k58 = micro_v3_;
+        const bool allow_k43 = k43_micro_;
         int8_t* xe_base = pf_x_q8_even_.data();
         int8_t* xo_base = pf_x_q8_odd_.data();
         int32_t* xb_base = pf_x_bias12_.data();
@@ -3165,6 +3767,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         constexpr uint32_t kTokTile = 64u;
         const bool can_preunpack_in = (num_groups_in <= kMaxGroups);
 
+        uint8_t gs_tmp0[kMaxGroups], gs_tmp1[kMaxGroups], us_tmp0[kMaxGroups], us_tmp1[kMaxGroups];
+
         while (true) {
             const uint32_t chunk_id = next_work_.fetch_add(1u, std::memory_order_relaxed);
             if (chunk_id >= total_chunks5) break;
@@ -3174,6 +3778,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             const uint32_t r0 = g_idx * 16u;
             const uint8_t* slot = job.host_slots[u];
             const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+            const ResolvedExpertScales sc = resolve_expert_scales(
+                slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                num_groups_in, job.inter_size, inter_groups);
             const bool fast_gu = use_v2_pf &&
                 expert_has_fast_scales(meta, kExpertScaleFastGate | kExpertScaleFastUp, fast_scales_);
             const uint32_t off = job.unique_off[u];
@@ -3191,39 +3798,60 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                 const float* xs = xs_base + static_cast<size_t>(tok) * num_groups_in;
 
                 alignas(32) float g16[16], u16[16], sw16[16];
-                for (uint32_t dr = 0; dr < 16u; dr += 2u) {
-                    const uint32_t r = r0 + dr;
-                    const uint8_t* g0 = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* gs0 = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
-                    const uint8_t* u0 = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* us0 = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
-                    if (dr + 2u < 16u) {
-                        _mm_prefetch(reinterpret_cast<const char*>(g0 + 2u * row_bytes_in), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(u0 + 2u * row_bytes_in), _MM_HINT_T0);
-                    }
-                    float out4[4];
-                    if (use_v2_pf) {
-                        if (fast_gu) {
-                            nvfp4_row_dot4_v2_avx2<true>(g0, gs0, u0, us0,
-                                                         g0 + row_bytes_in, gs0 + num_groups_in,
-                                                         u0 + row_bytes_in, us0 + num_groups_in,
-                                                         xe, xo, xb, xs, num_groups_in, out4);
-                        } else {
-                            nvfp4_row_dot4_v2_avx2<false>(g0, gs0, u0, us0,
-                                                          g0 + row_bytes_in, gs0 + num_groups_in,
-                                                          u0 + row_bytes_in, us0 + num_groups_in,
-                                                          xe, xo, xb, xs, num_groups_in, out4);
+                if (use_v2_pf) {
+                    dispatch_fast_sc6(fast_gu, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                        constexpr bool kFast = FastTag.value;
+                        constexpr bool kSc6 = Sc6Tag.value;
+                        for (uint32_t dr = 0; dr < 16u; dr += 2u) {
+                            const uint32_t r = r0 + dr;
+                            const uint8_t* g0 = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                            const uint8_t* gs0 = sc.gate_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                            const uint8_t* u0 = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                            const uint8_t* us0 = sc.up_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                            if (dr + 2u < 16u) {
+                                _mm_prefetch(reinterpret_cast<const char*>(g0 + 2u * row_bytes_in), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(u0 + 2u * row_bytes_in), _MM_HINT_T0);
+                            }
+                            float out4[4];
+                            nvfp4_row_dot4_v2_avx2<kFast, kSc6>(
+                                g0, gs0, u0, us0,
+                                g0 + row_bytes_in, gs0 + sc.gu_row_stride,
+                                u0 + row_bytes_in, us0 + sc.gu_row_stride,
+                                xe, xo, xb, xs, num_groups_in, out4,
+                                sc.gate_base_u8, sc.up_base_u8, sc.gate_base_u8, sc.up_base_u8);
+                            g16[dr] = out4[0];
+                            u16[dr] = out4[1];
+                            g16[dr + 1u] = out4[2];
+                            u16[dr + 1u] = out4[3];
                         }
-                    } else {
+                    });
+                } else {
+                    for (uint32_t dr = 0; dr < 16u; dr += 2u) {
+                        const uint32_t r = r0 + dr;
+                        const uint8_t* g0 = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                        const uint8_t* gs0 = resolve_row_u8_scales(sc.gate_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                                   sc.is_sc6, sc.gate_base_u8, gs_tmp0);
+                        const uint8_t* gs1 = resolve_row_u8_scales(sc.gate_base_ptr, r + 1u, sc.gu_row_stride, num_groups_in,
+                                                                   sc.is_sc6, sc.gate_base_u8, gs_tmp1);
+                        const uint8_t* u0 = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                        const uint8_t* us0 = resolve_row_u8_scales(sc.up_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                                   sc.is_sc6, sc.up_base_u8, us_tmp0);
+                        const uint8_t* us1 = resolve_row_u8_scales(sc.up_base_ptr, r + 1u, sc.gu_row_stride, num_groups_in,
+                                                                   sc.is_sc6, sc.up_base_u8, us_tmp1);
+                        if (dr + 2u < 16u) {
+                            _mm_prefetch(reinterpret_cast<const char*>(g0 + 2u * row_bytes_in), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(u0 + 2u * row_bytes_in), _MM_HINT_T0);
+                        }
+                        float out4[4];
                         nvfp4_row_dot4_avx2(g0, gs0, u0, us0,
-                                            g0 + row_bytes_in, gs0 + num_groups_in,
-                                            u0 + row_bytes_in, us0 + num_groups_in,
+                                            g0 + row_bytes_in, gs1,
+                                            u0 + row_bytes_in, us1,
                                             xe, xo, xb, xs, num_groups_in, out4);
+                        g16[dr] = out4[0];
+                        u16[dr] = out4[1];
+                        g16[dr + 1u] = out4[2];
+                        u16[dr + 1u] = out4[3];
                     }
-                    g16[dr] = out4[0];
-                    u16[dr] = out4[1];
-                    g16[dr + 1u] = out4[2];
-                    u16[dr + 1u] = out4[3];
                 }
                 if (job.gate_softcap > 0.0f || job.up_softcap > 0.0f) {
                     const float gsc = meta->gate_weight_scale2;
@@ -3258,42 +3886,60 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                 for (uint32_t k0 = 0; k0 < cnt; k0 += kTokTile) {
                     const uint32_t tc = std::min<uint32_t>(kTokTile, cnt - k0);
                     const bool preunpack = can_preunpack_in && (tc > 4u);
-                    for (uint32_t dr = 0; dr < 16u; ++dr) {
-                        const uint32_t r = r0 + dr;
-                        const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
-                        const uint8_t* g_scale = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
-                        const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
-                        const uint8_t* u_scale = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
-                        if (dr + 1u < 16u) {
-                            _mm_prefetch(reinterpret_cast<const char*>(g_data + row_bytes_in), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(u_data + row_bytes_in), _MM_HINT_T0);
-                        }
-                        float gv[kTokTile], uv[kTokTile];
-                        if (use_v2_pf) {
-                            if (preunpack) {
-                                if (fast_gu) {
-                                    unpack_nvfp4_row2_v2_avx2<true>(g_data, g_scale, u_data, u_scale, num_groups_in,
-                                                                    ug_ev, ug_od, ug_sc, uu_ev, uu_od, uu_sc);
-                                } else {
-                                    unpack_nvfp4_row2_v2_avx2<false>(g_data, g_scale, u_data, u_scale, num_groups_in,
-                                                                     ug_ev, ug_od, ug_sc, uu_ev, uu_od, uu_sc);
+                    if (use_v2_pf) {
+                        dispatch_fast_sc6(fast_gu, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                            constexpr bool kFast = FastTag.value;
+                            constexpr bool kSc6 = Sc6Tag.value;
+                            for (uint32_t dr = 0; dr < 16u; ++dr) {
+                                const uint32_t r = r0 + dr;
+                                const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                                const uint8_t* g_scale = sc.gate_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                                const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                                const uint8_t* u_scale = sc.up_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                                if (dr + 1u < 16u) {
+                                    _mm_prefetch(reinterpret_cast<const char*>(g_data + row_bytes_in), _MM_HINT_T0);
+                                    _mm_prefetch(reinterpret_cast<const char*>(u_data + row_bytes_in), _MM_HINT_T0);
                                 }
-                                nvfp4_preunpacked_dot2_multi_v2_avx2(ug_ev, ug_od, ug_sc, uu_ev, uu_od, uu_sc,
-                                                                     g_data, g_scale, u_data, u_scale,
-                                                                     xe_base, xo_base, xb_base, xs_base,
-                                                                     job.pair_tok + off + k0, tc, num_groups_in, gv, uv);
-                            } else if (fast_gu) {
-                                nvfp4_row_dot2_multi_v2_avx2<true>(g_data, g_scale, u_data, u_scale,
-                                                                   xe_base, xo_base, xb_base, xs_base,
-                                                                   job.pair_tok + off + k0, tc, num_groups_in,
-                                                                   gv, uv, allow_onepass_k58);
-                            } else {
-                                nvfp4_row_dot2_multi_v2_avx2<false>(g_data, g_scale, u_data, u_scale,
-                                                                    xe_base, xo_base, xb_base, xs_base,
-                                                                    job.pair_tok + off + k0, tc, num_groups_in,
-                                                                    gv, uv, allow_onepass_k58);
+                                float gv[kTokTile], uv[kTokTile];
+                                if (preunpack) {
+                                    unpack_nvfp4_row2_v2_avx2<kFast, kSc6>(
+                                        g_data, g_scale, u_data, u_scale, num_groups_in,
+                                        ug_ev, ug_od, ug_sc, uu_ev, uu_od, uu_sc,
+                                        sc.gate_base_u8, sc.up_base_u8);
+                                    nvfp4_preunpacked_dot2_multi_v2_avx2<kSc6>(
+                                        ug_ev, ug_od, ug_sc, uu_ev, uu_od, uu_sc,
+                                        g_data, g_scale, u_data, u_scale,
+                                        xe_base, xo_base, xb_base, xs_base,
+                                        job.pair_tok + off + k0, tc, num_groups_in, gv, uv,
+                                        sc.gate_base_u8, sc.up_base_u8);
+                                } else {
+                                    nvfp4_row_dot2_multi_v2_avx2<kFast, kSc6>(
+                                        g_data, g_scale, u_data, u_scale,
+                                        xe_base, xo_base, xb_base, xs_base,
+                                        job.pair_tok + off + k0, tc, num_groups_in,
+                                        gv, uv, allow_onepass_k58, allow_k43,
+                                        sc.gate_base_u8, sc.up_base_u8);
+                                }
+                                for (uint32_t k = 0; k < tc; ++k) {
+                                    g16[k][dr] = gv[k];
+                                    u16[k][dr] = uv[k];
+                                }
                             }
-                        } else {
+                        });
+                    } else {
+                        for (uint32_t dr = 0; dr < 16u; ++dr) {
+                            const uint32_t r = r0 + dr;
+                            const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                            const uint8_t* g_scale = resolve_row_u8_scales(sc.gate_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                                           sc.is_sc6, sc.gate_base_u8, gs_tmp0);
+                            const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                            const uint8_t* u_scale = resolve_row_u8_scales(sc.up_base_ptr, r, sc.gu_row_stride, num_groups_in,
+                                                                           sc.is_sc6, sc.up_base_u8, us_tmp0);
+                            if (dr + 1u < 16u) {
+                                _mm_prefetch(reinterpret_cast<const char*>(g_data + row_bytes_in), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(u_data + row_bytes_in), _MM_HINT_T0);
+                            }
+                            float gv[kTokTile], uv[kTokTile];
                             if (preunpack) {
                                 unpack_nvfp4_row_avx2(g_data, g_scale, num_groups_in, ug_ev, ug_od, ug_sc);
                                 unpack_nvfp4_row_avx2(u_data, u_scale, num_groups_in, uu_ev, uu_od, uu_sc);
@@ -3306,10 +3952,10 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                                                           xe_base, xo_base, xb_base, xs_base,
                                                           job.pair_tok + off + k0, tc, num_groups_in, gv, uv);
                             }
-                        }
-                        for (uint32_t k = 0; k < tc; ++k) {
-                            g16[k][dr] = gv[k];
-                            u16[k][dr] = uv[k];
+                            for (uint32_t k = 0; k < tc; ++k) {
+                                g16[k][dr] = gv[k];
+                                u16[k][dr] = uv[k];
+                            }
                         }
                     }
                     alignas(32) float sw16[16];
@@ -3364,6 +4010,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         alignas(32) uint8_t ud1_ev[kMaxGroups * 8];
         alignas(32) uint8_t ud1_od[kMaxGroups * 8];
         alignas(32) float ud1_sc[kMaxGroups];
+        uint8_t ds_tmp0[kMaxGroups], ds_tmp1[kMaxGroups], ds_tmp2[kMaxGroups], ds_tmp3[kMaxGroups];
 
         while (true) {
             const uint32_t r0 = next_work6_.fetch_add(kChunk6, std::memory_order_relaxed);
@@ -3383,6 +4030,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             for (uint32_t u = 0; u < job.num_experts; ++u) {
                 const uint8_t* slot = job.host_slots[u];
                 const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+                const ResolvedExpertScales sc = resolve_expert_scales(
+                    slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                    num_groups_in, job.inter_size, num_groups_down);
                 const bool fast_d = use_v2_pf &&
                     expert_has_fast_scales(meta, kExpertScaleFastDown, fast_scales_);
                 const float ds2 = meta->down_weight_scale2;
@@ -3399,44 +4049,67 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     const float* is = pf_inter_scales_.data() + static_cast<size_t>(off) * num_groups_down;
 
                     if (use_v2_pf && num_groups_down == 32u) {
-                        if (fast_d) {
-                            down_range_cnt1_ng32_v2<true>(slot + job.down_data_off, slot + job.down_scale_off,
-                                                          ie, io, ib, is, dst, r0, r1, w, out_row_off);
-                        } else {
-                            down_range_cnt1_ng32_v2<false>(slot + job.down_data_off, slot + job.down_scale_off,
-                                                           ie, io, ib, is, dst, r0, r1, w, out_row_off);
-                        }
+                        dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                            down_range_cnt1_ng32_v2<FastTag.value, Sc6Tag.value>(
+                                slot + job.down_data_off, sc.down_base_ptr,
+                                ie, io, ib, is, dst, r0, r1, w, out_row_off, sc.down_base_u8);
+                        });
+                    } else if (use_v2_pf) {
+                        dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                            constexpr bool kFast = FastTag.value;
+                            constexpr bool kSc6 = Sc6Tag.value;
+                            uint32_t row = r0;
+                            for (; row + 3u < r1; row += 4u) {
+                                const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                                const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                                if (row + 4u < r1) {
+                                    _mm_prefetch(reinterpret_cast<const char*>(d0 + 4u * row_bytes_down), _MM_HINT_T0);
+                                    _mm_prefetch(reinterpret_cast<const char*>(d0 + 5u * row_bytes_down), _MM_HINT_T0);
+                                }
+                                float out4[4];
+                                nvfp4_row_dot4_v2_avx2<kFast, kSc6>(
+                                    d0, s0,
+                                    d0 + row_bytes_down, s0 + sc.dn_row_stride,
+                                    d0 + 2u * row_bytes_down, s0 + 2u * sc.dn_row_stride,
+                                    d0 + 3u * row_bytes_down, s0 + 3u * sc.dn_row_stride,
+                                    ie, io, ib, is, num_groups_down, out4,
+                                    sc.down_base_u8, sc.down_base_u8, sc.down_base_u8, sc.down_base_u8);
+                                const uint32_t dr = row - out_row_off;
+                                dst[dr + 0u] += out4[0] * w;
+                                dst[dr + 1u] += out4[1] * w;
+                                dst[dr + 2u] += out4[2] * w;
+                                dst[dr + 3u] += out4[3] * w;
+                            }
+                            for (; row < r1; ++row) {
+                                const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                                const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                                const float dv = nvfp4_row_dot_v2_avx2<kFast, kSc6>(
+                                    d0, s0, ie, io, ib, is, num_groups_down, sc.down_base_u8);
+                                dst[row - out_row_off] += dv * w;
+                            }
+                        });
                     } else {
                         uint32_t row = r0;
                         for (; row + 3u < r1; row += 4u) {
                             const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                            const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
+                            const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp0);
+                            const uint8_t* s1 = resolve_row_u8_scales(sc.down_base_ptr, row + 1u, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp1);
+                            const uint8_t* s2 = resolve_row_u8_scales(sc.down_base_ptr, row + 2u, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp2);
+                            const uint8_t* s3 = resolve_row_u8_scales(sc.down_base_ptr, row + 3u, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp3);
                             if (row + 4u < r1) {
                                 _mm_prefetch(reinterpret_cast<const char*>(d0 + 4u * row_bytes_down), _MM_HINT_T0);
                                 _mm_prefetch(reinterpret_cast<const char*>(d0 + 5u * row_bytes_down), _MM_HINT_T0);
                             }
                             float out4[4];
-                            if (use_v2_pf) {
-                                if (fast_d) {
-                                    nvfp4_row_dot4_v2_avx2<true>(d0, s0,
-                                                                 d0 + row_bytes_down, s0 + num_groups_down,
-                                                                 d0 + 2u * row_bytes_down, s0 + 2u * num_groups_down,
-                                                                 d0 + 3u * row_bytes_down, s0 + 3u * num_groups_down,
-                                                                 ie, io, ib, is, num_groups_down, out4);
-                                } else {
-                                    nvfp4_row_dot4_v2_avx2<false>(d0, s0,
-                                                                  d0 + row_bytes_down, s0 + num_groups_down,
-                                                                  d0 + 2u * row_bytes_down, s0 + 2u * num_groups_down,
-                                                                  d0 + 3u * row_bytes_down, s0 + 3u * num_groups_down,
-                                                                  ie, io, ib, is, num_groups_down, out4);
-                                }
-                            } else {
-                                nvfp4_row_dot4_avx2(d0, s0,
-                                                    d0 + row_bytes_down, s0 + num_groups_down,
-                                                    d0 + 2u * row_bytes_down, s0 + 2u * num_groups_down,
-                                                    d0 + 3u * row_bytes_down, s0 + 3u * num_groups_down,
-                                                    ie, io, ib, is, num_groups_down, out4);
-                            }
+                            nvfp4_row_dot4_avx2(d0, s0,
+                                                d0 + row_bytes_down, s1,
+                                                d0 + 2u * row_bytes_down, s2,
+                                                d0 + 3u * row_bytes_down, s3,
+                                                ie, io, ib, is, num_groups_down, out4);
                             const uint32_t dr = row - out_row_off;
                             dst[dr + 0u] += out4[0] * w;
                             dst[dr + 1u] += out4[1] * w;
@@ -3445,12 +4118,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                         }
                         for (; row < r1; ++row) {
                             const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                            const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
-                            const float dv = use_v2_pf
-                                ? (fast_d ? nvfp4_row_dot_v2_avx2<true>(d0, s0, ie, io, ib, is, num_groups_down)
-                                          : nvfp4_row_dot_v2_avx2<false>(d0, s0, ie, io, ib, is, num_groups_down))
-                                : nvfp4_row_dot_avx2(d0, s0, ie, io, ib, is, num_groups_down);
-                            dst[row - out_row_off] += dv * w;
+                            const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp0);
+                            dst[row - out_row_off] += nvfp4_row_dot_avx2(d0, s0, ie, io, ib, is, num_groups_down) * w;
                         }
                     }
                 } else if (use_v2_pf && cnt == 2u && num_groups_down == 32u) {
@@ -3458,9 +4128,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     const uint32_t tok1 = job.pair_tok[off + 1u];
                     const float w0 = ds2 * job.pair_w[off];
                     const float w1 = ds2 * job.pair_w[off + 1u];
-                    if (fast_d) {
-                        down_range_cnt2_ng32_v2<true>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
+                    dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                        down_range_cnt2_ng32_v2<FastTag.value, Sc6Tag.value>(
+                            slot + job.down_data_off, sc.down_base_ptr,
                             pf_inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
                             pf_inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
                             pf_inter_bias12_.data() + static_cast<size_t>(off) * 32u,
@@ -3471,22 +4141,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                             pf_inter_scales_.data() + static_cast<size_t>(off + 1u) * 32u,
                             out_base + static_cast<size_t>(tok0) * out_stride,
                             out_base + static_cast<size_t>(tok1) * out_stride,
-                            r0, r1, w0, w1, out_row_off);
-                    } else {
-                        down_range_cnt2_ng32_v2<false>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
-                            pf_inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            pf_inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            pf_inter_bias12_.data() + static_cast<size_t>(off) * 32u,
-                            pf_inter_scales_.data() + static_cast<size_t>(off) * 32u,
-                            pf_inter_q8_even_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            pf_inter_q8_odd_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            pf_inter_bias12_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            pf_inter_scales_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            out_base + static_cast<size_t>(tok0) * out_stride,
-                            out_base + static_cast<size_t>(tok1) * out_stride,
-                            r0, r1, w0, w1, out_row_off);
-                    }
+                            r0, r1, w0, w1, out_row_off, sc.down_base_u8);
+                    });
                 } else if (use_v2_pf && micro_v3_ && cnt == 3u && num_groups_down == 32u) {
                     const uint32_t tok0 = job.pair_tok[off];
                     const uint32_t tok1 = job.pair_tok[off + 1u];
@@ -3494,9 +4150,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     const float w0 = ds2 * job.pair_w[off];
                     const float w1 = ds2 * job.pair_w[off + 1u];
                     const float w2 = ds2 * job.pair_w[off + 2u];
-                    if (fast_d) {
-                        down_range_cnt3_ng32_v2<true>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
+                    dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                        down_range_cnt3_ng32_v2<FastTag.value, Sc6Tag.value>(
+                            slot + job.down_data_off, sc.down_base_ptr,
                             pf_inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
                             pf_inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
                             pf_inter_bias12_.data() + static_cast<size_t>(off) * 32u,
@@ -3512,79 +4168,102 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                             out_base + static_cast<size_t>(tok0) * out_stride,
                             out_base + static_cast<size_t>(tok1) * out_stride,
                             out_base + static_cast<size_t>(tok2) * out_stride,
-                            r0, r1, w0, w1, w2, out_row_off);
-                    } else {
-                        down_range_cnt3_ng32_v2<false>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
-                            pf_inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            pf_inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            pf_inter_bias12_.data() + static_cast<size_t>(off) * 32u,
-                            pf_inter_scales_.data() + static_cast<size_t>(off) * 32u,
-                            pf_inter_q8_even_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            pf_inter_q8_odd_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            pf_inter_bias12_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            pf_inter_scales_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            pf_inter_q8_even_.data() + static_cast<size_t>(off + 2u) * 32u * 8u,
-                            pf_inter_q8_odd_.data() + static_cast<size_t>(off + 2u) * 32u * 8u,
-                            pf_inter_bias12_.data() + static_cast<size_t>(off + 2u) * 32u,
-                            pf_inter_scales_.data() + static_cast<size_t>(off + 2u) * 32u,
-                            out_base + static_cast<size_t>(tok0) * out_stride,
-                            out_base + static_cast<size_t>(tok1) * out_stride,
-                            out_base + static_cast<size_t>(tok2) * out_stride,
-                            r0, r1, w0, w1, w2, out_row_off);
-                    }
+                            r0, r1, w0, w1, w2, out_row_off, sc.down_base_u8);
+                    });
                 } else {
                     const bool preunpack = can_preunpack_down && (cnt > 4u);
-                    uint32_t row = r0;
-                    for (; row + 1u < r1; row += 2u) {
-                        const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
-                        const uint8_t* d1 = d0 + row_bytes_down;
-                        const uint8_t* s1 = s0 + num_groups_down;
-                        if (row + 2u < r1) {
-                            _mm_prefetch(reinterpret_cast<const char*>(d0 + 2u * row_bytes_down), _MM_HINT_T0);
-                        }
-                        if (preunpack) {
-                            if (use_v2_pf) {
-                                if (fast_d) {
-                                    unpack_nvfp4_row2_v2_avx2<true>(d0, s0, d1, s1, num_groups_down,
-                                                                    ud0_ev, ud0_od, ud0_sc, ud1_ev, ud1_od, ud1_sc);
-                                } else {
-                                    unpack_nvfp4_row2_v2_avx2<false>(d0, s0, d1, s1, num_groups_down,
-                                                                     ud0_ev, ud0_od, ud0_sc, ud1_ev, ud1_od, ud1_sc);
+                    if (use_v2_pf) {
+                        dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                            constexpr bool kFast = FastTag.value;
+                            constexpr bool kSc6 = Sc6Tag.value;
+                            uint32_t row = r0;
+                            for (; row + 1u < r1; row += 2u) {
+                                const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                                const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                                const uint8_t* d1 = d0 + row_bytes_down;
+                                const uint8_t* s1 = s0 + sc.dn_row_stride;
+                                if (row + 2u < r1) {
+                                    _mm_prefetch(reinterpret_cast<const char*>(d0 + 2u * row_bytes_down), _MM_HINT_T0);
                                 }
-                            } else {
+                                if (preunpack) {
+                                    unpack_nvfp4_row2_v2_avx2<kFast, kSc6>(
+                                        d0, s0, d1, s1, num_groups_down,
+                                        ud0_ev, ud0_od, ud0_sc, ud1_ev, ud1_od, ud1_sc,
+                                        sc.down_base_u8, sc.down_base_u8);
+                                }
+                                const uint32_t dr = row - out_row_off;
+                                for (uint32_t k0 = 0; k0 < cnt; k0 += kTokTile) {
+                                    const uint32_t tc = std::min<uint32_t>(kTokTile, cnt - k0);
+                                    uint32_t pair_indices[kTokTile];
+                                    for (uint32_t k = 0; k < tc; ++k) pair_indices[k] = off + k0 + k;
+                                    float v0[kTokTile], v1[kTokTile];
+                                    if (preunpack) {
+                                        nvfp4_preunpacked_dot2_multi_v2_avx2<kSc6>(
+                                            ud0_ev, ud0_od, ud0_sc, ud1_ev, ud1_od, ud1_sc,
+                                            d0, s0, d1, s1,
+                                            pf_inter_q8_even_.data(), pf_inter_q8_odd_.data(),
+                                            pf_inter_bias12_.data(), pf_inter_scales_.data(),
+                                            pair_indices, tc, num_groups_down, v0, v1,
+                                            sc.down_base_u8, sc.down_base_u8);
+                                    } else {
+                                        nvfp4_row_dot2_multi_v2_avx2<kFast, kSc6>(
+                                            d0, s0, d1, s1,
+                                            pf_inter_q8_even_.data(), pf_inter_q8_odd_.data(),
+                                            pf_inter_bias12_.data(), pf_inter_scales_.data(),
+                                            pair_indices, tc, num_groups_down, v0, v1,
+                                            allow_onepass_k58, allow_k43,
+                                            sc.down_base_u8, sc.down_base_u8);
+                                    }
+                                    for (uint32_t k = 0; k < tc; ++k) {
+                                        const uint32_t p = off + k0 + k;
+                                        const uint32_t tok = job.pair_tok[p];
+                                        const float w = ds2 * job.pair_w[p];
+                                        float* dst = out_base + static_cast<size_t>(tok) * out_stride;
+                                        dst[dr] += v0[k] * w;
+                                        dst[dr + 1u] += v1[k] * w;
+                                    }
+                                }
+                            }
+                            for (; row < r1; ++row) {
+                                const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                                const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                                const uint32_t dr = row - out_row_off;
+                                for (uint32_t k = 0; k < cnt; ++k) {
+                                    const uint32_t p = off + k;
+                                    const uint32_t tok = job.pair_tok[p];
+                                    const int8_t* ie_p = pf_inter_q8_even_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
+                                    const int8_t* io_p = pf_inter_q8_odd_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
+                                    const int32_t* ib_p = pf_inter_bias12_.data() + static_cast<size_t>(p) * num_groups_down;
+                                    const float* is_p = pf_inter_scales_.data() + static_cast<size_t>(p) * num_groups_down;
+                                    const float dv = nvfp4_row_dot_v2_avx2<kFast, kSc6>(
+                                        d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down, sc.down_base_u8);
+                                    out_base[static_cast<size_t>(tok) * out_stride + dr] +=
+                                        dv * (ds2 * job.pair_w[p]);
+                                }
+                            }
+                        });
+                    } else {
+                        uint32_t row = r0;
+                        for (; row + 1u < r1; row += 2u) {
+                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                            const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp0);
+                            const uint8_t* d1 = d0 + row_bytes_down;
+                            const uint8_t* s1 = resolve_row_u8_scales(sc.down_base_ptr, row + 1u, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp1);
+                            if (row + 2u < r1) {
+                                _mm_prefetch(reinterpret_cast<const char*>(d0 + 2u * row_bytes_down), _MM_HINT_T0);
+                            }
+                            if (preunpack) {
                                 unpack_nvfp4_row_avx2(d0, s0, num_groups_down, ud0_ev, ud0_od, ud0_sc);
                                 unpack_nvfp4_row_avx2(d1, s1, num_groups_down, ud1_ev, ud1_od, ud1_sc);
                             }
-                        }
-                        const uint32_t dr = row - out_row_off;
-                        for (uint32_t k0 = 0; k0 < cnt; k0 += kTokTile) {
-                            const uint32_t tc = std::min<uint32_t>(kTokTile, cnt - k0);
-                            uint32_t pair_indices[kTokTile];
-                            for (uint32_t k = 0; k < tc; ++k) pair_indices[k] = off + k0 + k;
-                            float v0[kTokTile], v1[kTokTile];
-                            if (use_v2_pf) {
-                                if (preunpack) {
-                                    nvfp4_preunpacked_dot2_multi_v2_avx2(ud0_ev, ud0_od, ud0_sc, ud1_ev, ud1_od, ud1_sc,
-                                                                         d0, s0, d1, s1,
-                                                                         pf_inter_q8_even_.data(), pf_inter_q8_odd_.data(),
-                                                                         pf_inter_bias12_.data(), pf_inter_scales_.data(),
-                                                                         pair_indices, tc, num_groups_down, v0, v1);
-                                } else if (fast_d) {
-                                    nvfp4_row_dot2_multi_v2_avx2<true>(d0, s0, d1, s1,
-                                                                       pf_inter_q8_even_.data(), pf_inter_q8_odd_.data(),
-                                                                       pf_inter_bias12_.data(), pf_inter_scales_.data(),
-                                                                       pair_indices, tc, num_groups_down, v0, v1,
-                                                                       allow_onepass_k58);
-                                } else {
-                                    nvfp4_row_dot2_multi_v2_avx2<false>(d0, s0, d1, s1,
-                                                                        pf_inter_q8_even_.data(), pf_inter_q8_odd_.data(),
-                                                                        pf_inter_bias12_.data(), pf_inter_scales_.data(),
-                                                                        pair_indices, tc, num_groups_down, v0, v1,
-                                                                        allow_onepass_k58);
-                                }
-                            } else {
+                            const uint32_t dr = row - out_row_off;
+                            for (uint32_t k0 = 0; k0 < cnt; k0 += kTokTile) {
+                                const uint32_t tc = std::min<uint32_t>(kTokTile, cnt - k0);
+                                uint32_t pair_indices[kTokTile];
+                                for (uint32_t k = 0; k < tc; ++k) pair_indices[k] = off + k0 + k;
+                                float v0[kTokTile], v1[kTokTile];
                                 if (preunpack) {
                                     nvfp4_preunpacked_dot2_multi_avx2(ud0_ev, ud0_od, ud0_sc, ud1_ev, ud1_od, ud1_sc,
                                                                       d0, s0, d1, s1,
@@ -3597,34 +4276,32 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                                                               pf_inter_bias12_.data(), pf_inter_scales_.data(),
                                                               pair_indices, tc, num_groups_down, v0, v1);
                                 }
-                            }
-                            for (uint32_t k = 0; k < tc; ++k) {
-                                const uint32_t p = off + k0 + k;
-                                const uint32_t tok = job.pair_tok[p];
-                                const float w = ds2 * job.pair_w[p];
-                                float* dst = out_base + static_cast<size_t>(tok) * out_stride;
-                                dst[dr] += v0[k] * w;
-                                dst[dr + 1u] += v1[k] * w;
+                                for (uint32_t k = 0; k < tc; ++k) {
+                                    const uint32_t p = off + k0 + k;
+                                    const uint32_t tok = job.pair_tok[p];
+                                    const float w = ds2 * job.pair_w[p];
+                                    float* dst = out_base + static_cast<size_t>(tok) * out_stride;
+                                    dst[dr] += v0[k] * w;
+                                    dst[dr + 1u] += v1[k] * w;
+                                }
                             }
                         }
-                    }
-                    for (; row < r1; ++row) {
-                        const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
-                        const uint32_t dr = row - out_row_off;
-                        for (uint32_t k = 0; k < cnt; ++k) {
-                            const uint32_t p = off + k;
-                            const uint32_t tok = job.pair_tok[p];
-                            const int8_t* ie_p = pf_inter_q8_even_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
-                            const int8_t* io_p = pf_inter_q8_odd_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
-                            const int32_t* ib_p = pf_inter_bias12_.data() + static_cast<size_t>(p) * num_groups_down;
-                            const float* is_p = pf_inter_scales_.data() + static_cast<size_t>(p) * num_groups_down;
-                            const float dv = use_v2_pf
-                                ? (fast_d ? nvfp4_row_dot_v2_avx2<true>(d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down)
-                                          : nvfp4_row_dot_v2_avx2<false>(d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down))
-                                : nvfp4_row_dot_avx2(d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down);
-                            out_base[static_cast<size_t>(tok) * out_stride + dr] +=
-                                dv * (ds2 * job.pair_w[p]);
+                        for (; row < r1; ++row) {
+                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                            const uint8_t* s0 = resolve_row_u8_scales(sc.down_base_ptr, row, sc.dn_row_stride, num_groups_down,
+                                                                      sc.is_sc6, sc.down_base_u8, ds_tmp0);
+                            const uint32_t dr = row - out_row_off;
+                            for (uint32_t k = 0; k < cnt; ++k) {
+                                const uint32_t p = off + k;
+                                const uint32_t tok = job.pair_tok[p];
+                                const int8_t* ie_p = pf_inter_q8_even_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
+                                const int8_t* io_p = pf_inter_q8_odd_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
+                                const int32_t* ib_p = pf_inter_bias12_.data() + static_cast<size_t>(p) * num_groups_down;
+                                const float* is_p = pf_inter_scales_.data() + static_cast<size_t>(p) * num_groups_down;
+                                const float dv = nvfp4_row_dot_avx2(d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down);
+                                out_base[static_cast<size_t>(tok) * out_stride + dr] +=
+                                    dv * (ds2 * job.pair_w[p]);
+                            }
                         }
                     }
                 }
@@ -3647,6 +4324,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
         const uint32_t num_groups_in = job.hidden_size >> 4;
         const uint32_t active_t = job.active_threads;
         const bool allow_onepass_k58 = micro_v3_;
+        const bool allow_k43 = k43_micro_;
         const bool has_prequant_x = (job.x_q8_even != nullptr && job.x_q8_odd != nullptr &&
                                      job.x_bias12 != nullptr && job.x_scales != nullptr);
         const int8_t* x_even_ptr = has_prequant_x ? job.x_q8_even : x_q8_even_;
@@ -3680,6 +4358,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             const uint32_t r0 = g_idx * 16u;
             const uint8_t* slot = job.host_slots[u];
             const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+            const ResolvedExpertScales sc = resolve_expert_scales(
+                slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                num_groups_in, job.inter_size, inter_groups);
             const bool fast_gu =
                 expert_has_fast_scales(meta, kExpertScaleFastGate | kExpertScaleFastUp, fast_scales_);
             const uint32_t off = job.unique_off[u];
@@ -3695,35 +4376,34 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                 const float* xs = x_scales_ptr + static_cast<size_t>(tok) * num_groups_in;
 
                 alignas(32) float g16[16], u16[16], sw16[16];
-                for (uint32_t dr = 0; dr < 16u; dr += 2u) {
-                    const uint32_t r = r0 + dr;
-                    const uint8_t* g0 = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* gs0 = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
-                    const uint8_t* u0 = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* us0 = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
-                    if (dr + 2u < 16u) {
-                        _mm_prefetch(reinterpret_cast<const char*>(g0 + 2u * row_bytes_in), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(u0 + 2u * row_bytes_in), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(gs0 + 2u * num_groups_in), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(us0 + 2u * num_groups_in), _MM_HINT_T0);
+                dispatch_fast_sc6(fast_gu, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                    constexpr bool kFast = FastTag.value;
+                    constexpr bool kSc6 = Sc6Tag.value;
+                    for (uint32_t dr = 0; dr < 16u; dr += 2u) {
+                        const uint32_t r = r0 + dr;
+                        const uint8_t* g0 = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                        const uint8_t* gs0 = sc.gate_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                        const uint8_t* u0 = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                        const uint8_t* us0 = sc.up_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                        if (dr + 2u < 16u) {
+                            _mm_prefetch(reinterpret_cast<const char*>(g0 + 2u * row_bytes_in), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(u0 + 2u * row_bytes_in), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(gs0 + 2u * sc.gu_row_stride), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(us0 + 2u * sc.gu_row_stride), _MM_HINT_T0);
+                        }
+                        float out4[4];
+                        nvfp4_row_dot4_v2_avx2<kFast, kSc6>(
+                            g0, gs0, u0, us0,
+                            g0 + row_bytes_in, gs0 + sc.gu_row_stride,
+                            u0 + row_bytes_in, us0 + sc.gu_row_stride,
+                            xe, xo, xb, xs, num_groups_in, out4,
+                            sc.gate_base_u8, sc.up_base_u8, sc.gate_base_u8, sc.up_base_u8);
+                        g16[dr] = out4[0];
+                        u16[dr] = out4[1];
+                        g16[dr + 1u] = out4[2];
+                        u16[dr + 1u] = out4[3];
                     }
-                    float out4[4];
-                    if (fast_gu) {
-                        nvfp4_row_dot4_v2_avx2<true>(g0, gs0, u0, us0,
-                                                     g0 + row_bytes_in, gs0 + num_groups_in,
-                                                     u0 + row_bytes_in, us0 + num_groups_in,
-                                                     xe, xo, xb, xs, num_groups_in, out4);
-                    } else {
-                        nvfp4_row_dot4_v2_avx2<false>(g0, gs0, u0, us0,
-                                                      g0 + row_bytes_in, gs0 + num_groups_in,
-                                                      u0 + row_bytes_in, us0 + num_groups_in,
-                                                      xe, xo, xb, xs, num_groups_in, out4);
-                    }
-                    g16[dr] = out4[0];
-                    u16[dr] = out4[1];
-                    g16[dr + 1u] = out4[2];
-                    u16[dr + 1u] = out4[3];
-                }
+                });
                 if (job.gate_softcap > 0.0f || job.up_softcap > 0.0f) {
                     const float gsc = meta->gate_weight_scale2;
                     const float usc = meta->up_weight_scale2;
@@ -3749,33 +4429,32 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             } else {
                 alignas(32) float g16[kMaxBatchTok][16];
                 alignas(32) float u16[kMaxBatchTok][16];
-                for (uint32_t dr = 0; dr < 16u; ++dr) {
-                    const uint32_t r = r0 + dr;
-                    const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* g_scale = slot + job.gate_scale_off + static_cast<size_t>(r) * num_groups_in;
-                    const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
-                    const uint8_t* u_scale = slot + job.up_scale_off + static_cast<size_t>(r) * num_groups_in;
-                    if (dr + 1u < 16u) {
-                        _mm_prefetch(reinterpret_cast<const char*>(g_data + row_bytes_in), _MM_HINT_T0);
-                        _mm_prefetch(reinterpret_cast<const char*>(u_data + row_bytes_in), _MM_HINT_T0);
+                dispatch_fast_sc6(fast_gu, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                    constexpr bool kFast = FastTag.value;
+                    constexpr bool kSc6 = Sc6Tag.value;
+                    for (uint32_t dr = 0; dr < 16u; ++dr) {
+                        const uint32_t r = r0 + dr;
+                        const uint8_t* g_data = slot + job.gate_data_off + static_cast<size_t>(r) * row_bytes_in;
+                        const uint8_t* g_scale = sc.gate_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                        const uint8_t* u_data = slot + job.up_data_off + static_cast<size_t>(r) * row_bytes_in;
+                        const uint8_t* u_scale = sc.up_base_ptr + static_cast<size_t>(r) * sc.gu_row_stride;
+                        if (dr + 1u < 16u) {
+                            _mm_prefetch(reinterpret_cast<const char*>(g_data + row_bytes_in), _MM_HINT_T0);
+                            _mm_prefetch(reinterpret_cast<const char*>(u_data + row_bytes_in), _MM_HINT_T0);
+                        }
+                        float gv[kMaxBatchTok], uv[kMaxBatchTok];
+                        nvfp4_row_dot2_multi_v2_avx2<kFast, kSc6>(
+                            g_data, g_scale, u_data, u_scale,
+                            x_even_ptr, x_odd_ptr, x_bias_ptr, x_scales_ptr,
+                            job.pair_tok + off, cnt, num_groups_in,
+                            gv, uv, allow_onepass_k58, allow_k43,
+                            sc.gate_base_u8, sc.up_base_u8);
+                        for (uint32_t k = 0; k < cnt; ++k) {
+                            g16[k][dr] = gv[k];
+                            u16[k][dr] = uv[k];
+                        }
                     }
-                    float gv[kMaxBatchTok], uv[kMaxBatchTok];
-                    if (fast_gu) {
-                        nvfp4_row_dot2_multi_v2_avx2<true>(g_data, g_scale, u_data, u_scale,
-                                                           x_even_ptr, x_odd_ptr, x_bias_ptr, x_scales_ptr,
-                                                           job.pair_tok + off, cnt, num_groups_in,
-                                                           gv, uv, allow_onepass_k58);
-                    } else {
-                        nvfp4_row_dot2_multi_v2_avx2<false>(g_data, g_scale, u_data, u_scale,
-                                                            x_even_ptr, x_odd_ptr, x_bias_ptr, x_scales_ptr,
-                                                            job.pair_tok + off, cnt, num_groups_in,
-                                                            gv, uv, allow_onepass_k58);
-                    }
-                    for (uint32_t k = 0; k < cnt; ++k) {
-                        g16[k][dr] = gv[k];
-                        u16[k][dr] = uv[k];
-                    }
-                }
+                });
                 alignas(32) float sw16[16];
                 for (uint32_t k = 0; k < cnt; ++k) {
                     if (job.gate_softcap > 0.0f || job.up_softcap > 0.0f) {
@@ -3863,6 +4542,10 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
             }
             for (uint32_t u = 0; u < job.num_experts; ++u) {
                 const uint8_t* slot = job.host_slots[u];
+                const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
+                const ResolvedExpertScales sc = resolve_expert_scales(
+                    slot, meta, job.gate_scale_off, job.up_scale_off, job.down_scale_off,
+                    num_groups_in, job.inter_size, num_groups_down);
                 if (use_pipelined_s56_) {
                     // Basalt prefetch_until_ready: warm upcoming down_proj rows into L1/L2 while waiting
                     // for Stage 5 completion instead of idle spinning!
@@ -3871,7 +4554,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     while (exp_s5_done_[u].val.load(std::memory_order_acquire) < inter_groups) {
                         if (micro_v3_ && pf_row < pf_end) {
                             const uint8_t* dpf = slot + job.down_data_off + static_cast<size_t>(pf_row) * row_bytes_down;
-                            const uint8_t* spf = slot + job.down_scale_off + static_cast<size_t>(pf_row) * num_groups_down;
+                            const uint8_t* spf = sc.down_base_ptr + static_cast<size_t>(pf_row) * sc.dn_row_stride;
                             _mm_prefetch(reinterpret_cast<const char*>(dpf), _MM_HINT_T0);
                             if (row_bytes_down >= 128u) {
                                 _mm_prefetch(reinterpret_cast<const char*>(dpf + 128u), _MM_HINT_T0);
@@ -3883,7 +4566,6 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                         }
                     }
                 }
-                const auto* meta = reinterpret_cast<const ExpertMetaPod*>(slot + job.meta_off);
                 const bool fast_d = expert_has_fast_scales(meta, kExpertScaleFastDown, fast_scales_);
                 const float ds2 = meta->down_weight_scale2;
                 const uint32_t off = job.unique_off[u];
@@ -3899,58 +4581,53 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     const float* is = inter_scales_.data() + static_cast<size_t>(off) * num_groups_down;
 
                     if (num_groups_down == 32u) {
-                        if (fast_d) {
-                            down_range_cnt1_ng32_v2<true>(slot + job.down_data_off, slot + job.down_scale_off,
-                                                          ie, io, ib, is, dst, r0, r1, w);
-                        } else {
-                            down_range_cnt1_ng32_v2<false>(slot + job.down_data_off, slot + job.down_scale_off,
-                                                           ie, io, ib, is, dst, r0, r1, w);
-                        }
+                        dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                            down_range_cnt1_ng32_v2<FastTag.value, Sc6Tag.value>(
+                                slot + job.down_data_off, sc.down_base_ptr,
+                                ie, io, ib, is, dst, r0, r1, w, 0u, sc.down_base_u8);
+                        });
                     } else {
-                        uint32_t row = r0;
-                        for (; row + 3u < r1; row += 4u) {
-                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                            const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
-                            if (row + 4u < r1) {
-                                _mm_prefetch(reinterpret_cast<const char*>(d0 + 4u * row_bytes_down), _MM_HINT_T0);
-                                _mm_prefetch(reinterpret_cast<const char*>(d0 + 5u * row_bytes_down), _MM_HINT_T0);
+                        dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                            constexpr bool kFast = FastTag.value;
+                            constexpr bool kSc6 = Sc6Tag.value;
+                            uint32_t row = r0;
+                            for (; row + 3u < r1; row += 4u) {
+                                const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                                const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                                if (row + 4u < r1) {
+                                    _mm_prefetch(reinterpret_cast<const char*>(d0 + 4u * row_bytes_down), _MM_HINT_T0);
+                                    _mm_prefetch(reinterpret_cast<const char*>(d0 + 5u * row_bytes_down), _MM_HINT_T0);
+                                }
+                                float out4[4];
+                                nvfp4_row_dot4_v2_avx2<kFast, kSc6>(
+                                    d0, s0,
+                                    d0 + row_bytes_down, s0 + sc.dn_row_stride,
+                                    d0 + 2u * row_bytes_down, s0 + 2u * sc.dn_row_stride,
+                                    d0 + 3u * row_bytes_down, s0 + 3u * sc.dn_row_stride,
+                                    ie, io, ib, is, num_groups_down, out4,
+                                    sc.down_base_u8, sc.down_base_u8, sc.down_base_u8, sc.down_base_u8);
+                                dst[row + 0u] += out4[0] * w;
+                                dst[row + 1u] += out4[1] * w;
+                                dst[row + 2u] += out4[2] * w;
+                                dst[row + 3u] += out4[3] * w;
                             }
-                            float out4[4];
-                            if (fast_d) {
-                                nvfp4_row_dot4_v2_avx2<true>(d0, s0,
-                                                             d0 + row_bytes_down, s0 + num_groups_down,
-                                                             d0 + 2u * row_bytes_down, s0 + 2u * num_groups_down,
-                                                             d0 + 3u * row_bytes_down, s0 + 3u * num_groups_down,
-                                                             ie, io, ib, is, num_groups_down, out4);
-                            } else {
-                                nvfp4_row_dot4_v2_avx2<false>(d0, s0,
-                                                              d0 + row_bytes_down, s0 + num_groups_down,
-                                                              d0 + 2u * row_bytes_down, s0 + 2u * num_groups_down,
-                                                              d0 + 3u * row_bytes_down, s0 + 3u * num_groups_down,
-                                                              ie, io, ib, is, num_groups_down, out4);
+                            for (; row < r1; ++row) {
+                                const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                                const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                                const float dv = nvfp4_row_dot_v2_avx2<kFast, kSc6>(
+                                    d0, s0, ie, io, ib, is, num_groups_down, sc.down_base_u8);
+                                dst[row] += dv * w;
                             }
-                            dst[row + 0u] += out4[0] * w;
-                            dst[row + 1u] += out4[1] * w;
-                            dst[row + 2u] += out4[2] * w;
-                            dst[row + 3u] += out4[3] * w;
-                        }
-                        for (; row < r1; ++row) {
-                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                            const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
-                            const float dv = fast_d
-                                ? nvfp4_row_dot_v2_avx2<true>(d0, s0, ie, io, ib, is, num_groups_down)
-                                : nvfp4_row_dot_v2_avx2<false>(d0, s0, ie, io, ib, is, num_groups_down);
-                            dst[row] += dv * w;
-                        }
+                        });
                     }
                 } else if (cnt == 2u && num_groups_down == 32u) {
                     const uint32_t tok0 = job.pair_tok[off];
                     const uint32_t tok1 = job.pair_tok[off + 1u];
                     const float w0 = ds2 * job.pair_w[off];
                     const float w1 = ds2 * job.pair_w[off + 1u];
-                    if (fast_d) {
-                        down_range_cnt2_ng32_v2<true>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
+                    dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                        down_range_cnt2_ng32_v2<FastTag.value, Sc6Tag.value>(
+                            slot + job.down_data_off, sc.down_base_ptr,
                             inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
                             inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
                             inter_bias12_.data() + static_cast<size_t>(off) * 32u,
@@ -3961,22 +4638,8 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                             inter_scales_.data() + static_cast<size_t>(off + 1u) * 32u,
                             job.out_f32 + static_cast<size_t>(tok0) * job.hidden_size,
                             job.out_f32 + static_cast<size_t>(tok1) * job.hidden_size,
-                            r0, r1, w0, w1);
-                    } else {
-                        down_range_cnt2_ng32_v2<false>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
-                            inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            inter_bias12_.data() + static_cast<size_t>(off) * 32u,
-                            inter_scales_.data() + static_cast<size_t>(off) * 32u,
-                            inter_q8_even_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            inter_q8_odd_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            inter_bias12_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            inter_scales_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            job.out_f32 + static_cast<size_t>(tok0) * job.hidden_size,
-                            job.out_f32 + static_cast<size_t>(tok1) * job.hidden_size,
-                            r0, r1, w0, w1);
-                    }
+                            r0, r1, w0, w1, 0u, sc.down_base_u8);
+                    });
                 } else if (micro_v3_ && cnt == 3u && num_groups_down == 32u) {
                     const uint32_t tok0 = job.pair_tok[off];
                     const uint32_t tok1 = job.pair_tok[off + 1u];
@@ -3984,9 +4647,9 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                     const float w0 = ds2 * job.pair_w[off];
                     const float w1 = ds2 * job.pair_w[off + 1u];
                     const float w2 = ds2 * job.pair_w[off + 2u];
-                    if (fast_d) {
-                        down_range_cnt3_ng32_v2<true>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
+                    dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                        down_range_cnt3_ng32_v2<FastTag.value, Sc6Tag.value>(
+                            slot + job.down_data_off, sc.down_base_ptr,
                             inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
                             inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
                             inter_bias12_.data() + static_cast<size_t>(off) * 32u,
@@ -4002,81 +4665,59 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                             job.out_f32 + static_cast<size_t>(tok0) * job.hidden_size,
                             job.out_f32 + static_cast<size_t>(tok1) * job.hidden_size,
                             job.out_f32 + static_cast<size_t>(tok2) * job.hidden_size,
-                            r0, r1, w0, w1, w2);
-                    } else {
-                        down_range_cnt3_ng32_v2<false>(
-                            slot + job.down_data_off, slot + job.down_scale_off,
-                            inter_q8_even_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            inter_q8_odd_.data() + static_cast<size_t>(off) * 32u * 8u,
-                            inter_bias12_.data() + static_cast<size_t>(off) * 32u,
-                            inter_scales_.data() + static_cast<size_t>(off) * 32u,
-                            inter_q8_even_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            inter_q8_odd_.data() + static_cast<size_t>(off + 1u) * 32u * 8u,
-                            inter_bias12_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            inter_scales_.data() + static_cast<size_t>(off + 1u) * 32u,
-                            inter_q8_even_.data() + static_cast<size_t>(off + 2u) * 32u * 8u,
-                            inter_q8_odd_.data() + static_cast<size_t>(off + 2u) * 32u * 8u,
-                            inter_bias12_.data() + static_cast<size_t>(off + 2u) * 32u,
-                            inter_scales_.data() + static_cast<size_t>(off + 2u) * 32u,
-                            job.out_f32 + static_cast<size_t>(tok0) * job.hidden_size,
-                            job.out_f32 + static_cast<size_t>(tok1) * job.hidden_size,
-                            job.out_f32 + static_cast<size_t>(tok2) * job.hidden_size,
-                            r0, r1, w0, w1, w2);
-                    }
+                            r0, r1, w0, w1, w2, 0u, sc.down_base_u8);
+                    });
                 } else {
                     uint32_t pair_indices[kMaxBatchTok];
                     for (uint32_t k = 0; k < cnt; ++k) pair_indices[k] = off + k;
-                    uint32_t row = r0;
-                    for (; row + 1u < r1; row += 2u) {
-                        const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
-                        if (row + 6u < r1) {
-                            const uint8_t* pf = d0 + 6u * row_bytes_down;
-                            _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(pf + row_bytes_down), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(pf + row_bytes_down + 128u), _MM_HINT_T0);
-                            _mm_prefetch(reinterpret_cast<const char*>(s0 + 6u * num_groups_down), _MM_HINT_T0);
+                    dispatch_fast_sc6(fast_d, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
+                        constexpr bool kFast = FastTag.value;
+                        constexpr bool kSc6 = Sc6Tag.value;
+                        uint32_t row = r0;
+                        for (; row + 1u < r1; row += 2u) {
+                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                            const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                            if (row + 6u < r1) {
+                                const uint8_t* pf = d0 + 6u * row_bytes_down;
+                                _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(pf + row_bytes_down), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(pf + row_bytes_down + 128u), _MM_HINT_T0);
+                                _mm_prefetch(reinterpret_cast<const char*>(s0 + 6u * sc.dn_row_stride), _MM_HINT_T0);
+                            }
+                            float v0[kMaxBatchTok], v1[kMaxBatchTok];
+                            nvfp4_row_dot2_multi_v2_avx2<kFast, kSc6>(
+                                d0, s0, d0 + row_bytes_down, s0 + sc.dn_row_stride,
+                                inter_q8_even_.data(), inter_q8_odd_.data(),
+                                inter_bias12_.data(), inter_scales_.data(),
+                                pair_indices, cnt, num_groups_down, v0, v1,
+                                allow_onepass_k58, allow_k43,
+                                sc.down_base_u8, sc.down_base_u8);
+                            for (uint32_t k = 0; k < cnt; ++k) {
+                                const uint32_t tok = job.pair_tok[off + k];
+                                const float w = ds2 * job.pair_w[off + k];
+                                float* dst = job.out_f32 + static_cast<size_t>(tok) * job.hidden_size;
+                                dst[row] += v0[k] * w;
+                                dst[row + 1u] += v1[k] * w;
+                            }
                         }
-                        float v0[kMaxBatchTok], v1[kMaxBatchTok];
-                        if (fast_d) {
-                            nvfp4_row_dot2_multi_v2_avx2<true>(d0, s0, d0 + row_bytes_down, s0 + num_groups_down,
-                                                               inter_q8_even_.data(), inter_q8_odd_.data(),
-                                                               inter_bias12_.data(), inter_scales_.data(),
-                                                               pair_indices, cnt, num_groups_down, v0, v1,
-                                                               allow_onepass_k58);
-                        } else {
-                            nvfp4_row_dot2_multi_v2_avx2<false>(d0, s0, d0 + row_bytes_down, s0 + num_groups_down,
-                                                                inter_q8_even_.data(), inter_q8_odd_.data(),
-                                                                inter_bias12_.data(), inter_scales_.data(),
-                                                                pair_indices, cnt, num_groups_down, v0, v1,
-                                                                allow_onepass_k58);
+                        for (; row < r1; ++row) {
+                            const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
+                            const uint8_t* s0 = sc.down_base_ptr + static_cast<size_t>(row) * sc.dn_row_stride;
+                            for (uint32_t k = 0; k < cnt; ++k) {
+                                const uint32_t p = off + k;
+                                const uint32_t tok = job.pair_tok[p];
+                                const int8_t* ie_p = inter_q8_even_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
+                                const int8_t* io_p = inter_q8_odd_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
+                                const int32_t* ib_p = inter_bias12_.data() + static_cast<size_t>(p) * num_groups_down;
+                                const float* is_p = inter_scales_.data() + static_cast<size_t>(p) * num_groups_down;
+                                const float dv = nvfp4_row_dot_v2_avx2<kFast, kSc6>(
+                                    d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down, sc.down_base_u8);
+                                job.out_f32[static_cast<size_t>(tok) * job.hidden_size + row] +=
+                                    dv * (ds2 * job.pair_w[p]);
+                            }
                         }
-                        for (uint32_t k = 0; k < cnt; ++k) {
-                            const uint32_t tok = job.pair_tok[off + k];
-                            const float w = ds2 * job.pair_w[off + k];
-                            float* dst = job.out_f32 + static_cast<size_t>(tok) * job.hidden_size;
-                            dst[row] += v0[k] * w;
-                            dst[row + 1u] += v1[k] * w;
-                        }
-                    }
-                    for (; row < r1; ++row) {
-                        const uint8_t* d0 = slot + job.down_data_off + static_cast<size_t>(row) * row_bytes_down;
-                        const uint8_t* s0 = slot + job.down_scale_off + static_cast<size_t>(row) * num_groups_down;
-                        for (uint32_t k = 0; k < cnt; ++k) {
-                            const uint32_t p = off + k;
-                            const uint32_t tok = job.pair_tok[p];
-                            const int8_t* ie_p = inter_q8_even_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
-                            const int8_t* io_p = inter_q8_odd_.data() + static_cast<size_t>(p) * num_groups_down * 8u;
-                            const int32_t* ib_p = inter_bias12_.data() + static_cast<size_t>(p) * num_groups_down;
-                            const float* is_p = inter_scales_.data() + static_cast<size_t>(p) * num_groups_down;
-                            const float dv = fast_d
-                                ? nvfp4_row_dot_v2_avx2<true>(d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down)
-                                : nvfp4_row_dot_v2_avx2<false>(d0, s0, ie_p, io_p, ib_p, is_p, num_groups_down);
-                            job.out_f32[static_cast<size_t>(tok) * job.hidden_size + row] +=
-                                dv * (ds2 * job.pair_w[p]);
-                        }
-                    }
+                    });
                 }
             }
             if (job.out_f16 != nullptr) {
