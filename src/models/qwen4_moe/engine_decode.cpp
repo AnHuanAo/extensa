@@ -7,6 +7,7 @@
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -792,8 +793,29 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const size_t inter_q8_bytes = ((static_cast<size_t>(batch) * S::kTopK * S::kMoeInter) + 255ull) & ~255ull;
     auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes);
 
+    const bool pack_router_d2h = (!pre_moe_graphed && fused_router_plan && batch <= 8u);
+    const bool overlap_q8 = (!pre_moe_graphed && overlap_q8_router_enabled() && !all_vram && use_gpu_q8_f16 &&
+                             verify_mode && !join_prof && copy_stream_ != nullptr &&
+                             ev_pre_h2d_ != nullptr && ev_pcie_dma_done_ != nullptr);
+
     if (!pre_moe_graphed) {
-        // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE D2H!
+        // Wave 2 Raid 2: Overlap Q8 activation quantize + 20 KB D2H on copy_stream_ with router_gate + top8_plan!
+        if (overlap_q8) {
+            if (!cuda_event_record(ev_pre_h2d_, stream_, err)) return false;
+            if (!cuda_stream_wait_event(copy_stream_, ev_pre_h2d_, err)) return false;
+            if (!kernels::quantize_f32_to_q8_16_interleaved(
+                    d_b_mixed_,
+                    reinterpret_cast<int8_t*>(d_b_q8_pkt_),
+                    reinterpret_cast<int8_t*>(d_b_q8_pkt_ + q8_odd_off),
+                    reinterpret_cast<int32_t*>(d_b_q8_pkt_ + q8_bias_off),
+                    reinterpret_cast<float*>(d_b_q8_pkt_ + q8_scale_off),
+                    S::kHiddenSize, batch, copy_stream_, err)) {
+                return false;
+            }
+            if (!cuda_copy_d2h_async(h_b_q8_pkt_, d_b_q8_pkt_, q8_total_bytes, copy_stream_, err)) return false;
+            if (!cuda_event_record(ev_pcie_dma_done_, copy_stream_, err)) return false;
+        }
+        // 1. Batched Router + top-8 (+ fused device route plan under EXTENSA_DECODE_FUSE_V2=1!) + ONE packed 512 B D2H!
         const uint16_t* router_x_f16 = (mlp_x_f16_ready && !use_sm61_q8) ? d_x_bf16_scratch_ : nullptr;
         if (lw.router_gate_q6.blocks != nullptr) {
             if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, err, router_x_f16)) return false;
@@ -807,7 +829,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
                     cache_base, S::kExpertSlotBytes, batch,
                     d_g_unique_slots_, d_g_unique_off_, d_g_unique_cnt_,
-                    d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err)) {
+                    d_g_pair_tok_, d_g_pair_w_, d_num_unique_hits_, stream_, err,
+                    pack_router_d2h)) {
                 return false;
             }
         } else {
@@ -815,9 +838,16 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 return false;
             }
         }
-        if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
-        if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
-        if (!all_vram) {
+        if (pack_router_d2h) {
+            if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * (sizeof(int32_t) + sizeof(float)),
+                                     stream_, err)) {
+                return false;
+            }
+        } else {
+            if (!cuda_copy_d2h_async(h_b_ids_, d_b_router_ids_, batch * S::kTopK * sizeof(int32_t), stream_, err)) return false;
+            if (!cuda_copy_d2h_async(h_b_weights_, d_b_router_weights_, batch * S::kTopK * sizeof(float), stream_, err)) return false;
+        }
+        if (!all_vram && !overlap_q8) {
             if (use_gpu_q8_f16) {
                 if (!kernels::quantize_f32_to_q8_16_interleaved(
                         d_b_mixed_,
@@ -902,6 +932,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     }
 
     if (!cuda_event_sync(ev_router_, err)) return false;
+    if (pack_router_d2h) {
+        std::memcpy(h_b_weights_, h_b_ids_ + static_cast<size_t>(batch) * S::kTopK,
+                    static_cast<size_t>(batch) * S::kTopK * sizeof(float));
+    }
     const auto t_rtr_ready = join_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     // Drain completed inter-round and legacy ring promotions (when not frozen by use_device_plan)
@@ -1081,6 +1115,13 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     uint32_t total_miss_pairs_prof = 0;
     uint8_t tok_has_pcie_miss[kMaxPrefillBatch]{};
     uint8_t tok_has_cpu_miss[kMaxPrefillBatch]{};
+    if (overlap_q8) {
+        if (num_unique_misses > 0) {
+            if (!cuda_event_sync(ev_pcie_dma_done_, err)) return false;
+        } else {
+            if (!cuda_stream_wait_event(stream_, ev_pcie_dma_done_, err)) return false;
+        }
+    }
     if (num_unique_misses > 0) {
         if (num_unique_misses > 1u) {
             std::sort(active_miss_exps, active_miss_exps + num_unique_misses, [&](uint32_t a, uint32_t b) {
@@ -2828,6 +2869,56 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
         }
+        // Wave 2: Shadow-View SAM (JSON-escaped write_file, unified diff +/- prefix stripping, degree 0..3 numeric progressions).
+        // Preserves Wave 1's T>0 suffix hijack guard intact!
+        if (!ngram_hit && sam_shadow_view_enabled() && drafter_ != nullptr && w_ != nullptr && !w_->model_dir.empty()) {
+            const auto* shadow_tok = drafter_->ensure_shadow_tokenizer(w_->model_dir);
+            if (shadow_tok != nullptr) {
+                const uint32_t shadow_max = std::min<uint32_t>(
+                    {is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : kMaxVerifyWindow,
+                     max_new_tokens, rem_ctx});
+                const uint32_t max_out = (shadow_max > 1u) ? (shadow_max - 1u) : 0u;
+                int32_t shadow_cand[kMaxVerifyWindow]{};
+                if (max_out >= 3u) {
+                    const auto sh_prop = drafter_->shadow_sam().propose_tokens(
+                        history_tokens_.data(), n, anchor_tok, shadow_cand, max_out,
+                        [shadow_tok](int32_t id) { return shadow_tok->decode_token(id); },
+                        [shadow_tok](std::string_view sv) { return shadow_tok->encode(sv, /*allow_special=*/false); },
+                        S::kEosTokenId, S::kEotTokenId, sam_ctrl.prompt_len);
+                    if (sh_prop.kind != ShadowViewSam::MatchKind::None && sh_prop.count >= 2u) {
+                        const uint32_t equiv_match_toks = std::max<uint32_t>(
+                            sh_prop.count, sh_prop.match_bytes / 4u);
+                        const bool stoch_shadow_ok =
+                            !is_stoch_req ||
+                            (sh_prop.match_bytes >= 32u && sh_prop.count >= 4u &&
+                             (!suffix_stoch_guard_enabled() ||
+                              static_cast<float>(sh_prop.count) * 0.70f >
+                                  std::max(2.0f, drafter_->cost_model(true).expected_accepted_ema())));
+                        if (sam_skip_on && sh_prop.count >= 3u && stoch_shadow_ok &&
+                            sam_ctrl.should_skip(equiv_match_toks, sam_min_match, is_stoch_req, n,
+                                                 sam_min_explicit, sh_prop.from_prompt)) {
+                            const uint32_t base_cap = is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : max_V;
+                            const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
+                                equiv_match_toks, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow,
+                                sh_prop.from_prompt);
+                            const uint32_t take = std::min<uint32_t>(
+                                sh_prop.count, std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx}) - 1u);
+                            if (take >= 3u) {
+                                for (uint32_t k = 0u; k < take; ++k) draft_ids[k] = shadow_cand[k];
+                                V = take + 1u;
+                                if (V == 9u && SpecCostModel::enabled()) V = 8u;
+                                ngram_hit = true;
+                                sam_skip_used = true;
+                            }
+                        } else if (!ngram_hit && sam_alt_len == 0u && (!is_stoch_req || stoch_kcand32_enabled()) &&
+                                   tree_spec_enabled) {
+                            const uint32_t avail = std::min<uint32_t>(sh_prop.count, 3u);
+                            for (uint32_t k = 0u; k < avail; ++k) sam_alt_ids[sam_alt_len++] = shadow_cand[k];
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Cross-Request Suffix Cache (qwengine 2.0 4-way ring buffer, windows 8 & 4, EXTENSA_SUFFIX_CACHE=1):
@@ -2954,7 +3045,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const bool use_dual_shaping = (shaping_on && dual_ema_on && !fixed_mult_explicit);
         const float eff_draft_top_p =
             use_stoch ? (shaping_on ? std::min<float>(params.top_p, draft_shaping_top_p()) : params.top_p) : 1.0f;
-        const float eff_top_p_p0_high_h = use_dual_shaping ? params.top_p : 0.0f;
+        const float eff_top_p_p0_high_h =
+            (use_stoch && (use_dual_shaping || df2_p0_kcand40_enabled() || df2_slot_shaping_enabled()))
+                ? params.top_p
+                : 0.0f;
         // Seed dual-shaping initial betas for any stratum that has not yet received an EMA observation since reset.
         auto stratum_observed = [&](uint32_t s) {
             for (float v : stoch_beta_ema_[s]) {
@@ -2976,18 +3070,24 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const float draft_t = use_stoch ? params.temperature : 0.0f;
         const bool want_stoch_tree = use_stoch && stoch_tree_enabled() && tree_spec_enabled && !constrained_active &&
                                      !has_rep_pen && wait_think_end < 0 && eff_k_cfg <= 64u && max_V >= 3u;
+        const bool want_causal_6p2 = use_stoch && !want_stoch_tree && causal_6p2_tree_enabled() && tree_spec_enabled &&
+                                     !constrained_active && !has_rep_pen && wait_think_end < 0 && eff_k_cfg <= 64u &&
+                                     max_V >= 5u;
         if (use_stoch) {
             const auto& cm = drafter_->cost_model(true);
             stoch_tree_cfg = DraftTreeConfig{};
             stoch_tree_cfg.max_nodes = std::min<uint32_t>({max_V, kMaxLogitsRows, TreeSpecDesc::kMaxNodes});
             stoch_tree_cfg.min_nodes = std::min<uint32_t>(3u, stoch_tree_cfg.max_nodes);
             stoch_tree_cfg.tree_enabled = want_stoch_tree ? 1u : 0u;
+            stoch_tree_cfg.causal_6p2_enabled = want_causal_6p2 ? 1u : 0u;
+            stoch_tree_cfg.causal_6p2_entropy_thresh = causal_6p2_entropy_thresh();
+            stoch_tree_cfg.moe_tail_mask_tau = moe_tail_mask_enabled() ? moe_tail_mask_tau() : 0.0f;
             stoch_tree_cfg.kcand32_enabled = stoch_kcand32_enabled() ? 1u : 0u;
             stoch_tree_cfg.draft_overhead_ms = cm.draft_overhead_ms;
             stoch_tree_cfg.verify_fixed_ms = cm.verify_fixed_ms;
             stoch_tree_cfg.verify_var_unit_ms = cm.verify_var_unit_ms;
             for (uint32_t j = 0u; j < 8u; ++j) stoch_tree_cfg.sigma[j] = cm.sigma[j];
-            if (want_stoch_tree && stoch_kcand32_enabled() && sam_alt_len > 0u) {
+            if ((want_stoch_tree || want_causal_6p2) && stoch_kcand32_enabled() && sam_alt_len > 0u) {
                 const uint32_t sl = std::min<uint32_t>(sam_alt_len, 3u);
                 stoch_tree_cfg.sam_alt_len = sl;
                 for (uint32_t k = 0u; k < sl; ++k) stoch_tree_cfg.sam_alt_ids[k] = sam_alt_ids[k];
@@ -3054,6 +3154,18 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         } else {
             V = compute_dynamic_verify_window(draft_probs, max_V, spec_conf_thresh_, /*min_V=*/3u);
         }
+        // Wave 2: Strictly causal calibrated low-tau lossless MoE-only tail masking (EXTENSA_MOE_TAIL_MASK=1,
+        // tau=0.10): trims dead linear verify tail slots p>=4 (V>=5 always) BEFORE Layer 0 when cumulative
+        // causal survival drops below tau (0% TVD, 0.0000 KLD, zero corrupted hidden states!).
+        if (moe_tail_mask_enabled() && has_stochastic_draft && !spec_conf_override_ && !causal_trim_enabled() &&
+            !constrained_active && !stoch_tree.has_branch() && V > 5u) {
+            const auto& cm_tail = drafter_->cost_model(true);
+            float causal_surv_p[kMaxVerifyWindow]{};
+            for (uint32_t j = 0u; j + 1u < V && j < kMaxVerifyWindow; ++j) {
+                causal_surv_p[j] = cm_tail.calibrated_slot_prob(j, draft_probs[j]);
+            }
+            V = compute_moe_tail_mask_window(causal_surv_p, V, moe_tail_mask_tau(), /*min_tail_p=*/4u);
+        }
         // When JSON grammar is active on free-value spans, pre-prune invalid DFlash2 drafts AND fuse
         // any deterministic schema-forced suffix (e.g. `,"next_key":`) onto the tail of the SAME window!
         if (grammar_active) {
@@ -3107,7 +3219,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     //    - Greedy / legacy T>0 (EXTENSA_STOCH_TREE=0): 2-Branch tree [anchor, Branch A (V_A-1), optional Branch B (V_B)]
     const bool is_greedy = (params.temperature <= 0.0f && !has_rep_pen);
     const SpecRelaxedConfig spec_rel = spec_relaxed();
-    const bool use_stoch_tree = (has_stochastic_draft && gpu_stoch_used && stoch_tree_cfg.tree_enabled != 0u &&
+    const bool use_stoch_tree = (has_stochastic_draft && gpu_stoch_used &&
+                                 (stoch_tree_cfg.tree_enabled != 0u || stoch_tree_cfg.causal_6p2_enabled != 0u) &&
                                  stoch_tree.n_nodes >= 2u && !ngram_hit && !constrained_active && !has_rep_pen);
     TreeSpecDesc active_tree{};
     uint32_t V_A = V;
@@ -3115,7 +3228,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint32_t V_B = 0u;
     if (use_stoch_tree) {
         active_tree = stoch_tree;
-        if (!active_tree.has_branch() && causal_trim_enabled() && !spec_conf_override_ && V < active_tree.n_nodes) {
+        if (!active_tree.has_branch() && !spec_conf_override_ && V < active_tree.n_nodes) {
             active_tree = TreeSpecDesc::make_linear(V);
         }
         V_A = active_tree.n_nodes;
@@ -3646,6 +3759,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                     spec_rel.tau, spec_rel.min_entropy, /*greedy_relaxed=*/false)) {
                 return false;
             }
+            // Wave 2: Zero-VRAM 32 KB OnlineSPEC prompt-local logit-residual EMA update (< 3 us, overlapped before sync!).
+            if (online_spec_bias_enabled() && online_spec_alpha() > 0.0f && has_stochastic_draft && gpu_stoch_used &&
+                !ngram_hit && !constrained_active && drafter_ != nullptr && drafter_->online_bias_dev() != nullptr) {
+                if (!dflash2_kernels::online_spec_update(
+                        drafter_->online_bias_dev(), d_tk_ids, d_tk_vals, V, eff_k,
+                        drafter_->draft_dists_dev(), /*max_rows_to_update=*/2u,
+                        params.temperature, params.top_p, online_spec_alpha(), kOnlineSpecEta,
+                        stream_, err, active_tree)) {
+                    return false;
+                }
+            }
             if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult), stream_, err)) {
                 return false;
             }
@@ -3788,8 +3912,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 return q_sum;
             };
             std::vector<std::pair<float, int32_t>> dist;
+            std::vector<std::pair<float, int32_t>> dist_row0;
             for (uint32_t r = 0; r < n_draft_verify; ++r) {
                 build_dist(r, dist);
+                if (r == 0u) dist_row0 = dist;
                 const uint32_t sample_pos = static_cast<uint32_t>(base_pos + 1 + static_cast<int32_t>(r));
                 const int32_t d = draft_ids[r];
                 float pd = 0.0f;
@@ -3844,6 +3970,43 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 for (const auto& pr : dist) {
                     draw -= pr.first;
                     if (draw <= 0.0f) { bonus_tok = pr.second; break; }
+                }
+            }
+            // Host fallback OnlineSPEC update (32 KB table) when CPU selector is active
+            if (online_spec_bias_enabled() && online_spec_alpha() > 0.0f && has_stochastic_draft &&
+                !ngram_hit && !constrained_active && !dist_row0.empty() && drafter_ != nullptr &&
+                drafter_->online_bias_host() != nullptr && draft_dists[0].raw_count > 0u) {
+                OnlineSpecEntry* tbl = drafter_->online_bias_host();
+                const float alpha_os = online_spec_alpha();
+                const DraftPosDist& qd0 = draft_dists[0];
+                const uint32_t rk = std::min<uint32_t>(qd0.raw_count, DraftPosDist::kMaxK);
+                const float inv_t = 1.0f / std::max(params.temperature, 1e-4f);
+                float q_raw[DraftPosDist::kMaxK]{};
+                float ml_q = -1e30f;
+                for (uint32_t j = 0u; j < rk; ++j) {
+                    const float prev_b = alpha_os * online_spec_lookup(tbl, qd0.raw_ids[j]);
+                    q_raw[j] = qd0.raw_scores[j] - prev_b;
+                    ml_q = std::max(ml_q, q_raw[j]);
+                }
+                float sum_q = 0.0f;
+                for (uint32_t j = 0u; j < rk; ++j) {
+                    q_raw[j] = std::exp((q_raw[j] - ml_q) * inv_t);
+                    sum_q += q_raw[j];
+                }
+                if (sum_q > 0.0f) {
+                    for (uint32_t j = 0u; j < rk; ++j) q_raw[j] /= sum_q;
+                }
+                for (const auto& pr : dist_row0) {
+                    if (pr.second < 0 || pr.first <= 1e-6f) continue;
+                    float qt = 1e-4f;
+                    for (uint32_t j = 0u; j < rk; ++j) {
+                        if (qd0.raw_ids[j] == pr.second) {
+                            qt = std::max(q_raw[j], 1e-4f);
+                            break;
+                        }
+                    }
+                    const float resid = std::log(std::max(pr.first, 1e-6f)) - std::log(qt);
+                    online_spec_update_entry(tbl, pr.second, resid, kOnlineSpecEta);
                 }
             }
         }

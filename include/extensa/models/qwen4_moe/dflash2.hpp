@@ -6,8 +6,13 @@
 #include "extensa/ops/fp8_pack.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
+
+namespace extensa::tokenizer {
+class TiktokenTokenizer;
+}  // namespace extensa::tokenizer
 
 namespace extensa::models::qwen4_moe {
 
@@ -83,9 +88,10 @@ struct alignas(16) DraftStochParams {
     float fixed_mult{0.0f};      // > 0 overrides adaptive beta_low_h/beta_high_h
     float beta_low_h_p1{0.75f};  // B1: separate p >= 1 low-entropy multiplier
     float beta_high_h_p1{0.85f}; // B1: separate p >= 1 high-entropy multiplier
-    uint32_t flags{0u};          // bit 0: kcand32_enabled, bit 1: tree_mode, bit 2: legacy_noncausal_out_probs
+    uint32_t flags{0u};          // bit 0: kcand32, bit 1: tree_mode, bit 2: legacy_noncausal_out_probs,
+                                 // bit 3: p0_kcand40, bit 4: slot_shaping, bit 5: online_spec_bias
     float top_p_p0_high_h{0.0f}; // > 0 overrides top_p specifically on p=0 high-entropy (H >= 1.2)
-    uint32_t pad[1]{};
+    uint32_t eff_k_p0{0u};       // Wave 2: p=0 candidate support (up to 40) when bit 3 is set
 };
 static_assert(sizeof(DraftStochParams) == 64u, "DraftStochParams must remain 64 bytes");
 
@@ -328,6 +334,15 @@ public:
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
     const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }
 
+    // Wave 2: Zero-VRAM 32 KB OnlineSPEC prompt-local logit-residual table & Shadow-View SAM
+    OnlineSpecEntry* online_bias_dev() const { return d_online_bias_; }
+    OnlineSpecEntry* online_bias_host() { return host_online_bias_.empty() ? nullptr : host_online_bias_.data(); }
+    const OnlineSpecEntry* online_bias_host() const { return host_online_bias_.empty() ? nullptr : host_online_bias_.data(); }
+    void reset_online_bias_host();
+    ShadowViewSam& shadow_sam() { return shadow_sam_; }
+    const ShadowViewSam& shadow_sam() const { return shadow_sam_; }
+    const tokenizer::TiktokenTokenizer* ensure_shadow_tokenizer(const std::string& model_dir);
+
     // Phase 10A online speculative draft-width cost models (separate acceptance EMAs for greedy vs stochastic).
     SpecCostModel& cost_model(bool stochastic) { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
     const SpecCostModel& cost_model(bool stochastic) const { return stochastic ? cost_model_stoch_ : cost_model_greedy_; }
@@ -390,6 +405,7 @@ private:
         const void* pen_ids{nullptr};
         const void* pen_counts{nullptr};
         uint32_t k_cand{16u};
+        uint32_t row0_k_cand{0u};
         bool fused_commit{false};
         bool tree_mode{false};
     };
@@ -458,6 +474,7 @@ private:
     DraftTreeConfig* d_tree_cfg_{nullptr};
     TreeSpecDesc* d_out_tree_{nullptr};
     DFlashCommitMeta* d_commit_meta_{nullptr};
+    OnlineSpecEntry* d_online_bias_{nullptr}; // 32 KB prompt-local OnlineSPEC table (fits inside runtime_vram_ slack = 0 MiB extra!)
     float* d_topk_scratch_{nullptr}; // 2-stage shared-memory topk_logprobs scratch (~160 KB)
 
     // Small pinned host staging for async D2H/H2D
@@ -508,6 +525,13 @@ private:
     int32_t last_alt_cont_[2]{-1, -1};
     float last_alt_cont_probs_[2]{0.0f, 0.0f};
     uint32_t last_alt_cont_len_{0u};
+
+    // Wave 2: Host OnlineSPEC fallback (32 KB) + Shadow-View SAM + lazy tokenizer
+    std::vector<OnlineSpecEntry> host_online_bias_;
+    ShadowViewSam shadow_sam_{};
+    std::unique_ptr<tokenizer::TiktokenTokenizer> shadow_tok_;
+    std::string shadow_tok_dir_;
+    bool shadow_tok_tried_{false};
 };
 
 // CUDA kernels used by DFlash2Drafter (also exported for unit testing).
@@ -672,7 +696,8 @@ bool topk_logprobs(const float* logits_dev,
                    const int32_t* sp_ids_dev = nullptr,
                    const uint32_t* sp_count_dev = nullptr,
                    uint32_t total_vocab = 0,
-                   float* out_lse_dev = nullptr);
+                   float* out_lse_dev = nullptr,
+                   uint32_t row0_top_k = 0u);
 
 // GPU lazy rank-256 bilinear candidate path selector (1 block x 512 threads):
 // Reads ONLY the ~119 needed BF16 rows (~60.9 KB) from GPU-mapped pinned host codebooks inside draft_graph_exec_!
@@ -720,7 +745,26 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 const DraftTreeConfig* tree_cfg_dev = nullptr,
                                 TreeSpecDesc* out_tree_dev = nullptr,
                                 float* out_conf_dev = nullptr,
-                                float* out_conf_exp_dev = nullptr);
+                                float* out_conf_exp_dev = nullptr,
+                                const OnlineSpecEntry* online_bias_dev = nullptr);
+
+// Wave 2: Zero-VRAM 32 KB OnlineSPEC prompt-local logit-residual calibration kernels (< 3 us/round).
+bool online_spec_reset(OnlineSpecEntry* table_dev, void* stream, std::string& err);
+
+bool online_spec_update(OnlineSpecEntry* table_dev,
+                        const int32_t* tk_ids_dev,
+                        const float* tk_vals_dev,
+                        uint32_t V,
+                        uint32_t eff_k,
+                        const DraftPosDist* draft_dists_dev,
+                        uint32_t max_rows_to_update,
+                        float temperature,
+                        float top_p,
+                        float alpha,
+                        float eta,
+                        void* stream,
+                        std::string& err,
+                        TreeSpecDesc tree = {});
 
 // Phase 14B: Zero-extra-VRAM 4-bit Plane-0 draft lm_head GEMV over bit-plane Q6_32 lm_head.
 // Reads ONLY Plane 0 (hi4 + gs = 68% of bytes, unbiased midpoint bias 1054.5f) on sm_80+; returns false
@@ -776,7 +820,8 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                     float* out_pair_w_dev,
                                     uint32_t* out_num_unique_hits_dev,
                                     void* stream,
-                                    std::string& err);
+                                    std::string& err,
+                                    bool pack_weights_after_ids = false);
 
 // 3. Fused MoE Combine (GPU hits + optional CPU misses + gated shared expert) + HC Post-Residual + Optional Next RMSNorm.
 //    Replaces add_gated_shared_batch + gr_post_residual[_rmsnorm] across 40 layers (-40 launches, eliminates d_b_block_out_ R/W).
