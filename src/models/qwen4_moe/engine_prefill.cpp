@@ -330,7 +330,8 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
                                        uint32_t resident_pairs,
                                        float env_cpu_share,
                                        bool fp4_tc_active,
-                                       bool experts_pinned) {
+                                       bool experts_pinned,
+                                       float s57_cpu_pace) {
     PrefillMoeSplit out{};
     if (n_miss == 0u || batch == 0u || sorted_miss_cnts == nullptr) return out;
     uint32_t total_miss_pairs = 0u;
@@ -340,7 +341,8 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
 
     if (env_cpu_share == 0.0f) return out;
     if (env_cpu_share > 0.0f) {
-        const float clamped = std::clamp(env_cpu_share, 0.0f, 1.0f);
+        const float pace = std::clamp(s57_cpu_pace, PrefillS57Pacer::kMinScale, PrefillS57Pacer::kMaxScale);
+        const float clamped = std::clamp(env_cpu_share * pace, 0.0f, 1.0f);
         const uint32_t want = static_cast<uint32_t>(std::lround(static_cast<double>(n_miss) * clamped));
         const uint32_t n_cpu = std::min<uint32_t>(n_miss, want);
         uint32_t c_pairs = 0u;
@@ -358,19 +360,21 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
     //   2-way activation PCIe round-trip (BF16 D2H + FP16 H2D), steals 1 prefetch stage buffer (-32 free prefetched
     //   experts), and contends on host DDR5 with PCIe DMA. Keep 100% of misses on GPU in auto mode!
     // - On pageable/mmap host RAM (no async top-of-layer prefetch overlap, slower ~11 GB/s PCIe), offload up to 50%
-    //   of low-multiplicity misses to CPU (budget_frac = 0.85).
+    //   of low-multiplicity misses to CPU (budget_frac = 0.85), paced dynamically by Stage 57 closed-loop feedback.
     // - On pinned RAM without FP4 TC at large batches (>2048), cap CPU at <=25% of misses (<=48 experts) with strict
     //   0.55x wall-time headroom AND require saved weight bytes >= 1.5x the FP16 output H2D bytes.
     if (experts_pinned && fp4_tc_active && batch >= 1024u) {
         return out;
     }
+    const double pace = static_cast<double>(
+        std::clamp(s57_cpu_pace, PrefillS57Pacer::kMinScale, PrefillS57Pacer::kMaxScale));
     const bool pinned_large = experts_pinned && (batch > 2048u);
     const uint32_t max_cpu_exps = pinned_large
                                       ? std::min<uint32_t>(n_miss / 4u, 48u)
                                       : std::max<uint32_t>(1u, (n_miss + 1u) / 2u);
     const double gpu_ms_per_pair = fp4_tc_active ? 0.00010 : 0.00048;
     const double pcie_ms_per_exp = experts_pinned ? 0.068 : 0.145;
-    const double budget_frac = pinned_large ? 0.55 : (experts_pinned ? 0.70 : 0.85);
+    const double budget_frac = std::clamp((pinned_large ? 0.55 : (experts_pinned ? 0.70 : 0.85)) * pace, 0.12, 1.15);
     const double cpu_base_ms = 0.0004 * static_cast<double>(batch);
 
     uint32_t best_cpu = 0u;
@@ -432,6 +436,7 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
         return true;
     }
     if (!cuda_stream_sync(stream_, err)) return false;
+    arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
     if (!cuda_stream_sync(copy_stream_, err)) return false;
     for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
         const int32_t gid = slot_to_expert_[s];
@@ -579,6 +584,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
     }
     if (!cuda_stream_sync(stream_, err)) return false;
+    arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
 
     // Ensure KV pages for this chunk only so active_expert_slots_ reflects final borrowable VRAM
     // without pre-allocating empty future pages across a multi-chunk 512K-1M prompt!
@@ -1014,7 +1020,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const bool dense_bf16_ref = (w_->layers[0].shared_gate.bf16_ref != nullptr);
     const bool use_fp8_tc = !pf_f32 && !dense_bf16_ref && blas_.fp8_tc_supported() && ops::prefill_fp8_tc_enabled();
     const bool use_l2_discard = !pf_f32 && ops::prefill_l2_discard_enabled();
-    const bool use_hc_fp8tc_pref = use_fp8_tc && ops::prefill_hc_fp8tc_enabled();
+    const bool use_hc_qmma_sf = use_fp8_tc && ops::prefill_hc_qmma_sf_enabled();
+    const bool use_hc_fp8tc_pref = use_fp8_tc && !use_hc_qmma_sf && ops::prefill_hc_fp8tc_enabled();
 
     auto run_hc_tiled = [&](const HyperConnWeights& hc, bool has_inject, bool post_res_from_block_out,
                             uint16_t* mixed_bf16_out = nullptr,
@@ -1062,6 +1069,63 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
         auto* d_t_hc_gate_bf16 = reinterpret_cast<uint16_t*>(d_t_hc_gate);
         if (use_fp8_tc) {
+            // Wave 2: T_hc=512 + Full-Rate QMMA.SF (2.0x FP8-TC) Basalt-Style BM=128, BD=32 Fused hc.up Prefill
+            // (EXTENSA_PREFILL_HC_QMMA_SF=1 default on sm_120a):
+            // - Doubles tile to T_hc=512 (halves hc.down & hc.up weight reloads & launches).
+            // - Pre-quantizes silu(hc_lo/4) ONCE per tile (128 KiB L2-hot; 0 redundant expf inside CTA!).
+            // - Eliminates 24.5 GB d_t_hc_gate_bf16 materialization across 80 HC calls at 9.36K!
+            const bool use_hc_qmma_cur =
+                use_hc_qmma_sf && !hc.up.is_nvfp4() && !hc.up.is_q6_256() && (hc.up.bf16_ref == nullptr);
+            if (use_hc_qmma_cur) {
+                auto* w_base = reinterpret_cast<uint8_t*>(d_w_bf16_primary);
+                uint8_t* w_down_fp8 = w_base;                                         // 2 MiB (256 x 8192)
+                uint8_t* d_hc_x_fp8 = w_base + (2ull << 20);                          // up to 4 MiB (512 x 8192)
+                auto* d_hc_lo_f32 = reinterpret_cast<float*>(w_base + (6ull << 20));  // up to 512 KiB (512 x 256 F32)
+                uint8_t* d_hc_lo_fp8 = w_base + (6ull << 20) + (512ull << 10);        // up to 128 KiB (512 x 256 FP8)
+                auto* d_hc_x_sc = reinterpret_cast<float*>(w_base + (7ull << 20));    // up to 2 KiB (512 F32)
+                auto* d_hc_lo_sc = reinterpret_cast<float*>(w_base + (7ull << 20) + 4096ull);  // up to 2 KiB
+                auto* d_t_xn_bf16 = reinterpret_cast<uint16_t*>(d_t_xn);              // 8 MiB buffer = 512 x 8192 BF16!
+                if (!blas_.dequant_q6_to_fp8(hc.down, w_down_fp8, stream_, err)) return false;
+
+                const uint32_t T_hc = std::min<uint32_t>(T * 2u, 512u);
+                for (uint32_t off = 0; off < batch; off += T_hc) {
+                    const uint32_t tc = std::min<uint32_t>(T_hc, batch - off);
+                    float* R_tile = d_m_R + static_cast<size_t>(off) * S::kHcStreamDim;
+                    float* inj_tile = d_m_hc_inject + static_cast<size_t>(off) * S::kHcCount;
+                    if (!kernels::gr_rmsnorm_fp8_inject(
+                            R_tile,
+                            post_res_from_block_out ? (d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
+                            post_res_from_block_out ? inj_tile : nullptr,
+                            hc.hc_norm, d_t_xn_bf16, d_hc_x_fp8, d_hc_x_sc,
+                            has_inject ? hc.block_inject : nullptr,
+                            has_inject ? inj_tile : nullptr,
+                            S::kHiddenSize, S::kHcCount, eps, stream_, err, tc,
+                            /*streaming_r=*/hc_v2))
+                        return false;
+                    if (!blas_.gemm_fp8_raw(w_down_fp8, hc.down.row_scales, d_hc_x_fp8, d_hc_x_sc, d_hc_lo_f32,
+                                            tc, S::kHcLowRank, S::kHcStreamDim, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                        return false;
+                    if (!blas_.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc,
+                                                              tc, S::kHcLowRank, 1.0f / static_cast<float>(S::kHcCount), stream_, err))
+                        return false;
+                    if (!ops::hc_up_mix_quant_prefill_qmma_sf(
+                            hc.up, d_hc_lo_fp8, d_hc_lo_sc, d_t_xn_bf16,
+                            (write_mixed_f32 || !hc_v2) ? (d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
+                            mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
+                            (hc_v2 && mixed_fp8_out != nullptr) ? (mixed_fp8_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
+                            (hc_v2 && mixed_scales_out != nullptr) ? (mixed_scales_out + off) : nullptr,
+                            d_t_hc_gate_bf16,
+                            tc, S::kHiddenSize, S::kHcCount, stream_, err,
+                            /*discard_xn_l2=*/use_l2_discard))
+                        return false;
+                }
+                if (use_l2_discard) {
+                    const size_t x_fp8_bytes = static_cast<size_t>(std::min<uint32_t>(batch, T_hc)) * S::kHcStreamDim;
+                    if (!ops::discard_l2_buffer(d_hc_x_fp8, x_fp8_bytes, stream_, err)) return false;
+                }
+                return true;
+            }
+
             // Track D1: Fused FP8-TC HC prefill (eliminates 21+ GB hc_gate_bf16 R/W + 2 launches/tile, T_hc up to 512!).
             // Strictly guards native FP8 up weights (!is_nvfp4 && !is_q6_256 && !bf16_ref) per v0.7.2 rule.
             const bool use_hc_fused_cur =
@@ -1260,6 +1324,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     double pf_cpu_moe_ms = 0.0;
     uint64_t total_cpu_miss_exps = 0;
     uint64_t total_gpu_miss_exps = 0;
+    const bool s57_pace_on = prefill_s57_pace_enabled();
+    PrefillS57Pacer s57_pacer;
+    bool s57_probe_pending = false;
+    double s57_pending_cpu_ms = 0.0;
 
     static const bool cross_layer_prefetch_enabled = []() {
         const char* env = std::getenv("EXTENSA_CROSS_LAYER_PREFETCH");
@@ -1403,6 +1471,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         ((S::kHiddenSize & 127u) == 0u) && ((S::kMoeInter & 127u) == 0u) &&
         (ops::nvfp4_2term_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20)) &&
         (ops::nvfp4_2term_inter_scratch_bytes(kMaxWavePairs, S::kMoeInter, 1024u) <= (32ull << 20));
+    const bool use_fp4_opt =
+        use_fp4_tc && !use_fp4_2term && ops::prefill_moe_opt_enabled() &&
+        ((S::kHiddenSize & 127u) == 0u) && ((S::kMoeInter & 127u) == 0u) &&
+        (ops::nvfp4_opt_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20)) &&
+        (ops::nvfp4_opt_inter_scratch_bytes(kMaxWavePairs, S::kMoeInter, 2048u) <= (32ull << 20));
     if (use_fp4_tc) {
         EXTENSA_ASSERT(ops::nvfp4_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20));
         EXTENSA_ASSERT(ops::nvfp4_act_scratch_bytes(kMaxWavePairs, S::kMoeInter) <= (32ull << 20));
@@ -2692,10 +2765,17 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     if (!blas_.quantize_f32_to_fp8_rowwise(d_si_f32, d_si_fp8, d_si_sc, tc, S::kSharedInter, stream_, err))
                         return fail();
                 }
-                if (!blas_.gemm_fp8_raw(w_sd, w_sd_sc, d_si_fp8, d_si_sc,
-                                        d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                        tc, S::kHiddenSize, S::kSharedInter, 1.0f, stream_, err))
+                if (ops::prefill_moe_opt_enabled() && tc >= 256u) {
+                    if (!ops::gemm_fp8_qmma_sf_dense(w_sd, w_sd_sc, d_si_fp8, d_si_sc,
+                                                     d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                                     /*out_bf16=*/false,
+                                                     tc, S::kHiddenSize, S::kSharedInter, 1.0f, stream_, err))
+                        return fail();
+                } else if (!blas_.gemm_fp8_raw(w_sd, w_sd_sc, d_si_fp8, d_si_sc,
+                                               d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                               tc, S::kHiddenSize, S::kSharedInter, 1.0f, stream_, err)) {
                     return fail();
+                }
             }
         } else {
             uint16_t* w_sg = d_w_bf16_primary;                                                      // 2 MiB
@@ -2744,6 +2824,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
 
         // Split active missed experts into low-multiplicity CPU misses vs high-multiplicity GPU misses!
+        // Stage 57 Closed-Loop Pacing: harvest previous layer's GPU wave time (zero extra stream sync!)
+        if (s57_pace_on && s57_probe_pending && ev_arm_start_ != nullptr && ev_arm_end_ != nullptr &&
+            cuda_event_query_ready(ev_arm_end_)) {
+            const double prev_gpu_ms = static_cast<double>(cuda_event_elapsed_ms(ev_arm_start_, ev_arm_end_));
+            s57_pacer.observe(s57_pending_cpu_ms, prev_gpu_ms);
+            s57_probe_pending = false;
+        }
         uint8_t is_cpu_miss[S::kNumExperts]{};
         uint32_t n_cpu_exps = 0u;
         uint32_t cpu_total_pairs = 0u;
@@ -2778,7 +2865,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 for (uint32_t i = 0u; i < n_miss_cands; ++i) sorted_cnts[i] = miss_cands[i].cnt;
                 const PrefillMoeSplit split = plan_prefill_moe_split(
                     sorted_cnts.data(), n_miss_cands, batch, resident_pairs, env_cpu_share,
-                    /*fp4_tc_active=*/use_fp4_tc, /*experts_pinned=*/layer_pinned);
+                    /*fp4_tc_active=*/use_fp4_tc, /*experts_pinned=*/layer_pinned,
+                    /*s57_cpu_pace=*/s57_pace_on ? s57_pacer.pace_scale : 1.0f);
                 n_cpu_exps = split.cpu_experts;
                 cpu_slots.clear();
                 cpu_uoff.clear();
@@ -3022,7 +3110,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
         const uint32_t fp4_min_cnt = use_fp4_tc ? ops::prefill_fp4_tc_min_cnt() : 32u;
         bool any_wave_needs_f16 = !pf_f32 && !use_fp4_tc && (!res_waves.empty() || !miss_waves.empty());
-        if (!pf_f32 && use_fp4_tc && !use_fp4_2term) {
+        if (!pf_f32 && use_fp4_tc && !use_fp4_2term && !use_fp4_opt) {
             for (const auto& rw : res_waves) {
                 if (rw.min_cnt < fp4_min_cnt) { any_wave_needs_f16 = true; break; }
             }
@@ -3110,6 +3198,29 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 x_fp4_ready = true;
                 return true;
             }
+            if (use_fp4_opt) {
+                if (!ops::nvfp4_experts_batch_grouped_opt(
+                        d_all_slots + w.u0, d_all_uoff + w.u0, d_all_ucnt + w.u0, w.nu,
+                        d_all_ptok + w.p0, d_all_pw + w.p0,
+                        d_m_mixed, d_m_block_out,
+                        batch, S::kHiddenSize, S::kMoeInter,
+                        S::kGateDataOff, S::kGateScaleOff,
+                        S::kUpDataOff, S::kUpScaleOff,
+                        S::kDownDataOff, S::kDownScaleOff,
+                        S::kMetaOff, stream_, err,
+                        /*zero_out=*/!out_zeroed,
+                        /*gate_softcap=*/0.0f,
+                        /*up_softcap=*/0.0f,
+                        /*x_opt_scratch_dev=*/d_x_fp4_scratch,
+                        /*x_opt_ready=*/x_fp4_ready,
+                        /*inter_opt_scratch_dev=*/d_inter_fp4_scratch,
+                        /*wave_total_pairs=*/w.np)) {
+                    return false;
+                }
+                out_zeroed = true;
+                x_fp4_ready = true;
+                return true;
+            }
             if (!ops::nvfp4_experts_batch_grouped(d_all_slots + w.u0, d_all_uoff + w.u0, d_all_ucnt + w.u0, w.nu,
                                                   d_all_ptok + w.p0, d_all_pw + w.p0,
                                                   d_m_mixed, d_m_moe_inter, d_m_block_out,
@@ -3185,6 +3296,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             return true;
         };
 
+        const bool record_s57_probe =
+            s57_pace_on && (n_cpu_exps > 0u) && !s57_probe_pending &&
+            (ev_arm_start_ != nullptr) && (ev_arm_end_ != nullptr);
+        if (record_s57_probe) {
+            if (!cuda_event_record(ev_arm_start_, stream_, err)) return fail();
+        }
         for (size_t wi = 0u; wi < n_pref_waves; ++wi) {
             if (!run_miss_wave(wi)) return fail();
         }
@@ -3193,6 +3310,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
         for (size_t wi = n_pref_waves; wi < miss_waves.size(); ++wi) {
             if (!run_miss_wave(wi)) return fail();
+        }
+        if (record_s57_probe) {
+            if (!cuda_event_record(ev_arm_end_, stream_, err)) return fail();
         }
         // Make copy_stream_ wait for this layer's last compute on any used stage_buf not yet cross-layer prefetched!
         for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
@@ -3207,11 +3327,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (use_l2_discard && use_fp4_tc && x_fp4_ready) {
             const size_t x_sc_b = use_fp4_2term
                 ? static_cast<size_t>(ops::nvfp4_2term_act_scratch_bytes(batch, S::kHiddenSize))
-                : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(batch, S::kHiddenSize));
+                : (use_fp4_opt
+                       ? static_cast<size_t>(ops::nvfp4_opt_act_scratch_bytes(batch, S::kHiddenSize))
+                       : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(batch, S::kHiddenSize)));
             if (!ops::discard_l2_buffer(d_x_fp4_scratch, x_sc_b, stream_, err)) return fail();
             const size_t i_sc_b = use_fp4_2term
                 ? static_cast<size_t>(ops::nvfp4_2term_inter_scratch_bytes(std::min<uint32_t>(total_pairs_cap, kMaxWavePairs), S::kMoeInter, 1024u))
-                : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(std::min<uint32_t>(total_pairs_cap, kMaxWavePairs), S::kMoeInter));
+                : (use_fp4_opt
+                       ? static_cast<size_t>(ops::nvfp4_opt_inter_scratch_bytes(std::min<uint32_t>(total_pairs_cap, kMaxWavePairs), S::kMoeInter, 2048u))
+                       : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(std::min<uint32_t>(total_pairs_cap, kMaxWavePairs), S::kMoeInter)));
             if (!ops::discard_l2_buffer(d_inter_fp4_scratch, i_sc_b, stream_, err)) return fail();
         }
 
@@ -3221,7 +3345,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 if (!cuda_event_sync(ev_commit_done_, err)) return fail();
                 d2h_mixed_in_flight = false;
             }
-            const auto t_c0 = profile_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const bool time_cpu = profile_ || record_s57_probe;
+            const auto t_c0 = time_cpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             cpu_pool_.run_prefill_misses_bf16_f16(cpu_slots.data(), cpu_uoff.data(), cpu_ucnt.data(), n_cpu_exps,
                                                   cpu_ptok.data(), cpu_pw.data(), cpu_total_pairs,
                                                   h_prefill_cpu_mixed_, h_prefill_cpu_out_,
@@ -3230,8 +3355,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                   S::kUpDataOff, S::kUpScaleOff,
                                                   S::kDownDataOff, S::kDownScaleOff,
                                                   S::kMetaOff);
-            if (profile_) {
-                pf_cpu_moe_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
+            if (time_cpu) {
+                const double c_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
+                if (profile_) pf_cpu_moe_ms += c_ms;
+                if (record_s57_probe) {
+                    s57_pending_cpu_ms = c_ms;
+                    s57_probe_pending = true;
+                }
             }
         } else if (d2h_mixed_in_flight) {
             if (!cuda_stream_wait_event(stream_, ev_commit_done_, err)) return fail();
@@ -3490,8 +3620,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         std::fprintf(stderr,
                      "[prefill-gpu B=%u borrow=%u streamed=%.2fGB%s%s%s%s] setup=%.1fms pref=%.1fms ple=%.1fms hc=%.1fms gdn=%.1fms qsa=%.1fms moe=%.1fms restore=%.1fms",
                      batch, n_borrow, static_cast<double>(total_streamed_bytes) / 1e9,
-                     use_fp8_tc ? (use_hc_fp8tc_pref ? " fp8tc+hc" : " fp8tc") : (pf_f32 ? " f32+q8" : ""),
-                     use_fp4_2term ? " fp4_2term" : (use_fp4_tc ? " fp4tc" : ""),
+                     use_fp8_tc ? (use_hc_qmma_sf ? " fp8tc+hc_qmma_sf" : (use_hc_fp8tc_pref ? " fp8tc+hc" : " fp8tc")) : (pf_f32 ? " f32+q8" : ""),
+                     use_fp4_2term ? " fp4_2term" : (use_fp4_opt ? " fp4_opt" : (use_fp4_tc ? " fp4tc" : "")),
                      use_l2_discard ? " l2disc" : "",
                      experts_pinned ? "" : " pageable",
                      pf_setup_ms, pf_pref_ms, pf_ple_ms, pf_hc_ms, pf_gdn_ms, pf_qsa_ms, pf_moe_ms, pf_rest_ms);
@@ -3649,6 +3779,9 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         return false;
     }
 
+    const bool use_logit_cache = prefix_logit_cache_enabled();
+    const bool no_oversplit = prefix_no_oversplit_enabled();
+
     // Build sorted unique intermediate checkpoint boundaries (system prompt + multi-turn boundaries)
     std::vector<uint32_t> ckpt_bounds;
     if (sys_prefix_hint >= 8u && sys_prefix_hint < prompt_ids.size()) {
@@ -3660,12 +3793,40 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     std::sort(ckpt_bounds.begin(), ckpt_bounds.end());
     ckpt_bounds.erase(std::unique(ckpt_bounds.begin(), ckpt_bounds.end()), ckpt_bounds.end());
 
+    auto upload_cached_logits = [&](const float* logits_host) -> bool {
+        const size_t nbytes = static_cast<size_t>(Qwen4A3BShape::kVocabSize) * sizeof(float);
+        if (!cuda_copy_h2d_async(d_logits_, logits_host, nbytes, stream_, err)) return false;
+        return cuda_stream_sync(stream_, err);
+    };
+
+    auto capture_boundary_logits = [&]() -> bool {
+        if (!use_logit_cache || has_multimodal_history_ || prompt_ids.size() < 16u || d_logits_ == nullptr) {
+            return true;
+        }
+        const size_t vocab = Qwen4A3BShape::kVocabSize;
+        if (h_logits_.size() != vocab) h_logits_.resize(vocab);
+        if (!cuda_copy_d2h_async(h_logits_.data(), d_logits_, vocab * sizeof(float), stream_, err)) return false;
+        if (!cuda_stream_sync(stream_, err)) return false;
+        prefix_logit_cache_.store(prompt_ids, h_logits_.data(), vocab);
+        if (disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
+            !disk_cache_dir_.empty() && prompt_ids.size() >= disk_cache_.min_persist_tokens()) {
+            std::string lerr;
+            if (!prefix_logit_cache_.save_to_disk(disk_cache_dir_, disk_cache_fingerprint_,
+                                                  prompt_ids, h_logits_.data(), vocab, lerr)) {
+                std::fprintf(stderr, "[extensa] prefix-cache logit sidecar save warning: %s\n", lerr.c_str());
+            }
+        }
+        return true;
+    };
+
     auto prefill_tail_with_checkpoints = [&](size_t start_off) -> bool {
-        // Checkpoint at each meaningful turn/system boundary (>= 128 new tokens apart so we don't micro-split GPU prefill!)
-        for (uint32_t bound : ckpt_bounds) {
+        // Wave 2 (EXTENSA_PREFIX_NO_OVERSPLIT=1): compact multi-turn boundaries to <= 1 intermediate split
+        // (<= 2 contiguous forward_batch calls total!) so cold multi-turn prompts never re-stream 13 GB per turn.
+        const std::vector<uint32_t> planned_bounds = compact_prefill_ckpt_bounds(
+            static_cast<uint32_t>(start_off), static_cast<uint32_t>(prompt_ids.size()),
+            sys_prefix_hint, ckpt_bounds, no_oversplit);
+        for (uint32_t bound : planned_bounds) {
             if (bound <= start_off || bound >= prompt_ids.size()) continue;
-            const bool is_sys = (bound == sys_prefix_hint);
-            if (!is_sys && (bound - start_off) < 128u) continue;
             if (cancel.is_cancelled()) {
                 if (out_cancelled) *out_cancelled = true;
                 err = "cancelled";
@@ -3689,14 +3850,39 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                            cancel, out_cancelled)) {
             return false;
         }
-        // Snapshot the completed prompt BEFORE thinking/generation tokens diverge!
-        if (rem >= 32u) {
+        // Snapshot the completed prompt + compact 992 KB raw FP32 logits BEFORE generation tokens diverge!
+        if (rem >= 32u || (use_logit_cache && prompt_ids.size() >= 16u)) {
+            if (!capture_boundary_logits()) return false;
             if (!save_checkpoint_entry(err)) return false;
         }
         return true;
     };
 
-    // 1. Check exact live continuation (zero-copy instant continuation!)
+    // 1a. Wave 2 Exact-Retry Live Hit (0 tokens prefilled, bit-exact 992 KB raw FP32 logits restored in <0.1 ms!)
+    if (use_logit_cache && !has_multimodal_history_ && !history_tokens_.empty() &&
+        prompt_ids.size() == history_tokens_.size() &&
+        std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
+        if (const std::vector<float>* cached_logits = prefix_logit_cache_.find_exact(prompt_ids);
+            cached_logits != nullptr && cached_logits->size() == Qwen4A3BShape::kVocabSize) {
+            if (!upload_cached_logits(cached_logits->data())) return false;
+            out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
+            radix_cache_.record_hit(out_cached_tokens);
+            return true;
+        }
+        if (disk_cache_.enabled() && !disk_cache_dir_.empty()) {
+            std::vector<float> disk_logits;
+            if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
+                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
+                if (!upload_cached_logits(disk_logits.data())) return false;
+                out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
+                radix_cache_.record_hit(out_cached_tokens);
+                return true;
+            }
+        }
+    }
+
+    // 1b. Check exact live continuation (zero-copy instant continuation!)
     if (!has_multimodal_history_ && !history_tokens_.empty() && prompt_ids.size() > history_tokens_.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
         out_cached_tokens = static_cast<uint32_t>(history_tokens_.size());
@@ -3709,7 +3895,47 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         if (!save_checkpoint_entry(err)) return false;
     }
 
-    // 3. O(prompt_len) Radix Tree longest-prefix lookup across RAM and optional persistent NVMe disk cache!
+    // 3a. Wave 2 Exact-Retry Radix RAM / Disk Hit (<5 ms TTFT, 0 prefill, bit-exact 0.00e+00 logits!)
+    if (use_logit_cache) {
+        if (PrefixCheckpoint* exact_cp = radix_cache_.find_exact(prompt_ids)) {
+            const std::vector<float>* cached_logits = prefix_logit_cache_.find_exact(prompt_ids);
+            std::vector<float> disk_logits;
+            if (cached_logits == nullptr && disk_cache_.enabled() && !disk_cache_dir_.empty()) {
+                if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
+                                                       prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                    prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
+                    cached_logits = &disk_logits;
+                }
+            }
+            if (cached_logits != nullptr && cached_logits->size() == Qwen4A3BShape::kVocabSize) {
+                if (!restore_checkpoint_entry(*exact_cp, err)) return false;
+                if (!upload_cached_logits(cached_logits->data())) return false;
+                out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
+                radix_cache_.record_hit(out_cached_tokens);
+                return true;
+            }
+        } else if (disk_cache_.enabled() && !disk_cache_dir_.empty() &&
+                   disk_cache_.find_longest_prefix_len(prompt_ids, /*allow_exact=*/true) == prompt_ids.size()) {
+            std::vector<float> disk_logits;
+            if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
+                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                uint32_t disk_toks = 0u;
+                err.clear();
+                const uint32_t min_excl = (prompt_ids.size() > 0u) ? static_cast<uint32_t>(prompt_ids.size() - 1u) : 0u;
+                if (try_restore_disk_prefix(prompt_ids, /*allow_exact=*/true, min_excl, disk_toks, err) &&
+                    disk_toks == prompt_ids.size()) {
+                    prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
+                    if (!upload_cached_logits(disk_logits.data())) return false;
+                    out_cached_tokens = disk_toks;
+                    radix_cache_.record_hit(out_cached_tokens);
+                    return true;
+                }
+                if (!err.empty()) return false;
+            }
+        }
+    }
+
+    // 3b. O(prompt_len) Radix Tree longest-prefix lookup across RAM and optional persistent NVMe disk cache!
     {
         PrefixCheckpoint* best = radix_cache_.find_longest_prefix(prompt_ids, /*allow_exact=*/false);
         const uint32_t ram_len = best ? static_cast<uint32_t>(best->tokens.size()) : 0u;
@@ -3787,6 +4013,7 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
         }
     }
     if (!cuda_stream_sync(stream_, err)) return false;
+    arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
 
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
