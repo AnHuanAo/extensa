@@ -2256,6 +2256,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     const uint32_t eff_k = min(max(params->eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
     const uint32_t sp_flags = params->flags;
     const bool kcand32 = ((sp_flags & 1u) != 0u);
+    const bool legacy_noncausal_probs = ((sp_flags & 4u) != 0u);
     const uint32_t n_bi = kcand32 ? min(eff_k, 32u) : min(eff_k, 16u);
     const float target_t = fmaxf(params->target_temp, 1e-4f);
     const float inv_target_t = 1.0f / target_t;
@@ -2434,7 +2435,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             for (uint32_t i = 0u; i < eff_k; ++i) probs[i] *= inv_sum;
 
             uint32_t cut = eff_k;
-            const float sp_top_p = params->top_p;
+            const float sp_top_p = (p == 0u && H_p >= 1.2f && params->top_p_p0_high_h > 0.0f)
+                                       ? params->top_p_p0_high_h
+                                       : params->top_p;
             if (sp_top_p < 1.0f) {
                 float cum = 0.0f;
                 for (uint32_t i = 0u; i < eff_k; ++i) {
@@ -2524,8 +2527,11 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 const int32_t chosen_id = dist_ids[pick];
                 out_tokens[p] = chosen_id;
                 if (out_probs != nullptr) {
-                    // B2 fix: emit entropy-calibrated expected acceptance alpha_hat(H_p) (consistent with CPU selector)
-                    out_probs[p] = kcand32 ? alpha_hat : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
+                    // Strictly causal entropy-calibrated expected acceptance alpha_hat(H_p) (0% TVD lookahead bias,
+                    // matching CPU selector; bit 2 restores legacy non-causal exp(s_lp[pick]) for A/B gating).
+                    out_probs[p] = (!legacy_noncausal_probs || kcand32)
+                                       ? alpha_hat
+                                       : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
                 }
                 if (out_conf != nullptr) out_conf[p] = probs[pick];
                 if (out_conf_exp != nullptr) {

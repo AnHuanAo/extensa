@@ -160,7 +160,8 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
                                        float* out_probs,
                                        DraftPosDist* out_dists,
                                        float* out_conf = nullptr,
-                                       float* out_conf_exp = nullptr) {
+                                       float* out_conf_exp = nullptr,
+                                       float top_p_p0_high_h = 0.0f) {
     std::vector<float> ph(rank);
     const uint32_t eff_k = std::min<uint32_t>(std::max<uint32_t>(target_top_k, 1u),
                                               std::min<uint32_t>(cand_stride, DraftPosDist::kMaxK));
@@ -237,11 +238,12 @@ void dflash2_sample_candidate_path_cpu(const int32_t* cand_ids,
         for (uint32_t i = 0; i < eff_k; ++i) probs[i] *= inv_sum;
 
         uint32_t cut = eff_k;
-        if (top_p < 1.0f) {
+        const float eff_top_p = (p == 0u && H_p >= 1.2f && top_p_p0_high_h > 0.0f) ? top_p_p0_high_h : top_p;
+        if (eff_top_p < 1.0f) {
             float cum = 0.0f;
             for (uint32_t i = 0; i < eff_k; ++i) {
                 cum += probs[i];
-                if (cum >= top_p) {
+                if (cum >= eff_top_p) {
                     cut = i + 1u;
                     break;
                 }
@@ -299,6 +301,8 @@ void SpecCostModel::reset_acceptance() {
         draft_p_ema[j] = 0.65f;
         slot_obs[j] = 0u;
     }
+    dflash2_acc_ema = 0.0f;
+    dflash2_acc_obs = 0u;
 }
 
 void SpecCostModel::reset_all() {
@@ -335,6 +339,21 @@ float SpecCostModel::calibrated_slot_prob(uint32_t j, float raw_p) const {
     const float ratio = std::clamp(sigma[j] / std::max(draft_p_ema[j], 0.15f), 0.45f, 1.75f);
     const float cal = 1.0f + w * (ratio - 1.0f);
     return std::clamp(rp * cal, 0.02f, 0.99f);
+}
+
+float SpecCostModel::expected_accepted_drafts(uint32_t max_drafts) const {
+    const uint32_t lim = std::min<uint32_t>(max_drafts, kMaxSlots);
+    float cum = 1.0f;
+    float exp_acc = 0.0f;
+    for (uint32_t j = 0u; j < lim; ++j) {
+        cum *= std::clamp(sigma[j], 0.0f, 1.0f);
+        exp_acc += cum;
+    }
+    return exp_acc;
+}
+
+float SpecCostModel::expected_accepted_ema() const {
+    return (dflash2_acc_obs > 0u) ? dflash2_acc_ema : expected_accepted_drafts(7u);
 }
 
 uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
@@ -417,6 +436,11 @@ void SpecCostModel::observe_round(uint32_t W_verified,
             }
             ++slot_obs[j];
         }
+        const float alpha_e = (dflash2_acc_obs < 10u) ? (1.0f / static_cast<float>(dflash2_acc_obs + 1u)) : 0.08f;
+        const float obs_acc = static_cast<float>(matched_drafts);
+        dflash2_acc_ema =
+            (dflash2_acc_obs == 0u) ? obs_acc : ((1.0f - alpha_e) * dflash2_acc_ema + alpha_e * obs_acc);
+        ++dflash2_acc_obs;
     }
 }
 
@@ -594,6 +618,46 @@ bool df2_hi4_lmhead_enabled() {
 
 bool decode_fuse_v2_enabled() {
     const char* env = std::getenv("EXTENSA_DECODE_FUSE_V2");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool causal_alpha_fix_enabled() {
+    const char* env = std::getenv("EXTENSA_CAUSAL_ALPHA_FIX");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool no_det_branch_b_stoch_enabled() {
+    const char* env = std::getenv("EXTENSA_NO_DET_BRANCH_B_STOCH");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool dual_shaping_ema_enabled() {
+    const char* env = std::getenv("EXTENSA_DUAL_SHAPING_EMA");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool suffix_stoch_guard_enabled() {
+    const char* env = std::getenv("EXTENSA_SUFFIX_STOCH_GUARD");
+    if (env != nullptr && env[0] != '\0') {
+        return std::atoi(env) != 0;
+    }
+    return true;
+}
+
+bool ple_early_submit_enabled() {
+    const char* env = std::getenv("EXTENSA_PLE_EARLY_SUBMIT");
     if (env != nullptr && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
@@ -1268,7 +1332,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                            const DraftTreeConfig* tree_cfg,
                            TreeSpecDesc* out_tree,
                            float* out_conf,
-                           float* out_conf_exp) {
+                           float* out_conf_exp,
+                           float top_p_p0_high_h) {
     if (out_gpu_stoch_used) *out_gpu_stoch_used = false;
     if (out_pos0_alt_tok) *out_pos0_alt_tok = -1;
     if (out_pos0_alt_prob) *out_pos0_alt_prob = 0.0f;
@@ -1344,7 +1409,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         sp.fixed_mult = fixed_mult;
         sp.beta_low_h_p1 = beta_low_h_p1;
         sp.beta_high_h_p1 = beta_high_h_p1;
-        sp.flags = (kcand32 ? 1u : 0u) | ((tree_cfg != nullptr && tree_cfg->tree_enabled != 0u) ? 2u : 0u);
+        sp.flags = (kcand32 ? 1u : 0u) |
+                   ((tree_cfg != nullptr && tree_cfg->tree_enabled != 0u) ? 2u : 0u) |
+                   (!causal_alpha_fix_enabled() ? 4u : 0u);
+        sp.top_p_p0_high_h = top_p_p0_high_h;
         *h_stoch_params_ = sp;
         if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err)) return false;
 
@@ -1666,7 +1734,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                               draft_temp, draft_top_p, draft_seed,
                                               beta_low_h, beta_high_h, fixed_mult,
                                               beta_low_h_p1, beta_high_h_p1, kcand32,
-                                              out_draft, out_probs, out_dists, out_conf, out_conf_exp);
+                                              out_draft, out_probs, out_dists, out_conf, out_conf_exp,
+                                              top_p_p0_high_h);
         } else {
             dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
                                               pred_ptr, succ_ptr,
