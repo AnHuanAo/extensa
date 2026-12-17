@@ -531,9 +531,14 @@ inline bool has_json_escape_marker(std::string_view s) {
 }
 
 inline bool has_diff_prefix_marker(std::string_view s) {
-    for (size_t i = 0u; i + 1u < s.size(); ++i) {
+    if (s.find("@@ ") != std::string_view::npos || s.find("\n@@") != std::string_view::npos) {
+        return true;
+    }
+    for (size_t i = 0u; i + 2u < s.size(); ++i) {
         if (s[i] == '\n' && (s[i + 1u] == '+' || s[i + 1u] == '-')) {
+            // Skip horizontal rules (`---`, `+++`) and standard Markdown bullet lists (`- Item`, `+ Item`)
             if (i + 3u < s.size() && s[i + 1u] == s[i + 2u] && s[i + 2u] == s[i + 3u]) continue;
+            if (s[i + 2u] == ' ' && (i + 3u >= s.size() || s[i + 3u] != ' ')) continue;
             return true;
         }
     }

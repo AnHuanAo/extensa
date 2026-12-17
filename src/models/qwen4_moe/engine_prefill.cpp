@@ -3834,7 +3834,10 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     ckpt_bounds.erase(std::unique(ckpt_bounds.begin(), ckpt_bounds.end()), ckpt_bounds.end());
 
     auto upload_cached_logits = [&](const float* logits_host) -> bool {
-        const size_t nbytes = static_cast<size_t>(Qwen4A3BShape::kVocabSize) * sizeof(float);
+        const size_t vocab = Qwen4A3BShape::kVocabSize;
+        const size_t nbytes = vocab * sizeof(float);
+        if (h_logits_.size() != vocab) h_logits_.resize(vocab);
+        std::memcpy(h_logits_.data(), logits_host, nbytes);
         if (!cuda_copy_h2d_async(d_logits_, logits_host, nbytes, stream_, err)) return false;
         return cuda_stream_sync(stream_, err);
     };

@@ -1215,6 +1215,7 @@ void DFlash2Drafter::reset_online_bias_host() {
 }
 
 const tokenizer::TiktokenTokenizer* DFlash2Drafter::ensure_shadow_tokenizer(const std::string& model_dir) {
+    if (ext_shadow_tok_ != nullptr) return ext_shadow_tok_;
     if (model_dir.empty()) return nullptr;
     if (shadow_tok_tried_ && shadow_tok_dir_ == model_dir) {
         return shadow_tok_.get();

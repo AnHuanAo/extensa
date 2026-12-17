@@ -343,6 +343,7 @@ public:
     void reset_online_bias_host();
     ShadowViewSam& shadow_sam() { return shadow_sam_; }
     const ShadowViewSam& shadow_sam() const { return shadow_sam_; }
+    void set_shadow_tokenizer(const tokenizer::TiktokenTokenizer* tok) { ext_shadow_tok_ = tok; }
     const tokenizer::TiktokenTokenizer* ensure_shadow_tokenizer(const std::string& model_dir);
 
     // Phase 10A online speculative draft-width cost models (separate acceptance EMAs for greedy vs stochastic).
@@ -535,9 +536,10 @@ private:
     float last_alt_cont_probs_[2]{0.0f, 0.0f};
     uint32_t last_alt_cont_len_{0u};
 
-    // Wave 2: Host OnlineSPEC fallback (32 KB) + Shadow-View SAM + lazy tokenizer
+    // Wave 2: Host OnlineSPEC fallback (32 KB) + Shadow-View SAM + non-owning/lazy tokenizer
     std::vector<OnlineSpecEntry> host_online_bias_;
     ShadowViewSam shadow_sam_{};
+    const tokenizer::TiktokenTokenizer* ext_shadow_tok_{nullptr};
     std::unique_ptr<tokenizer::TiktokenTokenizer> shadow_tok_;
     std::string shadow_tok_dir_;
     bool shadow_tok_tried_{false};
