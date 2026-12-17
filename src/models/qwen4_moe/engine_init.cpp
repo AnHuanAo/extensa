@@ -300,6 +300,18 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
     }
     cpu_pool_.init(cpu_threads);
+    // Load-verified 1-bit no_subnorm_scales fast F16C scale decode stamp (~15 ms across 10,240 experts in RAM).
+    // Skipped for read-only file-backed mmap expert stores (which safely take the full subnormal/NaN decode path).
+    if (w_ != nullptr && w_->pinned_experts.host_base() != nullptr && !w_->pinned_experts.is_file_backed() &&
+        w_->pinned_experts.capacity() >= static_cast<uint64_t>(S::kTotalExperts) * S::kExpertSlotBytes &&
+        cpu_pool_.fast_scales_enabled()) {
+        ops::stamp_all_expert_scale_flags(
+            w_->pinned_experts.host_base(), S::kExpertSlotBytes, S::kTotalExperts,
+            S::kGateScaleOff, S::kGateScaleBytes,
+            S::kUpScaleOff, S::kUpScaleBytes,
+            S::kDownScaleOff, S::kDownScaleBytes,
+            S::kMetaOff, cpu_pool_.active_threads());
+    }
 
     // Compute exact runtime VRAM requirement (Phase 9B FP16 transposed GDN state halves 60 -> 30 MiB!).
     gdn_state_fp16_ = true;
@@ -335,6 +347,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const uint64_t idx_scores_bytes =
         align_up(static_cast<uint64_t>(kMaxLogitsRows) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
     vram_reclaim_ = vram_reclaim_enabled();
+    const bool vram_reclaim_v2 = vram_reclaim_ && []() {
+        if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM_V2"); v != nullptr && v[0] != '\0') {
+            return std::atoi(v) != 0;
+        }
+        return true;
+    }();
     cache_policy_v2_ = cache_policy_v2_enabled();
     decode_pcie_min_cnt_ = 4u;
     if (const char* env_pm = std::getenv("EXTENSA_DECODE_PCIE_MIN_CNT"); env_pm && env_pm[0] != '\0') {
@@ -352,28 +370,46 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             if (free_b >= need_all) will_all_vram = true;
         }
     }
-    decode_pcie_stage_slots_ = (!drafter_ || decode_pcie_min_cnt_ == 0u || will_all_vram)
+    const uint64_t logits_bytes =
+        align_up(static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize * sizeof(float), 256);
+    const bool want_decode_pcie_stage = (drafter_ != nullptr && decode_pcie_min_cnt_ > 0u && !will_all_vram);
+    const uint32_t max_aliased_stage_slots = static_cast<uint32_t>(logits_bytes / S::kExpertSlotBytes);
+    // Reclaim V2: alias d_decode_pcie_stage_ inside lifetime-disjoint d_logits_ (7.58 MiB when drafter active).
+    // Guaranteed disjoint from QSA Split-KV (finishes before ev_router_ sync) and lm_head (runs after L39 MoE).
+    // Frees 3.38 MiB (+2 VRAM slots) AND expands decode_pcie_stage_slots_ from 2 -> 4 for free!
+    const bool alias_pcie_stage_in_logits =
+        want_decode_pcie_stage && vram_reclaim_v2 && (max_aliased_stage_slots >= 2u);
+    decode_pcie_stage_slots_ = !want_decode_pcie_stage
                                    ? 0u
-                                   : (vram_reclaim_ ? 2u : kDecodePcieStageSlots);
+                                   : (alias_pcie_stage_in_logits
+                                          ? std::min<uint32_t>(kDecodePcieStageSlots, max_aliased_stage_slots)
+                                          : (vram_reclaim_ ? 2u : kDecodePcieStageSlots));
     const uint64_t pcie_stage_bytes = (decode_pcie_stage_slots_ > 0u)
-        ? (align_up(static_cast<uint64_t>(decode_pcie_stage_slots_) * S::kExpertSlotBytes, 256) + 6144u)
+        ? ((alias_pcie_stage_in_logits
+                ? 0ull
+                : align_up(static_cast<uint64_t>(decode_pcie_stage_slots_) * S::kExpertSlotBytes, 256)) +
+           6144u)
         : 0ull;
     // Stage 4 R4 + Stage 6A: Immutable conv/PLE verify replay allows V=16 without 46.6 MiB snapshot blowup,
     // and SAM V=9..16 uses fused argmax so d_logits_ stays capped at kMaxLogitsRows=8 rows!
+    // Note: d_verify_gdn_conv_in_ stays sized at kMaxVerifyWindow (16) until engine_decode.cpp adopts a
+    // dynamic conv stride + rare SAM V=9..16 tail-slot borrow (never risk OOB write!).
     const uint64_t verify_gdn_qkv_bytes = vram_reclaim_
         ? 0ull
         : align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256);
+    const uint64_t verify_misc_bytes = vram_reclaim_v2 ? (640ull << 10) : (512ull << 10);
     const uint64_t verify_extra_bytes = drafter_ ? (
         (kMaxVerifyWindow - 1u) * align_up(idx_tail_total, 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
         align_up(static_cast<uint64_t>(kMaxVerifyWindow) * S::kHcStreamDim * sizeof(float), 256) +
         verify_gdn_qkv_bytes +
         2u * align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnValHeads * sizeof(float), 256) +
-        align_up(static_cast<uint64_t>(kMaxLogitsRows) * S::kVocabSize * sizeof(float), 256) +
+        logits_bytes +
         pcie_stage_bytes +
-        (512ull << 10)) : align_up(static_cast<uint64_t>(S::kVocabSize) * sizeof(float), 256);
-    // Stage 4 R2+R3+R5: Exact scratch sizing (no permanent 32 MiB d_w_bf16_scratch_, B=16 d_b_* -> ~4.6 MiB used, 6.5 MiB cap)
-    const uint64_t scratch_bytes = (6656ull << 10) + idx_scores_bytes + verify_extra_bytes;
+        verify_misc_bytes) : logits_bytes;
+    // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
+    const uint64_t base_scratch_bytes = vram_reclaim_v2 ? (4992ull << 10) : (6656ull << 10);
+    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
@@ -570,8 +606,14 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         d_pen_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxGpuPenUnique) * sizeof(int32_t), 256));
         d_pen_counts_ = static_cast<uint32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxGpuPenUnique) * sizeof(uint32_t), 256));
         if (decode_pcie_stage_slots_ > 0u) {
-            d_decode_pcie_stage_ = static_cast<uint8_t*>(
-                runtime_vram_.alloc(static_cast<uint64_t>(decode_pcie_stage_slots_) * S::kExpertSlotBytes, 256));
+            if (alias_pcie_stage_in_logits) {
+                EXTENSA_ASSERT(d_logits_ != nullptr);
+                EXTENSA_ASSERT(static_cast<uint64_t>(decode_pcie_stage_slots_) * S::kExpertSlotBytes <= logits_bytes);
+                d_decode_pcie_stage_ = reinterpret_cast<uint8_t*>(d_logits_);
+            } else {
+                d_decode_pcie_stage_ = static_cast<uint8_t*>(
+                    runtime_vram_.alloc(static_cast<uint64_t>(decode_pcie_stage_slots_) * S::kExpertSlotBytes, 256));
+            }
             auto* d_p_meta = static_cast<uint8_t*>(runtime_vram_.alloc(6144u, 256));
             d_p_unique_slots_ = reinterpret_cast<const uint8_t**>(d_p_meta);
             d_p_unique_off_ = reinterpret_cast<uint32_t*>(d_p_meta + 2048u);
