@@ -2,8 +2,12 @@
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/l2.cuh"
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <fstream>
 #include <mutex>
+#include <numeric>
 #include <vector>
 
 namespace extensa::ops {
@@ -41,9 +45,7 @@ __global__ void screen_quant_x_kernel(const float* __restrict__ x,
     const size_t base = static_cast<size_t>(b) * cols + static_cast<size_t>(grp) * 64u;
     const float val = x[base + tid];
 
-    float amax = fabsf(val);
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 32));
+    const float amax = warp_reduce_max_abs_f32(val);
     __shared__ float s_max[2];
     if ((tid & 31u) == 0) s_max[tid >> 5] = amax;
     __syncthreads();
@@ -311,15 +313,13 @@ __global__ void screen_topk_lp_final_kernel(const int32_t* __restrict__ cand_ids
         s_id[i] = ids[i];
         local_max = fmaxf(local_max, v);
     }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, off, 32));
+    local_max = warp_reduce_max_f32(local_max);
     __shared__ float s_red[8];
     if ((tid & 31u) == 0) s_red[tid >> 5] = local_max;
     __syncthreads();
     if (tid < 32u) {
         float m = (tid < 8u) ? s_red[tid] : -1e30f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off, 32));
+        m = warp_reduce_max_f32(m);
         if (tid == 0) s_red[0] = m;
     }
     __syncthreads();
@@ -1517,7 +1517,7 @@ gemv_q6_lmhead_topk_finalize_kernel(const uint64_t* __restrict__ cta_topk,
 // =============================================================================
 // Fused 4-way Split-K Q6_32 hc.down + 52-CTA QMMA.SF / 64-CTA FP16-TC hc.up
 // =============================================================================
-template <bool StreamHints, bool PdlV2>
+template <bool StreamHints, bool PdlV2, uint32_t SplitK = 4u>
 __global__ void __launch_bounds__(128)
 hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
                             const float* __restrict__ r_scales,
@@ -1529,15 +1529,17 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     constexpr uint32_t kRows = 256u;
     constexpr uint32_t kCols = 8192u;
     constexpr uint32_t kNblk = 8u;  // 8192 / 1024
+    constexpr uint32_t kBlksPerSlice = kNblk / SplitK;
+    constexpr uint32_t kQ6Ctas = 16u * SplitK;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint64_t pol = stream_evict_policy<StreamHints>();
 
-    // Fused tail blocks 64..67 compute block_inject [4, 8192] BF16 dot xn [B, 8192]
-    if (blockIdx.x >= 64u) {
-        const uint32_t r = blockIdx.x - 64u;
+    // Fused tail blocks kQ6Ctas..kQ6Ctas+3 compute block_inject [4, 8192] BF16 dot xn [B, 8192]
+    if (blockIdx.x >= kQ6Ctas) {
+        const uint32_t r = blockIdx.x - kQ6Ctas;
         const uint16_t* wr = block_inject_bf16 + static_cast<size_t>(r) * kCols;
         uint2 pre_wb = make_uint2(0u, 0u);
         if constexpr (PdlV2) {
@@ -1587,7 +1589,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r1) * kNblk * 800ull);
 
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const uint32_t blk0 = sk * 2u;
+    const uint32_t blk0 = sk * kBlksPerSlice;
 
     uint2 pre_gs0 = make_uint2(0u, 0u), pre_gs1 = make_uint2(0u, 0u);
     uint2 pre_hi0 = make_uint2(0u, 0u), pre_hi1 = make_uint2(0u, 0u);
@@ -1609,7 +1611,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
 
 #pragma unroll
-    for (uint32_t bi = 0; bi < 2u; ++bi) {
+    for (uint32_t bi = 0; bi < kBlksPerSlice; ++bi) {
         const uint32_t blk = blk0 + bi;
         const Q6Block1024Pod* bp0 = blk_r0 + blk;
         const Q6Block1024Pod* bp1 = blk_r1 + blk;
@@ -1925,8 +1927,8 @@ hc_up_silu_mix_4sk_qmmsf_kernel(const uint8_t* __restrict__ up_data,
 #endif
 }
 
-// 2-tile 64-block hc.up + silu(x/4) + pre_gated_mix (FP16-TC fallback / A/B baseline, now with PDL + StreamHints + optional mixed_f16!)
-template <bool StreamHints, bool PdlV2>
+// Persistent / 2-tile hc.up + silu(x/4) + pre_gated_mix (parameterized by WaveAlign for 78-CTA 26-SM wave balance!)
+template <bool StreamHints, bool PdlV2, bool WaveAlign = false>
 __global__ void __launch_bounds__(128)
 hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                                  const float* __restrict__ up_scales,
@@ -1950,20 +1952,18 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const float* partial_coh = PdlV2 ? pdl_coherent(partial) : partial;
     const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
 
-    // 1. Reduce 4 Split-K slices + silu(x/4) -> FP16 in shared memory ONCE for 2 tiles (32 hidden dims)!
+    // 1. Reduce 4 Split-K slices + silu(x/4) -> FP16 in shared memory ONCE per CTA.
     __shared__ uint16_t s_lo[8][264];
     for (uint32_t idx = tid; idx < 8u * kLo; idx += 128u) {
         const uint32_t b = idx >> 8;
         const uint32_t k = idx & 255u;
         if (b < batch) {
-            const float sum = (PdlV2 ? ld_coherent_f32(&partial_coh[(static_cast<size_t>(0) * batch + b) * kLo + k])
-                                     : partial_coh[(static_cast<size_t>(0) * batch + b) * kLo + k])
-                            + (PdlV2 ? ld_coherent_f32(&partial_coh[(static_cast<size_t>(1) * batch + b) * kLo + k])
-                                     : partial_coh[(static_cast<size_t>(1) * batch + b) * kLo + k])
-                            + (PdlV2 ? ld_coherent_f32(&partial_coh[(static_cast<size_t>(2) * batch + b) * kLo + k])
-                                     : partial_coh[(static_cast<size_t>(2) * batch + b) * kLo + k])
-                            + (PdlV2 ? ld_coherent_f32(&partial_coh[(static_cast<size_t>(3) * batch + b) * kLo + k])
-                                     : partial_coh[(static_cast<size_t>(3) * batch + b) * kLo + k]);
+            float sum = 0.0f;
+#pragma unroll
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                const float* sp = &partial_coh[(static_cast<size_t>(s) * batch + b) * kLo + k];
+                sum += PdlV2 ? ld_coherent_f32(sp) : *sp;
+            }
             const float v = sum * 0.25f;
             s_lo[b][k] = f32_to_f16_clamped(v / (1.0f + expf(-v)));
         } else {
@@ -1977,9 +1977,13 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const uint32_t col1 = 2u * c + 1u;
     auto sig = [](float x) -> float { return 1.0f / (1.0f + expf(-x)); };
 
-    // 2. Process 2 consecutive 16-row tiles (32 hidden dims per block -> 64 blocks = 2.46 waves on 26 SMs!)
-    for (uint32_t tile = 0; tile < 2u; ++tile) {
-        const uint32_t d_tile = (blockIdx.x * 2u + tile) * 16u;
+    // 2. WaveAlign=true: persistent stride over 128 tiles across exact 3*SMs (78 CTAs on 26-SM RTX 5060)!
+    //    WaveAlign=false: legacy 2 consecutive 16-row tiles per CTA (64 CTAs).
+    const uint32_t t_beg = WaveAlign ? blockIdx.x : (blockIdx.x * 2u);
+    const uint32_t t_end = WaveAlign ? 128u : (blockIdx.x * 2u + 2u);
+    const uint32_t t_step = WaveAlign ? gridDim.x : 1u;
+    for (uint32_t tile_idx = t_beg; tile_idx < t_end; tile_idx += t_step) {
+        const uint32_t d_tile = tile_idx * 16u;
         const uint32_t d0 = d_tile + g;
         const uint32_t d1 = d_tile + g + 8u;
         const uint32_t r0 = warp * kHidden + d0;
@@ -2063,7 +2067,7 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                 }
             }
         }
-        if (tile == 0) __syncthreads();
+        if (tile_idx + t_step < t_end) __syncthreads();
     }
     if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
@@ -2464,6 +2468,26 @@ std::atomic<int> g_hc_up_fp8tc_override{-1};
 std::atomic<int> g_stream_hints_override{-1};
 std::atomic<int> g_q6_fuse_inputs_override{-1};
 std::atomic<int> g_pdl_v2_override{-1};
+std::atomic<int> g_redux_f32_override{-1};
+std::atomic<int> g_lmhead_cluster_override{-1};
+std::atomic<int> g_hc_wave_align_override{-1};
+
+template <bool UseRedux>
+__global__ void redux_f32_reduce_warps_kernel(const float* __restrict__ in,
+                                              float* __restrict__ out_max,
+                                              float* __restrict__ out_max_abs,
+                                              uint32_t num_warps) {
+    const uint32_t warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (warp_id >= num_warps) return;
+    const float v = in[static_cast<size_t>(warp_id) * 32u + lane];
+    const float mv = warp_reduce_max_f32<UseRedux>(v);
+    const float ma = warp_reduce_max_abs_f32<UseRedux>(v);
+    if (lane == 0u) {
+        out_max[warp_id] = mv;
+        out_max_abs[warp_id] = ma;
+    }
+}
 
 int current_device_cc() {
     static std::mutex mu;
@@ -9202,6 +9226,67 @@ void pdl_v2_set_override(int mode) {
     g_pdl_v2_override.store(mode, std::memory_order_relaxed);
 }
 
+bool redux_f32_enabled() {
+    const int ov = g_redux_f32_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* env = std::getenv("EXTENSA_REDUX_F32");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return current_device_cc() >= 120;
+}
+
+void redux_f32_set_override(int mode) {
+    g_redux_f32_override.store(mode, std::memory_order_relaxed);
+}
+
+bool lmhead_cluster_enabled() {
+    const int ov = g_lmhead_cluster_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* env = std::getenv("EXTENSA_LMHEAD_CLUSTER");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return true;
+}
+
+void lmhead_cluster_set_override(int mode) {
+    g_lmhead_cluster_override.store(mode, std::memory_order_relaxed);
+}
+
+bool hc_wave_align_enabled() {
+    const int ov = g_hc_wave_align_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    const char* env = std::getenv("EXTENSA_HC_WAVE_ALIGN");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    return current_device_cc() >= 120;
+}
+
+void hc_wave_align_set_override(int mode) {
+    g_hc_wave_align_override.store(mode, std::memory_order_relaxed);
+}
+
+bool redux_f32_reduce_warps(const float* in_dev,
+                            float* out_max_dev,
+                            float* out_max_abs_dev,
+                            uint32_t num_warps,
+                            bool use_redux,
+                            void* stream,
+                            std::string& err) {
+    if (num_warps == 0u) return true;
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t threads = 256u;
+    const uint32_t warps_per_cta = threads >> 5;
+    const uint32_t grid = (num_warps + warps_per_cta - 1u) / warps_per_cta;
+    if (use_redux) {
+        redux_f32_reduce_warps_kernel<true><<<grid, threads, 0, cs>>>(in_dev, out_max_dev, out_max_abs_dev, num_warps);
+    } else {
+        redux_f32_reduce_warps_kernel<false><<<grid, threads, 0, cs>>>(in_dev, out_max_dev, out_max_abs_dev, num_warps);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("redux_f32_reduce_warps: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
 bool qmmsf_bitexact_check(float* max_abs_diff_out, void* stream, std::string& err) {
     if (!max_abs_diff_out) {
         err = "qmmsf_bitexact_check: null output";
@@ -9313,17 +9398,32 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         if (use_pdl_v2)           return launch_up_sf(std::false_type{}, std::true_type{});
         return launch_up_sf(std::false_type{}, std::false_type{});
     }
-    auto launch_up_f16 = [&](auto sh_tag, auto pdl_tag) -> bool {
+    const bool use_wa_up = hc_wave_align_enabled();
+    const uint32_t grid_up_wa = []() -> uint32_t {
+        int dev = 0, sms = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
+            const uint32_t g = static_cast<uint32_t>(sms) * 3u;
+            return (g > 128u) ? 128u : g;  // 78 CTAs = exact 3.00 waves on 26-SM RTX 5060!
+        }
+        return 78u;
+    }();
+    auto launch_up_f16 = [&](auto sh_tag, auto pdl_tag, auto wa_tag) -> bool {
         constexpr bool SH = decltype(sh_tag)::value;
         constexpr bool PDL = decltype(pdl_tag)::value;
-        return ::extensa::pdl_launch("hc_up_silu_mix_4sk", err, hc_up_silu_mix_4sk_fp8_tc_kernel<SH, PDL>,
-                                     dim3(64u), dim3(128u), 0, cs,
+        constexpr bool WA = decltype(wa_tag)::value;
+        return ::extensa::pdl_launch(WA ? "hc_up_silu_mix_4sk_wa" : "hc_up_silu_mix_4sk", err,
+                                     hc_up_silu_mix_4sk_fp8_tc_kernel<SH, PDL, WA>,
+                                     dim3(WA ? grid_up_wa : 64u), dim3(128u), 0, cs,
                                      up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     };
-    if (use_sh && use_pdl_v2) return launch_up_f16(std::true_type{}, std::true_type{});
-    if (use_sh)               return launch_up_f16(std::true_type{}, std::false_type{});
-    if (use_pdl_v2)           return launch_up_f16(std::false_type{}, std::true_type{});
-    return launch_up_f16(std::false_type{}, std::false_type{});
+    auto dispatch_up_wa = [&](auto wa_tag) -> bool {
+        if (use_sh && use_pdl_v2) return launch_up_f16(std::true_type{}, std::true_type{}, wa_tag);
+        if (use_sh)               return launch_up_f16(std::true_type{}, std::false_type{}, wa_tag);
+        if (use_pdl_v2)           return launch_up_f16(std::false_type{}, std::true_type{}, wa_tag);
+        return launch_up_f16(std::false_type{}, std::false_type{}, wa_tag);
+    };
+    return use_wa_up ? dispatch_up_wa(std::true_type{}) : dispatch_up_wa(std::false_type{});
 }
 
 // =============================================================================
@@ -9782,6 +9882,1993 @@ bool hc_up_silu_mix_quant_prefill_fp8_tc(const Fp8Matrix& up,
         ce = cudaGetLastError();
         if (ce != cudaSuccess) {
             err = std::string("hc_quant_bf16_2048_to_fp8_l2_kernel: ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+    return true;
+}
+
+// =============================================================================
+// Wave 2 Deliverable 1: 2-Stage Exact Clustered Cauchy-Schwarz lm_head + SpecVocab
+// =============================================================================
+namespace {
+
+enum class Q6LayoutKind : int { Raw = 0, Hi4Lo2 = 1, Hi3Lo3 = 2 };
+
+struct Q6ViewDev {
+    const uint8_t* blocks{nullptr};
+    const void* p0{nullptr};
+    const void* p1{nullptr};
+    const float* r_scales{nullptr};
+    uint32_t rows{0};
+    uint32_t cols{0};
+    Q6LayoutKind layout{Q6LayoutKind::Raw};
+};
+
+Q6ViewDev make_q6_view(const Q6Matrix& w) {
+    Q6ViewDev v{};
+    v.blocks = w.blocks;
+    v.r_scales = w.row_scales;
+    v.rows = w.rows;
+    v.cols = w.cols;
+    uint32_t total_rows = 0u;
+    bool is_hi3 = false;
+    const uint16_t* r_err = nullptr;
+    if (lookup_q6_bitplane_info(w, total_rows, is_hi3, r_err)) {
+        const uint32_t nblk = w.cols >> 10;
+        if (is_hi3) {
+            v.layout = Q6LayoutKind::Hi3Lo3;
+            v.p0 = w.blocks;
+            v.p1 = w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6Hi3ScreenBlock1024Pod);
+        } else {
+            v.layout = Q6LayoutKind::Hi4Lo2;
+            v.p0 = w.blocks;
+            v.p1 = w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod);
+        }
+    } else {
+        v.layout = Q6LayoutKind::Raw;
+    }
+    return v;
+}
+
+// Unpack 16 Q6 weights for a single (row, blk, p, sub, c) using the EXACT same q6_*_h2_unpack as TC MMA!
+template <Q6LayoutKind Layout>
+__device__ __forceinline__ void q6_unpack_chunk16_f32(const Q6ViewDev& wv,
+                                                      uint32_t row,
+                                                      uint32_t blk,
+                                                      uint32_t p,
+                                                      uint32_t sub,
+                                                      uint32_t c,
+                                                      float r_scale,
+                                                      float (&out16)[16]) {
+    const uint32_t nblk = wv.cols >> 10;
+    const size_t bidx = static_cast<size_t>(row) * nblk + blk;
+    uint32_t h2[8];
+    if constexpr (Layout == Q6LayoutKind::Raw) {
+        const auto* bp = reinterpret_cast<const Q6Block1024Pod*>(wv.blocks) + bidx;
+        const uint2 hi_ab = bp->hi_pair[p * 4u + c];
+        const uint32_t hi = sub ? hi_ab.y : hi_ab.x;
+        const uint2 lo = bp->lo[p * 8u + sub * 4u + c];
+        const uint8_t gsb = bp->gs[p * 4u + sub * 2u + (c >> 1)];
+        const __half2 sc = __half2half2(__half(fp8_e4m3_to_halfraw(gsb)));
+        h2[0] = q6_h2_unpack(lo.x,        hi << 4,  sc);
+        h2[1] = q6_h2_unpack(lo.x >> 4,   hi << 2,  sc);
+        h2[2] = q6_h2_unpack(lo.x >> 8,   hi,       sc);
+        h2[3] = q6_h2_unpack(lo.x >> 12,  hi >> 2,  sc);
+        h2[4] = q6_h2_unpack(lo.y,        hi >> 4,  sc);
+        h2[5] = q6_h2_unpack(lo.y >> 4,   hi >> 6,  sc);
+        h2[6] = q6_h2_unpack(lo.y >> 8,   hi >> 8,  sc);
+        h2[7] = q6_h2_unpack(lo.y >> 12,  hi >> 10, sc);
+    } else if constexpr (Layout == Q6LayoutKind::Hi4Lo2) {
+        const auto* bp = reinterpret_cast<const Q6ScreenBlock1024Pod*>(wv.p0) + bidx;
+        const auto* lp = reinterpret_cast<const Q6Lo2Block1024Pod*>(wv.p1) + bidx;
+        const uint2 hi4 = bp->hi4[p * 8u + sub * 4u + c];
+        const uint2 lo2_ab = lp->lo2_pair[p * 4u + c];
+        const uint32_t lo2 = sub ? lo2_ab.y : lo2_ab.x;
+        const uint8_t gsb = bp->gs[p * 4u + sub * 2u + (c >> 1)];
+        const __half2 sc = __half2half2(__half(fp8_e4m3_to_halfraw(gsb)));
+        h2[0] = q6_bp_h2_unpack(hi4.x,       lo2,       sc);
+        h2[1] = q6_bp_h2_unpack(hi4.x >> 4,  lo2 >> 2,  sc);
+        h2[2] = q6_bp_h2_unpack(hi4.x >> 8,  lo2 >> 4,  sc);
+        h2[3] = q6_bp_h2_unpack(hi4.x >> 12, lo2 >> 6,  sc);
+        h2[4] = q6_bp_h2_unpack(hi4.y,       lo2 >> 8,  sc);
+        h2[5] = q6_bp_h2_unpack(hi4.y >> 4,  lo2 >> 10, sc);
+        h2[6] = q6_bp_h2_unpack(hi4.y >> 8,  lo2 >> 12, sc);
+        h2[7] = q6_bp_h2_unpack(hi4.y >> 12, lo2 >> 14, sc);
+    } else {
+        const auto* bp = reinterpret_cast<const Q6Hi3ScreenBlock1024Pod*>(wv.p0) + bidx;
+        const auto* lp = reinterpret_cast<const Q6Lo3Block1024Pod*>(wv.p1) + bidx;
+        const uint2 hi2_ab = bp->hi2_pair[p * 4u + c];
+        const uint32_t hi2 = sub ? hi2_ab.y : hi2_ab.x;
+        const uint32_t b3 = sub ? (bp->b3_pair[p * 4u + c] >> 8) : bp->b3_pair[p * 4u + c];
+        const uint2 lo2_ab = lp->lo2_pair[p * 4u + c];
+        const uint32_t lo2 = sub ? lo2_ab.y : lo2_ab.x;
+        const uint32_t b2 = sub ? (lp->b2_pair[p * 4u + c] >> 8) : lp->b2_pair[p * 4u + c];
+        const uint8_t gsb = bp->gs[p * 4u + sub * 2u + (c >> 1)];
+        const __half2 sc = __half2half2(__half(fp8_e4m3_to_halfraw(gsb)));
+        h2[0] = q6_hi3lo3_h2_unpack(hi2,       b3,      b2,      lo2,       sc);
+        h2[1] = q6_hi3lo3_h2_unpack(hi2 >> 2,  b3 >> 1, b2 >> 1, lo2 >> 2,  sc);
+        h2[2] = q6_hi3lo3_h2_unpack(hi2 >> 4,  b3 >> 2, b2 >> 2, lo2 >> 4,  sc);
+        h2[3] = q6_hi3lo3_h2_unpack(hi2 >> 6,  b3 >> 3, b2 >> 3, lo2 >> 6,  sc);
+        h2[4] = q6_hi3lo3_h2_unpack(hi2 >> 8,  b3 >> 4, b2 >> 4, lo2 >> 8,  sc);
+        h2[5] = q6_hi3lo3_h2_unpack(hi2 >> 10, b3 >> 5, b2 >> 5, lo2 >> 10, sc);
+        h2[6] = q6_hi3lo3_h2_unpack(hi2 >> 12, b3 >> 6, b2 >> 6, lo2 >> 12, sc);
+        h2[7] = q6_hi3lo3_h2_unpack(hi2 >> 14, b3 >> 7, b2 >> 7, lo2 >> 14, sc);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&h2[i]));
+        out16[2 * i + 0] = fv.x * r_scale;
+        out16[2 * i + 1] = fv.y * r_scale;
+    }
+}
+
+// Dequantize a subset (or contiguous slice) of Q6 rows to FP16 + FP32 squared norm for fast GPU k-means.
+template <Q6LayoutKind Layout>
+__global__ void __launch_bounds__(128)
+q6_cluster_dequant_f16_kernel(Q6ViewDev wv,
+                              const int32_t* __restrict__ row_ids,
+                              uint32_t base_row,
+                              uint32_t n_rows,
+                              uint16_t* __restrict__ dst_f16,
+                              float* __restrict__ dst_n2) {
+    const uint32_t local_r = blockIdx.x;
+    if (local_r >= n_rows) return;
+    const uint32_t row = (row_ids != nullptr) ? static_cast<uint32_t>(row_ids[base_row + local_r]) : (base_row + local_r);
+    const uint32_t tid = threadIdx.x;  // 0..127 -> 64 chunks of 16 weights per 1024-blk
+    const uint32_t nblk = wv.cols >> 10;
+    const float rsc = wv.r_scales[row];
+    uint16_t* out_r = dst_f16 + static_cast<size_t>(local_r) * wv.cols;
+
+    float n2 = 0.0f;
+    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+        for (uint32_t chk = tid; chk < 64u; chk += 128u) {
+            const uint32_t p = chk >> 3;
+            const uint32_t sub = (chk >> 2) & 1u;
+            const uint32_t c = chk & 3u;
+            float vals[16];
+            q6_unpack_chunk16_f32<Layout>(wv, row, blk, p, sub, c, rsc, vals);
+            const uint32_t col0 = blk * 1024u + p * 128u + sub * 64u + c * 16u;
+#pragma unroll
+            for (uint32_t i = 0u; i < 16u; i += 2u) {
+                n2 = fmaf(vals[i], vals[i], fmaf(vals[i + 1u], vals[i + 1u], n2));
+                const __half2 h2 = __floats2half2_rn(fminf(fmaxf(vals[i], -65504.0f), 65504.0f),
+                                                     fminf(fmaxf(vals[i + 1u], -65504.0f), 65504.0f));
+                *reinterpret_cast<uint32_t*>(out_r + col0 + i) = *reinterpret_cast<const uint32_t*>(&h2);
+            }
+        }
+    }
+    n2 = warp_sum(n2);
+    __shared__ float s_w[4];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = n2;
+    __syncthreads();
+    if (tid == 0u && dst_n2 != nullptr) {
+        dst_n2[local_r] = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    }
+}
+
+// Fast FP16-TC L2 nearest-centroid assignment (16 rows/CTA, 4 warps Split-K across K centroids).
+__global__ void __launch_bounds__(128)
+q6_cluster_assign_l2_f16_tc_kernel(const uint16_t* __restrict__ rows_f16,
+                                   const uint16_t* __restrict__ cent_f16,
+                                   const float* __restrict__ cent_n2,
+                                   uint32_t n_rows,
+                                   uint32_t n_cent,
+                                   uint32_t cols,
+                                   uint32_t* __restrict__ out_assign) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t row0 = blockIdx.x * 16u;
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const uint32_t r0_s = (r0 < n_rows) ? r0 : (n_rows - 1u);
+    const uint32_t r1_s = (r1 < n_rows) ? r1 : (n_rows - 1u);
+
+    __shared__ float s_red[4][16][8];
+    __shared__ float s_best_d[16];
+    __shared__ uint32_t s_best_c[16];
+    if (tid < 16u) {
+        s_best_d[tid] = FLT_MAX;
+        s_best_c[tid] = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t k_chunks = cols >> 6;  // 64 cols per step (4 lanes x 16 cols)
+    for (uint32_t c0 = 0u; c0 < n_cent; c0 += 8u) {
+        const uint32_t cn = (n_cent - c0 < 8u) ? (n_cent - c0) : 8u;
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t ks = warp; ks < k_chunks; ks += 4u) {
+            const uint32_t col = ks * 64u + c * 16u;
+            const uint4* a0p = reinterpret_cast<const uint4*>(rows_f16 + static_cast<size_t>(r0_s) * cols + col);
+            const uint4* a1p = reinterpret_cast<const uint4*>(rows_f16 + static_cast<size_t>(r1_s) * cols + col);
+            const uint4 a0v0 = a0p[0], a0v1 = a0p[1];
+            const uint4 a1v0 = a1p[0], a1v1 = a1p[1];
+            uint4 bv0 = make_uint4(0u, 0u, 0u, 0u), bv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (g < cn) {
+                const uint4* bp = reinterpret_cast<const uint4*>(cent_f16 + static_cast<size_t>(c0 + g) * cols + col);
+                bv0 = bp[0];
+                bv1 = bp[1];
+            }
+            mma_m16n8k16_f16(d, a0v0.x, a1v0.x, a0v0.y, a1v0.y, bv0.x, bv0.y);
+            mma_m16n8k16_f16(d, a0v0.z, a1v0.z, a0v0.w, a1v0.w, bv0.z, bv0.w);
+            mma_m16n8k16_f16(d, a0v1.x, a1v1.x, a0v1.y, a1v1.y, bv1.x, bv1.y);
+            mma_m16n8k16_f16(d, a0v1.z, a1v1.z, a0v1.w, a1v1.w, bv1.z, bv1.w);
+        }
+        const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
+        s_red[warp][g][col0] = d[0];
+        s_red[warp][g][col1] = d[1];
+        s_red[warp][g + 8u][col0] = d[2];
+        s_red[warp][g + 8u][col1] = d[3];
+        __syncthreads();
+
+        if (tid < 16u && (row0 + tid) < n_rows) {
+            float bd = s_best_d[tid];
+            uint32_t bc = s_best_c[tid];
+            for (uint32_t j = 0u; j < cn; ++j) {
+                const float dot = s_red[0][tid][j] + s_red[1][tid][j] + s_red[2][tid][j] + s_red[3][tid][j];
+                const float dist = cent_n2[c0 + j] - 2.0f * dot;
+                if (dist < bd) {
+                    bd = dist;
+                    bc = c0 + j;
+                }
+            }
+            s_best_d[tid] = bd;
+            s_best_c[tid] = bc;
+        }
+        __syncthreads();
+    }
+    if (tid < 16u && (row0 + tid) < n_rows) {
+        out_assign[row0 + tid] = s_best_c[tid];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q6_cluster_accum_means_kernel(const uint16_t* __restrict__ rows_f16,
+                              const uint32_t* __restrict__ assign,
+                              uint32_t n_rows,
+                              uint32_t cols,
+                              float* __restrict__ cent_sum,
+                              uint32_t* __restrict__ cent_cnt) {
+    const uint32_t r = blockIdx.x;
+    if (r >= n_rows) return;
+    const uint32_t cid = assign[r];
+    const uint32_t tid = threadIdx.x;
+    if (tid == 0u) atomicAdd(&cent_cnt[cid], 1u);
+    const uint16_t* src = rows_f16 + static_cast<size_t>(r) * cols;
+    float* dst = cent_sum + static_cast<size_t>(cid) * cols;
+    for (uint32_t j = tid; j < cols; j += 256u) {
+        atomicAdd(&dst[j], __half2float(__ushort_as_half(src[j])));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+q6_cluster_finalize_means_kernel(const float* __restrict__ cent_sum,
+                                 const uint32_t* __restrict__ cent_cnt,
+                                 uint32_t n_cent,
+                                 uint32_t cols,
+                                 uint16_t* __restrict__ cent_f16,
+                                 float* __restrict__ cent_n2) {
+    const uint32_t cid = blockIdx.x;
+    if (cid >= n_cent) return;
+    const uint32_t cnt = cent_cnt[cid];
+    if (cnt == 0u) return;  // Preserve previous centroid for empty clusters.
+    const float inv = 1.0f / static_cast<float>(cnt);
+    const uint32_t tid = threadIdx.x;
+    const float* src = cent_sum + static_cast<size_t>(cid) * cols;
+    uint16_t* dst = cent_f16 + static_cast<size_t>(cid) * cols;
+    float n2 = 0.0f;
+    for (uint32_t j = tid; j < cols; j += 256u) {
+        const float v = src[j] * inv;
+        const __half h = __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+        const float hv = __half2float(h);
+        dst[j] = *reinterpret_cast<const uint16_t*>(&h);
+        n2 = fmaf(hv, hv, n2);
+    }
+    n2 = warp_sum(n2);
+    __shared__ float s_w[8];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = n2;
+    __syncthreads();
+    if (tid < 32u) {
+        const float tot = warp_sum((tid < 8u) ? s_w[tid] : 0.0f);
+        if (tid == 0u) cent_n2[cid] = tot;
+    }
+}
+
+// Compute exact Q8 centroid (int8 + FP32 scale) AND exact FP64-accumulated Cauchy-Schwarz radius r_k per cluster!
+template <Q6LayoutKind Layout>
+__global__ void __launch_bounds__(256)
+q6_cluster_build_q8_and_radii_kernel(Q6ViewDev wv,
+                                     const uint32_t* __restrict__ offsets,
+                                     const int32_t* __restrict__ perm_to_vocab,
+                                     uint32_t num_clusters,
+                                     int8_t* __restrict__ centroids_q8,
+                                     float* __restrict__ centroid_scales,
+                                     float* __restrict__ radii) {
+    const uint32_t cid = blockIdx.x;
+    if (cid >= num_clusters) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t p_beg = offsets[cid];
+    const uint32_t p_end = offsets[cid + 1u];
+    const uint32_t cnt = p_end - p_beg;
+    const uint32_t cols = wv.cols;
+    const uint32_t nblk = cols >> 10;
+
+    extern __shared__ float s_cent[];  // cols floats (8 KiB for H=2048)
+    for (uint32_t j = tid; j < cols; j += 256u) s_cent[j] = 0.0f;
+    __syncthreads();
+
+    if (cnt == 0u) {
+        for (uint32_t j = tid; j < cols; j += 256u) {
+            centroids_q8[static_cast<size_t>(cid) * cols + j] = 0;
+        }
+        if (tid == 0u) {
+            centroid_scales[cid] = 0.0f;
+            radii[cid] = 0.0f;
+        }
+        return;
+    }
+
+    // Pass 1: exact mean of dequantized Q6 rows in cluster `cid`.
+    for (uint32_t p = p_beg; p < p_end; ++p) {
+        const uint32_t row = static_cast<uint32_t>(perm_to_vocab[p]);
+        const float rsc = wv.r_scales[row];
+        for (uint32_t blk = 0u; blk < nblk; ++blk) {
+            if (tid < 64u) {
+                const uint32_t pr = tid >> 3;
+                const uint32_t sub = (tid >> 2) & 1u;
+                const uint32_t c = tid & 3u;
+                float vals[16];
+                q6_unpack_chunk16_f32<Layout>(wv, row, blk, pr, sub, c, rsc, vals);
+                const uint32_t col0 = blk * 1024u + pr * 128u + sub * 64u + c * 16u;
+#pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) s_cent[col0 + i] += vals[i];
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv_cnt = 1.0f / static_cast<float>(cnt);
+    float amax = 0.0f;
+    for (uint32_t j = tid; j < cols; j += 256u) {
+        const float v = s_cent[j] * inv_cnt;
+        s_cent[j] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    amax = warp_reduce_max_abs_f32(amax);
+    __shared__ float s_w[8];
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = amax;
+    __syncthreads();
+    if (tid < 32u) {
+        const float m = warp_reduce_max_abs_f32((tid < 8u) ? s_w[tid] : 0.0f);
+        if (tid == 0u) s_w[0] = m;
+    }
+    __syncthreads();
+    const float gmax = s_w[0];
+    const bool nz = (gmax > 1e-30f);
+    const float c_scale = nz ? (gmax / 127.0f) : 0.0f;
+    const float c_inv = nz ? (127.0f / gmax) : 0.0f;
+    if (tid == 0u) centroid_scales[cid] = c_scale;
+
+    int8_t* dst_q8 = centroids_q8 + static_cast<size_t>(cid) * cols;
+    for (uint32_t j = tid; j < cols; j += 256u) {
+        int q = __float2int_rn(fminf(fmaxf(s_cent[j] * c_inv, -127.0f), 127.0f));
+        dst_q8[j] = static_cast<int8_t>(q);
+        // Replace s_cent[j] with EXACT dequantized Q8 centroid value used in Stage 1!
+        s_cent[j] = static_cast<float>(q) * c_scale;
+    }
+    __syncthreads();
+
+    // Pass 2: exact FP64 residual L2 norm max_{i in C_k} ||w_eff_i - c_eff_k||_2 (+ IEEE-754 safety margin).
+    __shared__ double s_d1[8];
+    __shared__ double s_d2[8];
+    float max_r = 0.0f;
+    for (uint32_t p = p_beg; p < p_end; ++p) {
+        const uint32_t row = static_cast<uint32_t>(perm_to_vocab[p]);
+        const float rsc = wv.r_scales[row];
+        double diff_sq = 0.0;
+        double w_sq = 0.0;
+        for (uint32_t blk = 0u; blk < nblk; ++blk) {
+            if (tid < 64u) {
+                const uint32_t pr = tid >> 3;
+                const uint32_t sub = (tid >> 2) & 1u;
+                const uint32_t c = tid & 3u;
+                float vals[16];
+                q6_unpack_chunk16_f32<Layout>(wv, row, blk, pr, sub, c, rsc, vals);
+                const uint32_t col0 = blk * 1024u + pr * 128u + sub * 64u + c * 16u;
+#pragma unroll
+                for (uint32_t i = 0u; i < 16u; ++i) {
+                    const double wv_d = static_cast<double>(vals[i]);
+                    const double df = wv_d - static_cast<double>(s_cent[col0 + i]);
+                    diff_sq += df * df;
+                    w_sq += wv_d * wv_d;
+                }
+            }
+        }
+        // Reduce diff_sq and w_sq across active threads (0..63).
+        for (int off = 16; off > 0; off >>= 1) {
+            diff_sq += __shfl_xor_sync(0xffffffffu, diff_sq, off, 32);
+            w_sq += __shfl_xor_sync(0xffffffffu, w_sq, off, 32);
+        }
+        if ((tid & 31u) == 0u) {
+            s_d1[tid >> 5] = diff_sq;
+            s_d2[tid >> 5] = w_sq;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            const double tot_d = s_d1[0] + s_d1[1];
+            const double tot_w = s_d2[0] + s_d2[1];
+            // Provably sound bound: accounts for FP32 Stage-1 & Stage-2 accumulation rounding (<= 2e-5 * ||w|| * ||x||).
+            const float ri = static_cast<float>(sqrt(tot_d) * 1.0001 + sqrt(tot_w) * 2.5e-5 + 1e-6);
+            if (ri > max_r) max_r = ri;
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) radii[cid] = max_r;
+}
+
+// -----------------------------------------------------------------------------
+// Stage 0: Prepare x_f16 (bit-exact with launch_f32_to_f16_vec) + ||x_f16||_2
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(256)
+q6_cluster_prep_x_kernel(const float* __restrict__ x,
+                         uint16_t* __restrict__ x_f16,
+                         float* __restrict__ x_l2,
+                         uint32_t* __restrict__ n_tiles_a,
+                         uint32_t* __restrict__ n_tiles_b,
+                         uint32_t* __restrict__ n_eval_clusters,
+                         uint32_t* __restrict__ fallback_flag,
+                         uint32_t cols) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const float* xr = x + static_cast<size_t>(b) * cols;
+    uint16_t* dst = x_f16 + static_cast<size_t>(b) * cols;
+    float sq = 0.0f;
+    for (uint32_t j = tid; j < cols; j += 256u) {
+        const uint16_t h_u = f32_to_f16_clamped(xr[j]);
+        dst[j] = h_u;
+        const float hv = __half2float(__ushort_as_half(h_u));
+        sq = fmaf(hv, hv, sq);
+    }
+    sq = warp_sum(sq);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = sq;
+    __syncthreads();
+    if (tid < 32u) {
+        const float tot = warp_sum((tid < 8u) ? sm[tid] : 0.0f);
+        if (tid == 0u) {
+            // Bump ||x||_2 slightly by (1 + 1e-5) for IEEE-754 sqrtf rounding safety.
+            x_l2[b] = sqrtf(tot) * 1.00001f;
+        }
+    }
+    if (b == 0u && tid == 0u) {
+        *n_tiles_a = 0u;
+        *n_tiles_b = 0u;
+        *n_eval_clusters = 0u;
+        *fallback_flag = 0u;
+    }
+}
+
+__device__ __forceinline__ uint32_t i8x2_lo_to_f16x2(uint32_t u4) {
+    const uint32_t raw = ((u4 & 0x000000FFu) | ((u4 & 0x0000FF00u) << 8)) | 0x64006400u;
+    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&raw), __floats2half2_rn(1152.0f, 1152.0f));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ uint32_t i8x2_hi_to_f16x2(uint32_t u4) {
+    const uint32_t raw = (((u4 >> 16) & 0x000000FFu) | ((u4 >> 8) & 0x00FF0000u)) | 0x64006400u;
+    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&raw), __floats2half2_rn(1152.0f, 1152.0f));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// Stage 1: Score C Q8 centroids against x_f16 [batch, cols] via FP16 TC -> exact upper bounds U_k(b)!
+// Grid: ceil(C / 16), Block: 128 (4 warps Split-K). ~0.03 ms for C=4096, H=2048, B=8!
+template <bool StreamHints>
+__global__ void __launch_bounds__(128, 4)
+q6_cluster_stage1_centroids_kernel(const int8_t* __restrict__ centroids_q8,
+                                   const float* __restrict__ centroid_scales,
+                                   const float* __restrict__ radii,
+                                   const uint16_t* __restrict__ x_f16,
+                                   const float* __restrict__ x_l2,
+                                   float* __restrict__ cluster_ub,
+                                   uint32_t batch,
+                                   uint32_t num_clusters,
+                                   uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    const uint32_t c_base = blockIdx.x * 16u;
+    const uint32_t k0 = c_base + g;
+    const uint32_t k1 = c_base + g + 8u;
+    const bool k0_ok = (k0 < num_clusters);
+    const bool k1_ok = (k1 < num_clusters);
+    const uint32_t k0_s = k0_ok ? k0 : (num_clusters - 1u);
+    const uint32_t k1_s = k1_ok ? k1 : (num_clusters - 1u);
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    const int8_t* ptr0 = centroids_q8 + static_cast<size_t>(k0_s) * cols;
+    const int8_t* ptr1 = centroids_q8 + static_cast<size_t>(k1_s) * cols;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint32_t k_steps = cols >> 6;
+    for (uint32_t ks = warp; ks < k_steps; ks += 4u) {
+        const uint32_t col = ks * 64u + c * 16u;
+        const uint4 w0 = ld_w_u4<StreamHints>(ptr0 + col, pol);
+        const uint4 w1 = ld_w_u4<StreamHints>(ptr1 + col, pol);
+        uint4 xv0 = make_uint4(0u, 0u, 0u, 0u), xv1 = make_uint4(0u, 0u, 0u, 0u);
+        if (g < batch) {
+            const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(g) * cols + col);
+            xv0 = xp[0];
+            xv1 = xp[1];
+        }
+        const uint32_t u0x = w0.x ^ 0x80808080u, u1x = w1.x ^ 0x80808080u;
+        mma_m16n8k16_f16(d, i8x2_lo_to_f16x2(u0x), i8x2_lo_to_f16x2(u1x),
+                            i8x2_hi_to_f16x2(u0x), i8x2_hi_to_f16x2(u1x), xv0.x, xv0.y);
+        const uint32_t u0y = w0.y ^ 0x80808080u, u1y = w1.y ^ 0x80808080u;
+        mma_m16n8k16_f16(d, i8x2_lo_to_f16x2(u0y), i8x2_lo_to_f16x2(u1y),
+                            i8x2_hi_to_f16x2(u0y), i8x2_hi_to_f16x2(u1y), xv0.z, xv0.w);
+        const uint32_t u0z = w0.z ^ 0x80808080u, u1z = w1.z ^ 0x80808080u;
+        mma_m16n8k16_f16(d, i8x2_lo_to_f16x2(u0z), i8x2_lo_to_f16x2(u1z),
+                            i8x2_hi_to_f16x2(u0z), i8x2_hi_to_f16x2(u1z), xv1.x, xv1.y);
+        const uint32_t u0w = w0.w ^ 0x80808080u, u1w = w1.w ^ 0x80808080u;
+        mma_m16n8k16_f16(d, i8x2_lo_to_f16x2(u0w), i8x2_lo_to_f16x2(u1w),
+                            i8x2_hi_to_f16x2(u0w), i8x2_hi_to_f16x2(u1w), xv1.z, xv1.w);
+    }
+
+    __shared__ float s_red[4][16][8];
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    s_red[warp][g + 8u][col0] = d[2];
+    s_red[warp][g + 8u][col1] = d[3];
+    __syncthreads();
+
+    if (warp == 0u) {
+        if (k0_ok) {
+            const float sc0 = centroid_scales[k0];
+            const float rad0 = radii[k0];
+            if (col0 < batch) {
+                const float dot = (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0;
+                cluster_ub[static_cast<size_t>(col0) * num_clusters + k0] = fmaf(x_l2[col0], rad0, dot);
+            }
+            if (col1 < batch) {
+                const float dot = (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0;
+                cluster_ub[static_cast<size_t>(col1) * num_clusters + k0] = fmaf(x_l2[col1], rad0, dot);
+            }
+        }
+        if (k1_ok) {
+            const float sc1 = centroid_scales[k1];
+            const float rad1 = radii[k1];
+            if (col0 < batch) {
+                const float dot = (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1;
+                cluster_ub[static_cast<size_t>(col0) * num_clusters + k1] = fmaf(x_l2[col0], rad1, dot);
+            }
+            if (col1 < batch) {
+                const float dot = (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
+                cluster_ub[static_cast<size_t>(col1) * num_clusters + k1] = fmaf(x_l2[col1], rad1, dot);
+            }
+        }
+    }
+}
+
+// Select top-`budget` clusters by batch-normalized max upper bound (1 CTA x 256t, ~3 us!).
+// Marks seed_bitmap[] and emits 16-row tile descriptors (p_start, p_end) into seed_tiles[].
+__global__ void __launch_bounds__(256)
+q6_cluster_select_budget_kernel(const float* __restrict__ cluster_ub,
+                                const uint32_t* __restrict__ cluster_offsets,
+                                uint32_t batch,
+                                uint32_t num_clusters,
+                                uint32_t budget,
+                                float* __restrict__ norm_scores,
+                                uint32_t* __restrict__ seed_bitmap,
+                                uint2* __restrict__ out_tiles,
+                                uint32_t* __restrict__ out_n_tiles,
+                                uint32_t* __restrict__ out_n_clusters) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t bmp_words = (num_clusters + 31u) >> 5;
+    for (uint32_t w = tid; w < bmp_words; w += 256u) seed_bitmap[w] = 0u;
+
+    __shared__ float s_bmax[8];
+    __shared__ float s_w[8];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_rem;
+    __shared__ uint32_t s_n_tiles;
+    __shared__ uint32_t s_n_cl;
+    if (tid == 0u) {
+        s_n_tiles = 0u;
+        s_n_cl = 0u;
+    }
+
+    // 1. Per-batch max U_k(b) using Blackwell REDUX.MAX.
+    for (uint32_t b = 0u; b < batch; ++b) {
+        const float* ub_b = cluster_ub + static_cast<size_t>(b) * num_clusters;
+        float mx = -FLT_MAX;
+        for (uint32_t k = tid; k < num_clusters; k += 256u) mx = fmaxf(mx, ub_b[k]);
+        mx = warp_reduce_max_f32(mx);
+        if ((tid & 31u) == 0u) s_w[tid >> 5] = mx;
+        __syncthreads();
+        if (tid < 32u) {
+            const float bm = warp_reduce_max_f32((tid < 8u) ? s_w[tid] : -FLT_MAX);
+            if (tid == 0u) s_bmax[b] = bm;
+        }
+        __syncthreads();
+    }
+
+    // 2. Batch-normalized max score per cluster: max_b (U_k(b) - max_ub[b]) <= 0.0f.
+    float lo = FLT_MAX;
+    float hi = -FLT_MAX;
+    for (uint32_t k = tid; k < num_clusters; k += 256u) {
+        float best = -FLT_MAX;
+        for (uint32_t b = 0u; b < batch; ++b) {
+            best = fmaxf(best, cluster_ub[static_cast<size_t>(b) * num_clusters + k] - s_bmax[b]);
+        }
+        norm_scores[k] = best;
+        lo = fminf(lo, best);
+        hi = fmaxf(hi, best);
+    }
+    // Find global min/max of norm_scores.
+    float hi_w = warp_reduce_max_f32(hi);
+    float lo_w = -warp_reduce_max_f32(-lo);
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = hi_w;
+    __syncthreads();
+    if (tid < 32u) {
+        const float m = warp_reduce_max_f32((tid < 8u) ? s_w[tid] : -FLT_MAX);
+        if (tid == 0u) s_bmax[0] = m;
+    }
+    __syncthreads();
+    if ((tid & 31u) == 0u) s_w[tid >> 5] = -lo_w;
+    __syncthreads();
+    if (tid < 32u) {
+        const float m = warp_reduce_max_f32((tid < 8u) ? s_w[tid] : -FLT_MAX);
+        if (tid == 0u) s_bmax[1] = -m;
+    }
+    __syncthreads();
+
+    const float g_hi = s_bmax[0];
+    const float g_lo = s_bmax[1];
+    const float span = g_hi - g_lo;
+    const uint32_t eff_budget = (budget > num_clusters) ? num_clusters : budget;
+
+    if (eff_budget >= num_clusters || !(span > 1e-12f)) {
+        for (uint32_t k = tid; k < eff_budget; k += 256u) {
+            atomicOr(&seed_bitmap[k >> 5], 1u << (k & 31u));
+            const uint32_t p0 = cluster_offsets[k];
+            const uint32_t p1 = cluster_offsets[k + 1u];
+            if (p1 > p0) {
+                const uint32_t nt = (p1 - p0 + 15u) >> 4;
+                const uint32_t base = atomicAdd(&s_n_tiles, nt);
+                atomicAdd(&s_n_cl, 1u);
+                for (uint32_t t = 0u; t < nt; ++t) {
+                    const uint32_t s = p0 + t * 16u;
+                    const uint32_t e = (s + 16u < p1) ? (s + 16u) : p1;
+                    out_tiles[base + t] = make_uint2(s, e);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            *out_n_tiles = s_n_tiles;
+            *out_n_clusters = s_n_cl;
+        }
+        return;
+    }
+
+    // 3. 256-bin histogram to isolate top `eff_budget` clusters in 1 pass.
+    s_hist[tid] = 0u;
+    __syncthreads();
+    const float inv_span = 255.0f / span;
+    for (uint32_t k = tid; k < num_clusters; k += 256u) {
+        int b_idx = __float2int_rd((norm_scores[k] - g_lo) * inv_span);
+        if (b_idx < 0) b_idx = 0;
+        if (b_idx > 255) b_idx = 255;
+        atomicAdd(&s_hist[b_idx], 1u);
+    }
+    __syncthreads();
+
+    __shared__ uint32_t s_tbin;
+    if (tid == 0u) {
+        uint32_t acc = 0u;
+        uint32_t tb = 0u;
+        for (int b_idx = 255; b_idx >= 0; --b_idx) {
+            const uint32_t c = s_hist[b_idx];
+            if (acc + c >= eff_budget) {
+                tb = static_cast<uint32_t>(b_idx);
+                s_rem = eff_budget - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_tbin = tb;
+    }
+    __syncthreads();
+
+    const uint32_t tbin = s_tbin;
+    for (uint32_t k = tid; k < num_clusters; k += 256u) {
+        int b_idx = __float2int_rd((norm_scores[k] - g_lo) * inv_span);
+        if (b_idx < 0) b_idx = 0;
+        if (b_idx > 255) b_idx = 255;
+        bool take = (static_cast<uint32_t>(b_idx) > tbin);
+        if (static_cast<uint32_t>(b_idx) == tbin) {
+            const uint32_t prev = atomicSub(&s_rem, 1u);
+            if (prev > 0u && prev <= eff_budget) take = true;
+        }
+        if (take) {
+            atomicOr(&seed_bitmap[k >> 5], 1u << (k & 31u));
+            const uint32_t p0 = cluster_offsets[k];
+            const uint32_t p1 = cluster_offsets[k + 1u];
+            if (p1 > p0) {
+                const uint32_t nt = (p1 - p0 + 15u) >> 4;
+                const uint32_t base = atomicAdd(&s_n_tiles, nt);
+                atomicAdd(&s_n_cl, 1u);
+                for (uint32_t t = 0u; t < nt; ++t) {
+                    const uint32_t s = p0 + t * 16u;
+                    const uint32_t e = (s + 16u < p1) ? (s + 16u) : p1;
+                    out_tiles[base + t] = make_uint2(s, e);
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        *out_n_tiles = s_n_tiles;
+        *out_n_clusters = s_n_cl;
+    }
+}
+
+// Stage 2A->2B Exact Cauchy-Schwarz Cluster Pruner (1 CTA x 256t, ~3 us!).
+// Copies seed top-K into cta_topk slot `num_ctas`, prunes clusters where forall b U_k(b) < L_K(b),
+// and triggers automatic 55% safety fallback when too many clusters survive (zero host sync!).
+__global__ void __launch_bounds__(256)
+q6_cluster_prune_kernel(const float* __restrict__ cluster_ub,
+                        const uint32_t* __restrict__ cluster_offsets,
+                        const uint32_t* __restrict__ seed_bitmap,
+                        const int32_t* __restrict__ seed_ids,
+                        const float* __restrict__ seed_vals,
+                        uint32_t batch,
+                        uint32_t top_k,
+                        uint32_t rows,
+                        uint32_t num_clusters,
+                        uint32_t num_ctas,
+                        uint64_t* __restrict__ cta_topk,
+                        uint64_t* __restrict__ seed_kth_keys,
+                        uint2* __restrict__ surv_tiles,
+                        uint32_t* __restrict__ out_n_surv_tiles,
+                        uint32_t* __restrict__ io_n_eval_clusters,
+                        uint32_t* __restrict__ out_fallback_flag) {
+    const uint32_t tid = threadIdx.x;
+    __shared__ float s_lk[8];
+    __shared__ uint32_t s_n_surv_cl;
+    __shared__ uint32_t s_n_surv_tiles;
+    if (tid == 0u) {
+        s_n_surv_cl = 0u;
+        s_n_surv_tiles = 0u;
+    }
+    if (tid < batch) {
+        const int32_t id_k = seed_ids[static_cast<size_t>(tid) * top_k + (top_k - 1u)];
+        const float val_k = seed_vals[static_cast<size_t>(tid) * top_k + (top_k - 1u)];
+        if (id_k >= 0 && static_cast<uint32_t>(id_k) < rows && !isnan(val_k)) {
+            s_lk[tid] = val_k;
+            seed_kth_keys[tid] = q6_lmhead_order_key(val_k, static_cast<uint32_t>(id_k));
+        } else {
+            s_lk[tid] = -FLT_MAX;
+            seed_kth_keys[tid] = 0ull;
+        }
+    }
+    __syncthreads();
+
+    // Exact Cauchy-Schwarz prune check: cluster k is pruned iff forall b, U_k(b) < L_K(b).
+    for (uint32_t k = tid; k < num_clusters; k += 256u) {
+        if ((seed_bitmap[k >> 5] & (1u << (k & 31u))) != 0u) continue;
+        bool survive = false;
+        for (uint32_t b = 0u; b < batch; ++b) {
+            if (cluster_ub[static_cast<size_t>(b) * num_clusters + k] >= s_lk[b]) {
+                survive = true;
+                break;
+            }
+        }
+        if (survive) {
+            const uint32_t p0 = cluster_offsets[k];
+            const uint32_t p1 = cluster_offsets[k + 1u];
+            if (p1 > p0) {
+                const uint32_t nt = (p1 - p0 + 15u) >> 4;
+                const uint32_t base = atomicAdd(&s_n_surv_tiles, nt);
+                atomicAdd(&s_n_surv_cl, 1u);
+                for (uint32_t t = 0u; t < nt; ++t) {
+                    const uint32_t s = p0 + t * 16u;
+                    const uint32_t e = (s + 16u < p1) ? (s + 16u) : p1;
+                    surv_tiles[base + t] = make_uint2(s, e);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t n_surv = s_n_surv_cl;
+    const uint32_t n_seed = *io_n_eval_clusters;
+    // Safety fallback if surviving non-seed clusters exceed 55% of total clusters.
+    const bool do_fallback = (n_surv * 100u > num_clusters * 55u);
+    if (tid == 0u) {
+        *out_fallback_flag = do_fallback ? 1u : 0u;
+        *out_n_surv_tiles = s_n_surv_tiles;
+        *io_n_eval_clusters = do_fallback ? num_clusters : (n_seed + n_surv);
+    }
+
+    // Write Stage-2A seed top-K into slot `num_ctas` of cta_topk (or zero if fallback runs all rows).
+    const uint32_t out_stride_ctas = num_ctas + 1u;
+    for (uint32_t idx = tid; idx < batch * top_k; idx += 256u) {
+        const uint32_t b = idx / top_k;
+        const uint32_t j = idx % top_k;
+        uint64_t key = 0ull;
+        if (!do_fallback) {
+            const int32_t id = seed_ids[idx];
+            const float val = seed_vals[idx];
+            if (id >= 0 && static_cast<uint32_t>(id) < rows && !isnan(val)) {
+                key = q6_lmhead_order_key(val, static_cast<uint32_t>(id));
+            }
+        }
+        cta_topk[(static_cast<size_t>(b) * out_stride_ctas + num_ctas) * top_k + j] = key;
+    }
+}
+
+// Shared exact 4-warp Split-K Q6 dot-product helper for 16 rows (bit-identical to gemv_q6_lmhead_topk_persistent_kernel!).
+template <Q6LayoutKind Layout, bool StreamHints>
+__device__ __forceinline__ void q6_eval_pair_mma_f16(const Q6ViewDev& wv,
+                                                     uint32_t r0_s,
+                                                     uint32_t r1_s,
+                                                     const uint16_t* __restrict__ x_f16,
+                                                     uint32_t batch,
+                                                     uint32_t warp,
+                                                     uint32_t g,
+                                                     uint32_t c,
+                                                     uint64_t pol,
+                                                     float (&d)[4]) {
+    const uint32_t nblk = wv.cols >> 10;
+    d[0] = 0.0f; d[1] = 0.0f; d[2] = 0.0f; d[3] = 0.0f;
+    for (uint32_t blk = 0u; blk < nblk; ++blk) {
+        const size_t b0 = static_cast<size_t>(r0_s) * nblk + blk;
+        const size_t b1 = static_cast<size_t>(r1_s) * nblk + blk;
+        uint2 gs0_lane, gs1_lane;
+        if constexpr (Layout == Q6LayoutKind::Raw) {
+            const auto* bp0 = reinterpret_cast<const Q6Block1024Pod*>(wv.blocks) + b0;
+            const auto* bp1 = reinterpret_cast<const Q6Block1024Pod*>(wv.blocks) + b1;
+            gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+            gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+            for (uint32_t p = warp; p < 8u; p += 4u) {
+                const uint32_t src_lane = (g << 2) | (p >> 1);
+                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+                const uint2 hi0_ab = ld_w_u2<StreamHints>(bp0->hi_pair + p * 4u + c, pol);
+                const uint2 hi1_ab = ld_w_u2<StreamHints>(bp1->hi_pair + p * 4u + c, pol);
+                const uint2 lo0_a = ld_w_u2<StreamHints>(bp0->lo + p * 8u + c, pol);
+                const uint2 lo1_a = ld_w_u2<StreamHints>(bp1->lo + p * 8u + c, pol);
+                const uint2 lo0_b = ld_w_u2<StreamHints>(bp0->lo + p * 8u + 4u + c, pol);
+                const uint2 lo1_b = ld_w_u2<StreamHints>(bp1->lo + p * 8u + 4u + c, pol);
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(g) * wv.cols + blk * 1024u + p * 128u + c * 16u);
+                        xv0 = xp[0]; xv1 = xp[1];
+                    }
+                    const uint32_t sh = (c >> 1) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
+                }
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(g) * wv.cols + blk * 1024u + p * 128u + 64u + c * 16u);
+                        xv0 = xp[0]; xv1 = xp[1];
+                    }
+                    const uint32_t sh = (2u + (c >> 1)) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
+                }
+            }
+        } else if constexpr (Layout == Q6LayoutKind::Hi4Lo2) {
+            const auto* bp0 = reinterpret_cast<const Q6ScreenBlock1024Pod*>(wv.p0) + b0;
+            const auto* bp1 = reinterpret_cast<const Q6ScreenBlock1024Pod*>(wv.p0) + b1;
+            const auto* lp0 = reinterpret_cast<const Q6Lo2Block1024Pod*>(wv.p1) + b0;
+            const auto* lp1 = reinterpret_cast<const Q6Lo2Block1024Pod*>(wv.p1) + b1;
+            gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+            gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+            for (uint32_t p = warp; p < 8u; p += 4u) {
+                const uint32_t src_lane = (g << 2) | (p >> 1);
+                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+                const uint2 lo0_ab = ld_w_u2<StreamHints>(lp0->lo2_pair + p * 4u + c, pol);
+                const uint2 lo1_ab = ld_w_u2<StreamHints>(lp1->lo2_pair + p * 4u + c, pol);
+                const uint2 hi0_a = ld_w_u2<StreamHints>(bp0->hi4 + p * 8u + c, pol);
+                const uint2 hi1_a = ld_w_u2<StreamHints>(bp1->hi4 + p * 8u + c, pol);
+                const uint2 hi0_b = ld_w_u2<StreamHints>(bp0->hi4 + p * 8u + 4u + c, pol);
+                const uint2 hi1_b = ld_w_u2<StreamHints>(bp1->hi4 + p * 8u + 4u + c, pol);
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(g) * wv.cols + blk * 1024u + p * 128u + c * 16u);
+                        xv0 = xp[0]; xv1 = xp[1];
+                    }
+                    const uint32_t sh = (c >> 1) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_bp_chunk16(d, hi0_a, lo0_ab.x, sc0, hi1_a, lo1_ab.x, sc1, xv0, xv1);
+                }
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(g) * wv.cols + blk * 1024u + p * 128u + 64u + c * 16u);
+                        xv0 = xp[0]; xv1 = xp[1];
+                    }
+                    const uint32_t sh = (2u + (c >> 1)) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_bp_chunk16(d, hi0_b, lo0_ab.y, sc0, hi1_b, lo1_ab.y, sc1, xv0, xv1);
+                }
+            }
+        } else {
+            const auto* bp0 = reinterpret_cast<const Q6Hi3ScreenBlock1024Pod*>(wv.p0) + b0;
+            const auto* bp1 = reinterpret_cast<const Q6Hi3ScreenBlock1024Pod*>(wv.p0) + b1;
+            const auto* lp0 = reinterpret_cast<const Q6Lo3Block1024Pod*>(wv.p1) + b0;
+            const auto* lp1 = reinterpret_cast<const Q6Lo3Block1024Pod*>(wv.p1) + b1;
+            gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+            gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+            for (uint32_t p = warp; p < 8u; p += 4u) {
+                const uint32_t src_lane = (g << 2) | (p >> 1);
+                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+                const uint2 hi2_0 = ld_w_u2<StreamHints>(bp0->hi2_pair + p * 4u + c, pol);
+                const uint2 hi2_1 = ld_w_u2<StreamHints>(bp1->hi2_pair + p * 4u + c, pol);
+                const uint32_t b3_0 = ld_w_u32<StreamHints>(bp0->b3_pair + p * 4u + c, pol);
+                const uint32_t b3_1 = ld_w_u32<StreamHints>(bp1->b3_pair + p * 4u + c, pol);
+                const uint2 lo2_0 = ld_w_u2<StreamHints>(lp0->lo2_pair + p * 4u + c, pol);
+                const uint2 lo2_1 = ld_w_u2<StreamHints>(lp1->lo2_pair + p * 4u + c, pol);
+                const uint32_t b2_0 = ld_w_u32<StreamHints>(lp0->b2_pair + p * 4u + c, pol);
+                const uint32_t b2_1 = ld_w_u32<StreamHints>(lp1->b2_pair + p * 4u + c, pol);
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(g) * wv.cols + blk * 1024u + p * 128u + c * 16u);
+                        xv0 = xp[0]; xv1 = xp[1];
+                    }
+                    const uint32_t sh = (c >> 1) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_hi3lo3_chunk16(d, hi2_0.x, b3_0, b2_0, lo2_0.x, sc0,
+                                             hi2_1.x, b3_1, b2_1, lo2_1.x, sc1, xv0, xv1);
+                }
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(x_f16 + static_cast<size_t>(g) * wv.cols + blk * 1024u + p * 128u + 64u + c * 16u);
+                        xv0 = xp[0]; xv1 = xp[1];
+                    }
+                    const uint32_t sh = (2u + (c >> 1)) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_hi3lo3_chunk16(d, hi2_0.y, b3_0 >> 8, b2_0 >> 8, lo2_0.y, sc0,
+                                             hi2_1.y, b3_1 >> 8, b2_1 >> 8, lo2_1.y, sc1, xv0, xv1);
+                }
+            }
+        }
+    }
+}
+
+// Persistent 104-CTA Stage-2 exact Q6 tile evaluator + ballot-filtered top-K (shared by Seeds, Survivors & SpecVocab!).
+template <Q6LayoutKind Layout, bool Permuted, bool StreamHints>
+__global__ void __launch_bounds__(128, 4)
+q6_cluster_eval_tiles_topk_kernel(Q6ViewDev wv,
+                                  const int32_t* __restrict__ perm_to_vocab,
+                                  const uint16_t* __restrict__ x_f16,
+                                  const uint2* __restrict__ tiles,
+                                  const uint32_t* __restrict__ n_tiles_dev,
+                                  const uint64_t* __restrict__ init_thresh_keys,
+                                  const uint32_t* __restrict__ fallback_flag_dev,
+                                  uint64_t* __restrict__ cta_topk,
+                                  uint32_t out_stride_ctas,
+                                  uint32_t batch,
+                                  uint32_t top_k) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    const uint64_t pol = stream_evict_policy<StreamHints>();
+
+    __shared__ float s_red[4][16][8];
+    __shared__ uint64_t s_cand[8][128];
+    __shared__ uint32_t s_cnt[8];
+    __shared__ uint64_t s_thresh[8];
+    __shared__ uint32_t s_need_compact;
+
+    const bool do_fallback = (fallback_flag_dev != nullptr && *fallback_flag_dev != 0u);
+    if (tid < 8u) {
+        s_cnt[tid] = 0u;
+        s_thresh[tid] = (!do_fallback && init_thresh_keys != nullptr && tid < batch) ? init_thresh_keys[tid] : 0ull;
+    }
+    if (tid == 0u) s_need_compact = 0u;
+    __syncthreads();
+
+    const uint32_t n_tiles = do_fallback ? ((wv.rows + 15u) >> 4) : *n_tiles_dev;
+    const uint32_t c_lane_mask = 0x11111111u << c;
+    const uint32_t lower_lane_mask = (1u << lane) - 1u;
+
+    for (uint32_t ti = blockIdx.x; ti < n_tiles; ti += gridDim.x) {
+        uint32_t p0, p1;
+        bool r0_ok, r1_ok;
+        if (do_fallback) {
+            const uint32_t row0 = ti * 16u;
+            p0 = row0 + g;
+            p1 = row0 + g + 8u;
+            r0_ok = (p0 < wv.rows);
+            r1_ok = (p1 < wv.rows);
+        } else {
+            const uint2 tile = tiles[ti];
+            p0 = tile.x + g;
+            p1 = tile.x + g + 8u;
+            r0_ok = (p0 < tile.y);
+            r1_ok = (p1 < tile.y);
+        }
+
+        uint32_t q6_r0 = 0u, q6_r1 = 0u;
+        uint32_t orig_id0 = 0u, orig_id1 = 0u;
+        if (do_fallback) {
+            q6_r0 = r0_ok ? p0 : (wv.rows - 1u);
+            q6_r1 = r1_ok ? p1 : (wv.rows - 1u);
+            orig_id0 = r0_ok ? (Permuted ? static_cast<uint32_t>(perm_to_vocab[p0]) : p0) : 0u;
+            orig_id1 = r1_ok ? (Permuted ? static_cast<uint32_t>(perm_to_vocab[p1]) : p1) : 0u;
+        } else if constexpr (Permuted) {
+            q6_r0 = r0_ok ? p0 : (wv.rows - 1u);
+            q6_r1 = r1_ok ? p1 : (wv.rows - 1u);
+            orig_id0 = r0_ok ? static_cast<uint32_t>(perm_to_vocab[p0]) : 0u;
+            orig_id1 = r1_ok ? static_cast<uint32_t>(perm_to_vocab[p1]) : 0u;
+        } else {
+            orig_id0 = r0_ok ? static_cast<uint32_t>(perm_to_vocab[p0]) : 0u;
+            orig_id1 = r1_ok ? static_cast<uint32_t>(perm_to_vocab[p1]) : 0u;
+            q6_r0 = r0_ok ? orig_id0 : (wv.rows - 1u);
+            q6_r1 = r1_ok ? orig_id1 : (wv.rows - 1u);
+        }
+
+        float d[4];
+        q6_eval_pair_mma_f16<Layout, StreamHints>(wv, q6_r0, q6_r1, x_f16, batch, warp, g, c, pol, d);
+
+        s_red[warp][g][col0] = d[0];
+        s_red[warp][g][col1] = d[1];
+        s_red[warp][g + 8u][col0] = d[2];
+        s_red[warp][g + 8u][col1] = d[3];
+        __syncthreads();
+
+        if (warp == 0u) {
+            const float sc0 = r0_ok ? wv.r_scales[q6_r0] : 0.0f;
+            const float sc1 = r1_ok ? wv.r_scales[q6_r1] : 0.0f;
+            const uint64_t th0 = (col0 < batch) ? s_thresh[col0] : ~0ull;
+            const uint64_t th1 = (col1 < batch) ? s_thresh[col1] : ~0ull;
+
+            uint64_t k00 = 0ull, k01 = 0ull, k10 = 0ull, k11 = 0ull;
+            bool p00 = false, p01 = false, p10 = false, p11 = false;
+            if (r0_ok) {
+                if (col0 < batch) {
+                    const float v = (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0;
+                    k00 = q6_lmhead_order_key(v, orig_id0);
+                    p00 = (k00 > th0);
+                }
+                if (col1 < batch) {
+                    const float v = (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0;
+                    k01 = q6_lmhead_order_key(v, orig_id0);
+                    p01 = (k01 > th1);
+                }
+            }
+            if (r1_ok) {
+                if (col0 < batch) {
+                    const float v = (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1;
+                    k10 = q6_lmhead_order_key(v, orig_id1);
+                    p10 = (k10 > th0);
+                }
+                if (col1 < batch) {
+                    const float v = (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
+                    k11 = q6_lmhead_order_key(v, orig_id1);
+                    p11 = (k11 > th1);
+                }
+            }
+
+            const uint32_t m00 = __ballot_sync(0xffffffffu, p00) & c_lane_mask;
+            const uint32_t m10 = __ballot_sync(0xffffffffu, p10) & c_lane_mask;
+            const uint32_t m01 = __ballot_sync(0xffffffffu, p01) & c_lane_mask;
+            const uint32_t m11 = __ballot_sync(0xffffffffu, p11) & c_lane_mask;
+            if ((m00 | m10) && col0 < batch) {
+                const uint32_t base = s_cnt[col0];
+                const uint32_t n00 = __popc(m00);
+                const uint32_t n10 = __popc(m10);
+                if (p00) s_cand[col0][base + __popc(m00 & lower_lane_mask)] = k00;
+                if (p10) s_cand[col0][base + n00 + __popc(m10 & lower_lane_mask)] = k10;
+                if (g == 0u) {
+                    const uint32_t nc = base + n00 + n10;
+                    s_cnt[col0] = nc;
+                    if (nc >= 112u) s_need_compact = 1u;
+                }
+            }
+            if ((m01 | m11) && col1 < batch) {
+                const uint32_t base = s_cnt[col1];
+                const uint32_t n01 = __popc(m01);
+                const uint32_t n11 = __popc(m11);
+                if (p01) s_cand[col1][base + __popc(m01 & lower_lane_mask)] = k01;
+                if (p11) s_cand[col1][base + n01 + __popc(m11 & lower_lane_mask)] = k11;
+                if (g == 0u) {
+                    const uint32_t nc = base + n01 + n11;
+                    s_cnt[col1] = nc;
+                    if (nc >= 112u) s_need_compact = 1u;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_need_compact) {
+            for (uint32_t b = 0u; b < batch; ++b) {
+                const uint32_t cnt = s_cnt[b];
+                if (cnt > top_k) {
+                    if (tid >= cnt) s_cand[b][tid] = 0ull;
+                    __syncthreads();
+                    bitonic_sort_128_desc_128t(s_cand[b], tid);
+                    if (tid == 0u) {
+                        s_cnt[b] = top_k;
+                        const uint64_t kth = s_cand[b][top_k - 1u];
+                        if (kth > s_thresh[b]) s_thresh[b] = kth;
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid == 0u) s_need_compact = 0u;
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t b = 0u; b < batch; ++b) {
+        const uint32_t cnt = s_cnt[b];
+        if (tid >= cnt) s_cand[b][tid] = 0ull;
+        __syncthreads();
+        bitonic_sort_128_desc_128t(s_cand[b], tid);
+        if (tid < top_k) {
+            cta_topk[(static_cast<size_t>(b) * out_stride_ctas + blockIdx.x) * top_k + tid] = s_cand[b][tid];
+        }
+        __syncthreads();
+    }
+}
+
+bool launch_q6_cluster_eval_tiles(const Q6ViewDev& wv,
+                                  bool permuted,
+                                  bool use_sh,
+                                  uint32_t num_ctas,
+                                  const int32_t* perm_to_vocab_dev,
+                                  const uint16_t* x_f16_dev,
+                                  const uint2* tiles_dev,
+                                  const uint32_t* n_tiles_dev,
+                                  const uint64_t* init_thresh_keys_dev,
+                                  const uint32_t* fallback_flag_dev,
+                                  uint64_t* cta_topk_dev,
+                                  uint32_t out_stride_ctas,
+                                  uint32_t batch,
+                                  uint32_t top_k,
+                                  cudaStream_t cs,
+                                  std::string& err) {
+    auto dispatch = [&](auto layout_tag, auto perm_tag, auto sh_tag) -> bool {
+        constexpr Q6LayoutKind L = decltype(layout_tag)::value;
+        constexpr bool P = decltype(perm_tag)::value;
+        constexpr bool SH = decltype(sh_tag)::value;
+        q6_cluster_eval_tiles_topk_kernel<L, P, SH><<<num_ctas, 128u, 0, cs>>>(
+            wv, perm_to_vocab_dev, x_f16_dev, tiles_dev, n_tiles_dev,
+            init_thresh_keys_dev, fallback_flag_dev, cta_topk_dev, out_stride_ctas, batch, top_k);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("q6_cluster_eval_tiles_topk_kernel: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    };
+    auto dispatch_p = [&](auto layout_tag) -> bool {
+        if (permuted && use_sh)  return dispatch(layout_tag, std::true_type{}, std::true_type{});
+        if (permuted && !use_sh) return dispatch(layout_tag, std::true_type{}, std::false_type{});
+        if (!permuted && use_sh) return dispatch(layout_tag, std::false_type{}, std::true_type{});
+        return dispatch(layout_tag, std::false_type{}, std::false_type{});
+    };
+    if (wv.layout == Q6LayoutKind::Raw)    return dispatch_p(std::integral_constant<Q6LayoutKind, Q6LayoutKind::Raw>{});
+    if (wv.layout == Q6LayoutKind::Hi4Lo2) return dispatch_p(std::integral_constant<Q6LayoutKind, Q6LayoutKind::Hi4Lo2>{});
+    return dispatch_p(std::integral_constant<Q6LayoutKind, Q6LayoutKind::Hi3Lo3>{});
+}
+
+uint64_t compute_q6_fingerprint(const Q6Matrix& w, cudaStream_t cs) {
+    if (w.rows == 0u || w.cols == 0u || w.row_scales == nullptr) return 0ull;
+    const uint32_t sample_n = (w.rows < 256u) ? w.rows : 256u;
+    std::vector<float> h_sc(sample_n, 0.0f);
+    if (cudaMemcpyAsync(h_sc.data(), w.row_scales, sample_n * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        cudaStreamSynchronize(cs) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0ull;
+    }
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(w.rows);
+    mix(w.cols);
+    for (float f : h_sc) {
+        uint32_t u = 0u;
+        std::memcpy(&u, &f, sizeof(u));
+        mix(u);
+    }
+    return h;
+}
+
+struct Q6ClusterFileHeader {
+    char magic[8];
+    uint32_t rows;
+    uint32_t cols;
+    uint32_t num_clusters;
+    uint32_t reserved;
+    uint64_t weight_fingerprint;
+};
+
+}  // namespace
+
+void q6_lmhead_cluster_free(Q6LmHeadClusterIndex& idx) {
+    if (idx.centroids_q8_dev)    { (void) cudaFree(idx.centroids_q8_dev);    idx.centroids_q8_dev = nullptr; }
+    if (idx.centroid_scales_dev) { (void) cudaFree(idx.centroid_scales_dev); idx.centroid_scales_dev = nullptr; }
+    if (idx.radii_dev)           { (void) cudaFree(idx.radii_dev);           idx.radii_dev = nullptr; }
+    if (idx.cluster_offsets_dev) { (void) cudaFree(idx.cluster_offsets_dev); idx.cluster_offsets_dev = nullptr; }
+    if (idx.perm_to_vocab_dev)   { (void) cudaFree(idx.perm_to_vocab_dev);   idx.perm_to_vocab_dev = nullptr; }
+    (void) cudaGetLastError();
+    idx.rows = 0u;
+    idx.cols = 0u;
+    idx.num_clusters = 0u;
+    idx.weight_fingerprint = 0ull;
+    idx.q6_permuted = false;
+}
+
+bool q6_lmhead_cluster_permute_inplace(Q6Matrix& w,
+                                       Q6LmHeadClusterIndex& idx,
+                                       void* stream,
+                                       std::string& err) {
+    if (!idx.valid() || w.rows != idx.rows || w.cols != idx.cols || w.blocks == nullptr || w.row_scales == nullptr) {
+        err = "q6_lmhead_cluster_permute_inplace: invalid matrix or index";
+        return false;
+    }
+    if (idx.q6_permuted) return true;
+    if (q6_is_bitplane(w)) {
+        err = "q6_lmhead_cluster_permute_inplace: cannot permute bitplane-repacked Q6Matrix in-place";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const size_t row_b = static_cast<size_t>(w.row_bytes());
+    const size_t total_b = static_cast<size_t>(w.data_bytes());
+    std::vector<int32_t> h_perm(w.rows);
+    std::vector<uint8_t> h_src(total_b);
+    std::vector<uint8_t> h_dst(total_b);
+    std::vector<float> h_sc_src(w.rows);
+    std::vector<float> h_sc_dst(w.rows);
+
+    cudaError_t ce = cudaMemcpyAsync(h_perm.data(), idx.perm_to_vocab_dev, w.rows * sizeof(int32_t), cudaMemcpyDeviceToHost, cs);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(h_src.data(), w.blocks, total_b, cudaMemcpyDeviceToHost, cs);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(h_sc_src.data(), w.row_scales, w.rows * sizeof(float), cudaMemcpyDeviceToHost, cs);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(cs);
+    if (ce != cudaSuccess) {
+        err = std::string("q6_lmhead_cluster_permute_inplace D2H: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    for (uint32_t p = 0u; p < w.rows; ++p) {
+        const uint32_t orig = static_cast<uint32_t>(h_perm[p]);
+        std::memcpy(h_dst.data() + static_cast<size_t>(p) * row_b, h_src.data() + static_cast<size_t>(orig) * row_b, row_b);
+        h_sc_dst[p] = h_sc_src[orig];
+    }
+    ce = cudaMemcpyAsync(w.blocks, h_dst.data(), total_b, cudaMemcpyHostToDevice, cs);
+    if (ce == cudaSuccess) ce = cudaMemcpyAsync(w.row_scales, h_sc_dst.data(), w.rows * sizeof(float), cudaMemcpyHostToDevice, cs);
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(cs);
+    if (ce != cudaSuccess) {
+        err = std::string("q6_lmhead_cluster_permute_inplace H2D: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    idx.q6_permuted = true;
+    return true;
+}
+
+bool q6_lmhead_cluster_build(Q6Matrix& w,
+                             uint32_t num_clusters,
+                             Q6LmHeadClusterIndex& out,
+                             void* stream,
+                             std::string& err,
+                             bool permute_inplace) {
+    q6_lmhead_cluster_free(out);
+    if (w.rows == 0u || w.cols == 0u || (w.cols & 1023u) != 0u || w.blocks == nullptr || w.row_scales == nullptr) {
+        err = "q6_lmhead_cluster_build: invalid Q6Matrix (requires cols % 1024 == 0)";
+        return false;
+    }
+    if (num_clusters == 0u) num_clusters = 4096u;
+    if (num_clusters > w.rows) num_clusters = w.rows;
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    const Q6ViewDev wv = make_q6_view(w);
+    const uint32_t V = w.rows;
+    const uint32_t H = w.cols;
+    const uint64_t fp = compute_q6_fingerprint(w, cs);
+
+    auto launch_dequant = [&](const int32_t* d_ids, uint32_t base_r, uint32_t nr, uint16_t* dst_f16, float* dst_n2) -> bool {
+        if (nr == 0u) return true;
+        if (wv.layout == Q6LayoutKind::Raw) {
+            q6_cluster_dequant_f16_kernel<Q6LayoutKind::Raw><<<nr, 128u, 0, cs>>>(wv, d_ids, base_r, nr, dst_f16, dst_n2);
+        } else if (wv.layout == Q6LayoutKind::Hi4Lo2) {
+            q6_cluster_dequant_f16_kernel<Q6LayoutKind::Hi4Lo2><<<nr, 128u, 0, cs>>>(wv, d_ids, base_r, nr, dst_f16, dst_n2);
+        } else {
+            q6_cluster_dequant_f16_kernel<Q6LayoutKind::Hi3Lo3><<<nr, 128u, 0, cs>>>(wv, d_ids, base_r, nr, dst_f16, dst_n2);
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("q6_cluster_dequant_f16_kernel: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return true;
+    };
+
+    // Fast 2-level hierarchical GPU L2 k-means (< 20 MiB temporary VRAM even for V=248K, H=2048!):
+    const uint32_t chunk_cap = (V < 4096u) ? V : 4096u;
+    const uint32_t c1 = (num_clusters <= 64u) ? num_clusters : 64u;
+    const uint32_t max_k_sub = (num_clusters <= 64u) ? c1 : 256u;
+
+    uint16_t* d_chunk_f16 = nullptr;
+    uint16_t* d_cent_f16 = nullptr;
+    float* d_cent_sum = nullptr;
+    float* d_cent_n2 = nullptr;
+    uint32_t* d_cent_cnt = nullptr;
+    uint32_t* d_assign = nullptr;
+    int32_t* d_row_ids = nullptr;
+
+    auto free_tmp = [&]() {
+        if (d_chunk_f16) (void) cudaFree(d_chunk_f16);
+        if (d_cent_f16)  (void) cudaFree(d_cent_f16);
+        if (d_cent_sum)  (void) cudaFree(d_cent_sum);
+        if (d_cent_n2)   (void) cudaFree(d_cent_n2);
+        if (d_cent_cnt)  (void) cudaFree(d_cent_cnt);
+        if (d_assign)    (void) cudaFree(d_assign);
+        if (d_row_ids)   (void) cudaFree(d_row_ids);
+        (void) cudaGetLastError();
+    };
+
+    if (cudaMalloc(&d_chunk_f16, static_cast<size_t>(chunk_cap) * H * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_cent_f16,  static_cast<size_t>(max_k_sub) * H * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&d_cent_sum,  static_cast<size_t>(max_k_sub) * H * sizeof(float))    != cudaSuccess ||
+        cudaMalloc(&d_cent_n2,   static_cast<size_t>(max_k_sub) * sizeof(float))        != cudaSuccess ||
+        cudaMalloc(&d_cent_cnt,  static_cast<size_t>(max_k_sub) * sizeof(uint32_t))     != cudaSuccess ||
+        cudaMalloc(&d_assign,    static_cast<size_t>(V) * sizeof(uint32_t))             != cudaSuccess ||
+        cudaMalloc(&d_row_ids,   static_cast<size_t>(V) * sizeof(int32_t))              != cudaSuccess) {
+        free_tmp();
+        err = "q6_lmhead_cluster_build: temporary GPU allocation failed";
+        return false;
+    }
+
+    // Helper: run `n_iters` Lloyd L2 k-means iterations on rows `d_ids[base .. base+n-1]` into `k` clusters.
+    auto run_kmeans = [&](const int32_t* d_ids, uint32_t base, uint32_t n, uint32_t k, uint32_t n_iters,
+                          std::vector<uint32_t>& h_assign_out) -> bool {
+        h_assign_out.assign(n, 0u);
+        if (k <= 1u || n <= 1u) return true;
+        if (k >= n) {
+            for (uint32_t i = 0u; i < n; ++i) h_assign_out[i] = i;
+            return true;
+        }
+        // Deterministic strided seed initialization across [0..n-1].
+        std::vector<int32_t> h_seed_idx(k);
+        if (d_ids == nullptr) {
+            for (uint32_t j = 0u; j < k; ++j) {
+                h_seed_idx[j] = static_cast<int32_t>(base + (static_cast<uint64_t>(j) * n) / k);
+            }
+        } else {
+            // Pull the subset IDs once for strided seeding.
+            std::vector<int32_t> h_sub(n);
+            if (cudaMemcpyAsync(h_sub.data(), d_ids + base, n * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+                cudaStreamSynchronize(cs) != cudaSuccess) {
+                err = "q6_lmhead_cluster_build: D2H subset ids failed";
+                return false;
+            }
+            for (uint32_t j = 0u; j < k; ++j) {
+                h_seed_idx[j] = h_sub[(static_cast<uint64_t>(j) * n) / k];
+            }
+        }
+        int32_t* d_seed_ids = nullptr;
+        if (cudaMalloc(&d_seed_ids, k * sizeof(int32_t)) != cudaSuccess) {
+            err = "q6_lmhead_cluster_build: seed ids malloc failed";
+            return false;
+        }
+        bool ok = (cudaMemcpyAsync(d_seed_ids, h_seed_idx.data(), k * sizeof(int32_t), cudaMemcpyHostToDevice, cs) == cudaSuccess) &&
+                  launch_dequant(d_seed_ids, 0u, k, d_cent_f16, d_cent_n2);
+        (void) cudaStreamSynchronize(cs);
+        (void) cudaFree(d_seed_ids);
+        if (!ok) return false;
+
+        for (uint32_t it = 0u; it < n_iters; ++it) {
+            if (it + 1u < n_iters) {
+                (void) cudaMemsetAsync(d_cent_sum, 0, static_cast<size_t>(k) * H * sizeof(float), cs);
+                (void) cudaMemsetAsync(d_cent_cnt, 0, static_cast<size_t>(k) * sizeof(uint32_t), cs);
+            }
+            for (uint32_t off = 0u; off < n; off += chunk_cap) {
+                const uint32_t cur = (n - off < chunk_cap) ? (n - off) : chunk_cap;
+                if (!launch_dequant(d_ids, base + off, cur, d_chunk_f16, nullptr)) return false;
+                q6_cluster_assign_l2_f16_tc_kernel<<<(cur + 15u) >> 4, 128u, 0, cs>>>(
+                    d_chunk_f16, d_cent_f16, d_cent_n2, cur, k, H, d_assign + off);
+                if (it + 1u < n_iters) {
+                    q6_cluster_accum_means_kernel<<<cur, 256u, 0, cs>>>(
+                        d_chunk_f16, d_assign + off, cur, H, d_cent_sum, d_cent_cnt);
+                }
+            }
+            if (it + 1u < n_iters) {
+                q6_cluster_finalize_means_kernel<<<k, 256u, 0, cs>>>(
+                    d_cent_sum, d_cent_cnt, k, H, d_cent_f16, d_cent_n2);
+            }
+        }
+        if (cudaMemcpyAsync(h_assign_out.data(), d_assign, n * sizeof(uint32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) {
+            err = "q6_lmhead_cluster_build: D2H assign failed";
+            return false;
+        }
+        return true;
+    };
+
+    // Level 1: cluster all V rows into c1 macro-clusters.
+    std::vector<uint32_t> h_l1_assign;
+    if (!run_kmeans(nullptr, 0u, V, c1, 6u, h_l1_assign)) {
+        free_tmp();
+        return false;
+    }
+
+    std::vector<uint32_t> h_perm_vocab(V);
+    std::vector<uint32_t> h_offsets(num_clusters + 1u, 0u);
+
+    if (num_clusters <= 64u) {
+        std::vector<uint32_t> cnts(num_clusters, 0u);
+        for (uint32_t r = 0u; r < V; ++r) cnts[h_l1_assign[r]]++;
+        for (uint32_t k = 0u; k < num_clusters; ++k) h_offsets[k + 1u] = h_offsets[k] + cnts[k];
+        std::vector<uint32_t> cur = h_offsets;
+        for (uint32_t r = 0u; r < V; ++r) h_perm_vocab[cur[h_l1_assign[r]]++] = r;
+    } else {
+        // Group rows by Level-1 macro-cluster.
+        std::vector<uint32_t> l1_cnt(c1, 0u);
+        for (uint32_t r = 0u; r < V; ++r) l1_cnt[h_l1_assign[r]]++;
+        std::vector<uint32_t> l1_off(c1 + 1u, 0u);
+        for (uint32_t m = 0u; m < c1; ++m) l1_off[m + 1u] = l1_off[m] + l1_cnt[m];
+        std::vector<int32_t> h_l1_rows(V);
+        std::vector<uint32_t> l1_cur = l1_off;
+        for (uint32_t r = 0u; r < V; ++r) h_l1_rows[l1_cur[h_l1_assign[r]]++] = static_cast<int32_t>(r);
+
+        if (cudaMemcpyAsync(d_row_ids, h_l1_rows.data(), V * sizeof(int32_t), cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            free_tmp();
+            err = "q6_lmhead_cluster_build: H2D l1 rows failed";
+            return false;
+        }
+
+        // Allocate sub-cluster counts k_sub[m] proportionally to l1_cnt[m], capped at max_k_sub and l1_cnt[m].
+        std::vector<uint32_t> k_sub(c1, 0u);
+        uint32_t assigned_k = 0u;
+        for (uint32_t m = 0u; m < c1; ++m) {
+            if (l1_cnt[m] == 0u) continue;
+            uint32_t km = static_cast<uint32_t>((static_cast<uint64_t>(num_clusters) * l1_cnt[m] + V / 2u) / V);
+            if (km < 1u) km = 1u;
+            if (km > l1_cnt[m]) km = l1_cnt[m];
+            if (km > max_k_sub) km = max_k_sub;
+            k_sub[m] = km;
+            assigned_k += km;
+        }
+        // Adjust sum(k_sub) to hit num_clusters exactly where capacity permits.
+        while (assigned_k < num_clusters) {
+            uint32_t best_m = c1;
+            double best_ratio = 0.0;
+            for (uint32_t m = 0u; m < c1; ++m) {
+                if (k_sub[m] < l1_cnt[m] && k_sub[m] < max_k_sub) {
+                    const double ratio = static_cast<double>(l1_cnt[m]) / static_cast<double>(k_sub[m] + 1u);
+                    if (ratio > best_ratio) { best_ratio = ratio; best_m = m; }
+                }
+            }
+            if (best_m == c1) break;
+            k_sub[best_m]++;
+            assigned_k++;
+        }
+        while (assigned_k > num_clusters) {
+            uint32_t best_m = c1;
+            double best_ratio = 1e30;
+            for (uint32_t m = 0u; m < c1; ++m) {
+                if (k_sub[m] > 1u) {
+                    const double ratio = static_cast<double>(l1_cnt[m]) / static_cast<double>(k_sub[m]);
+                    if (ratio < best_ratio) { best_ratio = ratio; best_m = m; }
+                }
+            }
+            if (best_m == c1) break;
+            k_sub[best_m]--;
+            assigned_k--;
+        }
+        num_clusters = assigned_k;
+        h_offsets.assign(num_clusters + 1u, 0u);
+
+        // Level 2: cluster each macro-cluster into k_sub[m] sub-clusters.
+        uint32_t global_cid = 0u;
+        uint32_t write_pos = 0u;
+        for (uint32_t m = 0u; m < c1; ++m) {
+            const uint32_t nm = l1_cnt[m];
+            const uint32_t km = k_sub[m];
+            if (nm == 0u || km == 0u) continue;
+            std::vector<uint32_t> sub_assign;
+            if (!run_kmeans(d_row_ids, l1_off[m], nm, km, 6u, sub_assign)) {
+                free_tmp();
+                return false;
+            }
+            std::vector<uint32_t> scnt(km, 0u);
+            for (uint32_t i = 0u; i < nm; ++i) scnt[sub_assign[i]]++;
+            std::vector<uint32_t> soff(km + 1u, write_pos);
+            for (uint32_t j = 0u; j < km; ++j) {
+                soff[j + 1u] = soff[j] + scnt[j];
+                h_offsets[global_cid + j + 1u] = soff[j + 1u];
+            }
+            std::vector<uint32_t> scur = soff;
+            for (uint32_t i = 0u; i < nm; ++i) {
+                h_perm_vocab[scur[sub_assign[i]]++] = static_cast<uint32_t>(h_l1_rows[l1_off[m] + i]);
+            }
+            write_pos += nm;
+            global_cid += km;
+        }
+    }
+    free_tmp();
+
+    // Allocate persistent index arrays in VRAM (~8-9 MiB for C=4096, H=2048, V=248K).
+    out.rows = V;
+    out.cols = H;
+    out.num_clusters = num_clusters;
+    out.weight_fingerprint = fp;
+    out.q6_permuted = false;
+
+    if (cudaMalloc(&out.centroids_q8_dev,    static_cast<size_t>(num_clusters) * H)                != cudaSuccess ||
+        cudaMalloc(&out.centroid_scales_dev, static_cast<size_t>(num_clusters) * sizeof(float))    != cudaSuccess ||
+        cudaMalloc(&out.radii_dev,           static_cast<size_t>(num_clusters) * sizeof(float))    != cudaSuccess ||
+        cudaMalloc(&out.cluster_offsets_dev, static_cast<size_t>(num_clusters + 1u) * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&out.perm_to_vocab_dev,   static_cast<size_t>(V) * sizeof(int32_t))             != cudaSuccess) {
+        q6_lmhead_cluster_free(out);
+        err = "q6_lmhead_cluster_build: persistent index VRAM allocation failed";
+        return false;
+    }
+
+    cudaError_t ce = cudaMemcpyAsync(out.cluster_offsets_dev, h_offsets.data(),
+                                     (num_clusters + 1u) * sizeof(uint32_t), cudaMemcpyHostToDevice, cs);
+    if (ce == cudaSuccess) {
+        ce = cudaMemcpyAsync(out.perm_to_vocab_dev, h_perm_vocab.data(),
+                             V * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
+    }
+    if (ce != cudaSuccess) {
+        q6_lmhead_cluster_free(out);
+        err = std::string("q6_lmhead_cluster_build H2D: ") + cudaGetErrorString(ce);
+        return false;
+    }
+
+    const size_t smem_bytes = static_cast<size_t>(H) * sizeof(float);
+    if (wv.layout == Q6LayoutKind::Raw) {
+        q6_cluster_build_q8_and_radii_kernel<Q6LayoutKind::Raw><<<num_clusters, 256u, smem_bytes, cs>>>(
+            wv, out.cluster_offsets_dev, out.perm_to_vocab_dev, num_clusters,
+            out.centroids_q8_dev, out.centroid_scales_dev, out.radii_dev);
+    } else if (wv.layout == Q6LayoutKind::Hi4Lo2) {
+        q6_cluster_build_q8_and_radii_kernel<Q6LayoutKind::Hi4Lo2><<<num_clusters, 256u, smem_bytes, cs>>>(
+            wv, out.cluster_offsets_dev, out.perm_to_vocab_dev, num_clusters,
+            out.centroids_q8_dev, out.centroid_scales_dev, out.radii_dev);
+    } else {
+        q6_cluster_build_q8_and_radii_kernel<Q6LayoutKind::Hi3Lo3><<<num_clusters, 256u, smem_bytes, cs>>>(
+            wv, out.cluster_offsets_dev, out.perm_to_vocab_dev, num_clusters,
+            out.centroids_q8_dev, out.centroid_scales_dev, out.radii_dev);
+    }
+    ce = cudaGetLastError();
+    if (ce == cudaSuccess) ce = cudaStreamSynchronize(cs);
+    if (ce != cudaSuccess) {
+        q6_lmhead_cluster_free(out);
+        err = std::string("q6_cluster_build_q8_and_radii_kernel: ") + cudaGetErrorString(ce);
+        return false;
+    }
+
+    if (permute_inplace) {
+        if (!q6_lmhead_cluster_permute_inplace(w, out, stream, err)) {
+            q6_lmhead_cluster_free(out);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool q6_lmhead_cluster_save(const Q6LmHeadClusterIndex& idx, const std::string& path, std::string& err) {
+    if (!idx.valid()) {
+        err = "q6_lmhead_cluster_save: invalid index";
+        return false;
+    }
+    const size_t q8_bytes = static_cast<size_t>(idx.num_clusters) * idx.cols;
+    const size_t f32_bytes = static_cast<size_t>(idx.num_clusters) * sizeof(float);
+    const size_t off_bytes = static_cast<size_t>(idx.num_clusters + 1u) * sizeof(uint32_t);
+    const size_t perm_bytes = static_cast<size_t>(idx.rows) * sizeof(int32_t);
+
+    std::vector<int8_t> h_q8(q8_bytes);
+    std::vector<float> h_sc(idx.num_clusters), h_rad(idx.num_clusters);
+    std::vector<uint32_t> h_off(idx.num_clusters + 1u);
+    std::vector<int32_t> h_perm(idx.rows);
+
+    if (cudaMemcpy(h_q8.data(), idx.centroids_q8_dev, q8_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_sc.data(), idx.centroid_scales_dev, f32_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_rad.data(), idx.radii_dev, f32_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_off.data(), idx.cluster_offsets_dev, off_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(h_perm.data(), idx.perm_to_vocab_dev, perm_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = "q6_lmhead_cluster_save: D2H copy failed";
+        return false;
+    }
+
+    Q6ClusterFileHeader hdr{};
+    std::memcpy(hdr.magic, "EXTCS01", 8);
+    hdr.rows = idx.rows;
+    hdr.cols = idx.cols;
+    hdr.num_clusters = idx.num_clusters;
+    hdr.weight_fingerprint = idx.weight_fingerprint;
+
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+        err = "q6_lmhead_cluster_save: cannot open file: " + path;
+        return false;
+    }
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(h_q8.data()), static_cast<std::streamsize>(q8_bytes));
+    ofs.write(reinterpret_cast<const char*>(h_sc.data()), static_cast<std::streamsize>(f32_bytes));
+    ofs.write(reinterpret_cast<const char*>(h_rad.data()), static_cast<std::streamsize>(f32_bytes));
+    ofs.write(reinterpret_cast<const char*>(h_off.data()), static_cast<std::streamsize>(off_bytes));
+    ofs.write(reinterpret_cast<const char*>(h_perm.data()), static_cast<std::streamsize>(perm_bytes));
+    if (!ofs.good()) {
+        err = "q6_lmhead_cluster_save: write error: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool q6_lmhead_cluster_load(const std::string& path, Q6LmHeadClusterIndex& out, std::string& err) {
+    q6_lmhead_cluster_free(out);
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        err = "q6_lmhead_cluster_load: cannot open file: " + path;
+        return false;
+    }
+    Q6ClusterFileHeader hdr{};
+    ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+    if (!ifs.good() || std::memcmp(hdr.magic, "EXTCS01", 8) != 0 ||
+        hdr.rows == 0u || hdr.cols == 0u || (hdr.cols & 1023u) != 0u || hdr.num_clusters == 0u) {
+        err = "q6_lmhead_cluster_load: invalid header: " + path;
+        return false;
+    }
+    const size_t q8_bytes = static_cast<size_t>(hdr.num_clusters) * hdr.cols;
+    const size_t f32_bytes = static_cast<size_t>(hdr.num_clusters) * sizeof(float);
+    const size_t off_bytes = static_cast<size_t>(hdr.num_clusters + 1u) * sizeof(uint32_t);
+    const size_t perm_bytes = static_cast<size_t>(hdr.rows) * sizeof(int32_t);
+
+    std::vector<int8_t> h_q8(q8_bytes);
+    std::vector<float> h_sc(hdr.num_clusters), h_rad(hdr.num_clusters);
+    std::vector<uint32_t> h_off(hdr.num_clusters + 1u);
+    std::vector<int32_t> h_perm(hdr.rows);
+    ifs.read(reinterpret_cast<char*>(h_q8.data()), static_cast<std::streamsize>(q8_bytes));
+    ifs.read(reinterpret_cast<char*>(h_sc.data()), static_cast<std::streamsize>(f32_bytes));
+    ifs.read(reinterpret_cast<char*>(h_rad.data()), static_cast<std::streamsize>(f32_bytes));
+    ifs.read(reinterpret_cast<char*>(h_off.data()), static_cast<std::streamsize>(off_bytes));
+    ifs.read(reinterpret_cast<char*>(h_perm.data()), static_cast<std::streamsize>(perm_bytes));
+    if (!ifs.good()) {
+        err = "q6_lmhead_cluster_load: truncated file: " + path;
+        return false;
+    }
+
+    out.rows = hdr.rows;
+    out.cols = hdr.cols;
+    out.num_clusters = hdr.num_clusters;
+    out.weight_fingerprint = hdr.weight_fingerprint;
+    out.q6_permuted = false;
+
+    if (cudaMalloc(&out.centroids_q8_dev, q8_bytes) != cudaSuccess ||
+        cudaMalloc(&out.centroid_scales_dev, f32_bytes) != cudaSuccess ||
+        cudaMalloc(&out.radii_dev, f32_bytes) != cudaSuccess ||
+        cudaMalloc(&out.cluster_offsets_dev, off_bytes) != cudaSuccess ||
+        cudaMalloc(&out.perm_to_vocab_dev, perm_bytes) != cudaSuccess) {
+        q6_lmhead_cluster_free(out);
+        err = "q6_lmhead_cluster_load: VRAM allocation failed";
+        return false;
+    }
+    if (cudaMemcpy(out.centroids_q8_dev, h_q8.data(), q8_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(out.centroid_scales_dev, h_sc.data(), f32_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(out.radii_dev, h_rad.data(), f32_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(out.cluster_offsets_dev, h_off.data(), off_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(out.perm_to_vocab_dev, h_perm.data(), perm_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        q6_lmhead_cluster_free(out);
+        err = "q6_lmhead_cluster_load: H2D copy failed";
+        return false;
+    }
+    return true;
+}
+
+uint64_t gemv_q6_lmhead_cluster_scratch_bytes(uint32_t rows,
+                                              uint32_t cols,
+                                              uint32_t num_clusters,
+                                              uint32_t max_batch,
+                                              uint32_t max_top_k) {
+    const uint32_t b = (max_batch > 8u) ? 8u : ((max_batch == 0u) ? 1u : max_batch);
+    const uint32_t k = (max_top_k > 64u) ? 64u : ((max_top_k == 0u) ? 1u : max_top_k);
+    const uint32_t max_tiles = num_clusters + ((rows + 15u) >> 4) + 16u;
+    auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+
+    uint64_t total = 0ull;
+    total += a256(static_cast<uint64_t>(b) * cols * sizeof(uint16_t));               // x_f16
+    total += a256(8ull * sizeof(float));                                             // x_l2
+    total += a256(static_cast<uint64_t>(b) * num_clusters * sizeof(float));          // cluster_ub
+    total += a256(static_cast<uint64_t>(num_clusters) * sizeof(float));              // norm_scores
+    total += a256(static_cast<uint64_t>((num_clusters + 31u) >> 5) * sizeof(uint32_t)); // seed_bitmap
+    total += a256(static_cast<uint64_t>(max_tiles) * sizeof(uint2));                 // seed_tiles
+    total += a256(static_cast<uint64_t>(max_tiles) * sizeof(uint2));                 // surv_tiles
+    total += a256(4ull * sizeof(uint32_t));                                          // counters (n_tiles_a, n_tiles_b, n_eval, fallback)
+    total += a256(8ull * sizeof(uint64_t));                                          // seed_kth_keys
+    total += a256(static_cast<uint64_t>(b) * k * sizeof(int32_t));                   // seed_ids
+    total += a256(static_cast<uint64_t>(b) * k * sizeof(float));                     // seed_vals
+    total += a256(105ull * b * k * sizeof(uint64_t));                                // cta_topk (104 CTAs + 1 seed slot)
+    return total;
+}
+
+bool gemv_q6_lmhead_clustered_topk_batch(const Q6Matrix& w,
+                                         const Q6LmHeadClusterIndex& idx,
+                                         const float* x_dev,
+                                         uint32_t batch,
+                                         uint32_t top_k,
+                                         void* scratch_dev,
+                                         int32_t* out_ids_dev,
+                                         float* out_vals_dev,
+                                         void* stream,
+                                         std::string& err,
+                                         uint32_t* out_eval_clusters_dev) {
+    if (batch == 0u || w.rows == 0u) return true;
+    if (top_k == 0u || top_k > 64u || (w.cols & 1023u) != 0u || !scratch_dev || !out_ids_dev || !out_vals_dev) {
+        err = "gemv_q6_lmhead_clustered_topk_batch: invalid args";
+        return false;
+    }
+    if (!lmhead_cluster_enabled() || !idx.valid() || idx.rows != w.rows || idx.cols != w.cols ||
+        detail::sm61_device() || w.bf16_ref != nullptr) {
+        if (idx.q6_permuted) {
+            err = "gemv_q6_lmhead_clustered_topk_batch: cannot fallback to unpermuted path on permuted Q6Matrix";
+            return false;
+        }
+        for (uint32_t off = 0u; off < batch; off += 8u) {
+            const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+            if (!gemv_q6_lmhead_topk_batch(w, x_dev + static_cast<size_t>(off) * w.cols, b, top_k,
+                                           scratch_dev,
+                                           out_ids_dev + static_cast<size_t>(off) * top_k,
+                                           out_vals_dev + static_cast<size_t>(off) * top_k,
+                                           stream, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    const Q6ViewDev wv = make_q6_view(w);
+    const uint32_t C = idx.num_clusters;
+    const uint32_t max_tiles = C + ((w.rows + 15u) >> 4) + 16u;
+    const uint32_t num_ctas = (((w.rows + 15u) >> 4) < 104u) ? ((w.rows + 15u) >> 4) : 104u;
+    const uint32_t seed_budget = (C < 128u) ? C : 128u;
+    const bool use_sh = stream_hints_enabled();
+    auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+
+    for (uint32_t off = 0u; off < batch; off += 8u) {
+        const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+        const float* xb = x_dev + static_cast<size_t>(off) * w.cols;
+        int32_t* ids_b = out_ids_dev + static_cast<size_t>(off) * top_k;
+        float* vals_b = out_vals_dev + static_cast<size_t>(off) * top_k;
+
+        auto* base = static_cast<uint8_t*>(scratch_dev);
+        uint64_t pos = 0ull;
+        auto* x_f16 = reinterpret_cast<uint16_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>(b) * w.cols * sizeof(uint16_t));
+        auto* x_l2 = reinterpret_cast<float*>(base + pos);
+        pos += a256(8ull * sizeof(float));
+        auto* cluster_ub = reinterpret_cast<float*>(base + pos);
+        pos += a256(static_cast<uint64_t>(b) * C * sizeof(float));
+        auto* norm_scores = reinterpret_cast<float*>(base + pos);
+        pos += a256(static_cast<uint64_t>(C) * sizeof(float));
+        auto* seed_bitmap = reinterpret_cast<uint32_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>((C + 31u) >> 5) * sizeof(uint32_t));
+        auto* seed_tiles = reinterpret_cast<uint2*>(base + pos);
+        pos += a256(static_cast<uint64_t>(max_tiles) * sizeof(uint2));
+        auto* surv_tiles = reinterpret_cast<uint2*>(base + pos);
+        pos += a256(static_cast<uint64_t>(max_tiles) * sizeof(uint2));
+        auto* counters = reinterpret_cast<uint32_t*>(base + pos);
+        pos += a256(4ull * sizeof(uint32_t));
+        uint32_t* n_tiles_a = counters + 0u;
+        uint32_t* n_tiles_b = counters + 1u;
+        uint32_t* n_eval_cl = counters + 2u;
+        uint32_t* fallback_flag = counters + 3u;
+        auto* seed_kth_keys = reinterpret_cast<uint64_t*>(base + pos);
+        pos += a256(8ull * sizeof(uint64_t));
+        auto* seed_ids = reinterpret_cast<int32_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>(b) * top_k * sizeof(int32_t));
+        auto* seed_vals = reinterpret_cast<float*>(base + pos);
+        pos += a256(static_cast<uint64_t>(b) * top_k * sizeof(float));
+        auto* cta_topk = reinterpret_cast<uint64_t*>(base + pos);
+
+        // Stage 0: Convert x -> x_f16 (bit-exact) + ||x_f16||_2.
+        q6_cluster_prep_x_kernel<<<b, 256u, 0, cs>>>(
+            xb, x_f16, x_l2, n_tiles_a, n_tiles_b, n_eval_cl, fallback_flag, w.cols);
+
+        // Stage 1: Score all C Q8 centroids -> exact upper bounds U_k(b).
+        const uint32_t c_grid = (C + 15u) >> 4;
+        if (use_sh) {
+            q6_cluster_stage1_centroids_kernel<true><<<c_grid, 128u, 0, cs>>>(
+                idx.centroids_q8_dev, idx.centroid_scales_dev, idx.radii_dev,
+                x_f16, x_l2, cluster_ub, b, C, w.cols);
+        } else {
+            q6_cluster_stage1_centroids_kernel<false><<<c_grid, 128u, 0, cs>>>(
+                idx.centroids_q8_dev, idx.centroid_scales_dev, idx.radii_dev,
+                x_f16, x_l2, cluster_ub, b, C, w.cols);
+        }
+
+        // Select top-S seed clusters (S <= 128) -> seed_tiles[].
+        q6_cluster_select_budget_kernel<<<1u, 256u, 0, cs>>>(
+            cluster_ub, idx.cluster_offsets_dev, b, C, seed_budget,
+            norm_scores, seed_bitmap, seed_tiles, n_tiles_a, n_eval_cl);
+
+        // Stage 2A: Exact Q6 GEMV on seed clusters -> exact L_K(b) lower bounds!
+        if (!launch_q6_cluster_eval_tiles(wv, idx.q6_permuted, use_sh, num_ctas,
+                                          idx.perm_to_vocab_dev, x_f16, seed_tiles, n_tiles_a,
+                                          nullptr, nullptr, cta_topk, num_ctas, b, top_k, cs, err)) {
+            return false;
+        }
+        gemv_q6_lmhead_topk_finalize_kernel<<<b, 256u, 0, cs>>>(cta_topk, num_ctas, top_k, seed_ids, seed_vals);
+
+        // Exact Cauchy-Schwarz pruning + 55% safety fallback check.
+        q6_cluster_prune_kernel<<<1u, 256u, 0, cs>>>(
+            cluster_ub, idx.cluster_offsets_dev, seed_bitmap, seed_ids, seed_vals,
+            b, top_k, w.rows, C, num_ctas, cta_topk, seed_kth_keys,
+            surv_tiles, n_tiles_b, n_eval_cl, fallback_flag);
+
+        // Stage 2B: Exact Q6 GEMV on surviving clusters (or automatic full fallback if > 55%) + merge with seed slot!
+        if (!launch_q6_cluster_eval_tiles(wv, idx.q6_permuted, use_sh, num_ctas,
+                                          idx.perm_to_vocab_dev, x_f16, surv_tiles, n_tiles_b,
+                                          seed_kth_keys, fallback_flag, cta_topk, num_ctas + 1u, b, top_k, cs, err)) {
+            return false;
+        }
+        gemv_q6_lmhead_topk_finalize_kernel<<<b, 256u, 0, cs>>>(cta_topk, num_ctas + 1u, top_k, ids_b, vals_b);
+
+        if (out_eval_clusters_dev != nullptr && off == 0u) {
+            const cudaError_t mc = cudaMemcpyAsync(out_eval_clusters_dev, n_eval_cl, sizeof(uint32_t),
+                                                   cudaMemcpyDeviceToDevice, cs);
+            if (mc != cudaSuccess) {
+                err = std::string("gemv_q6_lmhead_clustered_topk_batch telemetry copy: ") + cudaGetErrorString(mc);
+                return false;
+            }
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("gemv_q6_lmhead_clustered_topk_batch: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool gemv_q6_draft_specvocab_topk_batch(const Q6Matrix& w,
+                                        const Q6LmHeadClusterIndex& idx,
+                                        const float* x_dev,
+                                        uint32_t batch,
+                                        uint32_t top_k,
+                                        void* scratch_dev,
+                                        int32_t* out_ids_dev,
+                                        float* out_vals_dev,
+                                        void* stream,
+                                        std::string& err,
+                                        float keep_ratio,
+                                        uint32_t* out_eval_clusters_dev) {
+    if (batch == 0u || w.rows == 0u) return true;
+    if (top_k == 0u || top_k > 64u || (w.cols & 1023u) != 0u || !scratch_dev || !out_ids_dev || !out_vals_dev) {
+        err = "gemv_q6_draft_specvocab_topk_batch: invalid args";
+        return false;
+    }
+    if (!lmhead_cluster_enabled() || !idx.valid() || idx.rows != w.rows || idx.cols != w.cols ||
+        detail::sm61_device() || w.bf16_ref != nullptr) {
+        if (idx.q6_permuted) {
+            err = "gemv_q6_draft_specvocab_topk_batch: cannot fallback to unpermuted path on permuted Q6Matrix";
+            return false;
+        }
+        for (uint32_t off = 0u; off < batch; off += 8u) {
+            const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+            if (!gemv_q6_lmhead_topk_batch(w, x_dev + static_cast<size_t>(off) * w.cols, b, top_k,
+                                           scratch_dev,
+                                           out_ids_dev + static_cast<size_t>(off) * top_k,
+                                           out_vals_dev + static_cast<size_t>(off) * top_k,
+                                           stream, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    auto cs = static_cast<cudaStream_t>(stream);
+    const Q6ViewDev wv = make_q6_view(w);
+    const uint32_t C = idx.num_clusters;
+    const uint32_t max_tiles = C + ((w.rows + 15u) >> 4) + 16u;
+    const uint32_t num_ctas = (((w.rows + 15u) >> 4) < 104u) ? ((w.rows + 15u) >> 4) : 104u;
+    if (keep_ratio < 0.01f) keep_ratio = 0.01f;
+    if (keep_ratio > 1.0f) keep_ratio = 1.0f;
+    uint32_t budget = static_cast<uint32_t>(std::ceil(static_cast<double>(C) * static_cast<double>(keep_ratio)));
+    if (budget < 1u) budget = 1u;
+    if (budget > C) budget = C;
+    const bool use_sh = stream_hints_enabled();
+    auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+
+    for (uint32_t off = 0u; off < batch; off += 8u) {
+        const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
+        const float* xb = x_dev + static_cast<size_t>(off) * w.cols;
+        int32_t* ids_b = out_ids_dev + static_cast<size_t>(off) * top_k;
+        float* vals_b = out_vals_dev + static_cast<size_t>(off) * top_k;
+
+        auto* base = static_cast<uint8_t*>(scratch_dev);
+        uint64_t pos = 0ull;
+        auto* x_f16 = reinterpret_cast<uint16_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>(b) * w.cols * sizeof(uint16_t));
+        auto* x_l2 = reinterpret_cast<float*>(base + pos);
+        pos += a256(8ull * sizeof(float));
+        auto* cluster_ub = reinterpret_cast<float*>(base + pos);
+        pos += a256(static_cast<uint64_t>(b) * C * sizeof(float));
+        auto* norm_scores = reinterpret_cast<float*>(base + pos);
+        pos += a256(static_cast<uint64_t>(C) * sizeof(float));
+        auto* seed_bitmap = reinterpret_cast<uint32_t*>(base + pos);
+        pos += a256(static_cast<uint64_t>((C + 31u) >> 5) * sizeof(uint32_t));
+        auto* sel_tiles = reinterpret_cast<uint2*>(base + pos);
+        pos += a256(static_cast<uint64_t>(max_tiles) * sizeof(uint2));
+        pos += a256(static_cast<uint64_t>(max_tiles) * sizeof(uint2));  // skip surv_tiles
+        auto* counters = reinterpret_cast<uint32_t*>(base + pos);
+        pos += a256(4ull * sizeof(uint32_t));
+        uint32_t* n_tiles_a = counters + 0u;
+        uint32_t* n_tiles_b = counters + 1u;
+        uint32_t* n_eval_cl = counters + 2u;
+        uint32_t* fallback_flag = counters + 3u;
+        pos += a256(8ull * sizeof(uint64_t));
+        pos += a256(static_cast<uint64_t>(b) * top_k * sizeof(int32_t));
+        pos += a256(static_cast<uint64_t>(b) * top_k * sizeof(float));
+        auto* cta_topk = reinterpret_cast<uint64_t*>(base + pos);
+
+        q6_cluster_prep_x_kernel<<<b, 256u, 0, cs>>>(
+            xb, x_f16, x_l2, n_tiles_a, n_tiles_b, n_eval_cl, fallback_flag, w.cols);
+
+        const uint32_t c_grid = (C + 15u) >> 4;
+        if (use_sh) {
+            q6_cluster_stage1_centroids_kernel<true><<<c_grid, 128u, 0, cs>>>(
+                idx.centroids_q8_dev, idx.centroid_scales_dev, idx.radii_dev,
+                x_f16, x_l2, cluster_ub, b, C, w.cols);
+        } else {
+            q6_cluster_stage1_centroids_kernel<false><<<c_grid, 128u, 0, cs>>>(
+                idx.centroids_q8_dev, idx.centroid_scales_dev, idx.radii_dev,
+                x_f16, x_l2, cluster_ub, b, C, w.cols);
+        }
+
+        // Select top `keep_ratio` (~15% -> ~614) clusters and score ONLY those exact Q6 rows!
+        q6_cluster_select_budget_kernel<<<1u, 256u, 0, cs>>>(
+            cluster_ub, idx.cluster_offsets_dev, b, C, budget,
+            norm_scores, seed_bitmap, sel_tiles, n_tiles_a, n_eval_cl);
+
+        if (!launch_q6_cluster_eval_tiles(wv, idx.q6_permuted, use_sh, num_ctas,
+                                          idx.perm_to_vocab_dev, x_f16, sel_tiles, n_tiles_a,
+                                          nullptr, nullptr, cta_topk, num_ctas, b, top_k, cs, err)) {
+            return false;
+        }
+        gemv_q6_lmhead_topk_finalize_kernel<<<b, 256u, 0, cs>>>(cta_topk, num_ctas, top_k, ids_b, vals_b);
+
+        if (out_eval_clusters_dev != nullptr && off == 0u) {
+            const cudaError_t mc = cudaMemcpyAsync(out_eval_clusters_dev, n_eval_cl, sizeof(uint32_t),
+                                                   cudaMemcpyDeviceToDevice, cs);
+            if (mc != cudaSuccess) {
+                err = std::string("gemv_q6_draft_specvocab_topk_batch telemetry copy: ") + cudaGetErrorString(mc);
+                return false;
+            }
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("gemv_q6_draft_specvocab_topk_batch: ") + cudaGetErrorString(e);
             return false;
         }
     }
