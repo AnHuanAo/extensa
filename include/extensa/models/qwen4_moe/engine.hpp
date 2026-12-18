@@ -761,6 +761,7 @@ private:
     int32_t pos_{0};
     int32_t rope_delta_{0};
     bool has_multimodal_history_{false};
+    std::vector<ImageSpanKey> history_image_spans_;
     int32_t prev_tok1_{-1};
     int32_t prev_tok2_{-1};
     std::vector<int32_t> history_tokens_;
@@ -806,11 +807,28 @@ private:
                                  uint32_t min_len_exclusive,
                                  uint32_t& out_restored_tokens,
                                  std::string& err);
+    bool save_multimodal_checkpoint_entry(std::string& err);
+    PrefixCheckpoint* find_longest_multimodal_checkpoint(const std::vector<int32_t>& prompt,
+                                                         const std::vector<ImageSpanKey>& prompt_spans,
+                                                         bool allow_exact = false);
     static constexpr uint32_t kMaxCheckpoints = 64;
+    static constexpr uint32_t kMaxMultimodalCheckpoints = 4;
+    static constexpr uint32_t kMaxVisionEmbCacheEntries = 8;
     static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
     static constexpr uint32_t kLazyStreamMinNewTokens = 16384u;
     static constexpr int64_t kLazyStreamMinIntervalSec = 60;
+    struct VisionEmbCacheEntry {
+        ImageGridTHW grid;
+        uint64_t hash_lo{0};
+        uint64_t hash_hi{0};
+        uint32_t token_count{0};
+        std::vector<uint16_t> embeddings_bf16;
+        uint64_t last_used_seq{0};
+    };
     RadixPrefixCache radix_cache_;
+    std::vector<std::unique_ptr<PrefixCheckpoint>> multimodal_checkpoints_;
+    std::vector<VisionEmbCacheEntry> vision_emb_cache_;
+    uint64_t vision_emb_lru_seq_{0};
     DiskPrefixCache disk_cache_;
     PrefixLogitCache prefix_logit_cache_{kMaxCheckpoints};
     std::string disk_cache_dir_;

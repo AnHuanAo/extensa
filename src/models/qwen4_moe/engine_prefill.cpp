@@ -3936,6 +3936,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     // 2. Auto-park the current live chat into the Radix Tree before switching away (~1-5 ms with KV page dedup!)
     if (!has_multimodal_history_ && history_tokens_.size() >= 16u) {
         if (!save_checkpoint_entry(err)) return false;
+    } else if (has_multimodal_history_ && history_tokens_.size() >= 16u) {
+        if (!save_multimodal_checkpoint_entry(err)) return false;
     }
 
     // 3a. Wave 2 Exact-Retry Radix RAM / Disk Hit (<5 ms TTFT, 0 prefill, bit-exact 0.00e+00 logits!)
@@ -4268,6 +4270,13 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         return false;
     }
 
+    bool mm_cache_on = true;
+    if (const char* env_mm = std::getenv("EXTENSA_MULTIMODAL_CACHE")) {
+        if (std::string(env_mm) == "0" || std::string(env_mm) == "false" || std::string(env_mm) == "off") {
+            mm_cache_on = false;
+        }
+    }
+
     // Compute a safe per-image max_pixels cap fitting BOTH max_ctx_ and available borrowed VRAM.
     const auto& vcfg = vision_.config();
     const uint64_t ms = vcfg.spatial_merge_size;
@@ -4292,26 +4301,6 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         grids[i] = preproc[i].grid;
     }
 
-    // Opt-in async Intel NPU Vision (EXTENSA_NPU_VISION=1): launch ViT immediately on /dev/accel/accel0
-    // with 0 MiB VRAM borrowed while the CPU + RTX 5060 concurrently expand pads, compute 3D mRoPE,
-    // restore prefix cache, and prefill pure-text prefix tokens before the first image!
-    const bool launch_npu_async = vision_.can_encode_on_npu(preproc);
-    VisionEmbeddingBatch vbatch;
-    NpuVisionStats npu_stats{};
-    std::string npu_err;
-    const auto tv0 = std::chrono::steady_clock::now();
-    struct NpuAsyncGuard {
-        std::future<bool> fut;
-        ~NpuAsyncGuard() {
-            if (fut.valid()) fut.wait();
-        }
-    } npu_async;
-    if (launch_npu_async) {
-        npu_async.fut = std::async(std::launch::async, [&]() {
-            return vision_.encode_images_npu(preproc, vbatch, &npu_stats, npu_err);
-        });
-    }
-
     out_expanded_ids = unexpanded_prompt_ids;
     if (!expand_image_pads(out_expanded_ids, grids, vcfg, err)) return false;
     if (out_expanded_ids.empty() || out_expanded_ids.size() >= max_ctx_) {
@@ -4324,15 +4313,42 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     int32_t rope_delta = 0;
     if (!compute_mrope_positions(out_expanded_ids, grids, vcfg, full_pos3d, rope_delta, err)) return false;
 
-    if (!launch_npu_async) {
-        // Default path: encode all images on GPU using borrowed tail slots (zero permanent VRAM impact!)
-        if (!encode_images(preproc, vbatch, err)) return false;
-        const double tv_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
-        std::fprintf(stderr, "[extensa] vision: %zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
-                     images.size(), vbatch.total_tokens, tv_sec);
+    // Build deterministic 128-bit content-addressed spans for every image in `out_expanded_ids`.
+    // Hashing post-preprocess `preproc[i]` ensures any resolution/max_px_cap change invalidates cleanly.
+    std::vector<ImageSpanKey> cur_spans;
+    cur_spans.reserve(images.size());
+    {
+        size_t scan = 0u;
+        for (size_t i = 0; i < images.size(); ++i) {
+            const uint32_t cnt = grids[i].merged_tokens(vcfg.spatial_merge_size);
+            while (scan < out_expanded_ids.size() && out_expanded_ids[scan] != vcfg.image_token_id) ++scan;
+            if (scan + cnt > out_expanded_ids.size()) {
+                err = "expanded image token span out of bounds";
+                return false;
+            }
+            FastHash64 h1(0x9E3779B97F4A7C15ull);
+            FastHash64 h2(0xD1B54A32D192ED03ull);
+            h1.update_pod(grids[i].t);
+            h1.update_pod(grids[i].h);
+            h1.update_pod(grids[i].w);
+            h2.update_pod(grids[i].t);
+            h2.update_pod(grids[i].h);
+            h2.update_pod(grids[i].w);
+            if (!preproc[i].patches.empty()) {
+                const size_t pbytes = preproc[i].patches.size() * sizeof(float);
+                h1.update(preproc[i].patches.data(), pbytes);
+                h2.update(preproc[i].patches.data(), pbytes);
+            }
+            ImageSpanKey sp;
+            sp.start_pos = static_cast<uint32_t>(scan);
+            sp.token_count = cnt;
+            sp.hash_lo = h1.finish();
+            sp.hash_hi = h2.finish();
+            cur_spans.push_back(sp);
+            scan += cnt;
+        }
     }
 
-    // Only reuse pure-text prefix strictly before the first vision token (never cache across image pads!).
     size_t first_vision_idx = out_expanded_ids.size();
     for (size_t i = 0; i < out_expanded_ids.size(); ++i) {
         if (out_expanded_ids[i] == vcfg.vision_start_token_id || out_expanded_ids[i] == vcfg.image_token_id) {
@@ -4341,103 +4357,265 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         }
     }
 
-    // Park prior text-only chat if any
-    if (!has_multimodal_history_ && history_tokens_.size() >= 16u) {
-        if (!save_checkpoint_entry(err)) return false;
-    }
+    // 1. Prefix-cache lookup BEFORE touching NPU/GPU vision (skips vision completely for cached images!).
+    size_t start_off = 0u;
+    if (mm_cache_on && has_multimodal_history_ && !history_tokens_.empty() &&
+        history_tokens_.size() < out_expanded_ids.size() &&
+        std::equal(history_tokens_.begin(), history_tokens_.end(), out_expanded_ids.begin()) &&
+        image_spans_match_prefix(history_image_spans_, cur_spans, history_tokens_.size())) {
+        // Direct live multimodal continuation: 0 ms restore, 0 ms vision for cached images!
+        start_off = history_tokens_.size();
+        out_cached_tokens = static_cast<uint32_t>(start_off);
+        radix_cache_.record_hit(out_cached_tokens);
+    } else if (!has_multimodal_history_ && !history_tokens_.empty() &&
+               history_tokens_.size() <= first_vision_idx &&
+               std::equal(history_tokens_.begin(), history_tokens_.end(), out_expanded_ids.begin())) {
+        // Direct live pure-text continuation right up to the first image!
+        start_off = history_tokens_.size();
+        out_cached_tokens = static_cast<uint32_t>(start_off);
+        radix_cache_.record_hit(out_cached_tokens);
+    } else {
+        // Park active live state (text or multimodal) before restoring another prefix.
+        if (!has_multimodal_history_ && history_tokens_.size() >= 16u) {
+            if (!save_checkpoint_entry(err)) return false;
+        } else if (mm_cache_on && has_multimodal_history_ && history_tokens_.size() >= 16u) {
+            if (!save_multimodal_checkpoint_entry(err)) return false;
+        }
 
-    size_t start_off = 0;
-    if (first_vision_idx > 0) {
-        std::vector<int32_t> text_prefix(out_expanded_ids.begin(),
-                                         out_expanded_ids.begin() + static_cast<ptrdiff_t>(first_vision_idx));
-        if (!has_multimodal_history_ && !history_tokens_.empty() && history_tokens_.size() <= first_vision_idx &&
-            std::equal(history_tokens_.begin(), history_tokens_.end(), text_prefix.begin())) {
-            start_off = history_tokens_.size();
+        PrefixCheckpoint* mm_best =
+            mm_cache_on ? find_longest_multimodal_checkpoint(out_expanded_ids, cur_spans, /*allow_exact=*/false)
+                        : nullptr;
+        std::vector<int32_t> text_prefix;
+        PrefixCheckpoint* text_best = nullptr;
+        if (first_vision_idx > 0u) {
+            text_prefix.assign(out_expanded_ids.begin(),
+                               out_expanded_ids.begin() + static_cast<ptrdiff_t>(first_vision_idx));
+            text_best = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true);
+        }
+
+        const uint32_t mm_len = mm_best ? static_cast<uint32_t>(mm_best->tokens.size()) : 0u;
+        const uint32_t text_len = text_best ? static_cast<uint32_t>(text_best->tokens.size()) : 0u;
+        const uint32_t best_ram_len = std::max(mm_len, text_len);
+
+        uint32_t disk_toks = 0u;
+        err.clear();
+        if (!text_prefix.empty() && mm_len < first_vision_idx &&
+            try_restore_disk_prefix(text_prefix, /*allow_exact=*/true, best_ram_len, disk_toks, err)) {
+            start_off = disk_toks;
+            out_cached_tokens = disk_toks;
+            radix_cache_.record_hit(out_cached_tokens);
+        } else if (!err.empty()) {
+            return false;
+        } else if (mm_best && mm_len >= text_len) {
+            if (!restore_checkpoint_entry(*mm_best, err)) return false;
+            start_off = mm_best->tokens.size();
+            out_cached_tokens = static_cast<uint32_t>(start_off);
+            radix_cache_.record_hit(out_cached_tokens);
+        } else if (text_best) {
+            if (!restore_checkpoint_entry(*text_best, err)) return false;
+            start_off = text_best->tokens.size();
             out_cached_tokens = static_cast<uint32_t>(start_off);
             radix_cache_.record_hit(out_cached_tokens);
         } else {
-            PrefixCheckpoint* best = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true);
-            const uint32_t ram_len = best ? static_cast<uint32_t>(best->tokens.size()) : 0u;
-            uint32_t disk_toks = 0u;
-            err.clear();
-            if (try_restore_disk_prefix(text_prefix, /*allow_exact=*/true, ram_len, disk_toks, err)) {
-                start_off = disk_toks;
-                out_cached_tokens = disk_toks;
-                radix_cache_.record_hit(out_cached_tokens);
-            } else if (!err.empty()) {
-                return false;
-            } else if (best) {
-                if (!restore_checkpoint_entry(*best, err)) return false;
-                start_off = best->tokens.size();
-                out_cached_tokens = static_cast<uint32_t>(start_off);
-                radix_cache_.record_hit(out_cached_tokens);
-            } else {
-                radix_cache_.record_miss();
-                if (!reset(err)) return false;
-                if (sys_prefix_hint >= 8u && sys_prefix_hint <= first_vision_idx) {
-                    if (!forward_batch(out_expanded_ids.data(), sys_prefix_hint, /*compute_last_logits=*/false,
-                                       err, cancel, out_cancelled)) {
-                        return false;
-                    }
-                    if (!save_checkpoint_entry(err)) return false;
-                    start_off = sys_prefix_hint;
+            radix_cache_.record_miss();
+            if (!reset(err)) return false;
+            if (sys_prefix_hint >= 8u && sys_prefix_hint < first_vision_idx) {
+                if (!forward_batch(out_expanded_ids.data(), sys_prefix_hint, /*compute_last_logits=*/false,
+                                   err, cancel, out_cancelled)) {
+                    return false;
+                }
+                if (!save_checkpoint_entry(err)) return false;
+                start_off = sys_prefix_hint;
+            }
+        }
+    }
+
+    // 2. Identify only the images strictly at/after `start_off`, and check RAM embedding LRU cache!
+    std::vector<size_t> needed_indices;
+    std::vector<size_t> miss_indices;
+    std::vector<const VisionEmbCacheEntry*> cached_emb_ptrs(images.size(), nullptr);
+    uint32_t needed_vision_tokens = 0u;
+    for (size_t i = 0; i < cur_spans.size(); ++i) {
+        if (cur_spans[i].start_pos < start_off) continue;
+        needed_indices.push_back(i);
+        needed_vision_tokens += cur_spans[i].token_count;
+        const VisionEmbCacheEntry* hit = nullptr;
+        if (mm_cache_on) {
+            for (auto& e : vision_emb_cache_) {
+                if (e.grid.t == grids[i].t && e.grid.h == grids[i].h && e.grid.w == grids[i].w &&
+                    e.hash_lo == cur_spans[i].hash_lo && e.hash_hi == cur_spans[i].hash_hi &&
+                    e.token_count == cur_spans[i].token_count) {
+                    e.last_used_seq = ++vision_emb_lru_seq_;
+                    hit = &e;
+                    break;
                 }
             }
         }
-    } else {
-        radix_cache_.record_miss();
-        if (!reset(err)) return false;
+        if (hit) {
+            cached_emb_ptrs[i] = hit;
+        } else {
+            miss_indices.push_back(i);
+        }
     }
 
-    // While NPU encodes the image(s) with 0 MiB VRAM borrowed, overlap pure-text prefix mega-batch prefill
-    // on the RTX 5060 for any uncached pure-text prefix >= gpu_prefill_min before the first vision token!
-    if (launch_npu_async && first_vision_idx > start_off) {
-        uint32_t gpu_prefill_min = 96u;
-        if (const char* env_m = std::getenv("EXTENSA_GPU_PREFILL_MIN")) {
-            const int v = std::atoi(env_m);
-            gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
+    std::vector<PreprocessedImage> miss_preproc;
+    miss_preproc.reserve(miss_indices.size());
+    for (size_t idx : miss_indices) miss_preproc.push_back(preproc[idx]);
+
+    // Launch async Intel NPU Vision ONLY for uncached images (0 ms when all images are already cached!).
+    const bool launch_npu_async = !miss_preproc.empty() && vision_.can_encode_on_npu(miss_preproc);
+    VisionEmbeddingBatch miss_vbatch;
+    NpuVisionStats npu_stats{};
+    std::string npu_err;
+    const auto tv0 = std::chrono::steady_clock::now();
+    struct NpuAsyncGuard {
+        std::future<bool> fut;
+        ~NpuAsyncGuard() {
+            if (fut.valid()) fut.wait();
         }
+    } npu_async;
+    if (launch_npu_async) {
+        npu_async.fut = std::async(std::launch::async, [&]() {
+            return vision_.encode_images_npu(miss_preproc, miss_vbatch, &npu_stats, npu_err);
+        });
+    }
+
+    // 3. Prefill any remaining pure-text prefix before `first_vision_idx` (overlapping async NPU when active)
+    // and checkpoint at `first_vision_idx` so pre-image conversation history is NEVER lost on thinking switches!
+    if (first_vision_idx > start_off) {
         const size_t text_rem = first_vision_idx - start_off;
-        if (text_rem >= gpu_prefill_min) {
-            if (!forward_batch(out_expanded_ids.data() + start_off, static_cast<uint32_t>(text_rem),
-                               /*compute_last_logits=*/false, err, cancel, out_cancelled)) {
+        if (!forward_batch(out_expanded_ids.data() + start_off, static_cast<uint32_t>(text_rem),
+                           /*compute_last_logits=*/false, err, cancel, out_cancelled)) {
+            return false;
+        }
+        start_off = first_vision_idx;
+        if (first_vision_idx >= 32u) {
+            if (!save_checkpoint_entry(err)) return false;
+        }
+    }
+
+    // 4. Finish vision encoding for any uncached images and store them in the per-image RAM LRU cache.
+    if (!miss_preproc.empty()) {
+        if (launch_npu_async) {
+            const auto tw0 = std::chrono::steady_clock::now();
+            const bool npu_ok = npu_async.fut.get();
+            const double wait_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+            if (npu_ok) {
+                const double tv_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+                const char* cache_tag = npu_stats.cache_hit_mem
+                                            ? "mem"
+                                            : (npu_stats.cache_hit_disk ? "blob" : "compiled");
+                std::fprintf(stderr,
+                             "[extensa] vision: %zu/%zu image(s), %u vision tokens encoded on NPU (%s, bucket=%u, %s) "
+                             "in %.2fs (infer=%.0fms, wait=%.0fms, 0 MiB VRAM)\n",
+                             miss_preproc.size(), images.size(), miss_vbatch.total_tokens,
+                             (npu_stats.precision == NpuVisionPrecision::FP16) ? "fp16" : "w8a16",
+                             npu_stats.last_bucket, cache_tag, tv_sec, npu_stats.infer_ms, wait_ms);
+            } else {
+                std::fprintf(stderr, "[extensa] npu-vision fallback (%s); encoding on CUDA GPU\n", npu_err.c_str());
+                const auto tg0 = std::chrono::steady_clock::now();
+                if (!encode_images(miss_preproc, miss_vbatch, err, /*allow_npu=*/false)) return false;
+                const double tg_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+                std::fprintf(stderr, "[extensa] vision: %zu/%zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
+                             miss_preproc.size(), images.size(), miss_vbatch.total_tokens, tg_sec);
+            }
+        } else {
+            const auto tg0 = std::chrono::steady_clock::now();
+            if (!encode_images(miss_preproc, miss_vbatch, err, /*allow_npu=*/false)) return false;
+            const double tg_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+            std::fprintf(stderr, "[extensa] vision: %zu/%zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
+                         miss_preproc.size(), images.size(), miss_vbatch.total_tokens, tg_sec);
+        }
+
+        // Split `miss_vbatch` per image and populate `vision_emb_cache_`.
+        const size_t hidden = Qwen4A3BShape::kHiddenSize;
+        size_t tok_off = 0u;
+        for (size_t mi = 0; mi < miss_indices.size(); ++mi) {
+            const size_t idx = miss_indices[mi];
+            const uint32_t cnt = cur_spans[idx].token_count;
+            if ((tok_off + cnt) * hidden > miss_vbatch.embeddings_bf16.size()) {
+                err = "encoded vision batch smaller than expected image tokens";
                 return false;
             }
-            start_off = first_vision_idx;
+            if (mm_cache_on) {
+                while (vision_emb_cache_.size() >= kMaxVisionEmbCacheEntries) {
+                    auto oldest = std::min_element(
+                        vision_emb_cache_.begin(), vision_emb_cache_.end(),
+                        [](const VisionEmbCacheEntry& a, const VisionEmbCacheEntry& b) {
+                            return a.last_used_seq < b.last_used_seq;
+                        });
+                    vision_emb_cache_.erase(oldest);
+                }
+                VisionEmbCacheEntry entry;
+                entry.grid = grids[idx];
+                entry.hash_lo = cur_spans[idx].hash_lo;
+                entry.hash_hi = cur_spans[idx].hash_hi;
+                entry.token_count = cnt;
+                entry.last_used_seq = ++vision_emb_lru_seq_;
+                entry.embeddings_bf16.assign(
+                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>(tok_off * hidden),
+                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>((tok_off + cnt) * hidden));
+                vision_emb_cache_.push_back(std::move(entry));
+            }
+            tok_off += cnt;
         }
+    } else if (!needed_indices.empty()) {
+        std::fprintf(stderr,
+                     "[extensa] vision: 0/%zu image(s) encoded (%zu needed served from RAM embedding cache, 0 ms)\n",
+                     images.size(), needed_indices.size());
     }
 
-    // Join async NPU vision right before vision embeddings are injected into forward_multimodal_batch!
-    if (launch_npu_async) {
-        const auto tw0 = std::chrono::steady_clock::now();
-        const bool npu_ok = npu_async.fut.get();
-        const double wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
-        if (npu_ok) {
-            const double tv_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
-            const char* cache_tag = npu_stats.cache_hit_mem
-                                        ? "mem"
-                                        : (npu_stats.cache_hit_disk ? "blob" : "compiled");
-            std::fprintf(stderr,
-                         "[extensa] vision: %zu image(s), %u vision tokens encoded on NPU (%s, bucket=%u, %s) "
-                         "in %.2fs (infer=%.0fms, wait=%.0fms, 0 MiB VRAM)\n",
-                         images.size(), vbatch.total_tokens,
-                         (npu_stats.precision == NpuVisionPrecision::FP16) ? "fp16" : "w8a16",
-                         npu_stats.last_bucket, cache_tag, tv_sec, npu_stats.infer_ms, wait_ms);
-        } else {
-            std::fprintf(stderr, "[extensa] npu-vision fallback (%s); encoding on CUDA GPU\n", npu_err.c_str());
-            const auto tg0 = std::chrono::steady_clock::now();
-            if (!encode_images(preproc, vbatch, err, /*allow_npu=*/false)) return false;
-            const double tg_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
-            std::fprintf(stderr, "[extensa] vision: %zu image(s), %u vision tokens encoded on GPU in %.2fs\n",
-                         images.size(), vbatch.total_tokens, tg_sec);
+    // 5. Assemble contiguous vision embeddings for `needed_indices` (empty when all images were KV-cached!).
+    std::vector<uint16_t> needed_embs_bf16;
+    if (needed_vision_tokens > 0u) {
+        const size_t hidden = Qwen4A3BShape::kHiddenSize;
+        needed_embs_bf16.reserve(static_cast<size_t>(needed_vision_tokens) * hidden);
+        size_t miss_tok_off = 0u;
+        size_t miss_cursor = 0u;
+        for (size_t idx : needed_indices) {
+            const uint32_t cnt = cur_spans[idx].token_count;
+            const bool was_miss = (miss_cursor < miss_indices.size() && miss_indices[miss_cursor] == idx);
+            if (was_miss) {
+                needed_embs_bf16.insert(
+                    needed_embs_bf16.end(),
+                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>(miss_tok_off * hidden),
+                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>((miss_tok_off + cnt) * hidden));
+                miss_tok_off += cnt;
+                ++miss_cursor;
+            } else {
+                const VisionEmbCacheEntry* hit = nullptr;
+                for (const auto& e : vision_emb_cache_) {
+                    if (e.grid.t == grids[idx].t && e.grid.h == grids[idx].h && e.grid.w == grids[idx].w &&
+                        e.hash_lo == cur_spans[idx].hash_lo && e.hash_hi == cur_spans[idx].hash_hi &&
+                        e.token_count == cnt) {
+                        hit = &e;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    err = "vision embedding cache entry missing during assembly";
+                    return false;
+                }
+                needed_embs_bf16.insert(needed_embs_bf16.end(),
+                                        hit->embeddings_bf16.begin(), hit->embeddings_bf16.end());
+            }
         }
     }
 
     const uint32_t rem = static_cast<uint32_t>(out_expanded_ids.size() - start_off);
-    return forward_multimodal_batch(out_expanded_ids.data() + start_off, rem,
-                                    vbatch.embeddings_bf16.data(), vbatch.total_tokens,
-                                    full_pos3d, rope_delta, /*compute_last_logits=*/true,
-                                    err, cancel, out_cancelled);
+    if (!forward_multimodal_batch(out_expanded_ids.data() + start_off, rem,
+                                  needed_embs_bf16.empty() ? nullptr : needed_embs_bf16.data(),
+                                  needed_vision_tokens, full_pos3d, rope_delta,
+                                  /*compute_last_logits=*/true, err, cancel, out_cancelled)) {
+        return false;
+    }
+
+    history_image_spans_ = std::move(cur_spans);
+    if (mm_cache_on && (!needed_indices.empty() || rem >= 1024u)) {
+        if (!save_multimodal_checkpoint_entry(err)) return false;
+    }
+    return true;
 }
 
 

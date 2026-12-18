@@ -514,6 +514,147 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     return true;
 }
 
+PrefixCheckpoint* Qwen4Engine::find_longest_multimodal_checkpoint(const std::vector<int32_t>& prompt,
+                                                                  const std::vector<ImageSpanKey>& prompt_spans,
+                                                                  bool allow_exact) {
+    if (prompt.empty() || multimodal_checkpoints_.empty()) return nullptr;
+    PrefixCheckpoint* best = nullptr;
+    for (auto& cp : multimodal_checkpoints_) {
+        if (!cp || cp->tokens.empty() || cp->image_spans.empty()) continue;
+        const size_t len = cp->tokens.size();
+        if (len > prompt.size() || (!allow_exact && len == prompt.size())) continue;
+        if (best && len <= best->tokens.size()) continue;
+        if (!std::equal(cp->tokens.begin(), cp->tokens.end(), prompt.begin())) continue;
+        if (!image_spans_match_prefix(cp->image_spans, prompt_spans, len)) continue;
+        best = cp.get();
+    }
+    if (best) {
+        best->last_used_seq = radix_cache_.next_lru();
+    }
+    return best;
+}
+
+bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err) {
+    using KV = kernels::QsaKvView;
+    if (!has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0 || history_image_spans_.empty()) {
+        return true;
+    }
+    if (!sync_commit_stream(err)) return false;
+    if (!cuda_stream_sync(stream_, err)) return false;
+
+    const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
+    if (n_pages > allocated_kv_pages_) return true;
+
+    // If this exact multimodal prefix is already checkpointed, just bump its LRU!
+    for (auto& existing : multimodal_checkpoints_) {
+        if (existing && existing->tokens.size() == history_tokens_.size() &&
+            existing->image_spans == history_image_spans_ &&
+            std::equal(existing->tokens.begin(), existing->tokens.end(), history_tokens_.begin())) {
+            existing->last_used_seq = radix_cache_.next_lru();
+            return true;
+        }
+    }
+
+    // Deduplicate completed 1,024-token KV pages against the deepest matching ancestor checkpoint
+    // in either multimodal_checkpoints_ or pure-text radix_cache_ (strictly before first vision token).
+    PrefixCheckpoint* parent_cp = find_longest_multimodal_checkpoint(history_tokens_, history_image_spans_, false);
+    const size_t first_img = history_image_spans_.front().start_pos;
+    if (first_img > 0u) {
+        std::vector<int32_t> text_prefix(history_tokens_.begin(),
+                                         history_tokens_.begin() + static_cast<ptrdiff_t>(first_img));
+        PrefixCheckpoint* text_parent = radix_cache_.find_longest_prefix(text_prefix, /*allow_exact=*/true);
+        if (text_parent && (!parent_cp || text_parent->tokens.size() > parent_cp->tokens.size())) {
+            parent_cp = text_parent;
+        }
+    }
+
+    uint32_t shared_full_pages = 0u;
+    if (parent_cp && parent_cp->pos > 0) {
+        shared_full_pages = std::min<uint32_t>(
+            n_pages, std::min<uint32_t>(static_cast<uint32_t>(parent_cp->pos) / KV::kPageTokens,
+                                        static_cast<uint32_t>(parent_cp->kv_page_data.size())));
+    }
+    const uint64_t page_bytes = kv_page_bytes();
+    const uint64_t layer_stride = kv_layer_stride();
+    const uint64_t idx_pool_off = kv_idx_pool_off();
+    const uint64_t idx_layer_stride = kv_idx_layer_stride();
+    const uint32_t new_pages = n_pages - shared_full_pages;
+    const uint64_t new_bytes = state_zero_bytes_ + static_cast<uint64_t>(new_pages) * page_bytes;
+
+    const HostMemInfo hmem = query_host_mem_info();
+    const uint64_t ram_cap =
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
+    const bool fits_ram =
+        (new_bytes <= ram_cap) &&
+        (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
+    if (!fits_ram) return true;
+
+    // Enforce small multimodal RAM cap (evict oldest multimodal entry when full, never touching parent_cp).
+    while (multimodal_checkpoints_.size() >= kMaxMultimodalCheckpoints) {
+        size_t victim = multimodal_checkpoints_.size();
+        uint64_t oldest_seq = UINT64_MAX;
+        for (size_t i = 0; i < multimodal_checkpoints_.size(); ++i) {
+            auto& c = multimodal_checkpoints_[i];
+            if (!c || c.get() == parent_cp) continue;
+            if (c->last_used_seq < oldest_seq) {
+                oldest_seq = c->last_used_seq;
+                victim = i;
+            }
+        }
+        if (victim >= multimodal_checkpoints_.size()) break;
+        multimodal_checkpoints_.erase(multimodal_checkpoints_.begin() + static_cast<ptrdiff_t>(victim));
+    }
+
+    auto cp = std::make_unique<PrefixCheckpoint>();
+    cp->tokens = history_tokens_;
+    cp->pos = pos_;
+    cp->rope_delta = rope_delta_;
+    cp->prev_tok1 = prev_tok1_;
+    cp->prev_tok2 = prev_tok2_;
+    cp->image_spans = history_image_spans_;
+    cp->last_used_seq = radix_cache_.next_lru();
+    cp->state_bytes.resize(state_zero_bytes_);
+    if (!cuda_copy_d2h_async(cp->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    if (drafter_) {
+        if (!drafter_->flush_pending_commit(stream_, err)) return false;
+        if (!drafter_->save_ring_checkpoint(cp->dflash_ring_bytes, stream_, err)) return false;
+    }
+    cp->kv_pages = n_pages;
+    cp->kv_page_data.resize(n_pages);
+    for (uint32_t p = 0; p < shared_full_pages; ++p) {
+        cp->kv_page_data[p] = parent_cp->kv_page_data[p];
+    }
+    for (uint32_t p = shared_full_pages; p < n_pages; ++p) {
+        auto pg = std::make_shared<std::vector<uint8_t>>(page_bytes);
+        if (kv_pages_[p].in_vram) {
+            if (!cuda_copy_d2h_async(pg->data(), kv_pages_[p].dev_ptr, page_bytes, stream_, err)) return false;
+        } else if (kv_pages_[p].host_ptr) {
+            std::memcpy(pg->data(), kv_pages_[p].host_ptr, page_bytes);
+            if (kv_pages_[p].idx_vram_ptr != nullptr) {
+                for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
+                    const uint8_t* src_idx = kv_pages_[p].idx_vram_ptr + static_cast<size_t>(ql) * idx_layer_stride;
+                    uint8_t* dst_idx = pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off;
+                    if (!cuda_copy_d2h_async(dst_idx, src_idx, idx_layer_stride, stream_, err)) return false;
+                }
+            } else if (kv_pages_[p].idx_host_ptr != nullptr) {
+                const auto* idx_src = static_cast<const uint8_t*>(kv_pages_[p].idx_host_ptr);
+                for (uint32_t ql = 0u; ql < Qwen4A3BShape::kNumQsaLayers; ++ql) {
+                    std::memcpy(pg->data() + static_cast<size_t>(ql) * layer_stride + idx_pool_off,
+                                idx_src + static_cast<size_t>(ql) * idx_layer_stride,
+                                static_cast<size_t>(idx_layer_stride));
+                }
+            }
+        } else if (kv_pages_[p].nvme_slot >= 0) {
+            if (!read_live_kv_page(p, pg->data(), err)) return false;
+        }
+        cp->kv_page_data[p] = std::move(pg);
+    }
+    if (!cuda_stream_sync(stream_, err)) return false;
+
+    multimodal_checkpoints_.push_back(std::move(cp));
+    return true;
+}
+
 bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                           bool allow_exact,
                                           uint32_t min_len_exclusive,
@@ -582,6 +723,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         pos_ = info.pos;
         rope_delta_ = 0;
         has_multimodal_history_ = false;
+        history_image_spans_.clear();
         prev_tok1_ = info.prev_tok1;
         prev_tok2_ = info.prev_tok2;
         if (drafter_) {
@@ -683,8 +825,9 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     history_tokens_ = cp.tokens;
     ngram_rebuild();
     pos_ = cp.pos;
-    rope_delta_ = 0;
-    has_multimodal_history_ = false;
+    rope_delta_ = cp.rope_delta;
+    has_multimodal_history_ = !cp.image_spans.empty();
+    history_image_spans_ = cp.image_spans;
     prev_tok1_ = cp.prev_tok1;
     prev_tok2_ = cp.prev_tok2;
     cp.last_used_seq = radix_cache_.next_lru();

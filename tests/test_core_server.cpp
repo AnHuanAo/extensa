@@ -391,7 +391,22 @@ void test_top3_radix_prefix_cache() {
     EXTENSA_ASSERT(cache.find_exact(sys_toks) != nullptr);
     const auto st2 = cache.stats();
     EXTENSA_ASSERT(st2.checkpoints == 3u && st2.evictions == 3u);
-    std::printf("[PASS] top3_radix_prefix_cache (6 branches, %u->%u unique KV pages dedup, leaf-LRU evict OK)\n",
+
+    // Multimodal ImageSpanKey prefix-matching invariants (exact match, new image after prefix, straddle/hash mismatch)
+    {
+        const ImageSpanKey img1{100u, 768u, 0x1111ull, 0x2222ull};
+        const ImageSpanKey img2{1500u, 768u, 0x3333ull, 0x4444ull};
+        const ImageSpanKey img1_diff{100u, 768u, 0x9999ull, 0x2222ull};
+        EXTENSA_ASSERT(image_spans_match_prefix({img1}, {img1}, 1200u));
+        EXTENSA_ASSERT(image_spans_match_prefix({img1}, {img1, img2}, 1200u));        // new image strictly after prefix
+        EXTENSA_ASSERT(!image_spans_match_prefix({img1}, {img1, img2}, 1600u));       // img2 straddles prefix_len
+        EXTENSA_ASSERT(!image_spans_match_prefix({img1}, {img1_diff}, 1200u));        // image content hash changed
+        EXTENSA_ASSERT(!image_spans_match_prefix({img1, img2}, {img1}, 1200u));       // cached has extra image
+        EXTENSA_ASSERT(!image_spans_match_prefix({}, {img1}, 1200u));                 // cached missing image in prefix
+        EXTENSA_ASSERT(image_spans_match_prefix({}, {img1}, 100u));                   // pure-text prefix right before img1
+    }
+
+    std::printf("[PASS] top3_radix_prefix_cache (6 branches, %u->%u unique KV pages dedup, leaf-LRU + multimodal spans OK)\n",
                 st.logical_kv_pages, st.unique_kv_pages);
 }
 

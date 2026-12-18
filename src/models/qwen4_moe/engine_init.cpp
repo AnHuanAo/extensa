@@ -2077,6 +2077,7 @@ bool Qwen4Engine::reset(std::string& err) {
     pos_ = 0;
     rope_delta_ = 0;
     has_multimodal_history_ = false;
+    history_image_spans_.clear();
     prev_tok1_ = -1;
     prev_tok2_ = -1;
     draft_oov_rej_ = 0;
