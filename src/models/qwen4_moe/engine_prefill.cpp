@@ -4036,12 +4036,51 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
         out = VisionEmbeddingBatch{};
     }
 
-    uint32_t total_patches = 0;
-    for (const auto& im : images) total_patches += im.grid.num_patches();
-    const uint64_t need_bytes = vision_.estimate_workspace_bytes(total_patches);
     const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
     const uint32_t n_slots = active_expert_slots_;
-    const uint32_t n_borrow = static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
+    uint8_t* cache_base = w_->expert_cache_vram.base();
+    const uint8_t* host_base = w_->pinned_experts.host_base();
+
+    const uint64_t avail_borrow_bytes = (cache_base != nullptr && host_base != nullptr && n_slots > 64u)
+                                            ? (static_cast<uint64_t>(n_slots - 64u) * slot_bytes)
+                                            : (256ull << 20);
+    const uint64_t usable_act = (avail_borrow_bytes > (180ull << 20)) ? (avail_borrow_bytes - (180ull << 20))
+                                                                      : (64ull << 20);
+    const uint32_t max_batch_patches =
+        static_cast<uint32_t>(std::clamp<uint64_t>(usable_act / 43008ull, 256ull, 16384ull));
+
+    std::vector<uint32_t> img_patches;
+    img_patches.reserve(images.size());
+    for (const auto& im : images) img_patches.push_back(im.grid.num_patches());
+    const auto chunks = plan_vision_gpu_chunks(img_patches, max_batch_patches);
+
+    uint64_t max_chunk_need_bytes = 0ull;
+    for (const auto& ch : chunks) {
+        max_chunk_need_bytes = std::max(max_chunk_need_bytes, vision_.estimate_workspace_bytes(ch.total_patches));
+    }
+    const uint32_t n_borrow = static_cast<uint32_t>((max_chunk_need_bytes + slot_bytes - 1ull) / slot_bytes);
+
+    auto run_chunks = [&](uint8_t* borrow_base, uint64_t borrow_bytes) -> bool {
+        if (chunks.size() == 1u) {
+            return vision_.encode_images(images, out, &blas_, stream_, copy_stream_, borrow_base, borrow_bytes, err);
+        }
+        out = VisionEmbeddingBatch{};
+        out.grids.reserve(images.size());
+        for (const auto& ch : chunks) {
+            std::vector<PreprocessedImage> sub(
+                images.begin() + static_cast<ptrdiff_t>(ch.start),
+                images.begin() + static_cast<ptrdiff_t>(ch.start + ch.count));
+            VisionEmbeddingBatch sub_out;
+            if (!vision_.encode_images(sub, sub_out, &blas_, stream_, copy_stream_, borrow_base, borrow_bytes, err)) {
+                return false;
+            }
+            out.grids.insert(out.grids.end(), sub_out.grids.begin(), sub_out.grids.end());
+            out.total_tokens += sub_out.total_tokens;
+            out.embeddings_bf16.insert(out.embeddings_bf16.end(),
+                                       sub_out.embeddings_bf16.begin(), sub_out.embeddings_bf16.end());
+        }
+        return true;
+    };
 
     // Drain any in-flight promotions before touching tail expert slots!
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
@@ -4060,15 +4099,12 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
     if (!cuda_stream_sync(stream_, err)) return false;
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
 
-    uint8_t* cache_base = w_->expert_cache_vram.base();
-    const uint8_t* host_base = w_->pinned_experts.host_base();
-
     if (cache_base != nullptr && host_base != nullptr && n_borrow + 64u <= n_slots) {
         const uint32_t active_slots = n_slots - n_borrow;
         uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * slot_bytes;
         const uint64_t borrow_bytes = static_cast<uint64_t>(n_borrow) * slot_bytes;
 
-        const bool ok = vision_.encode_images(images, out, &blas_, stream_, copy_stream_, borrow_base, borrow_bytes, err);
+        const bool ok = run_chunks(borrow_base, borrow_bytes);
 
         // Always restore borrowed tail expert slots so text-only/decode VRAM expert cache is 100% preserved!
         std::string rerr;
@@ -4103,7 +4139,7 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
     }
 
     // Fallback: transient VRAM allocation (e.g. when expert cache is tiny or disabled).
-    return vision_.encode_images(images, out, &blas_, stream_, copy_stream_, nullptr, 0, err);
+    return run_chunks(nullptr, 0);
 }
 
 bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
@@ -4277,32 +4313,46 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         }
     }
 
-    // Compute a safe per-image max_pixels cap fitting BOTH max_ctx_ and available borrowed VRAM.
+    // Compute a deterministic, conversation-length-invariant per-image max_pixels cap.
+    // Using initial expert_cache_slots and NOT dividing by images.size() ensures earlier images
+    // keep identical grids and 128-bit ImageSpanKeys across 6, 10, 50+ screenshots (preserving
+    // both KV prefix cache and per-image RAM vision embedding cache). Both NPU (per-image) and
+    // CUDA GPU (chunked in encode_images) bound peak ViT workspace independently of total image count.
     const auto& vcfg = vision_.config();
     const uint64_t ms = vcfg.spatial_merge_size;
     const uint64_t px_per_tok = static_cast<uint64_t>(vcfg.patch_size) * vcfg.patch_size * ms * ms;  // 1024
-    const uint64_t ctx_tok_budget = std::max<uint64_t>(64ull, (static_cast<uint64_t>(max_ctx_) / 2ull) / images.size());
-    uint64_t max_px_cap = std::min<uint64_t>(vcfg.max_pixels, ctx_tok_budget * px_per_tok);
-    // Keep peak vision workspace comfortably inside borrowed VRAM (up to ~4 MP / 4096 vision tokens per request)
-    const uint64_t avail_vram = (active_expert_slots_ > 128u)
-        ? (static_cast<uint64_t>(active_expert_slots_ - 64u) * w_->expert_layout.slot_bytes)
+    const uint32_t init_slots = (w_ != nullptr && w_->expert_cache_slots > 0u)
+                                    ? w_->expert_cache_slots
+                                    : active_expert_slots_;
+    const uint64_t init_avail_vram = (init_slots > 128u)
+        ? (static_cast<uint64_t>(init_slots - 64u) * w_->expert_layout.slot_bytes)
         : (256ull << 20);
-    // ~42 KB/patch + 164 MiB weights/workspace -> derive safe total patch budget
-    const uint64_t usable_act = (avail_vram > (180ull << 20)) ? (avail_vram - (180ull << 20)) : (64ull << 20);
-    const uint64_t max_total_patches = std::clamp<uint64_t>(usable_act / 43008ull, 256ull, 16384ull);
-    const uint64_t vram_px_per_img = std::max<uint64_t>(vcfg.min_pixels,
-                                                        (max_total_patches / images.size()) * vcfg.patch_size * vcfg.patch_size);
-    max_px_cap = std::min<uint64_t>(max_px_cap, vram_px_per_img);
+    const uint64_t stable_px_cap = compute_stable_image_max_pixels(vcfg, max_ctx_, init_avail_vram);
 
     std::vector<PreprocessedImage> preproc(images.size());
     std::vector<ImageGridTHW> grids(images.size());
     for (size_t i = 0; i < images.size(); ++i) {
-        if (!preprocess_image(images[i], vcfg, preproc[i], err, max_px_cap)) return false;
+        if (!preprocess_image(images[i], vcfg, preproc[i], err, stable_px_cap)) return false;
         grids[i] = preproc[i].grid;
     }
 
     out_expanded_ids = unexpanded_prompt_ids;
     if (!expand_image_pads(out_expanded_ids, grids, vcfg, err)) return false;
+    // Overflow safety fallback (only when a small --ctx genuinely overflows with full-resolution images).
+    if (out_expanded_ids.size() >= max_ctx_) {
+        const uint64_t ctx_tok_budget =
+            std::max<uint64_t>(64ull, (static_cast<uint64_t>(max_ctx_) / 2ull) / images.size());
+        const uint64_t fallback_px_cap = std::max<uint64_t>(
+            vcfg.min_pixels, std::min<uint64_t>(stable_px_cap, ctx_tok_budget * px_per_tok));
+        if (fallback_px_cap < stable_px_cap) {
+            for (size_t i = 0; i < images.size(); ++i) {
+                if (!preprocess_image(images[i], vcfg, preproc[i], err, fallback_px_cap)) return false;
+                grids[i] = preproc[i].grid;
+            }
+            out_expanded_ids = unexpanded_prompt_ids;
+            if (!expand_image_pads(out_expanded_ids, grids, vcfg, err)) return false;
+        }
+    }
     if (out_expanded_ids.empty() || out_expanded_ids.size() >= max_ctx_) {
         err = "multimodal prompt empty or exceeds context length (" + std::to_string(out_expanded_ids.size()) +
               " >= " + std::to_string(max_ctx_) + ")";
@@ -4528,18 +4578,78 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
                          miss_preproc.size(), images.size(), miss_vbatch.total_tokens, tg_sec);
         }
 
-        // Split `miss_vbatch` per image and populate `vision_emb_cache_`.
         const size_t hidden = Qwen4A3BShape::kHiddenSize;
+        size_t expected_miss_tokens = 0u;
+        for (size_t idx : miss_indices) expected_miss_tokens += cur_spans[idx].token_count;
+        if (expected_miss_tokens * hidden > miss_vbatch.embeddings_bf16.size()) {
+            err = "encoded vision batch smaller than expected image tokens";
+            return false;
+        }
+    } else if (!needed_indices.empty()) {
+        std::fprintf(stderr,
+                     "[extensa] vision: 0/%zu image(s) encoded (%zu needed served from RAM embedding cache, 0 ms)\n",
+                     images.size(), needed_indices.size());
+    }
+
+    // 5. Assemble contiguous vision embeddings BEFORE mutating `vision_emb_cache_` so LRU eviction
+    // during insertion can never invalidate a cached entry needed by the current request.
+    std::vector<uint16_t> needed_embs_bf16;
+    if (needed_vision_tokens > 0u) {
+        const size_t hidden = Qwen4A3BShape::kHiddenSize;
+        needed_embs_bf16.reserve(static_cast<size_t>(needed_vision_tokens) * hidden);
+        size_t miss_tok_off = 0u;
+        size_t miss_cursor = 0u;
+        for (size_t idx : needed_indices) {
+            const uint32_t cnt = cur_spans[idx].token_count;
+            const bool was_miss = (miss_cursor < miss_indices.size() && miss_indices[miss_cursor] == idx);
+            if (was_miss) {
+                needed_embs_bf16.insert(
+                    needed_embs_bf16.end(),
+                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>(miss_tok_off * hidden),
+                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>((miss_tok_off + cnt) * hidden));
+                miss_tok_off += cnt;
+                ++miss_cursor;
+            } else {
+                const VisionEmbCacheEntry* hit = cached_emb_ptrs[idx];
+                if (!hit) {
+                    err = "vision embedding cache entry missing during assembly";
+                    return false;
+                }
+                needed_embs_bf16.insert(needed_embs_bf16.end(),
+                                        hit->embeddings_bf16.begin(), hit->embeddings_bf16.end());
+            }
+        }
+    }
+
+    // 6. Populate per-image RAM embedding LRU cache (bounded by both entry count and byte budget).
+    if (mm_cache_on && !miss_indices.empty()) {
+        const size_t hidden = Qwen4A3BShape::kHiddenSize;
+        auto current_cache_bytes = [&]() -> uint64_t {
+            uint64_t total = 0ull;
+            for (const auto& e : vision_emb_cache_) {
+                total += static_cast<uint64_t>(e.embeddings_bf16.size()) * sizeof(uint16_t);
+            }
+            return total;
+        };
         size_t tok_off = 0u;
         for (size_t mi = 0; mi < miss_indices.size(); ++mi) {
             const size_t idx = miss_indices[mi];
             const uint32_t cnt = cur_spans[idx].token_count;
-            if ((tok_off + cnt) * hidden > miss_vbatch.embeddings_bf16.size()) {
-                err = "encoded vision batch smaller than expected image tokens";
-                return false;
+            const uint64_t entry_bytes = static_cast<uint64_t>(cnt) * hidden * sizeof(uint16_t);
+            bool already_cached = false;
+            for (auto& e : vision_emb_cache_) {
+                if (e.grid.t == grids[idx].t && e.grid.h == grids[idx].h && e.grid.w == grids[idx].w &&
+                    e.hash_lo == cur_spans[idx].hash_lo && e.hash_hi == cur_spans[idx].hash_hi &&
+                    e.token_count == cnt) {
+                    e.last_used_seq = ++vision_emb_lru_seq_;
+                    already_cached = true;
+                    break;
+                }
             }
-            if (mm_cache_on) {
-                while (vision_emb_cache_.size() >= kMaxVisionEmbCacheEntries) {
+            if (!already_cached && entry_bytes <= kMaxVisionEmbCacheBytes) {
+                while (!vision_emb_cache_.empty() &&
+                       (vision_emb_cache_.size() >= kMaxVisionEmbCacheEntries ||
+                        current_cache_bytes() + entry_bytes > kMaxVisionEmbCacheBytes)) {
                     auto oldest = std::min_element(
                         vision_emb_cache_.begin(), vision_emb_cache_.end(),
                         [](const VisionEmbCacheEntry& a, const VisionEmbCacheEntry& b) {
@@ -4559,47 +4669,6 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
                 vision_emb_cache_.push_back(std::move(entry));
             }
             tok_off += cnt;
-        }
-    } else if (!needed_indices.empty()) {
-        std::fprintf(stderr,
-                     "[extensa] vision: 0/%zu image(s) encoded (%zu needed served from RAM embedding cache, 0 ms)\n",
-                     images.size(), needed_indices.size());
-    }
-
-    // 5. Assemble contiguous vision embeddings for `needed_indices` (empty when all images were KV-cached!).
-    std::vector<uint16_t> needed_embs_bf16;
-    if (needed_vision_tokens > 0u) {
-        const size_t hidden = Qwen4A3BShape::kHiddenSize;
-        needed_embs_bf16.reserve(static_cast<size_t>(needed_vision_tokens) * hidden);
-        size_t miss_tok_off = 0u;
-        size_t miss_cursor = 0u;
-        for (size_t idx : needed_indices) {
-            const uint32_t cnt = cur_spans[idx].token_count;
-            const bool was_miss = (miss_cursor < miss_indices.size() && miss_indices[miss_cursor] == idx);
-            if (was_miss) {
-                needed_embs_bf16.insert(
-                    needed_embs_bf16.end(),
-                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>(miss_tok_off * hidden),
-                    miss_vbatch.embeddings_bf16.begin() + static_cast<ptrdiff_t>((miss_tok_off + cnt) * hidden));
-                miss_tok_off += cnt;
-                ++miss_cursor;
-            } else {
-                const VisionEmbCacheEntry* hit = nullptr;
-                for (const auto& e : vision_emb_cache_) {
-                    if (e.grid.t == grids[idx].t && e.grid.h == grids[idx].h && e.grid.w == grids[idx].w &&
-                        e.hash_lo == cur_spans[idx].hash_lo && e.hash_hi == cur_spans[idx].hash_hi &&
-                        e.token_count == cnt) {
-                        hit = &e;
-                        break;
-                    }
-                }
-                if (!hit) {
-                    err = "vision embedding cache entry missing during assembly";
-                    return false;
-                }
-                needed_embs_bf16.insert(needed_embs_bf16.end(),
-                                        hit->embeddings_bf16.begin(), hit->embeddings_bf16.end());
-            }
         }
     }
 

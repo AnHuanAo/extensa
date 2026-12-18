@@ -534,6 +534,35 @@ void test_qwen4_vision_and_multimodal() {
         EXTENSA_ASSERT(!parse_anthropic_messages_request(bad_anth, AnthropicDefaults{}, areq, et, em));
     }
 
+    // 6b. Prefix-invariant per-image max_pixels cap & GPU chunk planning (multi-screenshot cache stability)
+    {
+        VisionConfig vcfg;
+        // 5 GiB initial VRAM budget, 1M ctx -> cap must hold full 1024x768 (786,432 px = 3072 patches = 768 tokens)
+        // and be 100% independent of conversation image count (1, 6, 9, 50+ screenshots).
+        const uint64_t cap_5g = compute_stable_image_max_pixels(vcfg, 1048576u, 5ull << 30);
+        EXTENSA_ASSERT(cap_5g == 16384ull * 16ull * 16ull);  // 4,194,304 px (4096 vision tokens)
+        uint32_t out_h = 0, out_w = 0;
+        EXTENSA_ASSERT(smart_resize(768u, 1024u, 32u, vcfg.min_pixels, cap_5g, out_h, out_w, err));
+        EXTENSA_ASSERT(out_h == 768u && out_w == 1024u);  // never downscaled for 1024x768 screenshots
+
+        // Small --ctx still caps a single image to <= max_ctx / 4 vision tokens without dividing by images.size()
+        const uint64_t cap_small_ctx = compute_stable_image_max_pixels(vcfg, 4096u, 5ull << 30);
+        EXTENSA_ASSERT(cap_small_ctx == 1024ull * 1024ull);  // 1024 vision tokens * 1024 px/tok
+
+        // GPU chunk planner: 9 x 3072-patch screenshots under 16384-patch cap -> [0..5) (15360) + [5..9) (12288)
+        const std::vector<uint32_t> nine_shots(9u, 3072u);
+        const auto ch9 = plan_vision_gpu_chunks(nine_shots, 16384u);
+        EXTENSA_ASSERT(ch9.size() == 2u);
+        EXTENSA_ASSERT(ch9[0].start == 0u && ch9[0].count == 5u && ch9[0].total_patches == 15360u);
+        EXTENSA_ASSERT(ch9[1].start == 5u && ch9[1].count == 4u && ch9[1].total_patches == 12288u);
+
+        // Single screenshot stays in 1 chunk; oversized single image still makes progress
+        const auto ch1 = plan_vision_gpu_chunks({3072u}, 16384u);
+        EXTENSA_ASSERT(ch1.size() == 1u && ch1[0].start == 0u && ch1[0].count == 1u && ch1[0].total_patches == 3072u);
+        const auto ch_over = plan_vision_gpu_chunks({20000u, 3072u}, 16384u);
+        EXTENSA_ASSERT(ch_over.size() == 2u && ch_over[0].count == 1u && ch_over[1].count == 1u);
+    }
+
     // 7. Real checkpoint vision config, multimodal anti-injection chat tokenization & on-GPU ViT forward pass
     if (const char* mdir = std::getenv("EXTENSA_TEST_MODEL_DIR")) {
         VisionConfig vcfg;

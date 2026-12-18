@@ -813,7 +813,8 @@ private:
                                                          bool allow_exact = false);
     static constexpr uint32_t kMaxCheckpoints = 64;
     static constexpr uint32_t kMaxMultimodalCheckpoints = 4;
-    static constexpr uint32_t kMaxVisionEmbCacheEntries = 8;
+    static constexpr uint32_t kMaxVisionEmbCacheEntries = 64;
+    static constexpr uint64_t kMaxVisionEmbCacheBytes = 256ull << 20;  // 256 MiB RAM cap for BF16 vision embeddings
     static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
     static constexpr uint32_t kLazyStreamMinNewTokens = 16384u;
     static constexpr int64_t kLazyStreamMinIntervalSec = 60;
