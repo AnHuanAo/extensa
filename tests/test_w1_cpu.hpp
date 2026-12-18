@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
@@ -233,7 +234,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
             ScopedEnvGuard g_sm("EXTENSA_CPU_SPIN_MODE", "hybrid");
             ScopedEnvGuard g_ps("EXTENSA_PCORE_SPIN_US", "45");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             EXTENSA_ASSERT(pool.spin_mode() == CpuSpinMode::Hybrid);
             EXTENSA_ASSERT(pool.pcore_spin_us() == 45u);
@@ -243,7 +245,8 @@ inline void run_w1_cpu_tests_and_microbench() {
         }
         {
             ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "0");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             EXTENSA_ASSERT(pool.active_threads() == topo.default_threads);
             EXTENSA_ASSERT(!pool.hybrid_auto_enabled());
@@ -251,7 +254,8 @@ inline void run_w1_cpu_tests_and_microbench() {
         }
         {
             ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(8);
             EXTENSA_ASSERT(pool.num_threads() == 8u);
             EXTENSA_ASSERT(pool.active_threads() == 8u);
@@ -323,7 +327,8 @@ inline void run_w1_cpu_tests_and_microbench() {
         std::vector<float> out_v1(static_cast<size_t>(kBatch) * L.H, 0.0f);
         {
             ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "0");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             pool.run_grouped_misses(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
                                     x_f32.data(), out_v1.data(), kBatch, L.H, L.I,
@@ -338,7 +343,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
             ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "0");
             ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "0");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             pool.run_grouped_misses(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
                                     x_f32.data(), out_v2_base.data(), kBatch, L.H, L.I,
@@ -353,7 +359,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
             ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
             ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "0");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             pool.run_grouped_misses(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
                                     x_f32.data(), out_v2_fs.data(), kBatch, L.H, L.I,
@@ -368,7 +375,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
             ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
             ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "1");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             pool.run_grouped_misses(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
                                     x_f32.data(), out_w1.data(), kBatch, L.H, L.I,
@@ -393,7 +401,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             std::vector<float> o_new(static_cast<size_t>(kBatch) * L.H, 0.0f);
             {
                 ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "0");
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(0);
                 pool.run_grouped_misses(slots_ptr, u_off, u_cnt, nu, p_tok.data(), p_w.data(),
                                         x_f32.data(), o_ref.data(), kBatch, L.H, L.I,
@@ -403,7 +412,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             }
             {
                 ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "1");
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(0);
                 pool.run_grouped_misses(slots_ptr, u_off, u_cnt, nu, p_tok.data(), p_w.data(),
                                         x_f32.data(), o_new.data(), kBatch, L.H, L.I,
@@ -432,7 +442,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             }
             std::vector<float> o_f32(static_cast<size_t>(kBatch) * L.H, 0.0f);
             std::vector<uint16_t> o_f16(static_cast<size_t>(kBatch) * L.H, 0u);
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             pool.run_grouped_misses_q8_f16(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
                                            xe.data(), xo.data(), xb.data(), xs.data(),
@@ -477,7 +488,8 @@ inline void run_w1_cpu_tests_and_microbench() {
 
             {
                 ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "0");
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(0);
                 pool.run_prefill_misses(slots_ptr, pf_off, pf_cnt, kNumExp, pf_tok.data(), pf_w.data(), total_pairs,
                                         pf_x.data(), pf_v1.data(), kPfBatch, L.H, L.I,
@@ -492,7 +504,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             {
                 ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
                 ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(0);
                 pool.run_prefill_misses(slots_ptr, pf_off, pf_cnt, kNumExp, pf_tok.data(), pf_w.data(), total_pairs,
                                         pf_x.data(), pf_v2.data(), kPfBatch, L.H, L.I,
@@ -536,7 +549,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             std::vector<float> o_ref(6u * Ls.H, 0.0f), o_new(6u * Ls.H, 0.0f);
             {
                 ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "0");
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(4);
                 pool.run_grouped_misses(sp, so, sc, 2u, st, sw, sx.data(), o_ref.data(), 6u, Ls.H, Ls.I,
                                         Ls.gate_data_off, Ls.gate_scale_off, Ls.up_data_off, Ls.up_scale_off,
@@ -547,7 +561,8 @@ inline void run_w1_cpu_tests_and_microbench() {
                 ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
                 ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
                 ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "1");
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(4);
                 pool.run_grouped_misses(sp, so, sc, 2u, st, sw, sx.data(), o_new.data(), 6u, Ls.H, Ls.I,
                                         Ls.gate_data_off, Ls.gate_scale_off, Ls.up_data_off, Ls.up_scale_off,
@@ -561,7 +576,8 @@ inline void run_w1_cpu_tests_and_microbench() {
         // 4f. Exercise online hybrid auto-probe end-to-end (warmup + 16 interleaved L/H probes -> decision!)
         {
             ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "1");
-            CpuNvfp4Pool pool;
+            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+            auto& pool = *pool_storage;
             pool.init(0);
             std::vector<float> o_probe(static_cast<size_t>(kBatch) * L.H, 0.0f);
             for (int iter = 0; iter < 32; ++iter) {
@@ -626,7 +642,8 @@ inline void run_w1_cpu_tests_and_microbench() {
                 ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", fast_sc);
                 ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", micro_v3);
                 ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "0");
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(n_threads);
 
                 std::vector<uint32_t> off(nu), cnt(nu, cnt_per_exp);
@@ -672,7 +689,8 @@ inline void run_w1_cpu_tests_and_microbench() {
             auto bench_prefill = [&](const char* v2, const char* fs, int iters) -> double {
                 ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", v2);
                 ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", fs);
-                CpuNvfp4Pool pool;
+                auto pool_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& pool = *pool_storage;
                 pool.init(10u);
                 constexpr uint32_t kB = 32u;
                 constexpr uint32_t kNu = 16u;

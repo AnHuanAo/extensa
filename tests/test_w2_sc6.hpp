@@ -283,7 +283,8 @@ inline bool test_sc6_cpu_avx2_parity() {
     };
 
     // Test Stage 58 (V2 decode grouped) across cnt = {1, 2, 3, 4, 5, 6, 7, 8} + Stage 57 (prefill) + Stage 56 (V1) + Stage 1/2!
-    ops::CpuNvfp4Pool pool;
+    auto pool_storage = std::make_unique<ops::CpuNvfp4Pool>();
+    auto& pool = *pool_storage;
     pool.init(8u);
 
     // Stage 1 & 2 (run_experts)
@@ -371,7 +372,8 @@ inline bool test_sc6_cpu_avx2_parity() {
             auto run_mode = [&](const char* k43_v, const char* m3_v) {
                 set_env_local("EXTENSA_CPU_K43_MICRO", k43_v);
                 set_env_local("EXTENSA_CPU_MICRO_V3", m3_v);
-                ops::CpuNvfp4Pool p;
+                auto p_storage = std::make_unique<ops::CpuNvfp4Pool>();
+                auto& p = *p_storage;
                 p.init(8u);
                 std::vector<float> out(static_cast<size_t>(B) * H, 0.0f);
                 p.run_grouped_misses(sc6_ptrs, u_off.data(), u_cnt.data(), kNumExp,
@@ -770,7 +772,8 @@ inline bool test_cpu_k43_cold_ddr5_bench() {
     auto run_bench = [&](const char* label, const char* k43_v, const char* m3_v, bool sc6) -> double {
         set_env_local("EXTENSA_CPU_K43_MICRO", k43_v);
         set_env_local("EXTENSA_CPU_MICRO_V3", m3_v);
-        ops::CpuNvfp4Pool pool;
+        auto pool_storage = std::make_unique<ops::CpuNvfp4Pool>();
+        auto& pool = *pool_storage;
         pool.init(0u);  // default physical-core active pool (e.g. 6P+4E=10T)
         const auto& l = sc6 ? sc6l : u8l;
         const auto& ptrs = sc6 ? sc6_all : u8_all;

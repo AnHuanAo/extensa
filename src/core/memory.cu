@@ -1416,13 +1416,22 @@ bool cuda_graph_add_if_node(void* graph,
     cnp.conditional.handle = handle;
     cnp.conditional.type = cudaGraphCondTypeIf;
     cnp.conditional.size = want_else ? 2u : 1u;
+#if CUDART_VERSION >= 13000
     cnp.conditional.ctx = nullptr;
+#endif
 
     cudaGraphNode_t cond_node = nullptr;
+#if CUDART_VERSION >= 13000
     if (!check_cuda(cudaGraphAddNode(&cond_node, g, &set_node, nullptr, 1, &cnp),
                     "cudaGraphAddNode(ConditionalIf)", err)) {
         return false;
     }
+#else
+    if (!check_cuda(cudaGraphAddNode(&cond_node, g, &set_node, 1, &cnp),
+                    "cudaGraphAddNode(ConditionalIf)", err)) {
+        return false;
+    }
+#endif
     if (cnp.conditional.phGraph_out == nullptr) {
         err = "cudaGraphAddNode(ConditionalIf) returned null phGraph_out";
         return false;
