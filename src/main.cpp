@@ -772,7 +772,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     const double hit_pct = 100.0 * ds.expert_cache_hits /
                            std::max<uint64_t>(1, ds.expert_cache_hits + ds.expert_cache_misses);
     std::fprintf(stderr,
-                 "[extensa] decode: %zu tok in %.2fs (%.2f tok/s | cache hit %.1f%% | ple_io %.1fms | miss_cpu %.1fms)",
+                 "[extensa] decode: %zu tok in %.3fs (%.2f tok/s | cache hit %.1f%% | ple_io %.1fms | miss_cpu %.1fms)",
                  generated.size(), dec_sec, generated.size() / std::max(dec_sec, 1e-6),
                  hit_pct, ds.ple_io_ms, ds.miss_h2d_ms);
     if (ds.spec_rounds > 0) {
@@ -819,6 +819,22 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      "[joins  ms/round] cpu_bubble=%.2f gpu_excess=%.2f cpu_arm=%.2f cpu_miss=%.2f | unique hits/round=%.1f misses/round=%.1f\n",
                      join_bubble / nr, join_excess / nr, join_arm / nr, join_mcompute / nr,
                      static_cast<double>(join_uhits) / nr, static_cast<double>(join_umiss) / nr);
+    } else if (!profile && ds.spec_rounds > 0) {
+        const double nr = static_cast<double>(ds.spec_rounds);
+        const double dec_hit_pct = 100.0 * ds.decode_expert_hits /
+                                   std::max<uint64_t>(1, ds.decode_expert_hits + ds.decode_expert_misses);
+        std::fprintf(stderr,
+                     "[dflash2-wall ms/round] draft=%.2f target_fwd=%.2f accept=%.2f verify=%.2f rollback=%.2f commit=%.2f total=%.2f miss_cpu=%.2f decode_hit=%.1f%% pcie_split=%.1f/r inplace=%.1f/r accepted=%llu drafted=%llu\n",
+                     ds.prof_dflash_draft_ms / nr, ds.wall_target_fwd_ms / nr,
+                     ds.wall_accept_ms / nr, ds.prof_dflash_verify_ms / nr,
+                     ds.prof_dflash_rollback_ms / nr, ds.prof_dflash_commit_ms / nr,
+                     (ds.prof_dflash_draft_ms + ds.prof_dflash_verify_ms +
+                      ds.prof_dflash_rollback_ms + ds.prof_dflash_commit_ms) / nr,
+                     ds.miss_h2d_ms / nr, dec_hit_pct,
+                     static_cast<double>(ds.decode_pcie_split_experts) / nr,
+                     static_cast<double>(ds.decode_pcie_inplace_promos) / nr,
+                     static_cast<unsigned long long>(ds.spec_accepted),
+                     static_cast<unsigned long long>(ds.spec_drafted));
     } else if (profile && ds.tokens_processed > 0) {
         const double nt = static_cast<double>(ds.tokens_processed);
         std::fprintf(stderr,

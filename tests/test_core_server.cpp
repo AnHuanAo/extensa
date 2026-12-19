@@ -5193,3 +5193,95 @@ void test_track_a_security_and_protocols() {
     std::printf("[PASS] track_a_security_and_protocols (images, grammar, json, safetensors, bpe, http, disk-cache, loopback-server)\n");
 }
 
+void test_b0_a2_pcie_link_calibration() {
+    using extensa::parse_pcie_link_speed_gen;
+    using extensa::parse_pcie_link_width;
+    using extensa::resolve_pcie_link_capability;
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    using extensa::models::qwen4_moe::calibrate_pcie_base_burst;
+#endif
+
+    // Speed & width parser sanity / malformed inputs
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("2.5 GT/s PCIe") == 1);
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("5.0 GT/s PCIe") == 2);
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("8.0 GT/s PCIe") == 3);
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("16.0 GT/s PCIe") == 4);
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("32.0 GT/s PCIe") == 5);
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("64.0 GT/s PCIe") == 6);
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("Unknown") == 0);
+    EXTENSA_ASSERT(parse_pcie_link_speed_gen("") == 0);
+    EXTENSA_ASSERT(parse_pcie_link_width("8\n") == 8);
+    EXTENSA_ASSERT(parse_pcie_link_width("16") == 16);
+    EXTENSA_ASSERT(parse_pcie_link_width("0") == 0);
+    EXTENSA_ASSERT(parse_pcie_link_width("33") == 0);
+    EXTENSA_ASSERT(parse_pcie_link_width("bad") == 0);
+
+    // 1. Gen1-idle (P8) + Gen5-max endpoint & upstream -> Gen5 x8 (burst 24)
+    {
+        const auto s = resolve_pcie_link_capability(
+            "32.0 GT/s PCIe", "32.0 GT/s PCIe", "2.5 GT/s PCIe", "8", "8", "16", "8");
+        EXTENSA_ASSERT(s.endpoint_max_gen == 5);
+        EXTENSA_ASSERT(s.upstream_max_gen == 5);
+        EXTENSA_ASSERT(s.endpoint_cur_gen == 1);
+        EXTENSA_ASSERT(s.effective_gen == 5);
+        EXTENSA_ASSERT(s.effective_width == 8);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(s.effective_gen, s.effective_width) == 24u);
+#endif
+    }
+
+    // 2. Asymmetric Gen5 endpoint + Gen4 upstream -> capped at Gen4 x8 (burst 18)
+    {
+        const auto s = resolve_pcie_link_capability(
+            "32.0 GT/s PCIe", "16.0 GT/s PCIe", "2.5 GT/s PCIe", "8", "8", "16", "8");
+        EXTENSA_ASSERT(s.effective_gen == 4);
+        EXTENSA_ASSERT(s.effective_width == 8);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(s.effective_gen, s.effective_width) == 18u);
+#endif
+    }
+
+    // 3. Missing upstream sysfs -> falls back cleanly to endpoint current_link_speed
+    {
+        const auto s = resolve_pcie_link_capability(
+            "32.0 GT/s PCIe", "", "16.0 GT/s PCIe", "8", "", "16", "");
+        EXTENSA_ASSERT(s.upstream_max_gen == 0);
+        EXTENSA_ASSERT(s.effective_gen == 4);
+        EXTENSA_ASSERT(s.effective_width == 8);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(s.effective_gen, s.effective_width) == 18u);
+#endif
+    }
+
+    // 4. Missing max_link_speed on both -> falls back to endpoint current_link_speed
+    {
+        const auto s = resolve_pcie_link_capability("", "", "2.5 GT/s PCIe", "8", "", "", "");
+        EXTENSA_ASSERT(s.effective_gen == 1);
+        EXTENSA_ASSERT(s.effective_width == 8);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(s.effective_gen, s.effective_width) == 12u);
+#endif
+    }
+
+    // 5. Width capped by upstream max_link_width (never widened by endpoint max_link_width)
+    {
+        const auto s = resolve_pcie_link_capability(
+            "32.0 GT/s PCIe", "32.0 GT/s PCIe", "2.5 GT/s PCIe", "8", "8", "16", "4");
+        EXTENSA_ASSERT(s.effective_gen == 5);
+        EXTENSA_ASSERT(s.effective_width == 4);
+    }
+
+    // 6. All unknown/empty -> (0, 0) -> default burst 18
+    {
+        const auto s = resolve_pcie_link_capability("", "", "", "", "", "", "");
+        EXTENSA_ASSERT(s.effective_gen == 0);
+        EXTENSA_ASSERT(s.effective_width == 0);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(s.effective_gen, s.effective_width) == 18u);
+#endif
+    }
+
+    std::printf("[PASS] b0_a2_pcie_link_calibration (Gen1-idle->Gen5=24, asymmetric Gen4=18, fallback, width cap)\n");
+}
+
+

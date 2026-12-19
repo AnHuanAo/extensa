@@ -3,8 +3,9 @@
 
 Runs paired interleaved (A, B, B, A) benchmarks of two `extensa` binaries (or A/A
 noise-floor runs via --aa) with GPU idle/thermal cooldown checks, parses per-stage
-prefill and decode timings + pinned host RAM, computes paired B - A median/min/max
-deltas (canceling linear thermal drift), and enforces optional kill-line exit codes.
+prefill and decode timings + pinned host RAM + DFlash2/verify/join/wall telemetry,
+computes paired B - A median/min/max deltas (canceling linear thermal drift) and
+ratio-of-sums suite metrics, and enforces optional kill-line exit codes.
 """
 
 from __future__ import annotations
@@ -14,12 +15,14 @@ import json
 import os
 import re
 import shlex
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 DEFAULT_MODEL = os.path.expanduser("~/.local/share/models/qwen4-35b-a3b-nvfp4")
@@ -35,14 +38,33 @@ RE_PREFILL_GPU = re.compile(
 )
 RE_DECODE = re.compile(
     r"\[extensa\]\s+decode:\s+(\d+)\s+tok\s+in\s+([0-9.]+)s\s+\(([0-9.]+)\s+tok/s"
+    r"(?:\s*\|\s*cache hit\s+([0-9.]+)%)?"
+    r"(?:\s*\|\s*ple_io\s+([0-9.]+)ms)?"
+    r"(?:\s*\|\s*miss_cpu\s+([0-9.]+)ms)?\)"
+    r"(?:\s*\|\s*dflash2=([0-9.]+)\s+tok/round\s+\(accept\s+([0-9.]+)%,\s*(\d+)\s+rounds)?"
 )
 RE_DFLASH_ROUND = re.compile(
     r"\[dflash2\s+ms/round\]\s+draft=([0-9.]+)\s+verify=([0-9.]+)\s+"
     r"rollback=([0-9.]+)\s+commit=([0-9.]+)\s+total=([0-9.]+)"
 )
+RE_DFLASH_WALL = re.compile(
+    r"\[dflash2-wall\s+ms/round\]\s+draft=([0-9.]+)\s+target_fwd=([0-9.]+)\s+"
+    r"accept=([0-9.]+)\s+verify=([0-9.]+)\s+rollback=([0-9.]+)\s+"
+    r"commit=([0-9.]+)\s+total=([0-9.]+)\s+miss_cpu=([0-9.]+)\s+"
+    r"decode_hit=([0-9.]+)%\s+pcie_split=([0-9.]+)/r\s+inplace=([0-9.]+)/r"
+    r"(?:\s+accepted=(\d+)\s+drafted=(\d+))?"
+)
 RE_VERIFY_ROUND = re.compile(
     r"\[verify\s+ms/round\]\s+hc=([0-9.]+)\s+gdn=([0-9.]+)\s+qsa=([0-9.]+)\s+"
     r"moe_all=([0-9.]+)\s+lm_head=([0-9.]+)\s+ple_gpu=([0-9.]+)\s+miss_cpu=([0-9.]+)"
+    r"(?:\s+decode_hit=([0-9.]+)%)?"
+    r"(?:\s+pcie_split=([0-9.]+)/r)?"
+    r"(?:\s+inplace=([0-9.]+)/r)?"
+)
+RE_JOINS_ROUND = re.compile(
+    r"\[joins\s+ms/round\]\s+cpu_bubble=([0-9.]+)\s+gpu_excess=([0-9.]+)\s+"
+    r"cpu_arm=([0-9.]+)\s+cpu_miss=([0-9.]+)\s*\|\s*"
+    r"unique hits/round=([0-9.]+)\s+misses/round=([0-9.]+)"
 )
 RE_PARTIAL_PIN = re.compile(
     r"partial 2 MiB THP expert pin active:\s+([0-9.]+)\s*/\s*([0-9.]+)\s+GiB\s+pinned"
@@ -61,8 +83,11 @@ class RunMetrics:
     run_idx: int
     exit_code: int = 0
     wall_sec: float = 0.0
+    profiled: bool = False
     gpu_temp_pre_c: Optional[int] = None
     gpu_mem_pre_mib: Optional[int] = None
+    gpu_telemetry_pre: Optional[Dict[str, Any]] = None
+    gpu_telemetry_post: Optional[Dict[str, Any]] = None
     prefill_tokens: int = 0
     prefill_wall_ms: Optional[float] = None
     prefill_tok_s: Optional[float] = None
@@ -74,8 +99,38 @@ class RunMetrics:
     decode_tokens: int = 0
     decode_wall_ms: Optional[float] = None
     decode_tok_s: Optional[float] = None
+    decode_overall_hit_pct: Optional[float] = None
+    ple_io_ms: Optional[float] = None
+    decode_miss_cpu_total_ms: Optional[float] = None
+    spec_rounds: int = 0
+    spec_accepted_tokens: Optional[int] = None
+    spec_drafted_tokens: Optional[int] = None
+    spec_accept_pct: Optional[float] = None
+    al_tok_per_round: Optional[float] = None
+    decode_round_ms: Optional[float] = None
+    dflash_draft_ms: Optional[float] = None
+    dflash_target_fwd_ms: Optional[float] = None
+    dflash_accept_ms: Optional[float] = None
+    dflash_verify_ms: Optional[float] = None
+    dflash_rollback_ms: Optional[float] = None
+    dflash_commit_ms: Optional[float] = None
     dflash_total_ms: Optional[float] = None
+    verify_hc_ms: Optional[float] = None
+    verify_gdn_ms: Optional[float] = None
+    verify_qsa_ms: Optional[float] = None
+    verify_moe_all_ms: Optional[float] = None
     verify_lm_head_ms: Optional[float] = None
+    verify_ple_gpu_ms: Optional[float] = None
+    verify_miss_cpu_ms: Optional[float] = None
+    verify_decode_hit_pct: Optional[float] = None
+    verify_pcie_split_per_r: Optional[float] = None
+    verify_inplace_per_r: Optional[float] = None
+    join_cpu_bubble_ms: Optional[float] = None
+    join_gpu_excess_ms: Optional[float] = None
+    join_cpu_arm_ms: Optional[float] = None
+    join_cpu_miss_ms: Optional[float] = None
+    join_unique_hits_per_r: Optional[float] = None
+    join_unique_misses_per_r: Optional[float] = None
     pinned_gib: Optional[float] = None
     pinned_total_gib: Optional[float] = None
     pin_status: str = "full"
@@ -86,20 +141,43 @@ class RunMetrics:
         return self.prefill_wall_ms
 
     def get_metric(self, name: str) -> Optional[float]:
-        if name == "prefill_total_ms":
-            return self.effective_prefill_ms()
-        if name == "prefill_wall_ms":
-            return self.prefill_wall_ms
-        if name == "prefill_tok_s":
-            return self.prefill_stage_tok_s if self.prefill_stage_tok_s is not None else self.prefill_tok_s
-        if name == "decode_tok_s":
-            return self.decode_tok_s
-        if name == "dflash_total_ms":
-            return self.dflash_total_ms
-        if name == "verify_lm_head_ms":
-            return self.verify_lm_head_ms
-        if name == "pinned_gib":
-            return self.pinned_gib
+        direct = {
+            "prefill_total_ms": self.effective_prefill_ms(),
+            "prefill_wall_ms": self.prefill_wall_ms,
+            "prefill_tok_s": self.prefill_stage_tok_s if self.prefill_stage_tok_s is not None else self.prefill_tok_s,
+            "decode_tok_s": self.decode_tok_s,
+            "decode_round_ms": self.decode_round_ms,
+            "al_tok_per_round": self.al_tok_per_round,
+            "spec_accept_pct": self.spec_accept_pct,
+            "ple_io_ms": self.ple_io_ms,
+            "decode_miss_cpu_total_ms": self.decode_miss_cpu_total_ms,
+            "dflash_draft_ms": self.dflash_draft_ms,
+            "dflash_target_fwd_ms": self.dflash_target_fwd_ms,
+            "dflash_accept_ms": self.dflash_accept_ms,
+            "dflash_verify_ms": self.dflash_verify_ms,
+            "dflash_rollback_ms": self.dflash_rollback_ms,
+            "dflash_commit_ms": self.dflash_commit_ms,
+            "dflash_total_ms": self.dflash_total_ms,
+            "verify_hc_ms": self.verify_hc_ms,
+            "verify_gdn_ms": self.verify_gdn_ms,
+            "verify_qsa_ms": self.verify_qsa_ms,
+            "verify_moe_all_ms": self.verify_moe_all_ms,
+            "verify_lm_head_ms": self.verify_lm_head_ms,
+            "verify_ple_gpu_ms": self.verify_ple_gpu_ms,
+            "verify_miss_cpu_ms": self.verify_miss_cpu_ms,
+            "verify_decode_hit_pct": self.verify_decode_hit_pct,
+            "verify_pcie_split_per_r": self.verify_pcie_split_per_r,
+            "verify_inplace_per_r": self.verify_inplace_per_r,
+            "join_cpu_bubble_ms": self.join_cpu_bubble_ms,
+            "join_gpu_excess_ms": self.join_gpu_excess_ms,
+            "join_cpu_arm_ms": self.join_cpu_arm_ms,
+            "join_cpu_miss_ms": self.join_cpu_miss_ms,
+            "join_unique_hits_per_r": self.join_unique_hits_per_r,
+            "join_unique_misses_per_r": self.join_unique_misses_per_r,
+            "pinned_gib": self.pinned_gib,
+        }
+        if name in direct:
+            return direct[name]
         key = name[:-3] if name.endswith("_ms") else name
         if key in self.stages_ms:
             return self.stages_ms[key]
@@ -135,14 +213,79 @@ def parse_extensa_output(stderr_text: str, label: str = "A", run_idx: int = 0) -
         m.decode_tokens = int(dec.group(1))
         m.decode_wall_ms = float(dec.group(2)) * 1000.0
         m.decode_tok_s = float(dec.group(3))
+        if dec.group(4) is not None:
+            m.decode_overall_hit_pct = float(dec.group(4))
+        if dec.group(5) is not None:
+            m.ple_io_ms = float(dec.group(5))
+        if dec.group(6) is not None:
+            m.decode_miss_cpu_total_ms = float(dec.group(6))
+        if dec.group(7) is not None:
+            m.al_tok_per_round = float(dec.group(7))
+        if dec.group(8) is not None:
+            m.spec_accept_pct = float(dec.group(8))
+        if dec.group(9) is not None:
+            m.spec_rounds = int(dec.group(9))
+        if m.spec_rounds > 0 and m.decode_wall_ms is not None:
+            m.decode_round_ms = m.decode_wall_ms / float(m.spec_rounds)
+        if m.spec_rounds > 0 and m.al_tok_per_round is not None:
+            m.spec_accepted_tokens = int(round(max(0.0, m.al_tok_per_round - 1.0) * m.spec_rounds))
 
     df = RE_DFLASH_ROUND.search(stderr_text)
     if df:
+        m.profiled = True
+        m.dflash_draft_ms = float(df.group(1))
+        m.dflash_verify_ms = float(df.group(2))
+        m.dflash_rollback_ms = float(df.group(3))
+        m.dflash_commit_ms = float(df.group(4))
         m.dflash_total_ms = float(df.group(5))
+
+    dw = RE_DFLASH_WALL.search(stderr_text)
+    if dw:
+        m.dflash_draft_ms = float(dw.group(1))
+        m.dflash_target_fwd_ms = float(dw.group(2))
+        m.dflash_accept_ms = float(dw.group(3))
+        m.dflash_verify_ms = float(dw.group(4))
+        m.dflash_rollback_ms = float(dw.group(5))
+        m.dflash_commit_ms = float(dw.group(6))
+        m.dflash_total_ms = float(dw.group(7))
+        m.verify_miss_cpu_ms = float(dw.group(8))
+        m.verify_decode_hit_pct = float(dw.group(9))
+        m.verify_pcie_split_per_r = float(dw.group(10))
+        m.verify_inplace_per_r = float(dw.group(11))
+        if dw.group(12) is not None:
+            m.spec_accepted_tokens = int(dw.group(12))
+        if dw.group(13) is not None:
+            m.spec_drafted_tokens = int(dw.group(13))
+
+    if m.decode_round_ms is None and m.dflash_total_ms is not None:
+        m.decode_round_ms = m.dflash_total_ms
 
     vf = RE_VERIFY_ROUND.search(stderr_text)
     if vf:
+        m.profiled = True
+        m.verify_hc_ms = float(vf.group(1))
+        m.verify_gdn_ms = float(vf.group(2))
+        m.verify_qsa_ms = float(vf.group(3))
+        m.verify_moe_all_ms = float(vf.group(4))
         m.verify_lm_head_ms = float(vf.group(5))
+        m.verify_ple_gpu_ms = float(vf.group(6))
+        m.verify_miss_cpu_ms = float(vf.group(7))
+        if vf.group(8) is not None:
+            m.verify_decode_hit_pct = float(vf.group(8))
+        if vf.group(9) is not None:
+            m.verify_pcie_split_per_r = float(vf.group(9))
+        if vf.group(10) is not None:
+            m.verify_inplace_per_r = float(vf.group(10))
+
+    jn = RE_JOINS_ROUND.search(stderr_text)
+    if jn:
+        m.profiled = True
+        m.join_cpu_bubble_ms = float(jn.group(1))
+        m.join_gpu_excess_ms = float(jn.group(2))
+        m.join_cpu_arm_ms = float(jn.group(3))
+        m.join_cpu_miss_ms = float(jn.group(4))
+        m.join_unique_hits_per_r = float(jn.group(5))
+        m.join_unique_misses_per_r = float(jn.group(6))
 
     pm = RE_PARTIAL_PIN.search(stderr_text) or RE_PARTIAL_PIN_NOTE.search(stderr_text)
     if pm:
@@ -158,6 +301,23 @@ def parse_extensa_output(stderr_text: str, label: str = "A", run_idx: int = 0) -
     return m
 
 
+def _opt_float(token: str) -> Optional[float]:
+    s = token.strip()
+    if not s or s.upper() in ("N/A", "[N/A]", "ERR"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _opt_int(token: str) -> Optional[int]:
+    val = _opt_float(token)
+    if val is None:
+        return None
+    return int(round(val))
+
+
 def parse_gpu_query_line(line: str) -> Tuple[int, int]:
     """Parse one `nvidia-smi --query-gpu=temperature.gpu,memory.used` CSV line.
 
@@ -170,6 +330,52 @@ def parse_gpu_query_line(line: str) -> Tuple[int, int]:
     temp_c = int(round(float(parts[0].strip())))
     mem_mib = int(round(float(parts[1].strip())))
     return temp_c, mem_mib
+
+
+def parse_gpu_telemetry_line(line: str) -> Dict[str, Any]:
+    """Parse lightweight nvidia-smi arm telemetry CSV line.
+
+    Expected fields:
+    temperature.gpu,memory.used,power.draw,power.limit,clocks.sm,clocks.mem,
+    pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max
+    """
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) < 10:
+        raise ValueError(f"unexpected nvidia-smi telemetry line ({len(parts)} fields): {line!r}")
+    return {
+        "temp_c": _opt_int(parts[0]),
+        "mem_used_mib": _opt_int(parts[1]),
+        "power_draw_w": _opt_float(parts[2]),
+        "power_limit_w": _opt_float(parts[3]),
+        "sm_clock_mhz": _opt_int(parts[4]),
+        "mem_clock_mhz": _opt_int(parts[5]),
+        "pcie_gen_cur": _opt_int(parts[6]),
+        "pcie_gen_max": _opt_int(parts[7]),
+        "pcie_width_cur": _opt_int(parts[8]),
+        "pcie_width_max": _opt_int(parts[9]),
+    }
+
+
+def query_gpu_telemetry() -> Optional[Dict[str, Any]]:
+    """Sample power, clocks, PCIe gen/width, temperature, and memory via nvidia-smi."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=temperature.gpu,memory.used,power.draw,power.limit,"
+                "clocks.sm,clocks.mem,pcie.link.gen.current,pcie.link.gen.max,"
+                "pcie.link.width.current,pcie.link.width.max",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        if not out:
+            return None
+        return parse_gpu_telemetry_line(out.splitlines()[0])
+    except Exception:
+        return None
 
 
 def query_gpu_state() -> Tuple[Optional[int], Optional[int], List[str]]:
@@ -258,7 +464,26 @@ def parse_env_overrides(items: List[str]) -> Dict[str, str]:
     return out
 
 
-def build_command(bin_path: str, args: argparse.Namespace) -> List[str]:
+def prepare_frozen_profile_copy(src_path: str) -> str:
+    """Copy a frozen expert profile to a fresh temp file for one isolated process run."""
+    fd, tmp_path = tempfile.mkstemp(prefix="extensa-frozen-profile-", suffix=".bin")
+    os.close(fd)
+    try:
+        shutil.copyfile(src_path, tmp_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return tmp_path
+
+
+def build_command(
+    bin_path: str,
+    args: argparse.Namespace,
+    frozen_profile_copy: Optional[str] = None,
+) -> List[str]:
     cmd = [bin_path, "generate", args.model]
     if args.dflash:
         cmd += ["--dflash", args.dflash]
@@ -281,8 +506,11 @@ def build_command(bin_path: str, args: argparse.Namespace) -> List[str]:
         str(args.max_tokens),
         "--seed",
         str(args.seed),
-        "--profile",
     ]
+    if frozen_profile_copy:
+        cmd += ["--expert-profile", frozen_profile_copy, "--prefix-cache-disk-mib", "0"]
+    if not getattr(args, "no_profile", False):
+        cmd.append("--profile")
     if args.extra_args:
         cmd += shlex.split(args.extra_args)
     return cmd
@@ -304,6 +532,8 @@ def run_once(
             args.cooldown_sec if run_idx > 0 else 0.0,
         )
 
+    telemetry_pre = query_gpu_telemetry() if not args.no_gpu_wait else None
+
     env = os.environ.copy()
     if args.cuda_lib_dir and os.path.isdir(args.cuda_lib_dir):
         cur_ld = env.get("LD_LIBRARY_PATH", "")
@@ -312,21 +542,36 @@ def run_once(
             env["LD_LIBRARY_PATH"] = f"{args.cuda_lib_dir}:{cur_ld}" if cur_ld else args.cuda_lib_dir
     env.update(env_extra)
 
-    cmd = build_command(bin_path, args)
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
-    wall = time.monotonic() - t0
+    frozen_copy: Optional[str] = None
+    try:
+        if getattr(args, "frozen_profile", ""):
+            frozen_copy = prepare_frozen_profile_copy(args.frozen_profile)
+        cmd = build_command(bin_path, args, frozen_profile_copy=frozen_copy)
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        wall = time.monotonic() - t0
+    finally:
+        if frozen_copy and os.path.exists(frozen_copy):
+            try:
+                os.unlink(frozen_copy)
+            except OSError:
+                pass
+
+    telemetry_post = query_gpu_telemetry() if not args.no_gpu_wait else None
+
     metrics = parse_extensa_output(proc.stderr, label=label, run_idx=run_idx)
     metrics.exit_code = proc.returncode
     metrics.wall_sec = wall
     metrics.gpu_temp_pre_c = temp_pre
     metrics.gpu_mem_pre_mib = mem_pre
+    metrics.gpu_telemetry_pre = telemetry_pre
+    metrics.gpu_telemetry_post = telemetry_post
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.splitlines()[-15:])
         raise RuntimeError(f"run {run_idx} ({label}) failed with exit code {proc.returncode}:\n{tail}")
@@ -351,6 +596,44 @@ def pair_abba_runs(runs: List[RunMetrics]) -> List[Tuple[RunMetrics, RunMetrics]
         pairs.append((a1, b1))
         pairs.append((a2, b2))
     return pairs
+
+
+def compute_ratio_of_sums(runs: List[RunMetrics]) -> Dict[str, Optional[float]]:
+    """Compute suite ratio-of-sums metrics across runs (never mean of per-run ratios)."""
+    total_decode_tokens = sum(r.decode_tokens for r in runs)
+    total_decode_wall_ms = sum(r.decode_wall_ms for r in runs if r.decode_wall_ms is not None)
+    round_runs = [r for r in runs if r.spec_rounds > 0]
+    total_spec_rounds = sum(r.spec_rounds for r in round_runs)
+    round_wall_ms = sum(r.decode_wall_ms for r in round_runs if r.decode_wall_ms is not None)
+    acc_runs = [r for r in round_runs if r.spec_accepted_tokens is not None]
+    total_accepted = sum(r.spec_accepted_tokens for r in acc_runs if r.spec_accepted_tokens is not None)
+    acc_rounds = sum(r.spec_rounds for r in acc_runs)
+
+    decode_tok_s = (
+        total_decode_tokens / (total_decode_wall_ms / 1000.0)
+        if total_decode_tokens > 0 and total_decode_wall_ms > 0.0
+        else None
+    )
+    decode_round_ms = (
+        round_wall_ms / float(total_spec_rounds)
+        if total_spec_rounds > 0 and round_wall_ms > 0.0
+        else None
+    )
+    al_tok_per_round = (
+        1.0 + float(total_accepted) / float(acc_rounds)
+        if acc_rounds > 0
+        else None
+    )
+    return {
+        "n_runs": float(len(runs)),
+        "total_decode_tokens": float(total_decode_tokens),
+        "total_decode_wall_ms": total_decode_wall_ms,
+        "total_spec_rounds": float(total_spec_rounds),
+        "total_accepted_tokens": float(total_accepted),
+        "decode_tok_s": decode_tok_s,
+        "decode_round_ms": decode_round_ms,
+        "al_tok_per_round": al_tok_per_round,
+    }
 
 
 def summarize_paired_metric(
@@ -402,10 +685,41 @@ def format_report(
         pf_str = f"{pf_ms:7.1f}ms" if pf_ms is not None else "    n/a"
         pft_str = f"{r.get_metric('prefill_tok_s'):7.1f}" if r.get_metric("prefill_tok_s") is not None else "    n/a"
         dec_str = f"{r.decode_tok_s:6.2f}" if r.decode_tok_s is not None else "   n/a"
+        rnd_str = f"{r.decode_round_ms:5.2f}ms/r" if r.decode_round_ms is not None else "   n/a"
+        al_str = f"{r.al_tok_per_round:4.2f}" if r.al_tok_per_round is not None else " n/a"
         t_str = f"{r.gpu_temp_pre_c}C" if r.gpu_temp_pre_c is not None else "n/a"
+        telem_str = ""
+        if r.gpu_telemetry_pre:
+            tp = r.gpu_telemetry_pre
+            telem_str = (
+                f" | pwr={tp.get('power_draw_w')}/{tp.get('power_limit_w')}W "
+                f"clk={tp.get('sm_clock_mhz')}/{tp.get('mem_clock_mhz')}MHz "
+                f"pcie=Gen{tp.get('pcie_gen_cur')}(max{tp.get('pcie_gen_max')})x{tp.get('pcie_width_cur')}"
+            )
         lines.append(
             f"  #{r.run_idx:02d} [{r.label}] prefill={pf_str} ({pft_str} tok/s) "
-            f"decode={dec_str} tok/s | pin={r.pin_status} | pre_temp={t_str}"
+            f"decode={dec_str} tok/s ({rnd_str}, AL={al_str}, rounds={r.spec_rounds}) "
+            f"| pin={r.pin_status} | pre_temp={t_str}{telem_str}"
+        )
+
+    ros_a = compute_ratio_of_sums([ar for ar, _ in pairs])
+    ros_b = compute_ratio_of_sums([br for _, br in pairs])
+    if ros_a["decode_round_ms"] is not None or ros_b["decode_round_ms"] is not None:
+        lines.append(
+            f"Ratio-of-sums A: decode_round_ms={ros_a['decode_round_ms']:.3f}ms "
+            f"AL={ros_a['al_tok_per_round'] or 0.0:.3f} tok/r "
+            f"decode={ros_a['decode_tok_s'] or 0.0:.2f} tok/s "
+            f"(rounds={int(ros_a['total_spec_rounds'] or 0)})"
+            if ros_a["decode_round_ms"] is not None
+            else "Ratio-of-sums A: n/a"
+        )
+        lines.append(
+            f"Ratio-of-sums B: decode_round_ms={ros_b['decode_round_ms']:.3f}ms "
+            f"AL={ros_b['al_tok_per_round'] or 0.0:.3f} tok/r "
+            f"decode={ros_b['decode_tok_s'] or 0.0:.2f} tok/s "
+            f"(rounds={int(ros_b['total_spec_rounds'] or 0)})"
+            if ros_b["decode_round_ms"] is not None
+            else "Ratio-of-sums B: n/a"
         )
 
     # Check for pinning drift between A and B
@@ -433,25 +747,48 @@ def format_report(
         ("pref", "pref", "ms"),
         ("prefill_tok_s", "prefill_tok/s", "tok/s"),
         ("decode_tok_s", "decode_tok/s", "tok/s"),
+        ("decode_round_ms", "decode_round", "ms"),
+        ("al_tok_per_round", "AL", "tok/r"),
+        ("dflash_draft_ms", "df_draft", "ms"),
+        ("dflash_target_fwd_ms", "df_tgt_fwd", "ms"),
+        ("dflash_accept_ms", "df_accept", "ms"),
+        ("dflash_verify_ms", "df_verify", "ms"),
+        ("dflash_rollback_ms", "df_rollback", "ms"),
+        ("dflash_commit_ms", "df_commit", "ms"),
         ("dflash_total_ms", "dflash_round", "ms"),
+        ("verify_hc_ms", "v_hc", "ms"),
+        ("verify_gdn_ms", "v_gdn", "ms"),
+        ("verify_qsa_ms", "v_qsa", "ms"),
+        ("verify_moe_all_ms", "v_moe_all", "ms"),
         ("verify_lm_head_ms", "verify_lm_head", "ms"),
+        ("verify_ple_gpu_ms", "v_ple_gpu", "ms"),
+        ("verify_miss_cpu_ms", "v_miss_cpu", "ms"),
+        ("verify_decode_hit_pct", "v_decode_hit", "%"),
+        ("verify_pcie_split_per_r", "v_pcie_split", "/r"),
+        ("verify_inplace_per_r", "v_inplace", "/r"),
+        ("join_cpu_bubble_ms", "j_cpu_bubble", "ms"),
+        ("join_gpu_excess_ms", "j_gpu_excess", "ms"),
+        ("join_cpu_arm_ms", "j_cpu_arm", "ms"),
+        ("join_cpu_miss_ms", "j_cpu_miss", "ms"),
+        ("join_unique_hits_per_r", "j_uhits", "/r"),
+        ("join_unique_misses_per_r", "j_umiss", "/r"),
     ]
 
     lines.append("")
     lines.append(
-        f"{'Metric':<16} {'A med':>10} {'B med':>10} {'B-A med':>11} "
+        f"{'Metric':<20} {'A med':>10} {'B med':>10} {'B-A med':>11} "
         f"{'[min, max]':>21} {'% delta':>9}"
     )
-    lines.append("-" * 82)
+    lines.append("-" * 86)
     summaries: Dict[str, Dict[str, float]] = {}
     for key, label, unit in metrics_spec:
         s = summarize_paired_metric(pairs, key)
         if s is None:
             continue
         summaries[key] = s
-        rng = f"[{s['delta_min']:+.1f}, {s['delta_max']:+.1f}]"
+        rng = f"[{s['delta_min']:+.2f}, {s['delta_max']:+.2f}]"
         lines.append(
-            f"{label + ' (' + unit + ')':<16} "
+            f"{label + ' (' + unit + ')':<20} "
             f"{s['a_med']:>10.2f} {s['b_med']:>10.2f} {s['delta_med']:>+11.2f} "
             f"{rng:>21} {s['pct_med']:>+8.2f}%"
         )
@@ -462,6 +799,12 @@ def format_report(
             f"\nA/A Noise Floor (prefill_total): median |B-A| = {s['abs_delta_med']:.2f} ms, "
             f"max |B-A| = {s['abs_delta_max']:.2f} ms"
         )
+        if "decode_round_ms" in summaries:
+            rs = summaries["decode_round_ms"]
+            lines.append(
+                f"A/A Noise Floor (decode_round):  median |B-A| = {rs['abs_delta_med']:.3f} ms, "
+                f"max |B-A| = {rs['abs_delta_max']:.3f} ms"
+            )
         if "decode_tok_s" in summaries:
             ds = summaries["decode_tok_s"]
             lines.append(
@@ -532,18 +875,32 @@ def evaluate_kill_lines(
 
 
 def run_self_test() -> int:
+    # 1. Profiled telemetry parser + ABBA linear drift cancellation
     sample_a1 = """
 [extensa] partial 2 MiB THP expert pin active: 14.50 / 16.90 GiB pinned (29 slabs)
 [prefill-gpu B=8406 borrow=512 streamed=9.81GB fp8tc fp4tc] setup=45.0ms pref=12.0ms ple=240.0ms hc=293.0ms gdn=540.0ms qsa=700.0ms moe=640.0ms restore=60.0ms
 [extensa] prefill: 8406 tok in 2.53s (3322.5 tok/s, cache hit 28.4%)
-[extensa] decode: 64 tok in 0.45s (142.22 tok/s | cache hit 78.0% | ple_io 1.0ms | miss_cpu 12.0ms) | dflash2=4.10 tok/round (accept 52.0%, 15 rounds)
+[extensa] decode: 64 tok in 0.450s (142.22 tok/s | cache hit 78.0% | ple_io 1.0ms | miss_cpu 12.0ms) | dflash2=4.10 tok/round (accept 52.0%, 15 rounds)
 [dflash2 ms/round] draft=1.72 verify=21.40 rollback=0.05 commit=0.12 total=23.29
 [verify  ms/round] hc=1.20 gdn=3.10 qsa=2.40 moe_all=12.50 lm_head=1.14 ple_gpu=0.40 miss_cpu=5.20 decode_hit=78.0% pcie_split=0.5/r inplace=0.2/r
+[joins  ms/round] cpu_bubble=1.80 gpu_excess=0.35 cpu_arm=4.10 cpu_miss=5.20 | unique hits/round=14.3 misses/round=2.7
 """
     # Simulate linear thermal drift (+20ms per run) + true -200ms QSA speedup in B!
-    sample_b1 = sample_a1.replace("qsa=700.0ms", "qsa=520.0ms").replace("2.53s (3322.5 tok/s", "2.35s (3577.0 tok/s").replace("142.22 tok/s", "144.00 tok/s")
-    sample_b2 = sample_a1.replace("qsa=700.0ms", "qsa=540.0ms").replace("2.53s (3322.5 tok/s", "2.37s (3546.8 tok/s").replace("142.22 tok/s", "143.50 tok/s")
-    sample_a2 = sample_a1.replace("qsa=700.0ms", "qsa=760.0ms").replace("2.53s (3322.5 tok/s", "2.59s (3245.6 tok/s").replace("142.22 tok/s", "141.50 tok/s")
+    sample_b1 = (
+        sample_a1.replace("qsa=700.0ms", "qsa=520.0ms")
+        .replace("2.53s (3322.5 tok/s", "2.35s (3577.0 tok/s")
+        .replace("0.450s (142.22 tok/s", "0.420s (152.38 tok/s")
+    )
+    sample_b2 = (
+        sample_a1.replace("qsa=700.0ms", "qsa=540.0ms")
+        .replace("2.53s (3322.5 tok/s", "2.37s (3546.8 tok/s")
+        .replace("0.450s (142.22 tok/s", "0.426s (150.23 tok/s")
+    )
+    sample_a2 = (
+        sample_a1.replace("qsa=700.0ms", "qsa=760.0ms")
+        .replace("2.53s (3322.5 tok/s", "2.59s (3245.6 tok/s")
+        .replace("0.450s (142.22 tok/s", "0.456s (140.35 tok/s")
+    )
 
     runs = [
         parse_extensa_output(sample_a1, "A", 0),
@@ -551,13 +908,37 @@ def run_self_test() -> int:
         parse_extensa_output(sample_b2, "B", 2),
         parse_extensa_output(sample_a2, "A", 3),
     ]
-    assert runs[0].pinned_gib == 14.50 and runs[0].pinned_total_gib == 16.90
-    assert abs(runs[0].stages_ms["qsa"] - 700.0) < 1e-6
-    assert abs((runs[0].prefill_stage_sum_ms or 0.0) - 2530.0) < 1e-6
-    assert abs((runs[0].verify_lm_head_ms or 0.0) - 1.14) < 1e-6
+    r0 = runs[0]
+    assert r0.profiled is True
+    assert r0.pinned_gib == 14.50 and r0.pinned_total_gib == 16.90
+    assert abs(r0.stages_ms["qsa"] - 700.0) < 1e-6
+    assert abs((r0.prefill_stage_sum_ms or 0.0) - 2530.0) < 1e-6
+    assert r0.spec_rounds == 15
+    assert abs((r0.al_tok_per_round or 0.0) - 4.10) < 1e-6
+    assert abs((r0.spec_accept_pct or 0.0) - 52.0) < 1e-6
+    assert abs((r0.decode_round_ms or 0.0) - 30.0) < 1e-6  # 450ms / 15 rounds
+    assert abs((r0.dflash_draft_ms or 0.0) - 1.72) < 1e-6
+    assert abs((r0.dflash_verify_ms or 0.0) - 21.40) < 1e-6
+    assert abs((r0.dflash_rollback_ms or 0.0) - 0.05) < 1e-6
+    assert abs((r0.dflash_commit_ms or 0.0) - 0.12) < 1e-6
+    assert abs((r0.verify_hc_ms or 0.0) - 1.20) < 1e-6
+    assert abs((r0.verify_gdn_ms or 0.0) - 3.10) < 1e-6
+    assert abs((r0.verify_qsa_ms or 0.0) - 2.40) < 1e-6
+    assert abs((r0.verify_moe_all_ms or 0.0) - 12.50) < 1e-6
+    assert abs((r0.verify_lm_head_ms or 0.0) - 1.14) < 1e-6
+    assert abs((r0.verify_ple_gpu_ms or 0.0) - 0.40) < 1e-6
+    assert abs((r0.verify_miss_cpu_ms or 0.0) - 5.20) < 1e-6
+    assert abs((r0.verify_decode_hit_pct or 0.0) - 78.0) < 1e-6
+    assert abs((r0.verify_pcie_split_per_r or 0.0) - 0.5) < 1e-6
+    assert abs((r0.verify_inplace_per_r or 0.0) - 0.2) < 1e-6
+    assert abs((r0.join_cpu_bubble_ms or 0.0) - 1.80) < 1e-6
+    assert abs((r0.join_gpu_excess_ms or 0.0) - 0.35) < 1e-6
+    assert abs((r0.join_cpu_arm_ms or 0.0) - 4.10) < 1e-6
+    assert abs((r0.join_cpu_miss_ms or 0.0) - 5.20) < 1e-6
+    assert abs((r0.join_unique_hits_per_r or 0.0) - 14.3) < 1e-6
+    assert abs((r0.join_unique_misses_per_r or 0.0) - 2.7) < 1e-6
 
     pairs = pair_abba_runs(runs)
-    # Pair 0: 520 - 700 = -180ms; Pair 1: 540 - 760 = -220ms; mean/median = -200.0ms (linear +20ms/run drift canceled!)
     qsa_summary = summarize_paired_metric(pairs, "qsa")
     assert qsa_summary is not None
     assert abs(qsa_summary["delta_med"] - (-200.0)) < 1e-6
@@ -570,11 +951,150 @@ def run_self_test() -> int:
     ok_kill, _ = evaluate_kill_lines(summaries, "prefill_total_ms", 250.0, None, 2.0, False)
     assert not ok_kill
 
+    # decode_round_ms kill-line check: A=(30.0, 30.4), B=(28.0, 28.4) -> gain = +2.0 ms/r
+    ok_rnd_pass, _ = evaluate_kill_lines(summaries, "decode_round_ms", 1.5, None, 2.0, False)
+    assert ok_rnd_pass
+    ok_rnd_kill, _ = evaluate_kill_lines(summaries, "decode_round_ms", 2.5, None, 2.0, False)
+    assert not ok_rnd_kill
+
+    # 2. Unprofiled wall telemetry parser
+    sample_wall = """
+[extensa] decode: 256 tok in 1.546s (165.59 tok/s | cache hit 86.2% | ple_io 61.0ms | miss_cpu 220.0ms) | dflash2=2.91 tok/round (accept 62.1%, 100 rounds)
+[dflash2-wall ms/round] draft=1.65 target_fwd=12.40 accept=0.32 verify=12.72 rollback=0.06 commit=0.11 total=14.54 miss_cpu=2.20 decode_hit=86.2% pcie_split=0.8/r inplace=0.4/r accepted=191 drafted=307
+"""
+    rw = parse_extensa_output(sample_wall, "A", 0)
+    assert rw.profiled is False
+    assert rw.spec_rounds == 100
+    assert rw.spec_accepted_tokens == 191
+    assert rw.spec_drafted_tokens == 307
+    assert abs((rw.decode_round_ms or 0.0) - 15.46) < 1e-6
+    assert abs((rw.dflash_target_fwd_ms or 0.0) - 12.40) < 1e-6
+    assert abs((rw.dflash_accept_ms or 0.0) - 0.32) < 1e-6
+    assert abs((rw.verify_pcie_split_per_r or 0.0) - 0.8) < 1e-6
+    assert abs((rw.verify_inplace_per_r or 0.0) - 0.4) < 1e-6
+
+    # 3. Ratio-of-sums vs naive average-of-ratios
+    ros_runs = [
+        parse_extensa_output(
+            "[extensa] decode: 20 tok in 0.200s (100.0 tok/s) | dflash2=2.00 tok/round (accept 50.0%, 10 rounds)\n"
+            "[dflash2-wall ms/round] draft=1.0 target_fwd=10.0 accept=0.2 verify=10.2 rollback=0.1 commit=0.1 total=11.4 miss_cpu=1.0 decode_hit=80.0% pcie_split=0.0/r inplace=0.0/r accepted=10 drafted=20\n",
+            "A",
+            0,
+        ),
+        parse_extensa_output(
+            "[extensa] decode: 270 tok in 0.900s (300.0 tok/s) | dflash2=4.00 tok/round (accept 75.0%, 90 rounds)\n"
+            "[dflash2-wall ms/round] draft=1.0 target_fwd=8.0 accept=0.2 verify=8.2 rollback=0.1 commit=0.1 total=9.4 miss_cpu=1.0 decode_hit=90.0% pcie_split=0.0/r inplace=0.0/r accepted=270 drafted=360\n",
+            "A",
+            1,
+        ),
+    ]
+    ros = compute_ratio_of_sums(ros_runs)
+    # Ratio-of-sums: (200 + 900) / (10 + 90) = 11.0 ms/r (NOT naive mean (20 + 10)/2 = 15.0 ms/r!)
+    assert abs((ros["decode_round_ms"] or 0.0) - 11.0) < 1e-6
+    # AL: 1 + (10 + 270) / (10 + 90) = 3.80 (NOT naive mean (2 + 4)/2 = 3.0!)
+    assert abs((ros["al_tok_per_round"] or 0.0) - 3.80) < 1e-6
+
+    # 4. --no-profile & --frozen-profile command building and temp-copy isolation
+    with tempfile.TemporaryDirectory() as td:
+        orig_prof = os.path.join(td, "frozen.bin")
+        with open(orig_prof, "wb") as f:
+            f.write(b"FROZEN_PROFILE_BYTES_12345")
+
+        ns_prof = argparse.Namespace(
+            model="M",
+            dflash="D",
+            prompt_ids_file="",
+            prompt="hi",
+            prompt_file="",
+            kv_mode="int4",
+            ctx=131072,
+            effort="off",
+            temp=0.7,
+            max_tokens=64,
+            seed=100,
+            no_profile=False,
+            frozen_profile="",
+            extra_args="",
+        )
+        cmd_prof = build_command("./extensa", ns_prof)
+        assert "--profile" in cmd_prof
+        assert "--expert-profile" not in cmd_prof
+
+        ns_unprof = argparse.Namespace(**vars(ns_prof))
+        ns_unprof.no_profile = True
+        ns_unprof.frozen_profile = orig_prof
+        tmp_copy = prepare_frozen_profile_copy(orig_prof)
+        assert tmp_copy != orig_prof and os.path.exists(tmp_copy)
+        cmd_unprof = build_command("./extensa", ns_unprof, frozen_profile_copy=tmp_copy)
+        assert "--profile" not in cmd_unprof
+        idx_ep = cmd_unprof.index("--expert-profile")
+        assert cmd_unprof[idx_ep + 1] == tmp_copy
+        idx_pc = cmd_unprof.index("--prefix-cache-disk-mib")
+        assert cmd_unprof[idx_pc + 1] == "0"
+        with open(tmp_copy, "wb") as f:
+            f.write(b"MUTATED_BY_CHILD_PROCESS")
+        with open(orig_prof, "rb") as f:
+            assert f.read() == b"FROZEN_PROFILE_BYTES_12345"
+        os.unlink(tmp_copy)
+
+        # Also test run_once cleans up its temp copy on a fake python binary
+        fake_bin = os.path.join(td, "fake_extensa.py")
+        seen_path_file = os.path.join(td, "seen_path.txt")
+        with open(fake_bin, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "assert '--profile' not in args, f'unexpected --profile in {args}'\n"
+                "ep = args[args.index('--expert-profile') + 1]\n"
+                "pc = args[args.index('--prefix-cache-disk-mib') + 1]\n"
+                "assert pc == '0'\n"
+                f"open({seen_path_file!r}, 'w').write(ep)\n"
+                "open(ep, 'wb').write(b'CHILD_OVERWRITE')\n"
+                "sys.stderr.write('[extensa] decode: 10 tok in 0.100s (100.0 tok/s) | dflash2=2.00 tok/round (accept 50.0%, 10 rounds)\\n')\n"
+            )
+        os.chmod(fake_bin, 0o755)
+        ns_unprof.no_gpu_wait = True
+        ns_unprof.cuda_lib_dir = ""
+        rm = run_once("A", 0, fake_bin, ns_unprof, {})
+        assert rm.spec_rounds == 10
+        with open(seen_path_file, "r", encoding="utf-8") as f:
+            used_tmp = f.read().strip()
+        assert used_tmp != orig_prof
+        assert not os.path.exists(used_tmp), "temp frozen profile copy was not cleaned up"
+        with open(orig_prof, "rb") as f:
+            assert f.read() == b"FROZEN_PROFILE_BYTES_12345"
+
+    # 5. GPU query & telemetry CSV parsing
     assert parse_gpu_query_line("47.78, 2") == (48, 2)
     assert parse_gpu_query_line("52, 512") == (52, 512)
     assert parse_gpu_query_line("44.34, 12.6") == (44, 13)
+    telem = parse_gpu_telemetry_line("51.2, 6400, 58.4, 60.0, 2400, 12001, 5, 5, 8, 8")
+    assert telem["power_draw_w"] == 58.4 and telem["power_limit_w"] == 60.0
+    assert telem["sm_clock_mhz"] == 2400 and telem["mem_clock_mhz"] == 12001
+    assert telem["pcie_gen_cur"] == 5 and telem["pcie_width_cur"] == 8
 
-    print("[PASS] bench_ab.py self-test (parser, float GPU temp, ABBA linear-drift cancellation, kill-line verdicts)")
+    # 6. Suite manifest sanity check (if present)
+    suite_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "suites", "chat_6prompt.json")
+    assert os.path.isfile(suite_path), f"missing suite manifest: {suite_path}"
+    with open(suite_path, "r", encoding="utf-8") as f:
+        suite = json.load(f)
+    assert suite["temperature"] == 0.7
+    assert len(suite["prompts"]) == 6
+    assert [p["seed"] for p in suite["prompts"]] == [100, 101, 102, 103, 104, 105]
+    assert [p["id"] for p in suite["prompts"]] == [
+        "coding_1",
+        "coding_2",
+        "tech_qa_1",
+        "tech_qa_2",
+        "reasoning_1",
+        "creative_1",
+    ]
+
+    print(
+        "[PASS] bench_ab.py self-test (parser, wall/joins telemetry, --no-profile, "
+        "--frozen-profile cleanup, ratio-of-sums, decode_round_ms kill-line, nvidia-smi telemetry, suite manifest)"
+    )
     return 0
 
 
@@ -604,9 +1124,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--warmup", action="store_true", help="Run one discarded A warmup before ABBA")
     ap.add_argument(
+        "--no-profile",
+        action="store_true",
+        help="Omit --profile so unprofiled production paths (overlap/probing/deferred combine) are measured",
+    )
+    ap.add_argument(
+        "--frozen-profile",
+        default="",
+        help="Copy PATH to a fresh temp file per run, passing --expert-profile <tmp> --prefix-cache-disk-mib 0",
+    )
+    ap.add_argument(
         "--stage-metric",
         default="prefill_total_ms",
-        help="Metric checked by --min-gain-ms (prefill_total_ms, qsa, gdn, moe, hc, ple, restore, dflash_total_ms, verify_lm_head_ms)",
+        help="Metric checked by --min-gain-ms (prefill_total_ms, decode_round_ms, qsa, gdn, moe, hc, ple, restore, dflash_total_ms, verify_lm_head_ms, etc.)",
     )
     ap.add_argument(
         "--min-gain-ms",
@@ -649,6 +1179,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("--bin-b is required unless --aa is set")
     if args.pairs < 1:
         ap.error("--pairs must be >= 1")
+    if args.frozen_profile and not os.path.isfile(args.frozen_profile):
+        ap.error(f"--frozen-profile not found: {args.frozen_profile}")
 
     env_a = parse_env_overrides(args.env_a)
     env_b = env_a if args.aa else parse_env_overrides(args.env_b)
@@ -692,6 +1224,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json_out:
         payload = {
             "aa_mode": args.aa,
+            "no_profile": args.no_profile,
+            "frozen_profile": args.frozen_profile,
             "bin_a": args.bin_a,
             "bin_b": bin_b,
             "model": args.model,
@@ -703,6 +1237,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "temp": args.temp,
             "max_tokens": args.max_tokens,
             "runs": [asdict(r) for r in runs],
+            "ratio_of_sums": {
+                "A": compute_ratio_of_sums([ar for ar, _ in pairs]),
+                "B": compute_ratio_of_sums([br for _, br in pairs]),
+            },
             "summaries": summaries,
             "verdict_pass": ok,
             "verdict_reasons": reasons,

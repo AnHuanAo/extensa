@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -70,50 +71,47 @@ bool check_cuda(cudaError_t st, const char* op, std::string& err) {
 }
 
 #ifndef _WIN32
-void query_pcie_link_sysfs(int device_id, int& out_gen, int& out_width) {
-    out_gen = 0;
-    out_width = 0;
+std::string read_sysfs_line(const std::filesystem::path& path) {
+    std::ifstream ifs(path);
+    std::string line;
+    if (ifs.is_open() && std::getline(ifs, line)) {
+        return line;
+    }
+    return {};
+}
+
+PcieLinkSample query_pcie_link_sysfs(int device_id) {
+    PcieLinkSample sample{};
     if (const char* env = std::getenv("EXTENSA_PCIE_SYSFS"); env != nullptr && env[0] == '0' && env[1] == '\0') {
-        return;
+        return sample;
     }
     char bus_id[32]{};
     if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device_id) != cudaSuccess || bus_id[0] == '\0') {
         (void) cudaGetLastError();
-        return;
+        return sample;
     }
     std::string pci_id(bus_id);
     for (char& ch : pci_id) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
-    const std::string base = "/sys/bus/pci/devices/" + pci_id + "/";
+    const std::filesystem::path ep_link = std::filesystem::path("/sys/bus/pci/devices") / pci_id;
+    std::error_code ec;
+    const std::filesystem::path ep_canon = std::filesystem::canonical(ep_link, ec);
+    const std::filesystem::path ep_dir = ec ? ep_link : ep_canon;
+    const std::filesystem::path up_dir = ec ? std::filesystem::path{} : ep_canon.parent_path();
+    const bool has_upstream = !up_dir.empty() && up_dir != ep_dir;
 
-    {
-        std::ifstream ifs(base + "current_link_speed");
-        std::string line;
-        if (ifs.is_open() && std::getline(ifs, line)) {
-            char* end = nullptr;
-            const double gts = std::strtod(line.c_str(), &end);
-            if (end != line.c_str() && gts > 0.0) {
-                if (gts >= 60.0) out_gen = 6;
-                else if (gts >= 30.0) out_gen = 5;
-                else if (gts >= 15.0) out_gen = 4;
-                else if (gts >= 7.5) out_gen = 3;
-                else if (gts >= 4.5) out_gen = 2;
-                else if (gts >= 2.0) out_gen = 1;
-            }
-        }
-    }
-    {
-        std::ifstream ifs(base + "current_link_width");
-        std::string line;
-        if (ifs.is_open() && std::getline(ifs, line)) {
-            char* end = nullptr;
-            const long w = std::strtol(line.c_str(), &end, 10);
-            if (end != line.c_str() && w >= 1l && w <= 32l) {
-                out_width = static_cast<int>(w);
-            }
-        }
-    }
+    const std::string ep_max_speed = read_sysfs_line(ep_dir / "max_link_speed");
+    const std::string ep_cur_speed = read_sysfs_line(ep_dir / "current_link_speed");
+    const std::string ep_cur_width = read_sysfs_line(ep_dir / "current_link_width");
+    const std::string ep_max_width = read_sysfs_line(ep_dir / "max_link_width");
+    const std::string up_max_speed = has_upstream ? read_sysfs_line(up_dir / "max_link_speed") : std::string{};
+    const std::string up_cur_width = has_upstream ? read_sysfs_line(up_dir / "current_link_width") : std::string{};
+    const std::string up_max_width = has_upstream ? read_sysfs_line(up_dir / "max_link_width") : std::string{};
+
+    sample = resolve_pcie_link_capability(
+        ep_max_speed, up_max_speed, ep_cur_speed, ep_cur_width, up_cur_width, ep_max_width, up_max_width);
+    return sample;
 }
 #endif
 }  // namespace
@@ -154,8 +152,18 @@ bool query_device_info(int device_id, DeviceInfo& out, std::string& err) {
     out.max_persisting_l2_bytes = static_cast<uint64_t>(prop.persistingL2CacheMaxSize);
     out.pcie_gen = 0;
     out.pcie_width = 0;
+    out.pcie_ep_max_gen = 0;
+    out.pcie_up_max_gen = 0;
+    out.pcie_cur_gen = 0;
 #ifndef _WIN32
-    query_pcie_link_sysfs(device_id, out.pcie_gen, out.pcie_width);
+    {
+        const PcieLinkSample link = query_pcie_link_sysfs(device_id);
+        out.pcie_gen = link.effective_gen;
+        out.pcie_width = link.effective_width;
+        out.pcie_ep_max_gen = link.endpoint_max_gen;
+        out.pcie_up_max_gen = link.upstream_max_gen;
+        out.pcie_cur_gen = link.endpoint_cur_gen;
+    }
 #endif
     return true;
 }

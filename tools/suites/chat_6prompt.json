@@ -1,0 +1,47 @@
+{
+  "name": "chat_6prompt",
+  "description": "Canonical reproducible 6-prompt T=0.7 chat benchmark suite manifest (seeds 100..105). Not claimed to reproduce unarchived historical incoai baseline prompt strings.",
+  "temperature": 0.7,
+  "max_tokens": 256,
+  "effort": "off",
+  "kv_mode": "int4",
+  "ctx": 131072,
+  "prompts": [
+    {
+      "id": "coding_1",
+      "category": "coding",
+      "seed": 100,
+      "prompt": "Write a clean C++20 lock-free single-producer single-consumer ring buffer with acquire-release atomics and explain why each memory ordering is sufficient."
+    },
+    {
+      "id": "coding_2",
+      "category": "coding",
+      "seed": 101,
+      "prompt": "Implement a Python iterator that merges K sorted streams lazily using heapq, handles duplicate keys deterministically, and includes concise type annotations."
+    },
+    {
+      "id": "tech_qa_1",
+      "category": "tech_qa",
+      "seed": 102,
+      "prompt": "Explain the practical differences between PCIe Gen5 x8 and Gen4 x16 for GPU-CPU expert offloading under memory-bandwidth contention."
+    },
+    {
+      "id": "tech_qa_2",
+      "category": "tech_qa",
+      "seed": 103,
+      "prompt": "How does CUDA Programmatic Dependent Launch reduce inter-kernel tail latency, and when can prefetching before the wait hurt performance?"
+    },
+    {
+      "id": "reasoning_1",
+      "category": "reasoning",
+      "seed": 104,
+      "prompt": "A scheduler dispatches speculative batches of length V where verification cost is 8 + 1.1*V ms and expected accepted tokens are 1 + 0.7*(V-1) for V <= 4 and 3.1 + 0.3*(V-4) for V > 4. Which integer V from 1 to 8 maximizes tokens per second? Show the arithmetic."
+    },
+    {
+      "id": "creative_1",
+      "category": "creative",
+      "seed": 105,
+      "prompt": "Write a short, crisp opening scene set in an alpine weather observatory during the first sensor blackout of winter."
+    }
+  ]
+}

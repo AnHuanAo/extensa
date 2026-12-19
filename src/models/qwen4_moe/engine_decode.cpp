@@ -3437,6 +3437,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                        nullptr, nullptr, 0u, nullptr, active_tree)) {
         return false;
     }
+    const double round_target_fwd_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
+    stats_.wall_target_fwd_ms += round_target_fwd_ms;
 
     // SPEC-09 §3.2: Apply repetition penalty directly on GPU when unique recent tokens fit in scratch (<= 16,384)!
     bool gpu_rep_pen_applied = false;
@@ -4064,6 +4066,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const double round_verify_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_v0).count();
     const double round_cpu_ms = std::max(0.0, stats_.miss_h2d_ms - cpu_ms_before_verify);
     stats_.prof_dflash_verify_ms += round_verify_ms;
+    stats_.wall_accept_ms += std::max(0.0, round_verify_ms - round_target_fwd_ms);
 
     // Phase 10B + Track C2 (opt-in): Record rejected verify rows for greedy argmax OR stochastic lossless mixture ReAnchor!
     if (drafter_) {

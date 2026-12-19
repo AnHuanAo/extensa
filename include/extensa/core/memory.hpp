@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -19,7 +20,84 @@ struct DeviceInfo {
     uint64_t max_persisting_l2_bytes{0};
     int pcie_gen{0};
     int pcie_width{0};
+    int pcie_ep_max_gen{0};
+    int pcie_up_max_gen{0};
+    int pcie_cur_gen{0};
 };
+
+struct PcieLinkSample {
+    int endpoint_max_gen{0};
+    int upstream_max_gen{0};
+    int endpoint_cur_gen{0};
+    int endpoint_cur_width{0};
+    int upstream_cur_width{0};
+    int effective_gen{0};
+    int effective_width{0};
+};
+
+// Parse a sysfs PCIe link speed string (e.g. "32.0 GT/s PCIe") into generation 1..6 (0 if invalid).
+inline int parse_pcie_link_speed_gen(const std::string& line) {
+    char* end = nullptr;
+    const double gts = std::strtod(line.c_str(), &end);
+    if (end == line.c_str() || !(gts > 0.0)) return 0;
+    if (gts >= 60.0) return 6;
+    if (gts >= 30.0) return 5;
+    if (gts >= 15.0) return 4;
+    if (gts >= 7.5) return 3;
+    if (gts >= 4.5) return 2;
+    if (gts >= 2.0) return 1;
+    return 0;
+}
+
+// Parse a sysfs PCIe link width string (e.g. "8") into lane count 1..32 (0 if invalid).
+inline int parse_pcie_link_width(const std::string& line) {
+    char* end = nullptr;
+    const long w = std::strtol(line.c_str(), &end, 10);
+    if (end == line.c_str() || w < 1l || w > 32l) return 0;
+    return static_cast<int>(w);
+}
+
+// Resolve effective PCIe (gen, width) from endpoint and optional upstream bridge sysfs readings.
+// Uses min(endpoint max_link_speed, upstream max_link_speed) to avoid P8 idle Gen1 downclocking,
+// falling back to endpoint current_link_speed if upstream/endpoint max_link_speed is unavailable.
+// Width uses negotiated current_link_width (capped across endpoint/upstream and max_link_width).
+inline PcieLinkSample resolve_pcie_link_capability(const std::string& ep_max_speed,
+                                                   const std::string& up_max_speed,
+                                                   const std::string& ep_cur_speed,
+                                                   const std::string& ep_cur_width,
+                                                   const std::string& up_cur_width,
+                                                   const std::string& ep_max_width = {},
+                                                   const std::string& up_max_width = {}) {
+    PcieLinkSample s{};
+    s.endpoint_max_gen = parse_pcie_link_speed_gen(ep_max_speed);
+    s.upstream_max_gen = parse_pcie_link_speed_gen(up_max_speed);
+    s.endpoint_cur_gen = parse_pcie_link_speed_gen(ep_cur_speed);
+    s.endpoint_cur_width = parse_pcie_link_width(ep_cur_width);
+    s.upstream_cur_width = parse_pcie_link_width(up_cur_width);
+
+    if (s.endpoint_max_gen > 0 && s.upstream_max_gen > 0) {
+        s.effective_gen = (s.endpoint_max_gen < s.upstream_max_gen) ? s.endpoint_max_gen : s.upstream_max_gen;
+    } else if (s.endpoint_cur_gen > 0) {
+        s.effective_gen = s.endpoint_cur_gen;
+    } else {
+        s.effective_gen = (s.endpoint_max_gen > 0) ? s.endpoint_max_gen : s.upstream_max_gen;
+    }
+
+    int eff_w = 0;
+    if (s.endpoint_cur_width > 0 && s.upstream_cur_width > 0) {
+        eff_w = (s.endpoint_cur_width < s.upstream_cur_width) ? s.endpoint_cur_width : s.upstream_cur_width;
+    } else if (s.endpoint_cur_width > 0) {
+        eff_w = s.endpoint_cur_width;
+    } else {
+        eff_w = s.upstream_cur_width;
+    }
+    const int ep_max_w = parse_pcie_link_width(ep_max_width);
+    const int up_max_w = parse_pcie_link_width(up_max_width);
+    if (eff_w > 0 && ep_max_w > 0 && ep_max_w < eff_w) eff_w = ep_max_w;
+    if (eff_w > 0 && up_max_w > 0 && up_max_w < eff_w) eff_w = up_max_w;
+    s.effective_width = eff_w;
+    return s;
+}
 
 bool query_device_info(int device_id, DeviceInfo& out, std::string& err);
 bool query_vram_usage(uint64_t& free_bytes, uint64_t& total_bytes, std::string& err);

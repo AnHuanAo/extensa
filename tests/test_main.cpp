@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
     test_http_transport_helpers();
     test_p1_cpu_topology_physical_cores();
     test_p1_iouring_timeout_and_pread_fallback();
+    test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_p1_ple_cache_layout();
     test_track_bc_stoch_tree_tvd_cpu();

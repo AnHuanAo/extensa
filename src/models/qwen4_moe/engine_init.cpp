@@ -874,6 +874,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         std::string derr;
         if (query_device_info(0, dev, derr)) {
             pcie_base_burst_ = calibrate_pcie_base_burst(dev.pcie_gen, dev.pcie_width);
+            std::fprintf(stderr,
+                         "[extensa] pcie calibration: ep_max=Gen%d up_max=Gen%d cur=Gen%d -> eff=Gen%d x%d base_burst=%u\n",
+                         dev.pcie_ep_max_gen, dev.pcie_up_max_gen, dev.pcie_cur_gen,
+                         dev.pcie_gen, dev.pcie_width, pcie_base_burst_);
             const double sm_ratio = 26.0 / static_cast<double>(std::max(8, dev.sm_count));
             gpu_base_ms_ = 0.025;
             gpu_per_hit_ms_ = std::clamp(0.0065 * sm_ratio, 0.002, 0.025);
