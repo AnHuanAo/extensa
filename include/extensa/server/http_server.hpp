@@ -27,6 +27,37 @@ using socket_t = int;
 inline constexpr socket_t kInvalidSocket = -1;
 #endif
 
+enum class StopReasonKind : uint8_t {
+    Eos = 0,
+    MaxTokens,
+    StopSequence,
+    ToolCalls,
+    Cancelled,
+    Error,
+};
+
+struct GenerationStatus {
+    StopReasonKind stop_reason{StopReasonKind::MaxTokens};
+    bool client_alive{true};
+    bool prefill_failed{false};
+    bool prefill_cancelled{false};
+    bool decode_salvaged{false};
+
+    void cancel_decode(ServeEngine& engine, bool complete_round, const std::vector<int32_t>& prompt,
+                       const std::vector<int32_t>& generated, std::string& err) {
+        client_alive = false;
+        stop_reason = StopReasonKind::Cancelled;
+        decode_salvaged = complete_round && !prefill_cancelled && !prefill_failed && engine.salvage_fn &&
+                          engine.is_cuda_healthy() && engine.salvage_fn(engine.ctx, prompt, generated, err);
+    }
+};
+
+inline bool is_result_dirty(const GenerationStatus& res) {
+    if (res.prefill_failed || res.prefill_cancelled || res.stop_reason == StopReasonKind::Error) return true;
+    if (res.stop_reason == StopReasonKind::Cancelled) return !res.decode_salvaged;
+    return !res.client_alive;
+}
+
 struct ServerConfig {
     std::string host{"127.0.0.1"};
     uint16_t port{8087};

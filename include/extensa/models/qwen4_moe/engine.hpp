@@ -239,6 +239,18 @@ inline bool should_pcie_split_decode_miss(uint32_t miss_cnt,
 // Choose smart default PLE cache size (64 MiB when host RAM >= 24 GiB, else 8 MiB).
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes);
 
+inline bool should_auto_park(size_t live_tokens, bool last_req_aborted) {
+    return live_tokens >= 16u && !last_req_aborted;
+}
+
+// The last emitted token is the next anchor, not yet in the committed KV.
+inline bool matches_decode_history(const std::vector<int32_t>& history, const std::vector<int32_t>& prompt,
+                                   const std::vector<int32_t>& generated) {
+    return !prompt.empty() && generated.size() > 1 && history.size() == prompt.size() + generated.size() - 1 &&
+           std::equal(prompt.begin(), prompt.end(), history.begin()) &&
+           std::equal(generated.begin(), generated.end() - 1, history.begin() + prompt.size());
+}
+
 // Phase 13A: Decide whether allocating another pinned host KV page should spill the oldest
 // cold host KV page to NVMe to preserve OS RAM headroom (>= 4 GiB by default).
 // Never triggers below 512K on 32 GB hosts unless EXTENSA_KV_HOST_CAP_PAGES forces a tighter cap.
@@ -532,6 +544,8 @@ public:
 
     // Reset all recurrent states (GDN states, conv histories, PLE history, KV cache position, n-gram predecessors).
     bool reset(std::string& err);
+    bool salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
+                              std::string& err);
 
     // Run one token through all 40 layers at position `pos` (advances internal state & n-gram history).
     // When `compute_logits` is true, runs final_hc_mixer + lm_head into device logits buffer.
@@ -764,6 +778,7 @@ private:
     std::vector<ImageSpanKey> history_image_spans_;
     int32_t prev_tok1_{-1};
     int32_t prev_tok2_{-1};
+    bool last_req_aborted_{false};
     std::vector<int32_t> history_tokens_;
 
     // Stage 6A: Zero-VRAM O(1) Online Suffix Automaton (SAM) over full committed history (up to 256K tokens!)

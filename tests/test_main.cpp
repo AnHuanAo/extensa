@@ -9,6 +9,58 @@
 
 #include <cstring>
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_decode_abort_and_restore() {
+    using namespace extensa::models::qwen4_moe;
+    using namespace extensa::server;
+    const std::vector<int32_t> prompt(16, 1), generated{2, 3, 4, 5};
+    auto live = prompt;
+    live.insert(live.end(), generated.begin(), generated.end() - 1);
+    ServeEngine engine;
+    engine.ctx = &live;
+    engine.salvage_fn = [](void* ctx, const auto& ids, const auto& output, std::string&) {
+        return matches_decode_history(*static_cast<const std::vector<int32_t>*>(ctx), ids, output);
+    };
+    std::string err;
+    GenerationStatus result;
+    result.cancel_decode(engine, true, prompt, generated, err);
+    EXTENSA_ASSERT(!is_result_dirty(result) && !result.client_alive);
+    EXTENSA_ASSERT(live.size() > prompt.size() + 2 && live.back() == 4);
+    EXTENSA_ASSERT(!should_auto_park(live.size(), result.decode_salvaged));
+    EXTENSA_ASSERT(should_auto_park(live.size(), false));
+
+    result.cancel_decode(engine, false, prompt, generated, err);
+    EXTENSA_ASSERT(is_result_dirty(result));
+    live.back() = 9;
+    result.cancel_decode(engine, true, prompt, generated, err);
+    EXTENSA_ASSERT(is_result_dirty(result));
+    live.back() = 4;
+    engine.is_cuda_healthy_fn = [](const void*) { return false; };
+    result.cancel_decode(engine, true, prompt, generated, err);
+    EXTENSA_ASSERT(is_result_dirty(result));
+    result = {};
+    result.prefill_cancelled = true;
+    EXTENSA_ASSERT(is_result_dirty(result));
+    result = {};
+    result.stop_reason = StopReasonKind::Error;
+    EXTENSA_ASSERT(is_result_dirty(result));
+    result = {};
+    result.client_alive = false;
+    result.stop_reason = StopReasonKind::Cancelled;  // failed send
+    EXTENSA_ASSERT(is_result_dirty(result));
+
+    DFlash2Drafter drafter;
+    auto& sam = drafter.shadow_sam();
+    sam.sync_tokens(generated.data(), generated.size(), [](int32_t) { return std::string("abandoned"); });
+    EXTENSA_ASSERT(sam.indexed_tokens() == generated.size() && sam.canonical_bytes() > 0);
+    EXTENSA_ASSERT(drafter.restore_ring_checkpoint({}, nullptr, err));
+    EXTENSA_ASSERT(!sam.indexed_tokens() && !sam.raw_bytes() && !sam.canonical_bytes());
+    sam.sync_tokens(prompt.data(), generated.size(), [](int32_t) { return std::string("x"); });
+    EXTENSA_ASSERT(sam.raw_bytes() == generated.size());
+    std::puts("Decode abort and ShadowViewSam restore tests passed");
+}
+#endif
+
 int main(int argc, char** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -28,6 +80,7 @@ int main(int argc, char** argv) {
     test_p1_cpu_topology_physical_cores();
     test_p1_iouring_timeout_and_pread_fallback();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_decode_abort_and_restore();
     test_p1_ple_cache_layout();
     test_track_bc_stoch_tree_tvd_cpu();
 #endif

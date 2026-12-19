@@ -929,15 +929,6 @@ bool is_client_disconnected(socket_t fd) {
 
 namespace {
 
-enum class StopReasonKind : uint8_t {
-    Eos = 0,
-    MaxTokens,
-    StopSequence,
-    ToolCalls,
-    Cancelled,
-    Error,
-};
-
 struct GenerationParams {
     std::string req_id;
     std::vector<tokenizer::ChatMessage> messages;
@@ -958,7 +949,7 @@ struct GenerationCallbacks {
     std::function<bool(const ToolStreamEvent& ev)> on_tool_event;
 };
 
-struct GenerationResult {
+struct GenerationResult : GenerationStatus {
     uint32_t prompt_tokens{0};
     uint32_t cached_tokens{0};
     uint32_t completion_tokens{0};
@@ -971,10 +962,6 @@ struct GenerationResult {
     std::vector<ParsedToolCall> tool_calls;
     std::string matched_stop_sequence;
     bool has_matched_stop{false};
-    StopReasonKind stop_reason{StopReasonKind::MaxTokens};
-    bool client_alive{true};
-    bool prefill_failed{false};
-    bool prefill_cancelled{false};
     bool prompt_invalid{false};
     std::string err;
 };
@@ -1294,8 +1281,9 @@ void run_generation(socket_t fd,
             std::vector<int32_t> step_toks;
             while (generated.size() < max_tokens && res.client_alive) {
                 if (cancel_check.is_cancelled()) {
-                    res.client_alive = false;
-                    res.stop_reason = StopReasonKind::Cancelled;
+                    // Only the poll after a fully emitted step qualifies. A failed send exits the loop.
+                    res.cancel_decode(engine, !step_toks.empty() && params.images.empty() && !g_stop.load(),
+                                      prompt_ids, generated, res.err);
                     break;
                 }
                 if (engine.has_drafter()) {
@@ -1525,13 +1513,6 @@ bool parse_and_validate_openai_sampling(const json::Value& root,
         out_sampling.seed = static_cast<uint64_t>(sd->as_i64(0));
     }
     return true;
-}
-
-bool is_result_dirty(const GenerationResult& res) {
-    return res.prefill_failed || res.prefill_cancelled ||
-           res.stop_reason == StopReasonKind::Error ||
-           res.stop_reason == StopReasonKind::Cancelled ||
-           !res.client_alive;
 }
 
 void handle_chat_completions(socket_t fd,

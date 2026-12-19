@@ -53,6 +53,7 @@ struct ServeEngine {
                               const std::vector<uint32_t>&,
                               CancelCheck,
                               bool*){nullptr};
+    bool (*salvage_fn)(void*, const std::vector<int32_t>&, const std::vector<int32_t>&, std::string&){nullptr};
     bool (*reset_fn)(void*, std::string&){nullptr};
     bool (*is_cuda_healthy_fn)(const void*){nullptr};
     bool (*validate_image_fn)(const void*, RawImagePayload&, std::string&){nullptr};
@@ -168,6 +169,13 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
     se.active_expert_slots_fn = [](const void* p) { return static_cast<const EngineT*>(p)->active_expert_slots(); };
     se.has_drafter_fn = [](const void* p) { return static_cast<const EngineT*>(p)->has_drafter(); };
     se.reset_fn = [](void* p, std::string& err) { return static_cast<EngineT*>(p)->reset(err); };
+    if constexpr (requires(EngineT& e, const std::vector<int32_t>& ids, std::string& err) {
+        e.salvage_decode_abort(ids, ids, err);
+    }) {
+        se.salvage_fn = [](void* p, const auto& prompt, const auto& generated, std::string& err) {
+            return static_cast<EngineT*>(p)->salvage_decode_abort(prompt, generated, err);
+        };
+    }
     se.is_cuda_healthy_fn = [](const void*) { return extensa::cuda_is_healthy(); };
     se.get_stats_fn = [](const void* p) -> ServeEngineStats {
         const auto* e = static_cast<const EngineT*>(p);

@@ -280,7 +280,7 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
     uint32_t flushed = 0u;
 
     // 1. Capture live engine state into RAM (or force-flush streaming directly to disk if > 1.5 GiB).
-    if (!has_multimodal_history_ && !history_tokens_.empty() &&
+    if (!last_req_aborted_ && !has_multimodal_history_ && !history_tokens_.empty() &&
         pos_ >= static_cast<int32_t>(disk_cache_.min_persist_tokens())) {
         bool stream_saved = false;
         if (!save_checkpoint_entry(err, /*force_streaming_flush=*/true, &stream_saved)) {
