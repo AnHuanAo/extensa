@@ -7796,16 +7796,24 @@ void q6_unregister_bitplane(const void* blocks_ptr) {
     }
 }
 
-void q6_clear_bitplane_registry() {
+void q6_clear_bitplane_registry(bool free_device_mem) {
     std::lock_guard<std::mutex> lk(g_q6_bp_mu);
-    for (auto& e : g_q6_bp_entries) {
-        if (e.r_err_f16 != nullptr) {
-            (void) cudaFree(e.r_err_f16);
-            (void) cudaGetLastError();
-            e.r_err_f16 = nullptr;
-        }
+    if (!free_device_mem) {
+        g_q6_bp_entries.clear();
+        return;
     }
-    g_q6_bp_entries.clear();
+    for (auto it = g_q6_bp_entries.begin(); it != g_q6_bp_entries.end();) {
+        if (it->r_err_f16 != nullptr) {
+            const cudaError_t fe = cudaFree(it->r_err_f16);
+            (void) cudaGetLastError();
+            if (fe != cudaSuccess) {
+                ++it;
+                continue;
+            }
+            it->r_err_f16 = nullptr;
+        }
+        it = g_q6_bp_entries.erase(it);
+    }
 }
 
 bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err) {

@@ -47,7 +47,8 @@ struct ServerHooks {
     // Returns active engine (reloading from disk if asleep), or nullptr with err on failure.
     std::function<ServeEngine*(std::string& err)> ensure_awake;
     // Releases GPU state while keeping the HTTP socket open.
-    std::function<void()> sleep_now;
+    // Returns true only after confirmed GPU teardown; false leaves server unhealthy/not sleeping.
+    std::function<bool()> sleep_now;
     // Returns true if weights & engine are currently loaded in VRAM.
     std::function<bool()> is_awake;
     // Returns active engine pointer if currently awake, or nullptr if sleeping (never wakes).

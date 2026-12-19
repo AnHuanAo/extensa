@@ -144,7 +144,7 @@ bool q6_is_bitplane(const Q6Matrix& w);
 bool q6_is_bitplane_hi4(const Q6Matrix& w);
 bool q6_is_bitplane_hi3(const Q6Matrix& w);
 void q6_unregister_bitplane(const void* blocks_ptr);
-void q6_clear_bitplane_registry();
+void q6_clear_bitplane_registry(bool free_device_mem = true);
 
 // Runtime toggle for Phase 9A bit-exact screened lm_head (EXTENSA_SCREENED_LMHEAD=1/0, default 1 for greedy T==0).
 bool screened_lmhead_enabled();
@@ -615,8 +615,9 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
 bool fp4_i8_lut_sm61_check(int32_t* host_out32, void* stream, std::string& err);
 
 // sm_61 INT8 scratch slab lifecycle: ensure_sm61_q8_scratch pre-allocates outside CUDA stream
-// capture (call once at startup); reset_sm61_q8_scratch_state must be called before cudaDeviceReset
-// (--idle-sleep wake-up) so the slab pointer is not left dangling in the destroyed context.
+// capture (call once at startup); reset_sm61_q8_scratch_state(false) must be called only after
+// cudaDeviceReset succeeds (--idle-sleep) so bookkeeping stays intact if teardown fails and no
+// CUDA call runs against a destroyed context after success.
 bool ensure_sm61_q8_scratch(std::string& err);
 void reset_sm61_q8_scratch_state(bool free_device_mem = false);
 

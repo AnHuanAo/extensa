@@ -14,7 +14,7 @@ namespace {
 //   [96  .. 128 KiB): x_sum16 (8 * 640  int32 = 20 KiB)
 //   [128 .. 160 KiB): x_sc32  (8 * 320  f32  = 10 KiB)
 // Eagerly allocated at BlasContext::init (never inside CUDA graph capture) and
-// reset before cudaDeviceReset (--idle-sleep) via reset_sm61_q8_scratch_state().
+// cleared only after cudaDeviceReset succeeds (--idle-sleep) via reset_sm61_q8_scratch_state(false).
 // ---------------------------------------------------------------------------
 static constexpr uint32_t kSm61Q8MaxCols = 10240u;
 static uint8_t* g_sm61_q8_scratch_base = nullptr;
@@ -2572,8 +2572,14 @@ bool ensure_sm61_q8_scratch(std::string& err) {
 }
 
 void reset_sm61_q8_scratch_state(bool free_device_mem) {
-    if (free_device_mem && g_sm61_q8_scratch_base != nullptr) {
-        (void) cudaFree(g_sm61_q8_scratch_base);
+    if (free_device_mem) {
+        if (g_sm61_q8_scratch_base != nullptr) {
+            const cudaError_t fe = cudaFree(g_sm61_q8_scratch_base);
+            (void) cudaGetLastError();
+            if (fe != cudaSuccess) return;
+            g_sm61_q8_scratch_base = nullptr;
+        }
+        return;
     }
     g_sm61_q8_scratch_base = nullptr;
 }
