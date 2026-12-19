@@ -33,6 +33,8 @@ struct ServeEngineStats {
     uint64_t spec_accepted{0};
     uint64_t spec_branch_b_wins{0};
     uint64_t grammar_forced_tokens{0};
+    uint32_t kv_spill_pages{0};
+    int32_t live_lcp{-1}, radix_lcp{-1};
     RadixCacheStats radix{};
 };
 
@@ -40,6 +42,7 @@ struct ServeEngineStats {
 // zero dispatch inside any model's forward/layer/token kernels).
 struct ServeEngine {
     void* ctx{nullptr};
+    double host_pin_ratio{-1};
     uint32_t (*max_ctx_fn)(const void*){nullptr};
     int32_t (*current_pos_fn)(const void*){nullptr};
     uint32_t (*active_expert_slots_fn)(const void*){nullptr};
@@ -184,6 +187,9 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
         out.spec_branch_b_wins = s.spec_branch_b_wins;
         out.grammar_forced_tokens = s.grammar_forced_tokens;
         out.radix = e->radix_cache_stats();
+        if constexpr (requires { e->kv_spill_pages(); }) out.kv_spill_pages = e->kv_spill_pages();
+        if constexpr (requires { e->live_lcp(); }) out.live_lcp = e->live_lcp();
+        if constexpr (requires { e->radix_lcp(); }) out.radix_lcp = e->radix_lcp();
         return out;
     };
     se.prefill_cached_fn = [](void* p,

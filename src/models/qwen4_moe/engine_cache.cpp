@@ -323,7 +323,19 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
     return true;
 }
 
-bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_flush, bool* out_stream_saved) {
+uint32_t Qwen4Engine::kv_spill_pages() const {
+    constexpr uint32_t page = kernels::QsaKvView::kPageTokens;
+    const auto live = std::min(allocated_kv_pages_, (static_cast<uint32_t>(std::max(0, pos_)) + page - 1) / page);
+    uint32_t spilled = 0;
+    for (uint32_t i = 0; i < live; ++i) {
+        const auto& p = kv_pages_[i];
+        if (!p.in_vram && (p.host_ptr || p.nvme_slot >= 0)) ++spilled;
+    }
+    return spilled;
+}
+
+bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_flush, bool* out_stream_saved,
+                                        RadixPrefixCache::Role role) {
     using KV = kernels::QsaKvView;
     if (out_stream_saved) *out_stream_saved = false;
     if (has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0) return true;
@@ -333,8 +345,23 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
     if (n_pages > allocated_kv_pages_) return true;
 
+    auto make_ram_evict_cb = [&](const std::vector<int32_t>* pending_toks) {
+        return [this, pending_toks](const PrefixCheckpoint& evicted, bool is_leaf) {
+            std::string derr;
+            if (!persist_evicted_ram_leaf(evicted, is_leaf, pending_toks, disk_cache_, derr)) {
+                std::fprintf(stderr, "[extensa] prefix-cache eviction disk save warning: %s\n", derr.c_str());
+            }
+        };
+    };
+
+    const HostMemInfo hmem = query_host_mem_info();
+    const uint64_t ram_cap =
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
+            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
+    radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, make_ram_evict_cb(nullptr));
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
     if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
+        radix_cache_.protect(role, existing);
         existing->last_used_seq = radix_cache_.next_lru();
         if (disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
             existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
@@ -362,15 +389,15 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     const uint64_t idx_pool_off = kv_idx_pool_off();
     const uint64_t idx_layer_stride = kv_idx_layer_stride();
     const uint32_t new_pages = n_pages - shared_full_pages;
-    const uint64_t new_bytes = state_zero_bytes_ + static_cast<uint64_t>(new_pages) * page_bytes;
+    const uint64_t new_bytes = state_zero_bytes_ + static_cast<uint64_t>(new_pages) * page_bytes +
+                               (drafter_ ? drafter_->ring_checkpoint_bytes() : 0ull);
 
-    const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
     const bool fits_ram =
         (new_bytes <= ram_cap) &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
     if (!fits_ram) {
+        if (role != RadixPrefixCache::Role::Optional)
+            std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
         // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
         // kv_pages_ to NVMe DiskPrefixCache using 1 reusable page buffer (0 RAM doubling!).
         // In lazy mode, throttle active streaming saves to at most once per >= 16,384 new tokens AND >= 60s
@@ -439,38 +466,28 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         return true;
     }
 
-    auto make_ram_evict_cb = [&](const std::vector<int32_t>* pending_toks) {
-        return [this, pending_toks](const PrefixCheckpoint& evicted, bool is_leaf) {
-            std::string derr;
-            if (!persist_evicted_ram_leaf(evicted, is_leaf, pending_toks, disk_cache_, derr)) {
-                std::fprintf(stderr, "[extensa] prefix-cache eviction disk save warning: %s\n", derr.c_str());
-            }
-        };
-    };
-
-    // Evict stale leaf checkpoints upfront so peak unique RAM stays bounded on 32 GB laptops!
-    // Any evicted leaf >= min_persist_tokens not superseded by the incoming checkpoint or disk is flushed to SSD.
-    if (ram_cap > new_bytes) {
-        radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp,
-                                     make_ram_evict_cb(&history_tokens_));
-    }
-
     auto cp = std::make_unique<PrefixCheckpoint>();
     cp->tokens = history_tokens_;
     cp->pos = pos_;
     cp->prev_tok1 = prev_tok1_;
     cp->prev_tok2 = prev_tok2_;
     cp->last_used_seq = radix_cache_.next_lru();
+    cp->rope_delta = rope_delta_;
+    cp->kv_pages = n_pages;
+    cp->kv_page_data.resize(n_pages);
+    for (uint32_t p = 0; p < shared_full_pages; ++p) {
+        cp->kv_page_data[p] = parent_cp->kv_page_data[p];  // ZERO copy, ZERO extra RAM!
+    }
+    if (!radix_cache_.reserve(*cp, new_bytes, role, kMaxCheckpoints, ram_cap, make_ram_evict_cb(&history_tokens_))) {
+        if (role != RadixPrefixCache::Role::Optional)
+            std::fprintf(stderr, "[extensa] prefix-cache: insufficient RAM for protected checkpoint at %d\n", pos_);
+        return true;
+    }
     cp->state_bytes.resize(state_zero_bytes_);
     if (!cuda_copy_d2h_async(cp->state_bytes.data(), d_state_base_, state_zero_bytes_, stream_, err)) return false;
     if (drafter_) {
         if (!drafter_->flush_pending_commit(stream_, err)) return false;
         if (!drafter_->save_ring_checkpoint(cp->dflash_ring_bytes, stream_, err)) return false;
-    }
-    cp->kv_pages = n_pages;
-    cp->kv_page_data.resize(n_pages);
-    for (uint32_t p = 0; p < shared_full_pages; ++p) {
-        cp->kv_page_data[p] = parent_cp->kv_page_data[p];  // ZERO copy, ZERO extra RAM!
     }
     for (uint32_t p = shared_full_pages; p < n_pages; ++p) {
         auto pg = std::make_shared<std::vector<uint8_t>>(page_bytes);
@@ -501,7 +518,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     if (!cuda_stream_sync(stream_, err)) return false;
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
-    radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored, make_ram_evict_cb(nullptr));
+    radix_cache_.protect(role, stored);
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
     if (stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
@@ -534,7 +551,7 @@ PrefixCheckpoint* Qwen4Engine::find_longest_multimodal_checkpoint(const std::vec
     return best;
 }
 
-bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err) {
+bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt_end) {
     using KV = kernels::QsaKvView;
     if (!has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0 || history_image_spans_.empty()) {
         return true;
@@ -551,6 +568,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err) {
             existing->image_spans == history_image_spans_ &&
             std::equal(existing->tokens.begin(), existing->tokens.end(), history_tokens_.begin())) {
             existing->last_used_seq = radix_cache_.next_lru();
+            if (prompt_end) multimodal_prompt_ = existing.get();
             return true;
         }
     }
@@ -583,7 +601,8 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err) {
 
     const HostMemInfo hmem = query_host_mem_info();
     const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
+            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
     const bool fits_ram =
         (new_bytes <= ram_cap) &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
@@ -595,7 +614,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err) {
         uint64_t oldest_seq = UINT64_MAX;
         for (size_t i = 0; i < multimodal_checkpoints_.size(); ++i) {
             auto& c = multimodal_checkpoints_[i];
-            if (!c || c.get() == parent_cp) continue;
+            if (!c || c.get() == parent_cp || c.get() == multimodal_prompt_) continue;
             if (c->last_used_seq < oldest_seq) {
                 oldest_seq = c->last_used_seq;
                 victim = i;
@@ -651,6 +670,7 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err) {
     }
     if (!cuda_stream_sync(stream_, err)) return false;
 
+    if (prompt_end) multimodal_prompt_ = cp.get();
     multimodal_checkpoints_.push_back(std::move(cp));
     return true;
 }
@@ -659,7 +679,9 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                           bool allow_exact,
                                           uint32_t min_len_exclusive,
                                           uint32_t& out_restored_tokens,
-                                          std::string& err) {
+                                          std::string& err,
+                                          uint32_t sys_hint,
+                                          bool full_prompt) {
     using KV = kernels::QsaKvView;
     out_restored_tokens = 0u;
     if (!disk_cache_.enabled() || prompt.empty()) return false;
@@ -668,7 +690,8 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
     const auto t0 = std::chrono::steady_clock::now();
     const HostMemInfo hmem = query_host_mem_info();
     const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) ? (384ull << 20) : kMaxCheckpointRamBytes;
+        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
+            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
     const uint64_t cand_file_bytes = disk_cache_.find_longest_prefix_file_bytes(prompt, allow_exact);
     const bool use_streaming =
         (cand_file_bytes > ram_cap) ||
@@ -799,12 +822,14 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                 std::fprintf(stderr, "[extensa] prefix-cache eviction disk save warning: %s\n", ederr.c_str());
             }
         };
-        if (ram_cap > new_bytes) {
-            radix_cache_.evict_to_budget(kMaxCheckpoints - 1u, ram_cap - new_bytes, parent_cp, on_ram_evict);
+        using Role = RadixPrefixCache::Role;
+        const auto role = full_prompt && disk_cp->tokens.size() == prompt.size() ? Role::Prompt
+                        : disk_cp->tokens.size() == sys_hint ? Role::System : Role::Optional;
+        radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, on_ram_evict);
+        if (radix_cache_.reserve(*disk_cp, 0, role, kMaxCheckpoints, ram_cap, on_ram_evict)) {
+            disk_cp->last_used_seq = radix_cache_.next_lru();
+            radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)));
         }
-        disk_cp->last_used_seq = radix_cache_.next_lru();
-        PrefixCheckpoint* stored = radix_cache_.insert(std::move(disk_cp));
-        radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, stored, on_ram_evict);
     }
     return true;
 }
