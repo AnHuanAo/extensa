@@ -127,15 +127,66 @@ struct ExpertSlotLayout {
     }
 };
 
-struct Qwen4Weights {
+// Only immutable CPU data may cross a CUDA reset. SC6 outlier buffers must
+// travel with their packed slots, preserving the underlying allocation addresses.
+struct Qwen4HostWeights {
+    PinnedArena pinned_experts;
+    std::vector<uint16_t> host_embed_tokens;  // BF16 [248320, 2048]
+    ExpertSlotLayout expert_layout{ExpertSlotLayout::legacy_u8()};
+    std::vector<uint8_t> expert_cpu_only;                      // [kTotalExperts]: 1 for rare SC6 span>63 outliers
+    std::vector<std::unique_ptr<uint8_t[]>> sc6_outlier_scales_;  // Persistent raw 8-bit [gate,up,down] for outliers
+    uint32_t sc6_outlier_count{0};
+
+    bool transfer_to(Qwen4HostWeights& dst) {
+        if (!pinned_experts.transfer_unregistered_to(dst.pinned_experts)) return false;
+        dst.host_embed_tokens = std::move(host_embed_tokens);
+        dst.expert_layout = expert_layout;
+        dst.expert_cpu_only = std::move(expert_cpu_only);
+        dst.sc6_outlier_scales_ = std::move(sc6_outlier_scales_);
+        dst.sc6_outlier_count = sc6_outlier_count;
+        return true;
+    }
+};
+
+class SleepingWeights {
+public:
+    static constexpr uint64_t kHeadroom = 2560ull << 20;
+
+    void trim(uint64_t available, bool healthy) {
+        if (!healthy || available < kHeadroom) clear();
+    }
+    void clear() { host_.reset(); }
+    bool present() const { return host_ != nullptr; }
+
+    bool retain(Qwen4HostWeights& src, uint64_t fingerprint, uint64_t available, bool healthy) {
+        clear();
+        if (!healthy || available < kHeadroom) return false;
+        auto host = std::make_unique<Qwen4HostWeights>();
+        if (!src.transfer_to(*host)) return false;
+        fingerprint_ = fingerprint;
+        host_ = std::move(host);
+        return true;
+    }
+
+    bool take(Qwen4HostWeights& dst, uint64_t fingerprint, uint64_t available, bool healthy) {
+        trim(available, healthy);
+        auto host = std::move(host_);
+        return host && fingerprint == fingerprint_ && host->transfer_to(dst);
+    }
+
+private:
+    uint64_t fingerprint_{0};
+    std::unique_ptr<Qwen4HostWeights> host_;
+};
+
+struct Qwen4Weights : Qwen4HostWeights {
+    bool resumed_host{false};
     Qwen4Weights();
     ~Qwen4Weights();
     std::string model_dir;
     Qwen4Config config;
     VramArena dense_vram;
     VramArena expert_cache_vram;
-    PinnedArena pinned_experts;
-    std::vector<uint16_t> host_embed_tokens;  // BF16 [248320, 2048]
     PleTableStore ple;
 
     std::array<LayerWeights, Qwen4A3BShape::kNumLayers> layers{};
@@ -151,10 +202,6 @@ struct Qwen4Weights {
     float* ple_norm_query{nullptr};// F32 [8192] (+1.0f)
 
     uint32_t expert_cache_slots{0};
-    ExpertSlotLayout expert_layout{ExpertSlotLayout::legacy_u8()};
-    std::vector<uint8_t> expert_cpu_only;                      // [kTotalExperts]: 1 for rare SC6 span>63 outliers
-    std::vector<std::unique_ptr<uint8_t[]>> sc6_outlier_scales_;  // Persistent raw 8-bit [gate,up,down] for outliers
-    uint32_t sc6_outlier_count{0};
     DenseNvfp4Policy nvfp4_policy{};
     double dense_load_sec{0.0};
     double experts_load_sec{0.0};

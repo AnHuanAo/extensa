@@ -3704,10 +3704,6 @@ std::atomic<int> g_gdn_fuse_tail_norm_override{-1};
 bool gdn_fuse_tail_norm_enabled() {
     const int ov = g_gdn_fuse_tail_norm_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_GDN_FUSE_TAIL_NORM");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
     return false;
 }
 

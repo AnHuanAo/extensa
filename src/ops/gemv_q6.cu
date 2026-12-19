@@ -4688,7 +4688,7 @@ q6_screen_rescore_topk_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
 }
 
 // =============================================================================
-// Phase 2 (EXTENSA_LMHEAD_LO2_INC=1): Zero-Extra-VRAM lo2-Only Incremental Screened lm_head
+// Phase 2 (test override only): Zero-Extra-VRAM lo2-Only Incremental Screened lm_head
 // =============================================================================
 // Fixes the T=0.7 (top_k=40) screening cliff with 0 MiB extra VRAM & 0-ULP bit-exactness:
 //   - Stage 0.5 (rows>=32768, top_k>1): 2048-row exact warmup primes d_global_lb_u32 (~7 us)
@@ -9166,8 +9166,6 @@ void lmhead_r2_set_override(int mode) {
 bool lmhead_lo2_inc_enabled() {
     const int ov = g_lmhead_lo2_inc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_LMHEAD_LO2_INC");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
@@ -9180,8 +9178,6 @@ bool hc_up_fp8tc_enabled() {
     if (cc < 89) return false;
     const int ov = g_hc_up_fp8tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_HC_UP_FP8TC");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
@@ -9192,8 +9188,6 @@ void hc_up_fp8tc_set_override(int mode) {
 bool stream_hints_enabled() {
     const int ov = g_stream_hints_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_STREAM_HINTS");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 
@@ -9229,8 +9223,6 @@ void pdl_v2_set_override(int mode) {
 bool redux_f32_enabled() {
     const int ov = g_redux_f32_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env = std::getenv("EXTENSA_REDUX_F32");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return false;
 }
 

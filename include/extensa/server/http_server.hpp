@@ -46,7 +46,7 @@ struct ServerConfig {
 struct ServerHooks {
     // Returns active engine (reloading from disk if asleep), or nullptr with err on failure.
     std::function<ServeEngine*(std::string& err)> ensure_awake;
-    // Releases GPU + RAM weights while keeping the HTTP socket open.
+    // Releases GPU state while keeping the HTTP socket open.
     std::function<void()> sleep_now;
     // Returns true if weights & engine are currently loaded in VRAM.
     std::function<bool()> is_awake;
@@ -54,6 +54,8 @@ struct ServerHooks {
     std::function<ServeEngine*()> peek_engine;
     // Optional callback invoked once listening socket is bound (receives actual port, useful for port=0 tests).
     std::function<void(uint16_t bound_port)> on_listening;
+    // GPU owner thread only. Must not initialize CUDA while asleep.
+    std::function<void()> idle_maintenance;
 };
 
 struct HttpRequest {

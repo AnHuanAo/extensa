@@ -210,6 +210,15 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
 
 ---
 
+## Retired environment switches
+
+Sections 15–17 and 22–23 describe historical experiments. The following default-off
+switches are now ignored. Their internal overrides remain available to kernel tests.
+
+- `EXTENSA_LMHEAD_LO2_INC` (corruption on live 35B)
+- `EXTENSA_STREAM_HINTS` and `EXTENSA_HC_UP_FP8TC` (decode regressions)
+- `EXTENSA_GDN_FUSE_TAIL_NORM` and `EXTENSA_REDUX_F32` (no live gain)
+
 ## Logging Future Dead Ends
 
 When a candidate optimization fails its kill line under `tools/bench_ab.py`, append a numbered section above with:

@@ -12,3 +12,4 @@ build.ninja
 .cache/
 *.bin
 *.prof
+__pycache__/

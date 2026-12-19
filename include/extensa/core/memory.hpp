@@ -98,6 +98,8 @@ public:
     // Two-phase THP host allocation for overlapped cold startup:
     // 1. reserve_thp_host(): pure CPU/OS 2 MiB THP virtual allocation (0 CUDA calls, can run while GPU wakes from D3cold).
     // 2. finalize_thp_pin(): pins the populated THP arena via cudaHostRegister once CUDA is ready (skips redundant zero-fault).
+    // Caller must quiesce DMA. Transfers only OS-owned storage to an empty arena.
+    bool transfer_unregistered_to(PinnedArena& dst);
     bool reserve_thp_host(uint64_t capacity_bytes, std::string& err);
     bool finalize_thp_pin(bool gpu_mapped,
                           std::string& err,
@@ -232,7 +234,7 @@ bool cuda_graph_launch(void* graph_exec, void* stream, std::string& err);
 void cuda_graph_exec_destroy(void* graph_exec);
 bool cuda_get_device(int& out_device, std::string& err);
 bool cuda_set_device(int device, std::string& err);
-void cuda_device_reset();
+bool cuda_device_reset();
 // Sticky fatal CUDA error state (true = healthy; false = unrecoverable device/context error).
 bool cuda_is_healthy();
 std::string cuda_fatal_error_message();

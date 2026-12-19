@@ -3322,6 +3322,7 @@ int run_openai_server(const ServerHooks& hooks,
         ParsedWorkItem item;
         const auto pop_st = gpu_queue.pop_wait(item, 500);
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
+            if (hooks.idle_maintenance) hooks.idle_maintenance();
             if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now && hooks.is_awake()) {
                 const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_activity).count();
                 if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) {

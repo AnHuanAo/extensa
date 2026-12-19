@@ -1325,10 +1325,19 @@ bool Qwen4Weights::load(const std::string& model_dir,
         (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
     const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/false);
     const bool use_sc6 = (expert_store.mode != ExpertStoreMode::Mmap) && plan.sc6_scales;
+    // A changed device plan invalidates the slot format even on the same model.
+    if (resumed_host && (!use_fast_load || expert_store.mode == ExpertStoreMode::Mmap ||
+                         expert_layout.sc6 != use_sc6 ||
+                         pinned_experts.capacity() < uint64_t(S::kTotalExperts) * expert_layout.slot_bytes)) {
+        pinned_experts.release();
+        resumed_host = false;
+    }
     expert_layout = use_sc6 ? ExpertSlotLayout::packed_sc6() : ExpertSlotLayout::legacy_u8();
-    expert_cpu_only.clear();
-    sc6_outlier_scales_.clear();
-    sc6_outlier_count = 0u;
+    if (!resumed_host) {
+        expert_cpu_only.clear();
+        sc6_outlier_scales_.clear();
+        sc6_outlier_count = 0u;
+    }
     if (pre && pre->thp_reserved && pre->sc6 != use_sc6) {
         // Rare mismatch (e.g. Pascal cc < 7 where plan disables SC6 after preload): discard preload arena cleanly.
         pinned_experts.release();
@@ -1382,7 +1391,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
             return false;
         }
         constexpr uint64_t kPinHeadroomBytes = 2560ull << 20;  // 2.5 GiB OS headroom
-        if (!file_store && hmem.available_bytes > 0 &&
+        if (!resumed_host && !file_store && hmem.available_bytes > 0 &&
             hmem.available_bytes < plan.pinned_experts_ram_bytes + kPinHeadroomBytes) {
             const PartialPinPlan pp = compute_partial_pin_plan(
                 plan.pinned_experts_ram_bytes, hmem.available_bytes, kPinHeadroomBytes);
@@ -1589,7 +1598,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
             err = "missing or malformed embed_tokens.weight";
             return false;
         }
-        const bool embed_already_loaded = (pre && pre->embed_loaded);
+        // LoRA tracks applied pairs. Reload its base embedding before applying it once.
+        const bool embed_already_loaded = (pre && pre->embed_loaded) ||
+            (resumed_host && !lora.is_loaded() && host_embed_tokens.size() * sizeof(uint16_t) == emb_info->nbytes);
         if (!embed_already_loaded) {
             host_embed_tokens.resize(static_cast<size_t>(S::kVocabSize) * S::kHiddenSize);
         }
@@ -1730,7 +1741,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
         Sc6PackAccum local_sc6_accum;
         std::vector<uint8_t> local_expert_done(num_shards, 0u);
         const bool reuse_pre_thp = (pre && pre->thp_reserved && pre->sc6 == use_sc6);
-        if (ram_experts) {
+        if (ram_experts && !resumed_host) {
             if (!reuse_pre_thp) {
                 if (use_sc6) {
                     if (!collect_sc6_expert_ops(ar, local_expert_ops, local_sc6_scale_ops, err)) return false;
@@ -1795,7 +1806,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
             for (uint32_t s = 0; s < num_shards; ++s) {
                 const bool need_embed = (!embed_already_loaded && emb_info->shard_index == s);
                 const auto& dtasks = dense_by_shard[s];
-                const bool has_exp_ops = ram_experts && (!expert_ops_by_shard[s].empty() ||
+                const bool has_exp_ops = ram_experts && !resumed_host && (!expert_ops_by_shard[s].empty() ||
                                                          (use_sc6 && !sc6_scale_ops_by_shard[s].empty()));
                 const bool need_experts = (ram_experts && !expert_shard_done[s] && has_exp_ops);
                 if (!need_embed && dtasks.empty() && !need_experts) continue;
@@ -1966,12 +1977,12 @@ bool Qwen4Weights::load(const std::string& model_dir,
             if (!map_expert_store(model_dir, ar, err)) return false;
         } else {
             uint8_t* const exp_base = pinned_experts.host_base();
-            if (use_sc6) {
+            if (!resumed_host && use_sc6) {
                 finalize_sc6_metadata(exp_base, sc6_accum, expert_cpu_only, sc6_outlier_scales_, sc6_outlier_count);
                 std::fprintf(stderr,
                              "[extensa] SC6 lossless 6-bit scales active: %u/%u experts packed (%u cpu-only outliers, -48 KiB/slot)\n",
                              S::kTotalExperts - sc6_outlier_count, S::kTotalExperts, sc6_outlier_count);
-            } else {
+            } else if (!resumed_host) {
                 for (uint64_t slot_idx = 0; slot_idx < S::kTotalExperts; ++slot_idx) {
                     std::memset(exp_base + slot_idx * S::kExpertSlotBytes + S::kMetaOff + offsetof(ExpertMeta, pad),
                                 0, sizeof(ExpertMeta::pad));
