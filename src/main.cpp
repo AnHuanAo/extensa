@@ -1088,6 +1088,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
+        const auto& store = weights->pinned_experts;
+        if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
         facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
             if (img.decoded_width > 0 && img.decoded_height > 0 &&
                 img.decoded_rgb.size() == static_cast<size_t>(img.decoded_width) * img.decoded_height * 3u) {
@@ -1565,6 +1567,8 @@ int cmd_serve_inkling2(const std::string& model_dir,
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
+        const auto& store = weights->pinned_experts;
+        if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
         return &facade;
     };
 

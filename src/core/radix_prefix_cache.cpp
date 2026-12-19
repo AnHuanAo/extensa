@@ -26,6 +26,69 @@
 
 namespace extensa {
 
+int32_t RadixPrefixCache::common_prefix(const std::vector<int32_t>& ids) const {
+    if (!root_ || (!root_->ckpt && root_->children.empty())) return -1;
+    const Node* node = root_.get();
+    size_t i = 0;
+    while (i < ids.size()) {
+        const auto child = std::find_if(node->children.begin(), node->children.end(),
+                                        [&](const auto& n) { return n->edge.front() == ids[i]; });
+        if (child == node->children.end()) break;
+        node = child->get();
+        for (auto id : node->edge) {
+            if (i == ids.size() || ids[i] != id) return static_cast<int32_t>(i);
+            ++i;
+        }
+    }
+    return static_cast<int32_t>(i);
+}
+
+// Count the union of immutable page buffers, including those held by a pending
+// insertion. A system boundary can itself be the previous turn's prompt.
+static uint64_t retained_bytes(const PrefixCheckpoint& pending, const PrefixCheckpoint* first = nullptr,
+                               const PrefixCheckpoint* second = nullptr) {
+    std::unordered_set<const void*> pages;
+    uint64_t bytes = 0;
+    auto charge = [&](const PrefixCheckpoint& entry) {
+        bytes += entry.metadata_bytes();
+        for (const auto& pg : entry.kv_page_data)
+            if (pg && pages.insert(pg.get()).second) bytes += pg->size();
+    };
+    charge(pending);
+    if (first && first != &pending) charge(*first);
+    if (second && second != first && second != &pending) charge(*second);
+    return bytes;
+}
+
+void RadixPrefixCache::protect(Role role, const PrefixCheckpoint* cp) {
+    if (role == Role::Optional || !cp) return;
+    const size_t slot = static_cast<size_t>(role);
+    if (retained_bytes(*cp, pins_[1 - slot]) <= kLowMemoryCap) {
+        pins_[slot] = cp;
+    } else {
+        std::fprintf(stderr, "[extensa] prefix-cache: cannot protect %s at %zu tokens within 384 MiB\n",
+                     role == Role::System ? "system" : "prompt", cp->tokens.size());
+    }
+}
+
+bool RadixPrefixCache::reserve(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
+                               uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict) {
+    if (!max_ckpts || unallocated > cap) return false;
+    auto keep = pins_;
+    if (role != Role::Optional) {
+        const size_t slot = static_cast<size_t>(role);
+        if (unallocated <= kLowMemoryCap &&
+            retained_bytes(pending, keep[1 - slot]) <= kLowMemoryCap - unallocated)
+            keep[slot] = nullptr;  // supersede only when the replacement fits the floor
+    }
+    const uint32_t retained = (keep[0] != nullptr) + (keep[1] && keep[1] != keep[0]);
+    if (retained >= max_ckpts || retained_bytes(pending, keep[0], keep[1]) > cap - unallocated)
+        return false;
+    const uint64_t needed = retained_bytes(pending);
+    pins_ = keep;
+    return trim(max_ckpts - 1, cap - unallocated - needed, {keep[0], keep[1]}, on_evict, &pending);
+}
+
 namespace {
 
 constexpr uint64_t kPrime1 = 0x9E3779B185EBCA87ull;

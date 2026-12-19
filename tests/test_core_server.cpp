@@ -393,6 +393,42 @@ void test_top3_radix_prefix_cache() {
     const auto st2 = cache.stats();
     EXTENSA_ASSERT(st2.checkpoints == 3u && st2.evictions == 3u);
 
+    {
+        using Role = RadixPrefixCache::Role;
+        constexpr auto cap = RadixPrefixCache::kLowMemoryCap;
+        RadixPrefixCache ram;
+        EXTENSA_ASSERT(ram.common_prefix({1}) == -1);
+        auto shared = make_page(1, cap - (4ull << 20));
+        auto* anchor = ram.insert(make_cp({1, 2, 3}, {shared}, 128));
+        ram.protect(Role::System, anchor);
+        auto* prompt = ram.insert(make_cp({1, 2, 3, 4, 5}, {shared}, 128));
+        ram.protect(Role::Prompt, prompt);
+        EXTENSA_ASSERT(ram.common_prefix({1, 2, 9}) == 2 && ram.common_prefix({0}) == 0);
+        auto a = make_page(2, 2ull << 20), b = make_page(3, 2ull << 20);
+        for (int i = 0; i < 100; ++i) {
+            auto branch = make_cp({1, 2, 3, 4, 5, 6 + i}, {shared, i % 2 ? a : b}, 128);
+            branch->dflash_ring_bytes.resize(1024);
+            EXTENSA_ASSERT(ram.reserve(*branch, 0, Role::Optional, 64, cap));
+            auto* leaf = ram.insert(std::move(branch));
+            EXTENSA_ASSERT(ram.stats().unique_ram_bytes <= cap);
+            auto ancestor = make_cp({1, 2, 3, 4}, {shared}, 128);
+            EXTENSA_ASSERT(ram.reserve(*ancestor, 0, Role::Optional, 64, cap));
+            ram.insert(std::move(ancestor));
+            // Protect the leaf too, forcing the internal-node fallback pass.
+            EXTENSA_ASSERT(ram.evict_to_budget(3, cap, leaf));
+            EXTENSA_ASSERT(ram.find_exact({1, 2, 3}) == anchor && ram.find_exact({1, 2, 3, 4, 5}) == prompt);
+            EXTENSA_ASSERT(ram.stats().unique_ram_bytes <= cap);
+            EXTENSA_ASSERT(!ram.evict_to_budget(1, cap, leaf));
+            EXTENSA_ASSERT(!ram.reserve(*make_cp({99}, {}, 0), 4ull << 20, Role::Optional, 64, cap));
+        }
+        auto next = make_cp({1, 2, 3, 7}, {shared}, 128);
+        EXTENSA_ASSERT(ram.reserve(*next, 0, Role::Prompt, 2, cap));
+        ram.protect(Role::Prompt, ram.insert(std::move(next)));
+        EXTENSA_ASSERT(ram.find_exact({1, 2, 3, 7}) && !ram.find_exact({1, 2, 3, 4, 5}));
+        EXTENSA_ASSERT(ram.stats().unique_ram_bytes <= cap);
+        std::printf("[PASS] 100 radix branch/trim cycles under 384 MiB\n");
+    }
+
     // Multimodal ImageSpanKey prefix-matching invariants (exact match, new image after prefix, straddle/hash mismatch)
     {
         const ImageSpanKey img1{100u, 768u, 0x1111ull, 0x2222ull};
@@ -2583,13 +2619,15 @@ void test_anthropic_protocol() {
         EXTENSA_ASSERT(req.messages.size() == 2 && req.messages[0].content == "Part 1.\n\nPart 2.");
     }
     {
-        const std::string body = R"({
-            "max_tokens": 256,
-            "thinking": {"type": "enabled", "budget_tokens": 24000},
-            "messages": [{"role": "user", "content": "Hi"}]
-        })";
-        EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
-        EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "xhigh");
+        for (int budget : {1, 2048, 2049, 16384, 24000}) {
+            for (bool explicit_effort : {false, true}) {
+                const std::string body = R"({"max_tokens":256,"thinking":{"type":"enabled","budget_tokens":)" +
+                    std::to_string(budget) + "}," + (explicit_effort ? R"("output_config":{"effort":"high"},)" : "") +
+                    R"("messages":[{"role":"user","content":"Hi"}]})";
+                EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+                EXTENSA_ASSERT(req.chat_opts.reasoning_effort == (explicit_effort ? "high" : "low"));
+            }
+        }
     }
     {
         const std::string body = R"({
@@ -4231,6 +4269,7 @@ struct MockServeState {
     int samples_this_req{0};
     std::atomic<int> reset_calls{0};
     std::atomic<int> prefill_calls{0};
+    std::atomic<bool> pause_prefill{false}, fail_prefill{false};
     std::atomic<int> multimodal_calls{0};
     extensa::server::ServeEngineStats stats{};
 
@@ -4274,7 +4313,14 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
                              extensa::CancelCheck,
                              bool*) -> bool {
         auto* s = static_cast<MockServeState*>(p);
-        s->prefill_calls.fetch_add(1, std::memory_order_relaxed);
+        ++s->prefill_calls;
+        while (s->pause_prefill.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (s->fail_prefill.load()) return false;
+        if (prompt_ids.size() > 8192) {
+            s->stats.live_lcp = 6;
+            s->stats.radix_lcp = 12;
+            s->stats.radix.evictions += 2;
+        }
         s->cur_pos = static_cast<int32_t>(prompt_ids.size());
         s->next_tok_idx = 0;
         s->samples_this_req = 0;
@@ -4925,14 +4971,21 @@ void test_track_a_security_and_protocols() {
         cfg.host = "127.0.0.1";
         cfg.port = 0;
         cfg.model_id = "test-model-" + std::string(4000u, 'm');  // tests dynamic /metrics > 4096 B!
-        cfg.max_ctx = 4096;
+        cfg.max_ctx = mock.max_ctx = 16384;
         cfg.api_keys = {"key-one", "key-two"};
         cfg.cors_origin = "";  // default: CORS disabled
 
         ServerHooks hooks;
-        hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &eng; };
-        hooks.is_awake = [&]() -> bool { return true; };
-        hooks.peek_engine = [&]() -> ServeEngine* { return &eng; };
+        bool awake = false;
+        std::thread::id owner;
+        eng.host_pin_ratio = 0.75;
+        mock.stats.kv_spill_pages = 3;
+        hooks.ensure_awake = [&](std::string&) -> ServeEngine* { awake = true; return &eng; };
+        hooks.is_awake = [&]() -> bool { return awake; };
+        hooks.peek_engine = [&]() -> ServeEngine* {
+            EXTENSA_ASSERT(owner == std::this_thread::get_id());
+            return awake ? &eng : nullptr;
+        };
         hooks.on_listening = [&](uint16_t p) {
             {
                 std::lock_guard<std::mutex> lk(port_mu);
@@ -4944,12 +4997,98 @@ void test_track_a_security_and_protocols() {
         std::string srv_err;
         int srv_rc = -1;
         std::thread srv_thread([&]() {
+            owner = std::this_thread::get_id();
             srv_rc = run_openai_server(hooks, synth_tok, cfg, srv_err);
         });
 
         {
             std::unique_lock<std::mutex> lk(port_mu);
             EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return port != 0; }));
+        }
+
+        auto metrics = [&]() {
+            return http_body_of(send_loopback_http(port,
+                "GET /metrics HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n"));
+        };
+        auto chat = [&](bool stream, const std::string& input = "hello") {
+            const std::string body = std::string(R"({"model":"m","max_tokens":32,"stream":)") +
+                (stream ? "true" : "false") + R"(,"messages":[{"role":"user","content":")" + input + R"("}]})";
+            return http_body_of(send_loopback_http(port,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\n"
+                "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body));
+        };
+        {
+            auto sleeping = extensa::json::parse(metrics());
+            EXTENSA_ASSERT(sleeping.ok && sleeping.value.get("status")->as_string() == "sleeping");
+            EXTENSA_ASSERT(!sleeping.value.get("kv_spill_pages"));
+            EXTENSA_ASSERT(send_loopback_http(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                               .find("401 Unauthorized") != std::string::npos);
+            mock.queue_tokens({266, 'o', 'k', 267, 'H', 'i', 261}, 4);
+            mock.pause_prefill = true;
+            std::string reply;
+            std::thread generation([&] { reply = chat(false); });
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!mock.prefill_calls.load() && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            EXTENSA_ASSERT(mock.prefill_calls.load());
+            auto initial = extensa::json::parse(metrics());
+            EXTENSA_ASSERT(initial.ok && initial.value.get("prefix_cache_hit_ratio")->is_null());
+            std::vector<std::thread> readers;
+            std::vector<std::vector<double>> timings(3);
+            for (auto& samples : timings) readers.emplace_back([&, dest = &samples] {
+                for (int i = 0; i < 100; ++i) {
+                    const auto t = std::chrono::steady_clock::now();
+                    const auto body = metrics();
+                    dest->push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count());
+                    const auto j = extensa::json::parse(body);
+                    EXTENSA_ASSERT(j.ok && j.value.get("status")->as_string() == "awake");
+                    EXTENSA_ASSERT(j.value.get("host_pin_ratio")->as_f64() == 0.75);
+                    EXTENSA_ASSERT(j.value.get("kv_spill_pages")->as_i64() == 3);
+                    EXTENSA_ASSERT(j.value.get("prefix_cache_hit_ratio"));
+                }
+            });
+            mock.pause_prefill = false;
+            generation.join();
+            for (bool stream : {false, true}) {
+                if (stream) {
+                    mock.queue_tokens({266, 'o', 'k', 267, 'H', 'i', 261}, 4);
+                    reply = chat(true);
+                    const auto end = reply.find("\n", reply.find("\"usage\""));
+                    const auto start = reply.rfind("data: ", end);
+                    EXTENSA_ASSERT(start != std::string::npos);
+                    reply = reply.substr(start + 6, end - start - 6);
+                }
+                const auto j = extensa::json::parse(reply);
+                EXTENSA_ASSERT_MSG(j.ok && j.value.get("usage"), reply.c_str());
+                const auto& u = *j.value.get("usage");
+                EXTENSA_ASSERT(u.get("completion_tokens")->as_i64() == 6);
+                EXTENSA_ASSERT(u.get("completion_tokens_details")->get("reasoning_tokens")->as_i64() == 2);
+                EXTENSA_ASSERT(u.get("prompt_tokens_details")->get("cached_tokens")->as_i64() == 4);
+                const auto m = extensa::json::parse(metrics());
+                EXTENSA_ASSERT(std::abs(m.value.get("prefix_cache_hit_ratio")->as_f64() -
+                                        4.0 / u.get("prompt_tokens")->as_i64()) < 1e-6);
+            }
+            std::vector<double> all;
+            for (auto& th : readers) th.join();
+            for (const auto& samples : timings) all.insert(all.end(), samples.begin(), samples.end());
+            std::sort(all.begin(), all.end());
+            const double p99 = all[all.size() * 99 / 100 - 1];
+            EXTENSA_ASSERT(all[all.size() / 2] < 1.0);
+            std::printf("[PASS] mock /metrics 300 concurrent GETs p50=%.3f ms p99=%.3f ms, streaming and non-streaming usage\n",
+                        all[all.size() / 2], p99);
+
+            // Exercise the long-miss log with known values. No diagnostic data on the wire.
+            mock.queue_tokens({'a', 'b', 261}, 8);
+            reply = chat(false, std::string(9000, 'z'));
+            const auto long_turn = extensa::json::parse(reply);
+            EXTENSA_ASSERT(long_turn.ok && long_turn.value.get("usage")->get("prompt_tokens")->as_i64() > 8192);
+            EXTENSA_ASSERT(reply.find("prefix_divergence") == std::string::npos);
+            mock.fail_prefill = true;
+            (void)chat(false);
+            mock.fail_prefill = false;
+            const auto failed = extensa::json::parse(metrics());
+            EXTENSA_ASSERT(failed.ok && failed.value.get("prefix_cache_hit_ratio")->is_null());
         }
 
         // 9a. GET /health: nosniff present, NO Access-Control-Allow-Origin by default
@@ -5166,6 +5305,7 @@ void test_track_a_security_and_protocols() {
             cors_cfg.model_id = "cors-test";
             cors_cfg.cors_origin = "http://localhost:3000";
             ServerHooks chooks = hooks;
+            chooks.peek_engine = [&]() { return &eng; };
             chooks.on_listening = [&](uint16_t p) {
                 {
                     std::lock_guard<std::mutex> lk(port_mu);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -60,6 +61,10 @@ struct PrefixCheckpoint {
     std::vector<std::shared_ptr<std::vector<uint8_t>>> kv_page_data;
     uint64_t last_used_seq{0};
 
+    uint64_t metadata_bytes() const {
+        return state_bytes.size() + dflash_ring_bytes.size() + tokens.size() * sizeof(int32_t);
+    }
+
     uint64_t logical_bytes() const {
         uint64_t b = state_bytes.size() + dflash_ring_bytes.size();
         for (const auto& p : kv_page_data) {
@@ -103,6 +108,7 @@ public:
     RadixPrefixCache() : root_(std::make_unique<Node>()) {}
 
     void clear() {
+        pins_ = {};
         root_ = std::make_unique<Node>();
         lru_seq_ = 0;
         hits_ = 0;
@@ -118,6 +124,13 @@ public:
     }
     void record_miss() { ++misses_; }
 
+    // Unlike lookup, count a partial compressed edge and never alter LRU order.
+    int32_t common_prefix(const std::vector<int32_t>& ids) const;
+
+    enum class Role { System, Prompt, Optional };
+    static constexpr uint64_t kLowMemoryCap = 384ull << 20;
+    using Protected = std::array<const PrefixCheckpoint*, 4>;
+    void protect(Role role, const PrefixCheckpoint* cp);
     // Find the deepest checkpoint whose token sequence is a strict prefix of `prompt` (or exact match if allow_exact).
     PrefixCheckpoint* find_longest_prefix(const std::vector<int32_t>& prompt, bool allow_exact = false) {
         if (!root_ || prompt.empty()) return nullptr;
@@ -230,6 +243,7 @@ public:
             return ret;
         }
 
+        if (cur->ckpt && (cur->ckpt.get() == pins_[0] || cur->ckpt.get() == pins_[1])) return cur->ckpt.get();
         cur->ckpt = std::move(cp);
         return cur->ckpt.get();
     }
@@ -239,14 +253,28 @@ public:
     // never evicting `protect`. If `on_evict` is set, invokes `on_evict(*victim_ckpt, is_leaf)` right before removal.
     using EvictCallback = std::function<void(const PrefixCheckpoint& evicted, bool is_leaf)>;
 
-    void evict_to_budget(uint32_t max_ckpts,
-                         uint64_t max_ram_bytes,
-                         const PrefixCheckpoint* protect = nullptr,
-                         const EvictCallback& on_evict = {}) {
+    // Pending already owns its shared pages. Charge their union with resident
+    // pages plus all bytes yet to be allocated, even if the parent is evicted.
+    bool reserve(const PrefixCheckpoint& pending, uint64_t unallocated, Role role,
+                 uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict = {});
+
+    bool evict_to_budget(uint32_t max_ckpts, uint64_t max_ram_bytes,
+                         const PrefixCheckpoint* transient = nullptr,
+                         const EvictCallback& on_evict = {},
+                         const PrefixCheckpoint* second = nullptr) {
+        return trim(max_ckpts, max_ram_bytes, {pins_[0], pins_[1], transient, second}, on_evict);
+    }
+
+private:
+    std::array<const PrefixCheckpoint*, 2> pins_{};
+    bool trim(uint32_t max_ckpts, uint64_t max_ram_bytes, const Protected& protect,
+              const EvictCallback& on_evict, const PrefixCheckpoint* pending = nullptr) {
         while (true) {
-            const RadixCacheStats st = stats();
-            if (st.checkpoints <= 1u) break;
-            if (st.checkpoints <= max_ckpts && st.unique_ram_bytes <= max_ram_bytes) break;
+            RadixCacheStats st{};
+            std::unordered_set<const void*> pages;
+            if (pending) for (const auto& pg : pending->kv_page_data) if (pg) pages.insert(pg.get());
+            collect_stats(root_.get(), st, pages);
+            if (st.checkpoints <= max_ckpts && st.unique_ram_bytes <= max_ram_bytes) return true;
 
             Node* best_leaf = nullptr;
             uint64_t best_leaf_seq = UINT64_MAX;
@@ -255,7 +283,7 @@ public:
 
             find_victim(root_.get(), protect, best_leaf, best_leaf_seq, best_any, best_any_seq);
             Node* victim = best_leaf ? best_leaf : best_any;
-            if (!victim) break;
+            if (!victim) return false;
             if (on_evict && victim->ckpt) {
                 const bool victim_is_leaf = !has_descendant_ckpt(victim);
                 on_evict(*victim->ckpt, victim_is_leaf);
@@ -266,6 +294,7 @@ public:
         }
     }
 
+public:
     // Collect all leaf checkpoints (checkpoints with no descendant checkpoint in the Radix Tree),
     // ordered by `last_used_seq` ascending (oldest leaf first, newest leaf last).
     std::vector<const PrefixCheckpoint*> collect_leaf_checkpoints() const {
@@ -325,13 +354,13 @@ private:
     }
 
     static void find_victim(Node* n,
-                            const PrefixCheckpoint* protect,
+                            const Protected& protect,
                             Node*& best_leaf,
                             uint64_t& best_leaf_seq,
                             Node*& best_any,
                             uint64_t& best_any_seq) {
         if (!n) return;
-        if (n->ckpt && n->ckpt.get() != protect) {
+        if (n->ckpt && std::find(protect.begin(), protect.end(), n->ckpt.get()) == protect.end()) {
             const uint64_t seq = n->ckpt->last_used_seq;
             const bool is_leaf = !has_descendant_ckpt(n);
             if (is_leaf && seq < best_leaf_seq) {
@@ -373,7 +402,7 @@ private:
         ++st.radix_nodes;
         if (n->ckpt) {
             ++st.checkpoints;
-            const uint64_t base_bytes = n->ckpt->state_bytes.size() + n->ckpt->dflash_ring_bytes.size();
+            const uint64_t base_bytes = n->ckpt->metadata_bytes();
             st.unique_ram_bytes += base_bytes;
             st.logical_ram_bytes += base_bytes;
             for (const auto& p : n->ckpt->kv_page_data) {

@@ -87,6 +87,7 @@ public:
 
     bool copy_logits_to_host(std::vector<float>& out_logits, std::string& err);
 
+    int32_t live_lcp() const { return live_lcp_; }
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
     uint32_t active_expert_slots() const { return active_expert_slots_; }
@@ -120,6 +121,7 @@ private:
     int32_t pos_{0};
     uint32_t active_expert_slots_{0};
     std::array<VisitInfo, Inkling2MiniShape::kNumVisits> schedule_{};
+    int32_t live_lcp_{-1};
     std::vector<int32_t> history_tokens_;
 
     void* stream_{nullptr};

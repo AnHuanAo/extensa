@@ -3800,6 +3800,18 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     return true;
 }
 
+void Qwen4Engine::begin_prefix_lookup(const std::vector<int32_t>& ids, uint32_t hint) {
+    if (ids.size() > 8192) {
+        live_lcp_ = history_tokens_.empty() ? -1 : static_cast<int32_t>(
+            std::mismatch(ids.begin(), ids.end(), history_tokens_.begin(), history_tokens_.end()).first - ids.begin());
+        radix_lcp_ = radix_cache_.common_prefix(ids);
+    }
+    if (hint >= 8 && hint < ids.size()) {
+        const std::vector<int32_t> head(ids.begin(), ids.begin() + hint);
+        radix_cache_.protect(RadixPrefixCache::Role::System, radix_cache_.find_exact(head));
+    }
+}
+
 bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                                  uint32_t& out_cached_tokens,
                                  std::string& err,
@@ -3819,6 +3831,9 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         return false;
     }
 
+    begin_prefix_lookup(prompt_ids, sys_prefix_hint);
+    using Role = RadixPrefixCache::Role;
+    auto save_prompt = [&]() { return save_checkpoint_entry(err, false, nullptr, Role::Prompt); };
     const bool use_logit_cache = prefix_logit_cache_enabled();
     const bool no_oversplit = prefix_no_oversplit_enabled();
 
@@ -3865,9 +3880,15 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     auto prefill_tail_with_checkpoints = [&](size_t start_off) -> bool {
         // Wave 2 (EXTENSA_PREFIX_NO_OVERSPLIT=1): compact multi-turn boundaries to <= 1 intermediate split
         // (<= 2 contiguous forward_batch calls total!) so cold multi-turn prompts never re-stream 13 GB per turn.
-        const std::vector<uint32_t> planned_bounds = compact_prefill_ckpt_bounds(
+        auto planned_bounds = compact_prefill_ckpt_bounds(
             static_cast<uint32_t>(start_off), static_cast<uint32_t>(prompt_ids.size()),
             sys_prefix_hint, ckpt_bounds, no_oversplit);
+        if (sys_prefix_hint >= 8 && start_off < sys_prefix_hint && sys_prefix_hint < prompt_ids.size() &&
+            std::find(planned_bounds.begin(), planned_bounds.end(), sys_prefix_hint) == planned_bounds.end()) {
+            if (no_oversplit) planned_bounds.clear();
+            planned_bounds.insert(std::lower_bound(planned_bounds.begin(), planned_bounds.end(), sys_prefix_hint),
+                                  sys_prefix_hint);
+        }
         for (uint32_t bound : planned_bounds) {
             if (bound <= start_off || bound >= prompt_ids.size()) continue;
             if (cancel.is_cancelled()) {
@@ -3880,7 +3901,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                                /*compute_last_logits=*/false, err, cancel, out_cancelled)) {
                 return false;
             }
-            if (!save_checkpoint_entry(err)) return false;
+            if (!save_checkpoint_entry(err, false, nullptr, bound == sys_prefix_hint ? Role::System : Role::Optional))
+                return false;
             start_off = bound;
         }
         if (cancel.is_cancelled()) {
@@ -3894,11 +3916,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             return false;
         }
         // Snapshot the completed prompt + compact 992 KB raw FP32 logits BEFORE generation tokens diverge!
-        if (rem >= 32u || (use_logit_cache && prompt_ids.size() >= 16u)) {
-            if (!capture_boundary_logits()) return false;
-            if (!save_checkpoint_entry(err)) return false;
-        }
-        return true;
+        if (!capture_boundary_logits()) return false;
+        return save_prompt();
     };
 
     // 1a. Wave 2 Exact-Retry Live Hit (0 tokens prefilled, bit-exact 992 KB raw FP32 logits restored in <0.1 ms!)
@@ -3910,7 +3929,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             if (!upload_cached_logits(cached_logits->data())) return false;
             out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
             radix_cache_.record_hit(out_cached_tokens);
-            return true;
+            return save_prompt();
         }
         if (disk_cache_.enabled() && !disk_cache_dir_.empty()) {
             std::vector<float> disk_logits;
@@ -3920,7 +3939,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                 if (!upload_cached_logits(disk_logits.data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
                 radix_cache_.record_hit(out_cached_tokens);
-                return true;
+                return save_prompt();
             }
         }
     }
@@ -3954,6 +3973,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             }
             if (cached_logits != nullptr && cached_logits->size() == Qwen4A3BShape::kVocabSize) {
                 if (!restore_checkpoint_entry(*exact_cp, err)) return false;
+                radix_cache_.protect(Role::Prompt, exact_cp);
                 if (!upload_cached_logits(cached_logits->data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
                 radix_cache_.record_hit(out_cached_tokens);
@@ -3967,7 +3987,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                 uint32_t disk_toks = 0u;
                 err.clear();
                 const uint32_t min_excl = (prompt_ids.size() > 0u) ? static_cast<uint32_t>(prompt_ids.size() - 1u) : 0u;
-                if (try_restore_disk_prefix(prompt_ids, /*allow_exact=*/true, min_excl, disk_toks, err) &&
+                if (try_restore_disk_prefix(prompt_ids, /*allow_exact=*/true, min_excl, disk_toks, err, sys_prefix_hint, true) &&
                     disk_toks == prompt_ids.size()) {
                     prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
                     if (!upload_cached_logits(disk_logits.data())) return false;
@@ -3986,7 +4006,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         const uint32_t ram_len = best ? static_cast<uint32_t>(best->tokens.size()) : 0u;
         uint32_t disk_toks = 0u;
         err.clear();
-        if (try_restore_disk_prefix(prompt_ids, /*allow_exact=*/false, ram_len, disk_toks, err)) {
+        if (try_restore_disk_prefix(prompt_ids, /*allow_exact=*/false, ram_len, disk_toks, err, sys_prefix_hint, true)) {
             out_cached_tokens = disk_toks;
             radix_cache_.record_hit(out_cached_tokens);
             return prefill_tail_with_checkpoints(out_cached_tokens);
@@ -4407,6 +4427,8 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         }
     }
 
+    if (sys_prefix_hint > first_vision_idx) sys_prefix_hint = 0;
+    begin_prefix_lookup(out_expanded_ids, sys_prefix_hint);
     // 1. Prefix-cache lookup BEFORE touching NPU/GPU vision (skips vision completely for cached images!).
     size_t start_off = 0u;
     if (mm_cache_on && has_multimodal_history_ && !history_tokens_.empty() &&
@@ -4450,7 +4472,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         uint32_t disk_toks = 0u;
         err.clear();
         if (!text_prefix.empty() && mm_len < first_vision_idx &&
-            try_restore_disk_prefix(text_prefix, /*allow_exact=*/true, best_ram_len, disk_toks, err)) {
+            try_restore_disk_prefix(text_prefix, /*allow_exact=*/true, best_ram_len, disk_toks, err, sys_prefix_hint, false)) {
             start_off = disk_toks;
             out_cached_tokens = disk_toks;
             radix_cache_.record_hit(out_cached_tokens);
@@ -4469,15 +4491,13 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         } else {
             radix_cache_.record_miss();
             if (!reset(err)) return false;
-            if (sys_prefix_hint >= 8u && sys_prefix_hint < first_vision_idx) {
-                if (!forward_batch(out_expanded_ids.data(), sys_prefix_hint, /*compute_last_logits=*/false,
-                                   err, cancel, out_cancelled)) {
-                    return false;
-                }
-                if (!save_checkpoint_entry(err)) return false;
-                start_off = sys_prefix_hint;
-            }
         }
+    }
+    if (sys_prefix_hint >= 8 && start_off < sys_prefix_hint) {
+        if (!forward_batch(out_expanded_ids.data() + start_off, sys_prefix_hint - start_off, false,
+                           err, cancel, out_cancelled)) return false;
+        if (!save_checkpoint_entry(err, false, nullptr, RadixPrefixCache::Role::System)) return false;
+        start_off = sys_prefix_hint;
     }
 
     // 2. Identify only the images strictly at/after `start_off`, and check RAM embedding LRU cache!
@@ -4681,9 +4701,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
     }
 
     history_image_spans_ = std::move(cur_spans);
-    if (mm_cache_on && (!needed_indices.empty() || rem >= 1024u)) {
-        if (!save_multimodal_checkpoint_entry(err)) return false;
-    }
+    if (mm_cache_on && !save_multimodal_checkpoint_entry(err, /*prompt_end=*/true)) return false;
     return true;
 }
 

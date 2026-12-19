@@ -624,6 +624,9 @@ public:
     // Read current logits [vocab_size] to host (for diagnostics/tests).
     bool copy_logits_to_host(std::vector<float>& out_logits, std::string& err);
 
+    int32_t live_lcp() const { return live_lcp_; }
+    int32_t radix_lcp() const { return radix_lcp_; }
+    uint32_t kv_spill_pages() const;
     int32_t current_pos() const { return pos_; }
     uint32_t max_ctx() const { return max_ctx_; }
     bool q4_kv() const { return q4_kv_; }
@@ -800,14 +803,17 @@ private:
     bool write_live_kv_page(uint32_t page_idx, const uint8_t* src, std::string& err);
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
-    bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr);
+    bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
+                               RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional);
     bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
     bool try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                  bool allow_exact,
                                  uint32_t min_len_exclusive,
                                  uint32_t& out_restored_tokens,
-                                 std::string& err);
-    bool save_multimodal_checkpoint_entry(std::string& err);
+                                 std::string& err,
+                                 uint32_t sys_hint,
+                                 bool full_prompt);
+    bool save_multimodal_checkpoint_entry(std::string& err, bool prompt_end = false);
     PrefixCheckpoint* find_longest_multimodal_checkpoint(const std::vector<int32_t>& prompt,
                                                          const std::vector<ImageSpanKey>& prompt_spans,
                                                          bool allow_exact = false);
@@ -826,8 +832,11 @@ private:
         std::vector<uint16_t> embeddings_bf16;
         uint64_t last_used_seq{0};
     };
+    int32_t live_lcp_{-1}, radix_lcp_{-1};
+    void begin_prefix_lookup(const std::vector<int32_t>& ids, uint32_t hint);
     RadixPrefixCache radix_cache_;
     std::vector<std::unique_ptr<PrefixCheckpoint>> multimodal_checkpoints_;
+    const PrefixCheckpoint* multimodal_prompt_{nullptr};
     std::vector<VisionEmbCacheEntry> vision_emb_cache_;
     uint64_t vision_emb_lru_seq_{0};
     DiskPrefixCache disk_cache_;

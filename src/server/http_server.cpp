@@ -962,6 +962,7 @@ struct GenerationResult {
     uint32_t prompt_tokens{0};
     uint32_t cached_tokens{0};
     uint32_t completion_tokens{0};
+    uint32_t reasoning_tokens{0};
     double prefill_sec{0.0};
     double decode_sec{0.0};
     uint64_t spec_rounds{0};
@@ -996,13 +997,33 @@ const char* stop_reason_log_label(StopReasonKind k) {
     return "unknown";
 }
 
+std::string format_metrics_json(const ServerHooks&, const ServerConfig&, double, ServeEngineStats&);
+
+// Only the GPU owner formats snapshots or touches engine state. Readers hold a
+// reference through send, so slow clients cannot block the next publication.
+struct Metrics {
+    const ServerHooks& hooks;
+    const ServerConfig& cfg;
+    std::atomic<std::shared_ptr<const std::string>> snapshot{};
+    double hit_ratio{-1};
+    ServeEngineStats stats{};
+    uint64_t previous_evictions{0};
+    std::chrono::steady_clock::time_point next_update{};
+
+    void publish() {
+        snapshot.store(std::make_shared<const std::string>(format_metrics_json(hooks, cfg, hit_ratio, stats)),
+                       std::memory_order_release);
+        next_update = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    }
+};
+
 // Shared prefill + speculative/token decode + cancellation + stop-filter + incremental tool-call core.
 void run_generation(socket_t fd,
                     GenerationParams& params,
                     ServeEngine& engine,
                     const tokenizer::TiktokenTokenizer& tok,
                     const GenerationCallbacks& cb,
-                    GenerationResult& res) {
+                    GenerationResult& res, Metrics& metrics) {
     res = GenerationResult{};
 
     std::vector<uint32_t> turn_bounds;
@@ -1051,6 +1072,23 @@ void run_generation(socket_t fd,
                                     ? std::min<uint32_t>(params.max_tokens, engine.max_ctx() - res.prompt_tokens)
                                     : 0u;
     res.prefill_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+    metrics.hit_ratio = pf_ok && res.prompt_tokens ? double(res.cached_tokens) / res.prompt_tokens : -1;
+    metrics.publish();
+    const auto& st = metrics.stats;
+    const auto evictions = st.radix.evictions - std::min(st.radix.evictions, metrics.previous_evictions);
+    metrics.previous_evictions = st.radix.evictions;
+    if (pf_ok && res.prompt_tokens > 8192 && 2ull * res.cached_tokens < res.prompt_tokens) {
+        const auto& ids = expanded_ids.empty() ? prompt_ids : expanded_ids;
+        uint64_t hash = 14695981039346656037ull;
+        for (size_t i = 0; i < std::min<size_t>(sys_prefix_hint, ids.size()); ++i)
+            hash = (hash ^ static_cast<uint32_t>(ids[i])) * 1099511628211ull;
+        std::fprintf(stderr, "[extensa-srv] prefix_divergence req=%s prompt=%u cached=%u live_idx=%d radix_idx=%d "
+                     "head_hash=%016llx reasoning_effort=%s tools=%zu ram_evictions_delta=%llu host_mem_available_mib=%llu\n",
+                     params.req_id.c_str(), res.prompt_tokens, res.cached_tokens, st.live_lcp, st.radix_lcp,
+                     static_cast<unsigned long long>(hash), params.chat_opts.reasoning_effort.c_str(),
+                     params.chat_opts.tools.size(), static_cast<unsigned long long>(evictions),
+                     static_cast<unsigned long long>(query_host_mem_info().available_bytes >> 20));
+    }
     if (!pf_ok) {
         if (res.prefill_cancelled) {
             res.client_alive = false;
@@ -1258,7 +1296,9 @@ void run_generation(socket_t fd,
             return true;
         }
 
-        utf8_pending += tok.decode_token(next_tok);
+        const auto piece = tok.decode_token(next_tok);
+        if (in_think && !in_tool && !piece.empty() && tok.special_id(piece) != next_tok) ++res.reasoning_tokens;
+        utf8_pending += piece;
         const std::string ready = drain_valid_utf8(utf8_pending);
         if (!ready.empty()) {
             if (in_think) {
@@ -1293,6 +1333,7 @@ void run_generation(socket_t fd,
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
             while (generated.size() < max_tokens && res.client_alive) {
+                if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
                     res.client_alive = false;
                     res.stop_reason = StopReasonKind::Cancelled;
@@ -1539,7 +1580,7 @@ void handle_chat_completions(socket_t fd,
                              ServeEngine& engine,
                              const tokenizer::TiktokenTokenizer& tok,
                              const ServerConfig& cfg,
-                             bool& out_engine_dirty) {
+                             bool& out_engine_dirty, Metrics& metrics) {
     const auto parsed = json::parse(body);
     if (!parsed.ok || !parsed.value.is_object()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
@@ -1886,7 +1927,7 @@ void handle_chat_completions(socket_t fd,
     }
 
     GenerationResult res;
-    run_generation(fd, gen, engine, tok, cb, res);
+    run_generation(fd, gen, engine, tok, cb, res, metrics);
     if (is_result_dirty(res)) out_engine_dirty = true;
 
     if (res.prompt_invalid) {
@@ -1928,6 +1969,7 @@ void handle_chat_completions(socket_t fd,
     const std::string usage_json =
         "{\"prompt_tokens\":" + std::to_string(res.prompt_tokens) +
         ",\"completion_tokens\":" + std::to_string(res.completion_tokens) +
+        ",\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(res.reasoning_tokens) + "}" +
         ",\"total_tokens\":" + std::to_string(res.prompt_tokens + res.completion_tokens) +
         ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(res.cached_tokens) + "}}";
     const std::string sys_fp = "seed-" + std::to_string(seed_used);
@@ -2006,7 +2048,7 @@ void handle_anthropic_messages(socket_t fd,
                                ServeEngine& engine,
                                const tokenizer::TiktokenTokenizer& tok,
                                const ServerConfig& cfg,
-                               bool& out_engine_dirty) {
+                               bool& out_engine_dirty, Metrics& metrics) {
     AnthropicDefaults defaults;
     defaults.model_id = cfg.model_id;
     defaults.reasoning_effort = cfg.default_effort;
@@ -2126,7 +2168,7 @@ void handle_anthropic_messages(socket_t fd,
     }
 
     GenerationResult res;
-    run_generation(fd, gen, engine, tok, cb, res);
+    run_generation(fd, gen, engine, tok, cb, res, metrics);
     if (is_result_dirty(res)) out_engine_dirty = true;
 
     if (res.prompt_invalid) {
@@ -2208,7 +2250,7 @@ void handle_openai_responses(socket_t fd,
                              ServeEngine& engine,
                              const tokenizer::TiktokenTokenizer& tok,
                              const ServerConfig& cfg,
-                             bool& out_engine_dirty) {
+                             bool& out_engine_dirty, Metrics& metrics) {
     const auto parsed = json::parse(body);
     if (!parsed.ok || !parsed.value.is_object()) {
         send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
@@ -2670,7 +2712,7 @@ void handle_openai_responses(socket_t fd,
     }
 
     GenerationResult res;
-    run_generation(fd, gen, engine, tok, cb, res);
+    run_generation(fd, gen, engine, tok, cb, res, metrics);
     if (is_result_dirty(res)) out_engine_dirty = true;
 
     if (res.prompt_invalid) {
@@ -2770,7 +2812,7 @@ std::string format_double_fixed(double v, int prec) {
     return std::string(b);
 }
 
-std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg) {
+std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg, double hit_ratio, ServeEngineStats& st) {
     const ServeEngine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
     const bool awake = (eng != nullptr && eng->valid());
     const std::string esc_model = json_escape(cfg.model_id);
@@ -2788,7 +2830,7 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
         out += "}";
         return out;
     }
-    const auto st = eng->stats();
+    st = eng->stats();
     const auto rc = st.radix;
     const uint64_t exp_tot = st.expert_cache_hits + st.expert_cache_misses;
     const double exp_hr = exp_tot > 0 ? (100.0 * static_cast<double>(st.expert_cache_hits) / exp_tot) : 0.0;
@@ -2809,6 +2851,11 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
     out += eng->is_cuda_healthy() ? "true" : "false";
     out += ",\"max_ctx\":";
     out += std::to_string(cfg.max_ctx);
+    out += ",\"host_pin_ratio\":";
+    out += eng->host_pin_ratio < 0 ? "null" : std::to_string(eng->host_pin_ratio);
+    out += ",\"kv_spill_pages\":" + std::to_string(st.kv_spill_pages);
+    out += ",\"prefix_cache_hit_ratio\":";
+    out += hit_ratio < 0 ? "null" : std::to_string(hit_ratio);
     out += ",\"current_pos\":";
     out += std::to_string(eng->current_pos());
     out += ",\"active_expert_slots\":";
@@ -3142,6 +3189,8 @@ int run_openai_server(const ServerHooks& hooks,
     constexpr size_t kReaderThreads = 4u;
     BoundedQueue<socket_t> io_queue(kMaxQueuedConnections);
     BoundedQueue<ParsedWorkItem> gpu_queue(kMaxQueuedConnections);
+    Metrics metrics{hooks, cfg};
+    metrics.publish();
     std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
 
     // Dedicated non-blocking accept thread: NEVER calls recv/MSG_PEEK or reads HTTP headers/bodies.
@@ -3279,8 +3328,13 @@ int run_openai_server(const ServerHooks& hooks,
                     continue;
                 }
 
+                if (req.method == "GET" && req.path == "/metrics") {
+                    const auto snapshot = metrics.snapshot.load(std::memory_order_acquire);
+                    send_json_response(cfd, 200, "OK", *snapshot, cfg.cors_origin);
+                    compat::close_socket(cfd);
+                    continue;
+                }
                 const bool is_gpu_route =
-                    (req.method == "GET" && req.path == "/metrics") ||
                     (req.method == "POST" && (req.path == "/v1/chat/completions" ||
                                               req.path == "/v1/messages" ||
                                               req.path == "/v1/responses"));
@@ -3326,6 +3380,10 @@ int run_openai_server(const ServerHooks& hooks,
                 const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_activity).count();
                 if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) {
                     hooks.sleep_now();
+                    metrics.hit_ratio = -1;
+                    metrics.stats = {};
+                    metrics.previous_evictions = 0;
+                    metrics.publish();
                     engine_dirty = false;
                     sleeping_flag.store(true, std::memory_order_release);
                 }
@@ -3345,18 +3403,13 @@ int run_openai_server(const ServerHooks& hooks,
 
         compat::set_socket_timeout_ms(cfd, SO_SNDTIMEO, 30000);
 
-        if (req.method == "GET" && req.path == "/metrics") {
-            send_json_response(cfd, 200, "OK", format_metrics_json(hooks, cfg), cfg.cors_origin);
-            compat::close_socket(cfd);
-            continue;
-        }
-
         if (req.method == "POST" &&
             (req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses")) {
             last_activity = Clock::now();
             std::string wake_err;
             ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
             sleeping_flag.store(hooks.is_awake ? !hooks.is_awake() : false, std::memory_order_release);
+            metrics.publish();
             if (!eng) {
                 send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                     is_anthropic_path ? "overloaded_error" : "server_error",
@@ -3381,12 +3434,13 @@ int run_openai_server(const ServerHooks& hooks,
                 }
                 if (ready && !is_client_disconnected(cfd)) {
                     if (req.path == "/v1/messages") {
-                        handle_anthropic_messages(cfd, req.body, *eng, tokenizer, cfg, engine_dirty);
+                        handle_anthropic_messages(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics);
                     } else if (req.path == "/v1/responses") {
-                        handle_openai_responses(cfd, req.body, *eng, tokenizer, cfg, engine_dirty);
+                        handle_openai_responses(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics);
                     } else {
-                        handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg, engine_dirty);
+                        handle_chat_completions(cfd, req.body, *eng, tokenizer, cfg, engine_dirty, metrics);
                     }
+                    metrics.publish();
                     last_activity = Clock::now();
                 }
             }

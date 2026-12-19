@@ -724,6 +724,9 @@ bool Inkling2Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         return false;
     }
 
+    live_lcp_ = history_tokens_.empty() || prompt_ids.size() <= 8192 ? -1 :
+        static_cast<int32_t>(std::mismatch(prompt_ids.begin(), prompt_ids.end(),
+                                           history_tokens_.begin(), history_tokens_.end()).first - prompt_ids.begin());
     // Reuse live KV + sconv state when prompt is a strict continuation of history_tokens_
     if (!history_tokens_.empty() && prompt_ids.size() > history_tokens_.size() &&
         std::equal(history_tokens_.begin(), history_tokens_.end(), prompt_ids.begin())) {
