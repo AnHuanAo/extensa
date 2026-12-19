@@ -318,6 +318,8 @@ bool parse_anthropic_messages_request(std::string_view body,
                     return fail(err_type, err_msg, "thinking.budget_tokens must be a positive integer");
                 }
                 // Budget is decode-side metadata. Changing the template effort invalidates the prompt head.
+            } else {
+                out.chat_opts.reasoning_effort = "high";
             }
         } else if (ttype == "adaptive") {
             out.chat_opts.reasoning_effort = "high";

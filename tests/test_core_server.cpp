@@ -2630,6 +2630,22 @@ void test_anthropic_protocol() {
         }
     }
     {
+        // enabled without budget_tokens (absent or null) preserves "high" default, overridden by output_config.effort.
+        for (const std::string& th : {std::string(R"({"type":"enabled"})"),
+                                      std::string(R"({"type":"enabled","budget_tokens":null})")}) {
+            const std::string body = R"({"max_tokens":256,"thinking":)" + th +
+                R"(,"messages":[{"role":"user","content":"Hi"}]})";
+            EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+            EXTENSA_ASSERT(req.chat_opts.reasoning_effort == "high");
+        }
+        for (const std::string& effort : {std::string("low"), std::string("xhigh")}) {
+            const std::string body = R"({"max_tokens":256,"thinking":{"type":"enabled"},"output_config":{"effort":")" +
+                effort + R"("},"messages":[{"role":"user","content":"Hi"}]})";
+            EXTENSA_ASSERT_MSG(parse_anthropic_messages_request(body, defs, req, etype, emsg), emsg.c_str());
+            EXTENSA_ASSERT(req.chat_opts.reasoning_effort == effort);
+        }
+    }
+    {
         const std::string body = R"({
             "max_tokens": 256,
             "thinking": {"type": "adaptive"},
