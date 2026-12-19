@@ -291,6 +291,10 @@ public:
     bool defer_commit(uint32_t count, int32_t pos0, void* stream, std::string& err,
                       uint32_t branch_b_start = 0u, uint64_t path_packed = 0ull);
     // Flush any deferred commit before non-draft paths (SAM-skip, checkpoint save, single-token decode).
+    bool ring_matches_position(int32_t pos) const {
+        return ring_checkpoint_bytes() && (!pending_commit_.count ||
+            int64_t(pending_commit_.pos0) + pending_commit_.count == pos);
+    }
     bool flush_pending_commit(void* stream, std::string& err);
     bool has_pending_commit() const { return pending_commit_.count > 0u; }
     // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.

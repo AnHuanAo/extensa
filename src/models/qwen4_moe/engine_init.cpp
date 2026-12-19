@@ -2074,7 +2074,27 @@ void Qwen4Engine::ngram_rebuild() {
     ngram_index_range(0u, history_tokens_.size());
 }
 
+bool Qwen4Engine::salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
+                                      std::string& err) {
+    if (!has_drafter() || has_multimodal_history_ || !cuda_is_healthy() ||
+        !matches_decode_history(history_tokens_, prompt, generated) ||
+        pos_ <= 0 || static_cast<size_t>(pos_) != history_tokens_.size() || history_tokens_.size() > max_ctx_ ||
+        prev_tok1_ != history_tokens_.back() || prev_tok2_ != history_tokens_[history_tokens_.size() - 2] ||
+        !drafter_->ring_matches_position(pos_)) return false;
+    const uint32_t pages = 1u + (static_cast<uint32_t>(pos_) - 1u) / kernels::QsaKvView::kPageTokens;
+    if (pages > allocated_kv_pages_ || pages > kv_pages_.size()) return false;
+    for (uint32_t p = 0; p < pages; ++p) {
+        if (!kv_pages_[p].dev_ptr && kv_pages_[p].nvme_slot < 0) return false;
+    }
+    if (!sync_commit_stream(err) || !drafter_->flush_pending_commit(stream_, err) ||
+        !drain_round_promotions(true, err) || !cuda_stream_sync(copy_stream_, err) ||
+        !cuda_stream_sync(stream_, err) || !cuda_is_healthy()) return false;
+    last_req_aborted_ = true;
+    return true;
+}
+
 bool Qwen4Engine::reset(std::string& err) {
+    last_req_aborted_ = false;
     if (!sync_commit_stream(err)) return false;
     if (!flush_deferred_borrowed_slots(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;

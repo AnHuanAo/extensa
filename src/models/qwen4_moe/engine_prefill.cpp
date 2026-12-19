@@ -20,6 +20,7 @@
 #include <fstream>
 #include <numeric>
 #include <thread>
+#include <utility>
 
 namespace extensa::models::qwen4_moe {
 
@@ -3920,6 +3921,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         return save_prompt();
     };
 
+    const bool park_live = should_auto_park(history_tokens_.size(), std::exchange(last_req_aborted_, false));
     // 1a. Wave 2 Exact-Retry Live Hit (0 tokens prefilled, bit-exact 992 KB raw FP32 logits restored in <0.1 ms!)
     if (use_logit_cache && !has_multimodal_history_ && !history_tokens_.empty() &&
         prompt_ids.size() == history_tokens_.size() &&
@@ -3953,9 +3955,9 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
     }
 
     // 2. Auto-park the current live chat into the Radix Tree before switching away (~1-5 ms with KV page dedup!)
-    if (!has_multimodal_history_ && history_tokens_.size() >= 16u) {
+    if (!has_multimodal_history_ && park_live) {
         if (!save_checkpoint_entry(err)) return false;
-    } else if (has_multimodal_history_ && history_tokens_.size() >= 16u) {
+    } else if (has_multimodal_history_ && park_live) {
         if (!save_multimodal_checkpoint_entry(err)) return false;
     }
 
@@ -4429,6 +4431,7 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
 
     if (sys_prefix_hint > first_vision_idx) sys_prefix_hint = 0;
     begin_prefix_lookup(out_expanded_ids, sys_prefix_hint);
+    const bool park_live = should_auto_park(history_tokens_.size(), std::exchange(last_req_aborted_, false));
     // 1. Prefix-cache lookup BEFORE touching NPU/GPU vision (skips vision completely for cached images!).
     size_t start_off = 0u;
     if (mm_cache_on && has_multimodal_history_ && !history_tokens_.empty() &&
@@ -4448,9 +4451,9 @@ bool Qwen4Engine::prefill_multimodal_cached(const std::vector<int32_t>& unexpand
         radix_cache_.record_hit(out_cached_tokens);
     } else {
         // Park active live state (text or multimodal) before restoring another prefix.
-        if (!has_multimodal_history_ && history_tokens_.size() >= 16u) {
+        if (!has_multimodal_history_ && park_live) {
             if (!save_checkpoint_entry(err)) return false;
-        } else if (mm_cache_on && has_multimodal_history_ && history_tokens_.size() >= 16u) {
+        } else if (mm_cache_on && has_multimodal_history_ && park_live) {
             if (!save_multimodal_checkpoint_entry(err)) return false;
         }
 

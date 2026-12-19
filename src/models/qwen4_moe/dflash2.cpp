@@ -1876,6 +1876,8 @@ bool DFlash2Drafter::save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void*
 }
 
 bool DFlash2Drafter::restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err) {
+    shadow_sam_.reset();
+    pending_commit_ = {};
     if (!loaded_) return true;
     if (bytes.size() != ring_total_bytes_) {
         err = "dflash2: ring checkpoint size mismatch";
