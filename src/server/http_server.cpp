@@ -984,22 +984,33 @@ const char* stop_reason_log_label(StopReasonKind k) {
     return "unknown";
 }
 
-std::string format_metrics_json(const ServerHooks&, const ServerConfig&, double, ServeEngineStats&);
+std::string format_metrics_json(const ServerHooks&, const ServerConfig&, double, ServeEngineStats&,
+                                bool sleep_failed = false);
+
+struct MetricsSnapshot {
+    int status{200};
+    const char* reason{"OK"};
+    std::string body;
+};
 
 // Only the GPU owner formats snapshots or touches engine state. Readers hold a
 // reference through send, so slow clients cannot block the next publication.
 struct Metrics {
     const ServerHooks& hooks;
     const ServerConfig& cfg;
-    std::atomic<std::shared_ptr<const std::string>> snapshot{};
+    std::atomic<std::shared_ptr<const MetricsSnapshot>> snapshot{};
     double hit_ratio{-1};
     ServeEngineStats stats{};
     uint64_t previous_evictions{0};
     std::chrono::steady_clock::time_point next_update{};
 
-    void publish() {
-        snapshot.store(std::make_shared<const std::string>(format_metrics_json(hooks, cfg, hit_ratio, stats)),
-                       std::memory_order_release);
+    void publish(bool sleep_failed = false) {
+        auto next = std::make_shared<MetricsSnapshot>(MetricsSnapshot{
+            sleep_failed ? 503 : 200,
+            sleep_failed ? "Service Unavailable" : "OK",
+            format_metrics_json(hooks, cfg, hit_ratio, stats, sleep_failed),
+        });
+        snapshot.store(std::move(next), std::memory_order_release);
         next_update = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
     }
 };
@@ -2793,12 +2804,25 @@ std::string format_double_fixed(double v, int prec) {
     return std::string(b);
 }
 
-std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg, double hit_ratio, ServeEngineStats& st) {
+std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg, double hit_ratio, ServeEngineStats& st,
+                                bool sleep_failed) {
     const ServeEngine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
     const bool awake = (eng != nullptr && eng->valid());
     const std::string esc_model = json_escape(cfg.model_id);
     const unsigned long long reqs_total =
         static_cast<unsigned long long>(g_req_seq.load(std::memory_order_relaxed));
+    if (sleep_failed) {
+        std::string out;
+        out.reserve(160 + esc_model.size());
+        out += "{\"status\":\"error\",\"error\":\"cuda teardown failed\",\"sleeping\":false,\"model\":\"";
+        out += esc_model;
+        out += "\",\"max_ctx\":";
+        out += std::to_string(cfg.max_ctx);
+        out += ",\"requests_total\":";
+        out += std::to_string(reqs_total);
+        out += "}";
+        return out;
+    }
     if (!awake) {
         std::string out;
         out.reserve(128 + esc_model.size());
@@ -3173,6 +3197,7 @@ int run_openai_server(const ServerHooks& hooks,
     Metrics metrics{hooks, cfg};
     metrics.publish();
     std::atomic<bool> sleeping_flag{hooks.is_awake ? !hooks.is_awake() : false};
+    std::atomic<bool> sleep_failed_flag{false};
 
     // Dedicated non-blocking accept thread: NEVER calls recv/MSG_PEEK or reads HTTP headers/bodies.
     // Handles EMFILE/ENFILE with backoff and rejects overload (>64 queued) immediately with 503.
@@ -3285,12 +3310,22 @@ int run_openai_server(const ServerHooks& hooks,
                 }
                 if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
                     const bool sleeping = sleeping_flag.load(std::memory_order_acquire);
-                    send_json_response(cfd, 200, "OK",
-                                       std::string("{\"status\":\"ok\",\"sleeping\":") +
-                                           (sleeping ? "true" : "false") +
-                                           ",\"model\":\"" + json_escape(cfg.model_id) +
-                                           "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}",
-                                       cfg.cors_origin);
+                    const bool sleep_failed = sleep_failed_flag.load(std::memory_order_acquire);
+                    if (sleep_failed) {
+                        send_json_response(
+                            cfd, 503, "Service Unavailable",
+                            std::string("{\"status\":\"error\",\"error\":\"cuda teardown failed\",\"sleeping\":false,\"model\":\"") +
+                                json_escape(cfg.model_id) +
+                                "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}",
+                            cfg.cors_origin);
+                    } else {
+                        send_json_response(cfd, 200, "OK",
+                                           std::string("{\"status\":\"ok\",\"sleeping\":") +
+                                               (sleeping ? "true" : "false") +
+                                               ",\"model\":\"" + json_escape(cfg.model_id) +
+                                               "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) + "}",
+                                           cfg.cors_origin);
+                    }
                     compat::close_socket(cfd);
                     continue;
                 }
@@ -3311,7 +3346,7 @@ int run_openai_server(const ServerHooks& hooks,
 
                 if (req.method == "GET" && req.path == "/metrics") {
                     const auto snapshot = metrics.snapshot.load(std::memory_order_acquire);
-                    send_json_response(cfd, 200, "OK", *snapshot, cfg.cors_origin);
+                    send_json_response(cfd, snapshot->status, snapshot->reason, snapshot->body, cfg.cors_origin);
                     compat::close_socket(cfd);
                     continue;
                 }
@@ -3351,22 +3386,46 @@ int run_openai_server(const ServerHooks& hooks,
 
     using Clock = std::chrono::steady_clock;
     auto last_activity = Clock::now();
+    auto last_sleep_attempt = Clock::time_point::min();
     bool engine_dirty = false;
 
     while (!g_stop.load(std::memory_order_acquire)) {
         ParsedWorkItem item;
         const auto pop_st = gpu_queue.pop_wait(item, 500);
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
-            if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now && hooks.is_awake()) {
-                const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - last_activity).count();
-                if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) {
-                    hooks.sleep_now();
-                    metrics.hit_ratio = -1;
-                    metrics.stats = {};
-                    metrics.previous_evictions = 0;
-                    metrics.publish();
-                    engine_dirty = false;
-                    sleeping_flag.store(true, std::memory_order_release);
+            if (hooks.idle_maintenance) hooks.idle_maintenance();
+            const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
+            if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now &&
+                (hooks.is_awake() || retry_failed)) {
+                const auto now = Clock::now();
+                const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count();
+                const bool retry_due =
+                    !retry_failed ||
+                    last_sleep_attempt == Clock::time_point::min() ||
+                    std::chrono::duration_cast<std::chrono::seconds>(now - last_sleep_attempt).count() >=
+                        static_cast<int64_t>(cfg.idle_sleep_sec);
+                if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec) && retry_due) {
+                    if (hooks.sleep_now()) {
+                        metrics.hit_ratio = -1;
+                        metrics.stats = {};
+                        metrics.previous_evictions = 0;
+                        metrics.publish(/*sleep_failed=*/false);
+                        engine_dirty = false;
+                        sleep_failed_flag.store(false, std::memory_order_release);
+                        sleeping_flag.store(true, std::memory_order_release);
+                        last_sleep_attempt = Clock::time_point::min();
+                    } else {
+                        metrics.hit_ratio = -1;
+                        metrics.stats = {};
+                        metrics.previous_evictions = 0;
+                        metrics.publish(/*sleep_failed=*/true);
+                        engine_dirty = true;
+                        sleep_failed_flag.store(true, std::memory_order_release);
+                        sleeping_flag.store(false, std::memory_order_release);
+                        last_sleep_attempt = now;
+                        std::fprintf(stderr,
+                                     "[extensa-srv] idle-sleep teardown failed; engine remains dirty and not sleeping\n");
+                    }
                 }
             }
             continue;
@@ -3389,8 +3448,16 @@ int run_openai_server(const ServerHooks& hooks,
             last_activity = Clock::now();
             std::string wake_err;
             ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
-            sleeping_flag.store(hooks.is_awake ? !hooks.is_awake() : false, std::memory_order_release);
-            metrics.publish();
+            const bool healthy_wake = (eng && eng->is_cuda_healthy());
+            const bool next_sleep_failed = healthy_wake ? false : sleep_failed_flag.load(std::memory_order_acquire);
+            const bool awake = hooks.is_awake ? hooks.is_awake() : (eng != nullptr);
+            metrics.publish(next_sleep_failed);
+            if (healthy_wake) {
+                sleep_failed_flag.store(false, std::memory_order_release);
+                last_sleep_attempt = Clock::time_point::min();
+            }
+            sleeping_flag.store(awake ? false : !next_sleep_failed,
+                                std::memory_order_release);
             if (!eng) {
                 send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                     is_anthropic_path ? "overloaded_error" : "server_error",

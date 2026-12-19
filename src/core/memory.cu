@@ -732,6 +732,24 @@ bool PinnedArena::init(uint64_t capacity_bytes,
     return true;
 }
 
+bool PinnedArena::transfer_unregistered_to(PinnedArena& dst) {
+    // cudaHostAlloc and mmap have different deleters. Neither may enter the sleep cache.
+    if (!host_base_ || dst.host_base_ || file_backed_ || (pinned_ && !registered_)) return false;
+    if (registered_ && registered_slabs_.empty()) return false;
+    // Pop successes so a failed detach leaves only outstanding slabs for release().
+    while (!registered_slabs_.empty()) {
+        if (cudaHostUnregister(host_base_ + registered_slabs_.back().offset) != cudaSuccess) return false;
+        registered_slabs_.pop_back();
+    }
+    registered_ = pinned_ = false;
+    dev_base_ = nullptr;
+    pinned_bytes_ = slab_bytes_ = 0;
+    std::swap(host_base_, dst.host_base_);
+    std::swap(capacity_, dst.capacity_);
+    std::swap(pre_fault_mem_avail_, dst.pre_fault_mem_avail_);
+    return true;
+}
+
 bool PinnedArena::reserve_thp_host(uint64_t capacity_bytes, std::string& err) {
     release();
     if (capacity_bytes == 0) return true;
@@ -1480,9 +1498,10 @@ bool cuda_set_device(int device, std::string& err) {
     return check_cuda(cudaSetDevice(device), "cudaSetDevice", err);
 }
 
-void cuda_device_reset() {
-    cudaDeviceSynchronize();
-    cudaDeviceReset();
+bool cuda_device_reset() {
+    const auto sync = cudaDeviceSynchronize();
+    const auto reset = cudaDeviceReset();
+    return sync == cudaSuccess && reset == cudaSuccess;
 }
 
 namespace {

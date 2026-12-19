@@ -5343,6 +5343,144 @@ void test_track_a_security_and_protocols() {
             ct.join();
             EXTENSA_ASSERT_MSG(crc == 0, cerr.c_str());
         }
+
+        // 9k. Injected idle-sleep reset failure: never claim healthy sleeping, keep engine_dirty=true,
+        // retry even when is_awake() is false, and clear sleeping/dirty cleanly on confirmed teardown success.
+        {
+            uint16_t sleep_port = 0;
+            ServerConfig scfg;
+            scfg.host = "127.0.0.1";
+            scfg.port = 0;
+            scfg.model_id = "sleep-reset-test";
+            scfg.idle_sleep_sec = 1;
+
+            std::atomic<bool> awake{true};
+            std::atomic<bool> sleep_should_succeed{false};
+            std::atomic<int> sleep_calls{0};
+            mock.cuda_healthy = true;
+
+            ServerHooks shooks;
+            shooks.ensure_awake = [&](std::string&) -> ServeEngine* {
+                awake.store(true, std::memory_order_release);
+                return &eng;
+            };
+            shooks.is_awake = [&]() -> bool { return awake.load(std::memory_order_acquire); };
+            shooks.peek_engine = [&]() -> ServeEngine* {
+                return awake.load(std::memory_order_acquire) ? &eng : nullptr;
+            };
+            shooks.sleep_now = [&]() -> bool {
+                sleep_calls.fetch_add(1, std::memory_order_acq_rel);
+                awake.store(false, std::memory_order_release);
+                return sleep_should_succeed.load(std::memory_order_acquire);
+            };
+            shooks.on_listening = [&](uint16_t p) {
+                {
+                    std::lock_guard<std::mutex> lk(port_mu);
+                    sleep_port = p;
+                }
+                port_cv.notify_all();
+            };
+
+            std::string serr;
+            int src = -1;
+            std::thread st([&]() { src = run_openai_server(shooks, synth_tok, scfg, serr); });
+            {
+                std::unique_lock<std::mutex> lk(port_mu);
+                EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return sleep_port != 0; }));
+            }
+
+            // 1) Wait for injected sleep failure #1; /health and /metrics must NOT report healthy sleeping.
+            const auto deadline1 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (sleep_calls.load(std::memory_order_acquire) < 1 && std::chrono::steady_clock::now() < deadline1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) >= 1);
+            std::string rh;
+            for (int i = 0; i < 40; ++i) {
+                rh = send_loopback_http(
+                    sleep_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                if (http_headers_of(rh).find("503 Service Unavailable") != std::string::npos) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            EXTENSA_ASSERT_MSG(http_headers_of(rh).find("503 Service Unavailable") != std::string::npos, rh.c_str());
+            {
+                const auto jh = extensa::json::parse(http_body_of(rh));
+                EXTENSA_ASSERT_MSG(jh.ok && jh.value.is_object(), http_body_of(rh).c_str());
+                EXTENSA_ASSERT(jh.value.get("status")->as_string() == "error");
+                EXTENSA_ASSERT(jh.value.get("sleeping")->as_bool() == false);
+            }
+            const std::string rm = send_loopback_http(
+                sleep_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT_MSG(http_headers_of(rm).find("503 Service Unavailable") != std::string::npos, rm.c_str());
+            {
+                const auto jm = extensa::json::parse(http_body_of(rm));
+                EXTENSA_ASSERT_MSG(jm.ok && jm.value.is_object(), http_body_of(rm).c_str());
+                EXTENSA_ASSERT(jm.value.get("status")->as_string() == "error");
+                EXTENSA_ASSERT(jm.value.get("sleeping")->as_bool() == false);
+            }
+
+            // 2) Next request after failed sleep MUST call eng.reset() (engine_dirty stayed true).
+            const int resets_before = mock.reset_calls.load();
+            mock.queue_tokens({267, 'o', 'k', 261});
+            const std::string ok_body = R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})";
+            const std::string req_wake =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(ok_body.size()) + "\r\nConnection: close\r\n\r\n" + ok_body;
+            const std::string rw = send_loopback_http(sleep_port, req_wake);
+            EXTENSA_ASSERT_MSG(http_headers_of(rw).find("200 OK") != std::string::npos, rw.c_str());
+            EXTENSA_ASSERT(mock.reset_calls.load() > resets_before);
+
+            // 3) Wait for injected sleep failure #2, then allow retry while is_awake() == false.
+            const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (sleep_calls.load(std::memory_order_acquire) < 2 && std::chrono::steady_clock::now() < deadline2) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) >= 2);
+            const int calls_at_fail2 = sleep_calls.load(std::memory_order_acquire);
+            sleep_should_succeed.store(true, std::memory_order_release);
+
+            const auto deadline3 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (sleep_calls.load(std::memory_order_acquire) <= calls_at_fail2 &&
+                   std::chrono::steady_clock::now() < deadline3) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) > calls_at_fail2);
+
+            std::string rh2;
+            for (int i = 0; i < 40; ++i) {
+                rh2 = send_loopback_http(
+                    sleep_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                if (http_headers_of(rh2).find("200 OK") != std::string::npos) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            EXTENSA_ASSERT_MSG(http_headers_of(rh2).find("200 OK") != std::string::npos, rh2.c_str());
+            {
+                const auto jh2 = extensa::json::parse(http_body_of(rh2));
+                EXTENSA_ASSERT_MSG(jh2.ok && jh2.value.is_object(), http_body_of(rh2).c_str());
+                EXTENSA_ASSERT(jh2.value.get("status")->as_string() == "ok");
+                EXTENSA_ASSERT(jh2.value.get("sleeping")->as_bool() == true);
+            }
+            const std::string rm2 = send_loopback_http(
+                sleep_port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT_MSG(http_headers_of(rm2).find("200 OK") != std::string::npos, rm2.c_str());
+            {
+                const auto jm2 = extensa::json::parse(http_body_of(rm2));
+                EXTENSA_ASSERT_MSG(jm2.ok && jm2.value.is_object(), http_body_of(rm2).c_str());
+                EXTENSA_ASSERT(jm2.value.get("status")->as_string() == "sleeping");
+            }
+
+            // 4) Wake after confirmed sleep success must NOT force a dirty eng.reset().
+            const int resets_before_clean_wake = mock.reset_calls.load();
+            mock.queue_tokens({267, 'o', 'k', 261});
+            const std::string rw2 = send_loopback_http(sleep_port, req_wake);
+            EXTENSA_ASSERT_MSG(http_headers_of(rw2).find("200 OK") != std::string::npos, rw2.c_str());
+            EXTENSA_ASSERT(mock.reset_calls.load() == resets_before_clean_wake);
+
+            request_server_stop();
+            st.join();
+            EXTENSA_ASSERT_MSG(src == 0, serr.c_str());
+        }
     }
 
     fs::remove_all(tmp_root);

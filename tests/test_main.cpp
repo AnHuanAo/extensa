@@ -59,6 +59,45 @@ static void test_decode_abort_and_restore() {
     EXTENSA_ASSERT(sam.raw_bytes() == generated.size());
     std::puts("Decode abort and ShadowViewSam restore tests passed");
 }
+
+static void test_sleeping_weights() {
+    using namespace extensa::models::qwen4_moe;
+    SleepingWeights cache;
+    constexpr uint64_t enough = SleepingWeights::kHeadroom;
+    std::string err;
+    Qwen4HostWeights source, restored;
+    EXTENSA_ASSERT(source.pinned_experts.reserve_thp_host(4096, err));
+    auto* bytes = source.pinned_experts.host_base();
+    bytes[0] = 42;
+    source.host_embed_tokens = {7, 9};
+    source.expert_layout = ExpertSlotLayout::packed_sc6();
+    source.expert_cpu_only = {1};
+    source.sc6_outlier_count = 1;
+    source.sc6_outlier_scales_.push_back(std::make_unique<uint8_t[]>(1));
+    auto* scales = source.sc6_outlier_scales_[0].get();
+    EXTENSA_ASSERT(!cache.retain(source, 1, enough - 1, true));
+    EXTENSA_ASSERT(!cache.retain(source, 1, enough, false));
+    EXTENSA_ASSERT(cache.retain(source, 1, enough, true));
+    EXTENSA_ASSERT(!source.pinned_experts.host_base() && cache.present());
+    EXTENSA_ASSERT(cache.take(restored, 1, enough, true));
+    EXTENSA_ASSERT(!cache.present() && restored.pinned_experts.host_base() == bytes && bytes[0] == 42);
+    EXTENSA_ASSERT(!restored.pinned_experts.dev_base() && !restored.pinned_experts.pinned_bytes());
+    EXTENSA_ASSERT(restored.host_embed_tokens.at(1) == 9 && restored.expert_layout.sc6);
+    EXTENSA_ASSERT(restored.expert_cpu_only.at(0) && restored.sc6_outlier_count == 1);
+    EXTENSA_ASSERT(restored.sc6_outlier_scales_.at(0).get() == scales);
+    EXTENSA_ASSERT(cache.retain(restored, 1, enough, true));
+    EXTENSA_ASSERT(!cache.take(source, 2, enough, true) && !cache.present());
+    for (int i = 0; i < 4; ++i) {
+        EXTENSA_ASSERT(source.pinned_experts.reserve_thp_host(4096, err));
+        EXTENSA_ASSERT(cache.retain(source, 1, enough, true));
+        if (i == 0) cache.trim(enough - 1, true);
+        if (i == 1) cache.trim(enough, false);
+        if (i == 2) cache.clear();  // shutdown
+        if (i == 3) EXTENSA_ASSERT(!cache.take(restored, 1, 0, true));
+        EXTENSA_ASSERT(!cache.present());
+    }
+    std::printf("[PASS] sleeping weights ownership, fingerprint, pressure, fatal error and shutdown\n");
+}
 #endif
 
 int main(int argc, char** argv) {
@@ -82,6 +121,7 @@ int main(int argc, char** argv) {
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_decode_abort_and_restore();
+    test_sleeping_weights();
     test_p1_ple_cache_layout();
     test_track_bc_stoch_tree_tvd_cpu();
 #endif

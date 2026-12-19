@@ -1005,18 +1005,25 @@ int cmd_serve_qwen4(const std::string& model_dir,
 
     const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
     const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
-    const uint64_t model_fp = prefix_cache_opts.enabled()
-                                  ? compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                              dflash_dir, dense_bf16)
-                                  : 0ull;
+    SleepingWeights sleeping;
+    uint64_t model_fp = 0;
+    const bool retain_ram = idle_sleep_sec && use_fast_load && expert_store.mode != ExpertStoreMode::Mmap;
 
     bool eff_q4_kv = q4_kv;
     bool kv_auto_resolved = kv_mode_explicit;
 
-    auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
+    auto load_engine = [&](std::string& werr) -> server::ServeEngine* {
         if (engine) return &facade;
         DeviceInfo dev{};
         auto w = std::make_unique<Qwen4Weights>();
+        if (retain_ram || prefix_cache_opts.enabled()) {
+            model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
+                                                 dflash_dir, dense_bf16);
+        }
+        if (sleeping.present()) {
+            w->resumed_host = sleeping.take(*w, model_fp, query_host_mem_available(), cuda_is_healthy());
+            if (w->resumed_host) std::fprintf(stderr, "[extensa] reusing host expert arena on wake\n");
+        }
         w->expert_store = expert_store;
         w->lora_dir = lora_dir;
         w->lora_scale = lora_scale;
@@ -1028,7 +1035,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 gpu_wake->start(0);
                 prefetch_dflash_async(dflash_dir);
             }
-            if (!w->preload_host(model_dir, direct_ple, &gpu_wake->done, werr)) {
+            if (!w->resumed_host && !w->preload_host(model_dir, direct_ple, &gpu_wake->done, werr)) {
                 return nullptr;
             }
             if (!gpu_wake->wait(dev, werr)) return nullptr;
@@ -1068,6 +1075,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         auto eng = std::make_unique<Qwen4Engine>();
         if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr,
                        vram_headroom_mib, ple_cache_mb, eff_q4_kv)) {
+            eng.reset();  // Engine references weights and drafter, even on partial init.
             w.reset();
             drafter.reset();
             return nullptr;
@@ -1151,6 +1159,30 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return &facade;
     };
 
+    bool teardown_pending = false;
+    auto reset_context = [&]() -> bool {
+        if (cuda_device_reset()) {
+            ops::q6_clear_bitplane_registry(/*free_device_mem=*/false);
+            ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
+            return true;
+        }
+        sleeping.clear();
+        std::fprintf(stderr, "[extensa] CUDA teardown failed; keeping GPU bookkeeping intact and dropping host weights\n");
+        return false;
+    };
+    auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
+        auto* result = load_engine(werr);
+        // All local owners (including the GPU wake thread) must unwind before reset.
+        if (!result && idle_sleep_sec) {
+            sleeping.clear();
+            drafter.reset();
+            teardown_pending = !reset_context();
+        } else if (result) {
+            teardown_pending = false;
+        }
+        return result;
+    };
+
     const std::string warm_path_save = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
     auto flush_before_teardown = [&]() {
         if (!engine) return;
@@ -1165,18 +1197,28 @@ int cmd_serve_qwen4(const std::string& model_dir,
             (void) engine->save_warm_profile(warm_path_save, serr);
         }
     };
-    auto sleep_now = [&]() {
-        if (!engine && !weights && !drafter) return;
-        flush_before_teardown();
-        std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
-        facade = server::ServeEngine{};
-        engine.reset();
-        drafter.reset();
-        weights.reset();
-        ops::q6_clear_bitplane_registry();
-        ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
-        cuda_device_reset();
-        std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
+    auto sleep_now = [&]() -> bool {
+        if (!engine && !weights && !drafter && !teardown_pending) return true;
+        if (engine || weights || drafter) {
+            flush_before_teardown();
+            std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM...\n");
+            facade = server::ServeEngine{};
+            engine.reset();
+            drafter.reset();
+            std::string sync_err;
+            if (retain_ram && weights && cuda_is_healthy() && cuda_sync(sync_err)) {
+                sleeping.retain(*weights, model_fp, query_host_mem_available(), cuda_is_healthy());
+            }
+            weights.reset();
+        }
+        if (!reset_context()) {
+            teardown_pending = true;
+            return false;
+        }
+        teardown_pending = false;
+        std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); host experts %s.\n",
+                     sleeping.present() ? "retained" : "released");
+        return true;
     };
 
     if (!wake_up(err)) {
@@ -1200,10 +1242,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
     server::ServerHooks hooks;
     hooks.ensure_awake = wake_up;
     hooks.sleep_now = sleep_now;
+    hooks.idle_maintenance = [&]() {
+        if (sleeping.present()) sleeping.trim(query_host_mem_available(), cuda_is_healthy());
+    };
     hooks.is_awake = [&]() { return engine != nullptr; };
     hooks.peek_engine = [&]() -> server::ServeEngine* { return engine ? &facade : nullptr; };
 
     const int rc = server::run_openai_server(hooks, tok, scfg, err);
+    sleeping.clear();
     server::secure_wipe_string(scfg.api_key);
     for (auto& k : scfg.api_keys) server::secure_wipe_string(k);
     scfg.api_keys.clear();
@@ -1562,6 +1608,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
     std::unique_ptr<Inkling2Engine> engine;
     server::ServeEngine facade;
 
+    bool teardown_pending = false;
     auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
         if (engine) return &facade;
         DeviceInfo dev{};
@@ -1585,19 +1632,28 @@ int cmd_serve_inkling2(const std::string& model_dir,
         facade = server::bind_serve_engine(engine.get());
         const auto& store = weights->pinned_experts;
         if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
+        teardown_pending = false;
         return &facade;
     };
 
-    auto sleep_now = [&]() {
-        if (!engine && !weights) return;
-        std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
-        facade = server::ServeEngine{};
-        engine.reset();
-        weights.reset();
-        ops::q6_clear_bitplane_registry();
+    auto sleep_now = [&]() -> bool {
+        if (!engine && !weights && !teardown_pending) return true;
+        if (engine || weights) {
+            std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
+            facade = server::ServeEngine{};
+            engine.reset();
+            weights.reset();
+        }
+        if (!cuda_device_reset()) {
+            teardown_pending = true;
+            std::fprintf(stderr, "[extensa] CUDA teardown failed; keeping GPU bookkeeping intact\n");
+            return false;
+        }
+        ops::q6_clear_bitplane_registry(/*free_device_mem=*/false);
         ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
-        cuda_device_reset();
+        teardown_pending = false;
         std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
+        return true;
     };
 
     if (!wake_up(err)) {
