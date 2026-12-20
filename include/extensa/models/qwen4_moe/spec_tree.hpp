@@ -39,6 +39,55 @@ bool moe_tail_mask_enabled();      // false
 float moe_tail_mask_tau();         // 0.10f
 bool overlap_q8_router_enabled();  // true
 
+// Zero-extra-V budget-matched causal decision for lossless T>0 2nd-candidate Branch B (V_A + V_B == V_chosen).
+// Depends ONLY on pre-draw root quantities (h0, res_mass0, top1_nom0), chosen V, and SpecCostModel history
+// -> strictly causal, 0.000000 TVD!
+inline uint32_t choose_stoch_alt_branch_width(uint32_t V_chosen,
+                                              float h0,
+                                              float res_mass0,
+                                              float top1_nom0,
+                                              const float* sigma,
+                                              const uint32_t* slot_obs,
+                                              uint32_t max_slots,
+                                              bool has_b1,
+                                              float tree_margin = 0.045f) {
+    if (V_chosen < 4u || V_chosen > 8u) return 0u;
+    if (h0 < 0.90f || top1_nom0 >= 0.72f) return 0u;
+
+    const float alpha_h0 = fminf(0.96f, fmaxf(0.22f, 1.0f - 0.16f * h0));
+    const float s0 = (sigma != nullptr && slot_obs != nullptr && max_slots > 0u && slot_obs[0] >= 4u)
+                         ? fminf(0.96f, fmaxf(0.18f, 0.55f * alpha_h0 + 0.45f * sigma[0]))
+                         : alpha_h0;
+    const uint32_t n_drafts = V_chosen - 1u;  // 3..7
+    float reach[8]{};
+    reach[0] = s0;
+    for (uint32_t j = 1u; j < n_drafts; ++j) {
+        const float sj = (sigma != nullptr && slot_obs != nullptr && j < max_slots && slot_obs[j] >= 4u)
+                             ? fminf(0.96f, fmaxf(0.15f, sigma[j]))
+                             : fminf(0.85f, fmaxf(0.20f, s0 * 0.95f));
+        reach[j] = reach[j - 1u] * sj;
+    }
+
+    const float loss_1 = reach[n_drafts - 1u];
+    const float res_factor = fminf(1.00f, fmaxf(0.35f, 0.40f + 2.50f * res_mass0));
+    const float gain_b0 = (1.0f - s0) * 0.45f * res_factor;
+    const float net_1 = gain_b0 - loss_1;
+
+    float net_2 = -1.0f;
+    if (has_b1 && V_chosen >= 5u && n_drafts >= 4u) {
+        const float s1 = (sigma != nullptr && slot_obs != nullptr && max_slots > 1u && slot_obs[1] >= 4u)
+                             ? fminf(0.96f, fmaxf(0.15f, sigma[1]))
+                             : fminf(0.85f, fmaxf(0.20f, s0 * 0.95f));
+        const float gain_b1 = gain_b0 * fminf(0.85f, fmaxf(0.20f, s1 * 0.90f));
+        const float loss_2 = reach[n_drafts - 2u] + reach[n_drafts - 1u];
+        net_2 = gain_b0 + gain_b1 - loss_2;
+    }
+
+    if (net_2 > tree_margin && net_2 > net_1) return 2u;
+    if (net_1 > tree_margin) return 1u;
+    return 0u;
+}
+
 // Strictly causal monotonic per-slot draft temperature multiplier beta_p(H_p):
 // - On sharp/coding turns (H_p <= 1.2): p=0..2 stay at base_mult (0.60), p>=3 gently sharpen down to 0.48.
 // - On high-entropy creative turns (H_p -> 2.5+): p=0 softens (+0.28 -> 0.88) to preserve creative ranks 17..40,

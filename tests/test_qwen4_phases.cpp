@@ -8140,6 +8140,176 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             EXTENSA_ASSERT(cm_stoch.dflash2_acc_obs == 0u && cm_stoch.dflash2_acc_ema == 0.0f);
         }
 
+        // (d) Wave 3D Zero-Extra-V Residual-Matched 2-Branch Lossless Distribution (100K Monte Carlo TVD + Chi-Square)
+        {
+            const float sig_hi[7] = {0.88f, 0.85f, 0.82f, 0.80f, 0.78f, 0.75f, 0.72f};
+            const float sig_lo[7] = {0.44f, 0.44f, 0.44f, 0.44f, 0.44f, 0.44f, 0.44f};
+            const uint32_t obs_full[7] = {20u, 20u, 20u, 20u, 20u, 20u, 20u};
+            EXTENSA_ASSERT(choose_stoch_alt_branch_width(8u, 0.50f, 0.04f, 0.82f, sig_hi, obs_full, 7u, true) == 0u);
+            EXTENSA_ASSERT(choose_stoch_alt_branch_width(4u, 2.50f, 0.28f, 0.25f, sig_lo, obs_full, 7u, true) == 1u);
+            EXTENSA_ASSERT(choose_stoch_alt_branch_width(6u, 2.50f, 0.28f, 0.25f, sig_lo, obs_full, 7u, true) == 2u);
+
+            // 8-token vocab with realistic T=0.7 creative target p_0 and 0.60x over-sharpened draft q_A
+            constexpr uint32_t kV8 = 8u;
+            const double p0_exact[kV8] = {0.24, 0.19, 0.15, 0.12, 0.10, 0.08, 0.07, 0.05};
+            const double q_nom[kV8]    = {0.26, 0.18, 0.14, 0.12, 0.10, 0.08, 0.07, 0.05};
+            const double q_A[kV8]      = {0.48, 0.23, 0.12, 0.08, 0.05, 0.04, 0.00, 0.00};  // 0.60x + top_p=0.90
+            // Conditional target p_1(x1 | x0) and noisy draft q_1(x1 | x0) (~0.48 overlap, realistic creative T=0.7)
+            double p1_cond[kV8][kV8]{};
+            double q1_cond[kV8][kV8]{};
+            for (uint32_t x0 = 0u; x0 < kV8; ++x0) {
+                double sp = 0.0, sq = 0.0;
+                for (uint32_t x1 = 0u; x1 < kV8; ++x1) {
+                    const uint32_t r = (x1 + kV8 - x0) % kV8;
+                    const uint32_t rq = (x1 + kV8 - ((x0 + 1u) % kV8)) % kV8;
+                    p1_cond[x0][x1] = std::exp(-0.25 * static_cast<double>(r));
+                    q1_cond[x0][x1] = std::exp(-0.75 * static_cast<double>(rq));
+                    sp += p1_cond[x0][x1];
+                    sq += q1_cond[x0][x1];
+                }
+                for (uint32_t x1 = 0u; x1 < kV8; ++x1) {
+                    p1_cond[x0][x1] /= sp;
+                    q1_cond[x0][x1] /= sq;
+                }
+            }
+
+            auto eval_budget_matched_mc = [&](const TreeSpecDesc& tree, bool use_res_qb, double& out_al,
+                                              double& out_tvd0, double& out_chi2_0, double& out_tvd_joint) {
+                constexpr uint32_t kDraws = 100000u;
+                std::vector<uint64_t> cnt0(kV8, 0ull);
+                std::vector<uint64_t> cnt_joint(kV8 * kV8, 0ull);
+                uint64_t total_acc = 0ull;
+                const uint32_t n = tree.n_nodes;
+                std::mt19937_64 rng_mc(20261220ull + n * 17u + (use_res_qb ? 1u : 0u));
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+                auto sample_cat = [&](const double* probs) -> int32_t {
+                    double u = u01(rng_mc);
+                    for (uint32_t i = 0u; i < kV8; ++i) {
+                        u -= probs[i];
+                        if (u <= 0.0) return static_cast<int32_t>(i);
+                    }
+                    return static_cast<int32_t>(kV8 - 1u);
+                };
+
+                int32_t tids[TreeSpecDesc::kMaxNodes * kV8]{};
+                float tprobs[TreeSpecDesc::kMaxNodes * kV8]{};
+                uint32_t tcnts[TreeSpecDesc::kMaxNodes]{};
+                for (uint32_t u = 0u; u < n; ++u) {
+                    tcnts[u] = kV8;
+                    for (uint32_t i = 0u; i < kV8; ++i) tids[u * kV8 + i] = static_cast<int32_t>(i);
+                }
+                for (uint32_t i = 0u; i < kV8; ++i) tprobs[i] = static_cast<float>(p0_exact[i]);
+
+                for (uint32_t d = 0u; d < kDraws; ++d) {
+                    int32_t node_tok[TreeSpecDesc::kMaxNodes]{};
+                    DraftPosDist dd[TreeSpecDesc::kMaxNodes]{};
+                    node_tok[0] = 0;
+                    // Draw node 1 (a_0) from q_A
+                    const int32_t a0 = sample_cat(q_A);
+                    node_tok[1] = a0;
+                    dd[0].count = kV8;
+                    for (uint32_t i = 0u; i < kV8; ++i) {
+                        dd[0].ids[i] = static_cast<int32_t>(i);
+                        dd[0].probs[i] = static_cast<float>(q_A[i]);
+                    }
+                    // Remaining nodes
+                    for (uint32_t v = 2u; v < n; ++v) {
+                        const uint32_t par = tree.parent[v];
+                        if (par == 0u) {
+                            // Root sibling b_0: residual-matched q_B(x | a_0)
+                            double qb[kV8]{};
+                            double s = 0.0;
+                            for (uint32_t i = 0u; i < kV8; ++i) {
+                                if (static_cast<int32_t>(i) == a0) continue;
+                                const double w = use_res_qb
+                                    ? std::max(0.10 * q_nom[i], q_nom[i] - q_A[i])
+                                    : q_A[i];
+                                qb[i] = w;
+                                s += w;
+                            }
+                            for (uint32_t i = 0u; i < kV8; ++i) qb[i] /= s;
+                            node_tok[v] = sample_cat(qb);
+                            dd[v - 1u].count = kV8;
+                            for (uint32_t i = 0u; i < kV8; ++i) {
+                                dd[v - 1u].ids[i] = static_cast<int32_t>(i);
+                                dd[v - 1u].probs[i] = static_cast<float>(qb[i]);
+                            }
+                        } else {
+                            const uint32_t pt = static_cast<uint32_t>(node_tok[par]);
+                            node_tok[v] = sample_cat(q1_cond[pt]);
+                            dd[v - 1u].count = kV8;
+                            for (uint32_t i = 0u; i < kV8; ++i) {
+                                dd[v - 1u].ids[i] = static_cast<int32_t>(i);
+                                dd[v - 1u].probs[i] = static_cast<float>(q1_cond[pt][i]);
+                            }
+                        }
+                    }
+                    // Populate target conditional distributions for every node u >= 1
+                    for (uint32_t u = 1u; u < n; ++u) {
+                        const uint32_t pt = static_cast<uint32_t>(node_tok[u]);
+                        for (uint32_t i = 0u; i < kV8; ++i) {
+                            tprobs[u * kV8 + i] = static_cast<float>(p1_cond[pt][i]);
+                        }
+                    }
+                    const TreeVerifyHostResult res = verify_tree_spectr_gbv_host(
+                        tree, node_tok, tids, tprobs, tcnts, kV8, dd,
+                        /*use_block_verify=*/true, 0xBEEFCAFEull + d, static_cast<int32_t>(d & 1023u), -1, -1);
+                    total_acc += res.accepted;
+                    const int32_t tok0 = (res.matched_drafts >= 1u) ? res.win_tokens[0] : res.bonus_tok;
+                    EXTENSA_ASSERT(tok0 >= 0 && tok0 < static_cast<int32_t>(kV8));
+                    ++cnt0[static_cast<size_t>(tok0)];
+                    int32_t tok1 = -1;
+                    if (res.matched_drafts >= 2u) {
+                        tok1 = res.win_tokens[1];
+                    } else if (res.matched_drafts == 1u) {
+                        tok1 = res.bonus_tok;
+                    } else {
+                        tok1 = sample_cat(p1_cond[static_cast<size_t>(tok0)]);
+                    }
+                    EXTENSA_ASSERT(tok1 >= 0 && tok1 < static_cast<int32_t>(kV8));
+                    ++cnt_joint[static_cast<size_t>(tok0) * kV8 + static_cast<size_t>(tok1)];
+                }
+                out_al = static_cast<double>(total_acc) / static_cast<double>(kDraws);
+                out_tvd0 = 0.0;
+                out_chi2_0 = 0.0;
+                for (uint32_t i = 0u; i < kV8; ++i) {
+                    const double emp = static_cast<double>(cnt0[i]) / static_cast<double>(kDraws);
+                    out_tvd0 += 0.5 * std::fabs(emp - p0_exact[i]);
+                    const double exp_c = p0_exact[i] * static_cast<double>(kDraws);
+                    const double diff = static_cast<double>(cnt0[i]) - exp_c;
+                    out_chi2_0 += (diff * diff) / exp_c;
+                }
+                out_tvd_joint = 0.0;
+                for (uint32_t x0 = 0u; x0 < kV8; ++x0) {
+                    for (uint32_t x1 = 0u; x1 < kV8; ++x1) {
+                        const double emp = static_cast<double>(cnt_joint[x0 * kV8 + x1]) / static_cast<double>(kDraws);
+                        const double exact = p0_exact[x0] * p1_cond[x0][x1];
+                        out_tvd_joint += 0.5 * std::fabs(emp - exact);
+                    }
+                }
+            };
+
+            double al_lin6 = 0.0, tvd0_lin = 0.0, chi2_lin = 0.0, tvdj_lin = 0.0;
+            double al_4p1 = 0.0, tvd0_4p1 = 0.0, chi2_4p1 = 0.0, tvdj_4p1 = 0.0;
+            double al_4p2 = 0.0, tvd0_4p2 = 0.0, chi2_4p2 = 0.0, tvdj_4p2 = 0.0;
+            double al_4p2_same = 0.0, tvd0_same = 0.0, chi2_same = 0.0, tvdj_same = 0.0;
+            eval_budget_matched_mc(TreeSpecDesc::make_linear(6u), false, al_lin6, tvd0_lin, chi2_lin, tvdj_lin);
+            eval_budget_matched_mc(TreeSpecDesc::make_two_branch(4u, 1u), true, al_4p1, tvd0_4p1, chi2_4p1, tvdj_4p1);
+            eval_budget_matched_mc(TreeSpecDesc::make_two_branch(4u, 2u), true, al_4p2, tvd0_4p2, chi2_4p2, tvdj_4p2);
+            eval_budget_matched_mc(TreeSpecDesc::make_two_branch(4u, 2u), false, al_4p2_same, tvd0_same, chi2_same, tvdj_same);
+
+            std::printf("  [w3d 2-branch 100k MC] lin6=%.3f 4+1(res)=%.3f 4+2(res)=%.3f 4+2(same)=%.3f "
+                        "TVD0=%.4f/%.4f chi2=%.2f/%.2f TVD_joint=%.4f/%.4f\n",
+                        al_lin6, al_4p1, al_4p2, al_4p2_same, tvd0_4p1, tvd0_4p2, chi2_4p1, chi2_4p2, tvdj_4p1, tvdj_4p2);
+            // 7 df chi-square critical value at p=0.001 is 24.32; 100K draws TVD noise floor is ~0.003
+            EXTENSA_ASSERT(tvd0_4p1 < 0.008 && chi2_4p1 < 25.0 && tvdj_4p1 < 0.015);
+            EXTENSA_ASSERT(tvd0_4p2 < 0.008 && chi2_4p2 < 25.0 && tvdj_4p2 < 0.015);
+            // Budget-matched 4+2 (V=6) with residual q_B strictly beats BOTH linear V=6 AND naive same-q_A 4+2!
+            EXTENSA_ASSERT(al_4p2 > al_lin6 + 0.05);
+            EXTENSA_ASSERT(al_4p2 > al_4p2_same + 0.08);
+            std::printf("[PASS] w3d_residual_2branch_lossless_mc\n");
+        }
     }
 
     std::printf("[PASS] track_bc_stoch_tree_tvd_cpu (6 templates, MoE DP, 60k x 10 regimes 0%% TVD bias incl. "

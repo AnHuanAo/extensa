@@ -113,9 +113,9 @@ struct SpecCostModel {
     float draft_p_ema[kMaxSlots]{};
     uint32_t slot_obs[kMaxSlots]{};
 
-    float draft_overhead_ms{2.8f};
-    float verify_fixed_ms{14.0f};
-    float verify_var_unit_ms{2.2f};
+    float draft_overhead_ms{1.2f};
+    float verify_fixed_ms{11.5f};
+    float verify_var_unit_ms{0.85f};
     uint32_t cost_obs{0u};
     float dflash2_acc_ema{0.0f};
     uint32_t dflash2_acc_obs{0u};
@@ -331,8 +331,19 @@ public:
                float* out_conf_exp = nullptr,
                float top_p_p0_high_h = 0.0f);
 
+    struct StochAltBranch {
+        int32_t b0_tok{-1};
+        int32_t b1_tok{-1};
+        float h0{0.0f};
+        float res_mass0{0.0f};
+        float top1_nom0{1.0f};
+        float b1_prob{0.0f};
+    };
+
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
     const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }
+    const StochAltBranch& last_stoch_alt() const { return last_stoch_alt_; }
+    bool copy_draft_dist_slot(uint32_t dst_slot, uint32_t src_slot, uint32_t count, void* stream, std::string& err);
 
     // OnlineSPEC retired in Pass 1 (always returns nullptr / no-op until engine callers are removed).
     OnlineSpecEntry* online_bias_dev() const { return nullptr; }
@@ -524,6 +535,7 @@ private:
     int32_t last_alt_cont_[2]{-1, -1};
     float last_alt_cont_probs_[2]{0.0f, 0.0f};
     uint32_t last_alt_cont_len_{0u};
+    StochAltBranch last_stoch_alt_{};
 
     // Shadow-View SAM + non-owning/lazy tokenizer
     ShadowViewSam shadow_sam_{};
