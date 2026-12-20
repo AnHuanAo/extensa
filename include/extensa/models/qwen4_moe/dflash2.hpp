@@ -41,8 +41,8 @@ struct DFlash2Config {
 
 struct DFlash2LayerWeights {
     ops::Nvfp4Matrix q;      // Four-over-Six NVFP4 [2048, 2048]
-    ops::Q6Matrix kv;        // Fused Q6_32 K+V [512, 2048] (when EXTENSA_DF2_NVFP4_ALL=0)
-    ops::Nvfp4Matrix kv_fp4; // Fused NVFP4 (4/6) K+V [512, 2048] (when EXTENSA_DF2_NVFP4_ALL=1)
+    ops::Q6Matrix kv;        // Fused Q6_32 K+V [512, 2048] (when NVFP4-all inactive)
+    ops::Nvfp4Matrix kv_fp4; // Fused NVFP4 (4/6) K+V [512, 2048] (default when shape-eligible)
     ops::Nvfp4Matrix o;      // Four-over-Six NVFP4 [2048, 2048]
     ops::Nvfp4Matrix gate;   // Four-over-Six NVFP4 [6144, 2048]
     ops::Nvfp4Matrix up;     // Four-over-Six NVFP4 [6144, 2048]
@@ -89,19 +89,19 @@ struct alignas(16) DraftStochParams {
     float fixed_mult{0.0f};      // > 0 overrides adaptive beta_low_h/beta_high_h
     float beta_low_h_p1{0.75f};  // B1: separate p >= 1 low-entropy multiplier
     float beta_high_h_p1{0.85f}; // B1: separate p >= 1 high-entropy multiplier
-    uint32_t flags{0u};          // bit 0: kcand32, bit 1: tree_mode, bit 2: legacy_noncausal_out_probs,
-                                 // bit 3: p0_kcand40, bit 4: slot_shaping, bit 5: online_spec_bias
+    uint32_t flags{0u};          // bit 0: kcand32 (retired), bit 1: tree_mode, bit 2: legacy_noncausal_out_probs,
+                                 // bits 3..5: retired (p0_kcand40, slot_shaping, online_spec_bias); keep 64B layout
     float top_p_p0_high_h{0.0f}; // > 0 overrides top_p specifically on p=0 high-entropy (H >= 1.2)
-    uint32_t eff_k_p0{0u};       // Wave 2: p=0 candidate support (up to 40) when bit 3 is set
+    uint32_t eff_k_p0{0u};       // reserved (formerly p0_kcand40 support); keeps 64B layout
 };
 static_assert(sizeof(DraftStochParams) == 64u, "DraftStochParams must remain 64 bytes");
 
-// Widened 7-warp counterfactual draft shaping multiplier grid (EXTENSA_DUAL_SHAPING_EMA=1).
+// Widened 7-warp counterfactual draft shaping multiplier grid (kept for Packet C/D compatibility).
 inline constexpr float kDualShapingBetaGrid[kStochBetaGridSize] = {
     0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f
 };
 
-// Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (EXTENSA_SPEC_COST_MODEL=1/0, default 1).
+// Phase 10A: Closed-Form Online Speculative Draft-Width Cost Model (always enabled).
 // Tracks live EMA per-slot conditional acceptance probabilities sigma[j] (calibrated against drafter probs)
 // and measured step costs (fixed overhead D + fixed GPU verify cost + sublinear CPU MoE miss slope + N=8 TC stair).
 // Picks W* = v* + 1 maximizing E[accepted(v) + 1] / (D + V(v + 1)).
@@ -243,19 +243,13 @@ struct SamSkipController {
     void tick_dflash_round();
 };
 
-// Phase 14B runtime toggles (read dynamically so tests and A/B harnesses can flip env vars cleanly).
-bool df2_fast_enabled();
-bool df2_nvfp4_all_enabled();
-bool df2_hi4_lmhead_enabled();
-bool decode_fuse_v2_enabled();
-
-// Operation Shatterhorizon Wave 1 strictly-lossless runtime toggles (default 1, toggleable for A/B/B/A gating):
-bool causal_alpha_fix_enabled();       // EXTENSA_CAUSAL_ALPHA_FIX (default 1): causal alpha_hat + pin V=8 when CAUSAL_TRIM=0
-bool no_det_branch_b_stoch_enabled();  // EXTENSA_NO_DET_BRANCH_B_STOCH (default 1): disable 1-tok det Branch B at T>0
-bool dual_shaping_ema_enabled();       // EXTENSA_DUAL_SHAPING_EMA (default 1): 7-warp EMA alongside DRAFT_SHAPING=1
-bool suffix_stoch_guard_enabled();     // EXTENSA_SUFFIX_STOCH_GUARD (default 1): guard T>0 suffix hijack + isolate cost model
-bool ple_early_submit_enabled();       // EXTENSA_PLE_EARLY_SUBMIT (default 1): async PLE io_uring submit before Layer 0
-bool df2_specvocab_enabled();          // EXTENSA_DF2_SPECVOCAB (default 0): use Clustered CS SpecVocab for DFlash2 draft lm_head
+// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
+bool decode_fuse_v2_enabled();          // true
+bool causal_alpha_fix_enabled();        // false
+bool no_det_branch_b_stoch_enabled();   // true
+bool dual_shaping_ema_enabled();        // false
+bool suffix_stoch_guard_enabled();      // true
+bool ple_early_submit_enabled();        // false
 
 class DFlash2Drafter {
 public:
@@ -287,7 +281,7 @@ public:
     bool commit(uint32_t count, int32_t pos0, void* stream, std::string& err,
                 uint32_t branch_b_start = 0u, uint64_t path_packed = 0ull);
     // Track C2: Defer commit (1 <= count <= 8) so it fuses into the next draft() cudaGraphExec_t launch!
-    // Automatically falls back to immediate commit() when count > 8 or EXTENSA_STOCH_TREE=0.
+    // Automatically falls back to immediate commit() when count > 8.
     bool defer_commit(uint32_t count, int32_t pos0, void* stream, std::string& err,
                       uint32_t branch_b_start = 0u, uint64_t path_packed = 0ull);
     // Flush any deferred commit before non-draft paths (SAM-skip, checkpoint save, single-token decode).
@@ -340,10 +334,10 @@ public:
     const DraftPosDist* draft_dists_dev() const { return d_draft_dists_; }
     const TreeSpecDesc* last_tree_dev() const { return d_out_tree_; }
 
-    // Wave 2: Zero-VRAM 32 KB OnlineSPEC prompt-local logit-residual table & Shadow-View SAM
-    OnlineSpecEntry* online_bias_dev() const { return d_online_bias_; }
-    OnlineSpecEntry* online_bias_host() { return host_online_bias_.empty() ? nullptr : host_online_bias_.data(); }
-    const OnlineSpecEntry* online_bias_host() const { return host_online_bias_.empty() ? nullptr : host_online_bias_.data(); }
+    // OnlineSPEC retired in Pass 1 (always returns nullptr / no-op until engine callers are removed).
+    OnlineSpecEntry* online_bias_dev() const { return nullptr; }
+    OnlineSpecEntry* online_bias_host() { return nullptr; }
+    const OnlineSpecEntry* online_bias_host() const { return nullptr; }
     void reset_online_bias_host();
     ShadowViewSam& shadow_sam() { return shadow_sam_; }
     const ShadowViewSam& shadow_sam() const { return shadow_sam_; }
@@ -375,10 +369,6 @@ public:
 
     // 0 = full 248K vocab; otherwise prune draft lm_head to [0..limit) + dynamic 1024-token supplement (64 specials + 1024 context).
     void set_draft_vocab_limit(uint32_t limit);
-    void set_lmhead_cluster_index(const ops::Q6LmHeadClusterIndex* idx, void* scratch_dev) {
-        lmhead_cluster_idx_ = idx;
-        lmhead_cluster_scratch_dev_ = scratch_dev;
-    }
     uint32_t draft_vocab_limit() const { return draft_vocab_limit_; }
     void reset_supplement();
     void add_supplement_tokens(const int32_t* ids, uint32_t count);
@@ -411,15 +401,12 @@ private:
         bool stochastic{false};
         bool pdl_active{false};
         bool reanchor{false};
-        bool df2_fast{false};
-        bool df2_hi4{false};
         const void* pen_ids{nullptr};
         const void* pen_counts{nullptr};
         uint32_t k_cand{16u};
         uint32_t row0_k_cand{0u};
         bool fused_commit{false};
         bool tree_mode{false};
-        bool specvocab{false};
     };
 
     DFlash2Config cfg_{};
@@ -527,8 +514,6 @@ private:
     const void* mask_init_emb_key_{nullptr};
     uint32_t draft_vocab_limit_{kDefaultDraftVocabLimit};  // Pruned [0..40960) + dynamic 1024-token supplement
     float* d_sp_logits_{nullptr};                          // [block, kMaxSuppTokens] dynamic supplement logits scratch
-    const ops::Q6LmHeadClusterIndex* lmhead_cluster_idx_{nullptr};
-    void* lmhead_cluster_scratch_dev_{nullptr};
 
     // Phase 10A online cost models & Phase 10B opt-in re-anchor / Markov Branch-B continuation state
     SpecCostModel cost_model_greedy_{};
@@ -540,8 +525,7 @@ private:
     float last_alt_cont_probs_[2]{0.0f, 0.0f};
     uint32_t last_alt_cont_len_{0u};
 
-    // Wave 2: Host OnlineSPEC fallback (32 KB) + Shadow-View SAM + non-owning/lazy tokenizer
-    std::vector<OnlineSpecEntry> host_online_bias_;
+    // Shadow-View SAM + non-owning/lazy tokenizer
     ShadowViewSam shadow_sam_{};
     const tokenizer::TiktokenTokenizer* ext_shadow_tok_{nullptr};
     std::unique_ptr<tokenizer::TiktokenTokenizer> shadow_tok_;
@@ -763,7 +747,7 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
                                 float* out_conf_exp_dev = nullptr,
                                 const OnlineSpecEntry* online_bias_dev = nullptr);
 
-// Wave 2: Zero-VRAM 32 KB OnlineSPEC prompt-local logit-residual calibration kernels (< 3 us/round).
+// Retired OnlineSPEC kernels (no-op stubs retained until engine callers are removed).
 bool online_spec_reset(OnlineSpecEntry* table_dev, void* stream, std::string& err);
 
 bool online_spec_update(OnlineSpecEntry* table_dev,
@@ -781,19 +765,7 @@ bool online_spec_update(OnlineSpecEntry* table_dev,
                         std::string& err,
                         TreeSpecDesc tree = {});
 
-// Phase 14B: Zero-extra-VRAM 4-bit Plane-0 draft lm_head GEMV over bit-plane Q6_32 lm_head.
-// Reads ONLY Plane 0 (hi4 + gs = 68% of bytes, unbiased midpoint bias 1054.5f) on sm_80+; returns false
-// only on CUDA error (falls back cleanly to ops::gemv_q6_batch when unsupported).
-bool draft_lmhead_hi4_batch(const ops::Q6Matrix& w,
-                            const float* x_dev,
-                            float* y_dev,
-                            uint32_t rows,
-                            uint32_t batch,
-                            void* stream,
-                            std::string& err,
-                            bool* out_used_hi4 = nullptr);
-
-// Phase 14B: Decode Per-Layer Kernel Fusions (EXTENSA_DECODE_FUSE_V2=1/0, default 1; 100% bit-exact FP32):
+// Phase 14B: Decode Per-Layer Kernel Fusions (100% bit-exact FP32):
 // 1. Fused GDN 4-tap causal conv1d + SiLU + Q/K L2-norm + alpha/beta gate/beta preprocess in ONE launch!
 //    Replaces gdn_conv_silu_window + gdn_preprocess_window across 30 GDN layers (-30 launches, -7.86 MB traffic/round).
 bool gdn_conv_silu_preprocess_window(float* hist_dev,

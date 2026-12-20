@@ -15,32 +15,29 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Runtime A/B/B/A env toggles (read dynamically so harnesses/tests can flip them cleanly).
-bool stoch_calib_enabled();    // EXTENSA_STOCH_CALIB (default 1): B1 0.45f fix + dual-stratum 7-warp calibration
-bool stoch_kcand32_enabled();  // EXTENSA_STOCH_KCAND32 (default 0): k_cand=32 (keep 16 by default)
-bool stoch_tree_enabled();     // EXTENSA_STOCH_TREE (default 0): C1 V<=8 Sequoia+SpecTr-GBV tree (fixed, ready for A/B)
-bool stoch_ema_enabled();      // EXTENSA_STOCH_EMA (default = stoch_calib_enabled())
+// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
+bool stoch_calib_enabled();      // true
+bool stoch_kcand32_enabled();    // false
+bool stoch_tree_enabled();       // false
+bool stoch_ema_enabled();        // true
 
-// qwengine 2.0 strictly-lossless speculative breakthroughs (default ON, toggleable for A/B/B/A gating):
-bool draft_shaping_enabled();     // EXTENSA_DRAFT_SHAPING (default 1): 0.6 temp scale + 0.9 top-p on k_cand=16
-float draft_shaping_scale();      // EXTENSA_DRAFT_SCALE (default 0.6)
-float draft_shaping_top_p();      // EXTENSA_DRAFT_TOPP (default 0.9)
-bool causal_trim_enabled();       // EXTENSA_CAUSAL_TRIM (default 0, opt-in): causal prefix-confidence verify trim
-float causal_trim_tau(bool greedy);  // EXTENSA_TRIM_TAU (0.35 sampled) / EXTENSA_TRIM_TAU_GREEDY (0.25 greedy)
-uint32_t causal_trim_kmin();      // EXTENSA_TRIM_KMIN (default 2 drafts -> V>=3; kmin=1 -> V>=2)
+bool draft_shaping_enabled();    // true
+float draft_shaping_scale();     // 0.6f
+float draft_shaping_top_p();     // 0.9f
+bool causal_trim_enabled();      // false
+float causal_trim_tau(bool greedy);  // 0.25f greedy / 0.35f sampled
+uint32_t causal_trim_kmin();     // 2u
 
-// Operation Shatterhorizon Wave 2 strictly-lossless creative T=0.7 quad-stack toggles (all default 1,
-// independently toggleable for ruthless A/B/B/A gating, 0 MiB extra VRAM, 0% TVD drift):
-bool df2_p0_kcand40_enabled();      // EXTENSA_DF2_P0_KCAND40 (default 1): expand p=0 ONLY to k_cand=40
-bool df2_slot_shaping_enabled();    // EXTENSA_DF2_SLOT_SHAPING (default 1): causal monotonic per-slot beta_p(H_p)
-bool causal_6p2_tree_enabled();     // EXTENSA_CAUSAL_6P2_TREE (default 1): entropy-gated 5+2 SpecTr-GBV tree (H0 > thresh)
-float causal_6p2_entropy_thresh();  // EXTENSA_6P2_ENTROPY_THRESH (default 2.0): H0 threshold for 5+2 tree
-bool online_spec_bias_enabled();    // EXTENSA_ONLINE_SPEC_BIAS (default 1): 32 KB prompt-local OnlineSPEC logit calibration
-float online_spec_alpha();          // EXTENSA_ONLINE_SPEC_ALPHA (default 0.35): OnlineSPEC bias scale alpha
-bool sam_shadow_view_enabled();     // EXTENSA_SAM_SHADOW_VIEW (default 1): JSON/diff/poly-progression Shadow-View SAM
-bool moe_tail_mask_enabled();       // EXTENSA_MOE_TAIL_MASK (default 1): lossless low-tau MoE tail masking
-float moe_tail_mask_tau();          // EXTENSA_MOE_TAIL_TAU (default 0.10): causal survival threshold for tail slots p>=4
-bool overlap_q8_router_enabled();   // EXTENSA_OVERLAP_Q8_ROUTER (default 1): overlap Q8 quant+D2H on copy_stream_ with router
+bool df2_p0_kcand40_enabled();     // false
+bool df2_slot_shaping_enabled();   // false
+bool causal_6p2_tree_enabled();    // false
+float causal_6p2_entropy_thresh(); // 2.0f
+bool online_spec_bias_enabled();   // false
+float online_spec_alpha();         // 0.35f
+bool sam_shadow_view_enabled();    // true
+bool moe_tail_mask_enabled();      // false
+float moe_tail_mask_tau();         // 0.10f
+bool overlap_q8_router_enabled();  // true
 
 // Strictly causal monotonic per-slot draft temperature multiplier beta_p(H_p):
 // - On sharp/coding turns (H_p <= 1.2): p=0..2 stay at base_mult (0.60), p>=3 gently sharpen down to 0.48.
@@ -327,8 +324,8 @@ static_assert(sizeof(TreeSpecDesc) == 64u, "TreeSpecDesc must be exactly 64 byte
 // optionally attaches deterministic Hybrid SAM Branch B and lossless ReAnchor mixture proposals!
 struct alignas(16) DraftTreeConfig {
     uint32_t max_nodes{8u};          // upper bound on V (<= 8, clamped by max_V, max_new_tokens, rem_ctx)
-    uint32_t tree_enabled{1u};       // EXTENSA_STOCH_TREE (0 -> linear / legacy 2-branch only)
-    uint32_t kcand32_enabled{1u};    // EXTENSA_STOCH_KCAND32
+    uint32_t tree_enabled{1u};       // (0 -> linear / legacy 2-branch only)
+    uint32_t kcand32_enabled{1u};    // deprecated (kcand32 retired)
     uint32_t sam_alt_len{0u};        // 0..3 tokens of Hybrid SAM Branch B continuation
     int32_t sam_alt_ids[3]{-1, -1, -1};
     int32_t reanchor_tok{-1};        // previous round's first rejected draft token (for 1-tok shift match)
@@ -543,7 +540,7 @@ TreeVerifyHostResult verify_tree_spectr_gbv_host(const TreeSpecDesc& tree,
                                                  int32_t eos_id,
                                                  int32_t eot_id);
 
-// Wave 2: Shadow-View Suffix Automaton helpers & class (EXTENSA_SAM_SHADOW_VIEW=1 default).
+// Wave 2: Shadow-View Suffix Automaton helpers & class (always enabled).
 // Supports:
 //   1) JSON-escaped string unescaping / re-escaping (\" \\ \n \r \t \/) for write_file agent tool calls
 //   2) Unified diff +/- prefix stripping & re-insertion for diff edits

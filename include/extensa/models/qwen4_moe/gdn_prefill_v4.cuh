@@ -1344,11 +1344,8 @@ inline int device_sm() {
 
 }  // namespace detail
 
-// Toggle: EXTENSA_GDN_WY_V4=1 default on sm_120a (honors EXTENSA_GDN_WY_LEGACY=1 override).
+// Toggle: EXTENSA_GDN_WY_V4=1 default on sm_120a (pre-sm_120a uses V3 fallback).
 inline bool gdn_wy_use_v4() {
-    if (const char* leg = std::getenv("EXTENSA_GDN_WY_LEGACY"); leg && leg[0] == '1' && leg[1] == '\0') {
-        return false;
-    }
     if (const char* env = std::getenv("EXTENSA_GDN_WY_V4"); env && env[0] != '\0') {
         return std::atoi(env) != 0;
     }
