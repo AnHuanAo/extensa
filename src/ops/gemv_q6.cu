@@ -1,3 +1,9 @@
+// Module: Dense, GDN, QSA, and Hyper-Connection Q6_32 GEMV kernels and launchers.
+// Siblings: gemv_q6_lmhead.cu (bitplane registry + lm_head); shared header: gemv_q6_internal.cuh.
+// Entry points: gemv_q6, gemv_q6_batch, gemv_q6_{gdn,qsa}_inputs_fused, gemv_q6_gather_batch,
+//   hc_read_fused_q6_fp8_batch, q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}.
+// Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
+
 #include "gemv_q6_internal.cuh"
 #include "extensa/ops/gemm.hpp"
 #include "extensa/ops/l2.cuh"

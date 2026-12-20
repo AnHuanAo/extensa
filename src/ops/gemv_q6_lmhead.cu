@@ -1,3 +1,10 @@
+// Module: Q6_32 bitplane (hi4/lo2) registry and lm_head argmax, top-K, and greedy screened kernels.
+// Siblings: gemv_q6.cu (dense/GDN/QSA/HC); shared header: gemv_q6_internal.cuh.
+// Entry points: q6_repack_bitplane_inplace, q6_is_bitplane{,_hi4}, q6_{unregister_bitplane,clear_bitplane_registry},
+//   screened_lmhead_enabled, gemv_q6_lmhead_{screen_scratch_bytes,screened_argmax_batch,argmax_batch,topk_batch}.
+// Internal: owns sole g_q6_bp_entries registry + q6_internal::try_launch_bp_{warp,batch8,gather}.
+// Targets: sm_75+ bit-exact greedy T==0 screening & persistent T>0 top-K (PDL v2 on sm_120a; sm_61 fallback).
+
 #include "gemv_q6_internal.cuh"
 #include "extensa/ops/l2.cuh"
 

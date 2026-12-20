@@ -1,3 +1,9 @@
+// Module: Qwen4Engine core decode execution (single-token & batched HC read, MoE resolution, forward passes).
+// Siblings: engine_decode_spec.cpp (DFlash2/SAM speculative step & rollback); shared header: engine_internal.hpp.
+// Entry points: Qwen4Engine::{run_hyper_conn_read,resolve_and_run_moe,forward_token,
+//   run_hyper_conn_read_batch,resolve_and_run_moe_batch,forward_chunk}.
+// Targets: single-token & batch<=8 decode across all-VRAM device plan and PCIe-streaming CPU/GPU hybrid paths.
+
 #include "extensa/models/qwen4_moe/engine.hpp"
 
 #include "extensa/core/assert.hpp"

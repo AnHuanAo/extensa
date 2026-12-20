@@ -1,3 +1,9 @@
+// Module: QSA QKV/RoPE prep, branch-B KV compaction, single-token/window GQA decode, and split-KV kernels.
+// Siblings: ops_qsa_indexer.cu (scoring/radix top-K), ops_qsa_prefill.cu (TC prefill); shared header: ops_qsa_common.cuh.
+// Entry points: qsa_prep_qkv_rope_i8{,_window}, qsa_prep_qkv_rope_bf16q_fp8_window,
+//   qsa_compact_branch_b_kv, qsa_gqa_decode_i8_gated{,_window}.
+// Targets: sm_61 INT8/scalar fallback and sm_75-sm_120a split-KV i4/i8/2tok (owns decode >48 KiB SMEM carveouts).
+
 #include "ops_qsa_common.cuh"
 
 namespace extensa::models::qwen4_moe::kernels {

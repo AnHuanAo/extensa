@@ -1,3 +1,8 @@
+// Module: Qwen4Engine speculative decoding orchestration (DFlash2/SAM drafting, verification, rollback).
+// Siblings: engine_decode.cpp (core decode forward); shared header: engine_internal.hpp.
+// Entry points: Qwen4Engine::{speculative_step,rollback_verify_state}.
+// Targets: greedy & stochastic Block Verification, adaptive SAM-skip, reanchor, and suffix-cache drafting.
+
 #include "extensa/models/qwen4_moe/engine.hpp"
 
 #include "extensa/core/assert.hpp"

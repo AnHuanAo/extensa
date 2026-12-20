@@ -1,3 +1,9 @@
+// Module: Shared internal header for split Qwen4 QSA (sparse/dense attention) CUDA translation units.
+// Siblings: ops_qsa_indexer.cu (scoring/radix top-K), ops_qsa_decode.cu (GQA decode), ops_qsa_prefill.cu (TC prefill).
+// Shared helpers: qsa_set_max_smem, qsa_device_sm, use_qsa_prefill_v2, use_qsa_qmma_sf, is_sm61_qsa,
+//   RoPE/quant/dequant helpers, kRadix12MaxBlocks, and qsa_internal::launch_* cross-TU decls.
+// Targets: sm_61/sm_75/sm_86/sm_89/sm_120a (INT4/INT8 KV and FP8/FP32 indexer modes).
+
 #pragma once
 
 #include "ops_common.cuh"

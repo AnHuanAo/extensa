@@ -1,3 +1,9 @@
+// Module: Qwen4Engine high-level prefill entry points, prefix-cache lookup/reuse, and multimodal vision prefill.
+// Siblings: engine_prefill.cpp (GPU/hybrid prefill loop); shared header: engine_internal.hpp.
+// Entry points: read_prefill_max_batch_env, Qwen4Engine::{forward_batch,begin_prefix_lookup,prefill_cached,
+//   encode_images,forward_multimodal_batch,prefill_multimodal_cached}.
+// Targets: host orchestration (text & multimodal prefill; NPU vision gated by ENABLE_EXPERIMENTAL_NPU_VISION).
+
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
 

@@ -1,3 +1,9 @@
+// Module: BlasContext cuBLAS/cuBLASLt wrapper, FP8/MXFP8/NVFP4/Q6 dequant/quant, and portable GEMM fallbacks.
+// Siblings: gemm_blackwell.cu (Blackwell prefill accelerators); shared header: gemm_internal.cuh.
+// Entry points: prefill_fp8_tc_enabled, BlasContext::{init,set_workspace,ensure_sm61_ws,ensure_sm75_ws,release},
+//   dequant/quant kernels, cublasLt FP8/BF16 GEMMs.
+// Targets: sm_61/sm_75/sm_86/sm_89/sm_120a (FP8-TC on cc>=8.9 with BF16/FP32 fallbacks on older GPUs).
+
 #include "gemm_internal.cuh"
 
 #include <cublasLt.h>

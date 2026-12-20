@@ -1,3 +1,9 @@
+// Module: NVFP4 MoE decode kernels (single-token, stream8, router top-8), fallbacks, and dense gemv_nvfp4*.
+// Siblings: gemv_moe_nvfp4_prefill.cu (prefill + grouped dispatch); shared header: gemv_moe_nvfp4_internal.cuh.
+// Entry points: nvfp4_experts_topk, moe_router_top8_fast, {set_moe_stream8_override,moe_stream8_enabled},
+//   gemv_nvfp4{,_batch,_gate_up_swiglu_batch}, moe_internal::launch_grouped_{stream8,f16_tc,tc_fallback,scalar_fallback}.
+// Targets: sm_120a stream8 decode (batch 1..8), sm_75-sm_89 F16-TC fallback, and non-64-aligned scalar fallback.
+
 #include "gemv_moe_nvfp4_internal.cuh"
 
 #include <atomic>

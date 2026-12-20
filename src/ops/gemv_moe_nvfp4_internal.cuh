@@ -1,3 +1,9 @@
+// Module: Shared internal header for split NVFP4 MoE translation units.
+// Siblings: gemv_moe_nvfp4_decode.cu (decode/router/dense), gemv_moe_nvfp4_prefill.cu (prefill/dispatch).
+// Shared helpers: ExpertMetaSc6Pod, is_sc6_scale_layout, sc6_* 6-bit scale unpackers.
+// Cross-TU decls: moe_stream8_enabled, moe_internal::launch_grouped_{stream8,f16_tc,tc_fallback,scalar_fallback}.
+// Targets: sm_75+ F16-TC, sm_100+/sm_120a stream8 decode & W4A4 FP4-TC prefill, plus scalar fallback.
+
 #pragma once
 
 #include "gemv_common.cuh"

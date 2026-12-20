@@ -1,3 +1,8 @@
+// Module: Qwen4Engine GPU/hybrid prefill execution loop (mega-batching, MoE/GDN/QSA/HC/PLE dispatch).
+// Siblings: engine_prefill_cache.cpp (batching/prefix/multimodal); shared header: engine_internal.hpp.
+// Entry points: Qwen4Engine::forward_prefill_gpu, Qwen4Engine::flush_deferred_borrowed_slots.
+// Targets: GPU prefill with optional hybrid CPU expert share and cross-layer promotion pacing.
+
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
 

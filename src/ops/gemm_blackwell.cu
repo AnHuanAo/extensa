@@ -1,3 +1,9 @@
+// Module: Blackwell sm_120a prefill accelerators (L2 discard, 1-term mxf4nvf4 MoE, QMMA.SF dense GEMM).
+// Siblings: gemm.cu (BlasContext, dequant/quant, fallbacks); shared header: gemm_internal.cuh.
+// Entry points: prefill_l2_discard_enabled, discard_l2_buffer, prefill_moe_opt_enabled,
+//   nvfp4_experts_batch_grouped_opt (wgemm_nvfp4_1term_*), gemm_fp8_qmma_sf_dense.
+// Targets: sm_120a default-ON (CUDA>=13.4 for L2 discard; safe no-op/arch guards on older GPUs).
+
 #include "gemm_internal.cuh"
 
 namespace extensa::ops {

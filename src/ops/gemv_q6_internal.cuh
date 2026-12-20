@@ -1,3 +1,9 @@
+// Module: Shared internal header for split Q6_32 GEMV translation units.
+// Siblings: gemv_q6.cu (dense/GDN/QSA/HC), gemv_q6_lmhead.cu (bitplane registry + lm_head).
+// Shared helpers: q6_internal::{q6_h2_unpack, mma_q6_chunk16} half2/FP16-TC primitives.
+// Cross-TU decls: q6_internal::try_launch_bp_{warp,batch8,gather} (single registry lives in gemv_q6_lmhead.cu).
+// Targets: sm_75+ TC paths (sm_61 routed via gemv_sm61.cu).
+
 #pragma once
 
 #include "gemv_common.cuh"

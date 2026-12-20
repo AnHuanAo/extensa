@@ -1,3 +1,9 @@
+// Module: CpuNvfp4Pool thread pool, hybrid P/E-core scheduling, V2/V3 partition planning, and expert execution.
+// Siblings: cpu_nvfp4_kernels.cpp (topology, sc6, spin/wait); shared header: cpu_nvfp4_internal.hpp.
+// Entry points: CpuNvfp4Pool::{init,shutdown,worker_loop,dispatch_stage,plan_v2_partitions,
+//   select_hybrid_active_threads,run_experts}, pin_thread_to_cpu, sc6_unpack_scales.
+// Targets: x86-64 hybrid & homogeneous CPUs (AVX2/F16C/AVX-VNNI with portable fallback).
+
 #include "cpu_nvfp4_internal.hpp"
 
 namespace extensa::ops {

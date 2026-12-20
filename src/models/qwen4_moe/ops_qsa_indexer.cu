@@ -1,3 +1,9 @@
+// Module: QSA indexer K append, FP8/tiled scoring, and radix/GVR top-K token selection kernels.
+// Siblings: ops_qsa_decode.cu (GQA decode), ops_qsa_prefill.cu (TC prefill); shared header: ops_qsa_common.cuh.
+// Entry points: qsa_indexer_append_k{,_window}, qsa_indexer_score_fp8_prefill,
+//   qsa_indexer_radix_topk_window, qsa_indexer_topk_prefill, qsa_indexer_select{,_window}.
+// Targets: sm_61/sm_75/sm_86/sm_89/sm_120a (routes prefill radix12/FP8-TC launches via qsa_internal).
+
 #include "ops_qsa_common.cuh"
 
 namespace extensa::models::qwen4_moe::kernels {

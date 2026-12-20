@@ -1,3 +1,9 @@
+// Module: CPU NVFP4 topology discovery, SC6 6-bit scale packing/stamping, and WAITPKG spin/wait helpers.
+// Siblings: cpu_nvfp4.cpp (pool, scheduling, dispatch); shared header: cpu_nvfp4_internal.hpp.
+// Entry points: read_pcore_spin_us_env, parse_cpu_list_file, cpu_has_l3_cache, ue4m3_scales_all_normal,
+//   sc6_pack_scales, pack_expert_slot_sc6, stamp_expert_{sc6_outlier,scale_flags}; owns spin/wait globals.
+// Targets: Linux/Windows x86-64 (optional WAITPKG/TPAUSE with portable pause fallback).
+
 #include "cpu_nvfp4_internal.hpp"
 
 namespace extensa::ops {

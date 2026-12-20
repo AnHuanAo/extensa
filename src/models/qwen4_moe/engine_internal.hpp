@@ -1,3 +1,8 @@
+// Module: Shared internal header for split Qwen4Engine prefill/decode translation units.
+// Siblings: engine_prefill.cpp, engine_prefill_cache.cpp, engine_decode.cpp, engine_decode_spec.cpp.
+// Shared helpers: read_prefill_cpu_share_env() inline env helper.
+// Targets: host orchestration (Linux/Windows).
+
 #pragma once
 
 #include <algorithm>

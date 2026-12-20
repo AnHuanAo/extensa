@@ -1,3 +1,9 @@
+// Module: Shared internal header for split CPU NVFP4 MoE expert-pool translation units.
+// Siblings: cpu_nvfp4.cpp (pool, threading, dispatch), cpu_nvfp4_kernels.cpp (topology, sc6, spin/wait).
+// Shared helpers: cpu_nvfp4_detail inline AVX2/AVX-VNNI/F16C/portable microkernels, Q8 quantization,
+//   extern globals (g_low_power_cuda_wait, g_hybrid_cuda_wait, g_pcore_spin_us), read_pcore_spin_us_env.
+// Targets: x86-64 (AVX2/F16C/AVX-VNNI/WAITPKG) with portable scalar fallbacks.
+
 #pragma once
 
 #include "extensa/ops/cpu_nvfp4.hpp"

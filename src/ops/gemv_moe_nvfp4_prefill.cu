@@ -1,3 +1,9 @@
+// Module: Grouped NVFP4 MoE prefill kernels (f16_tc_n32, W4A4 FP4-TC n32/n64/n128) and grouped dispatcher.
+// Siblings: gemv_moe_nvfp4_decode.cu (decode/router/dense); shared header: gemv_moe_nvfp4_internal.cuh.
+// Entry points: prefill_fp4_tc_{min_cnt,enabled}, nvfp4_experts_batch_grouped.
+// Targets: sm_100+/sm_120a W4A4 FP4-TC wide tiles (n64/n128) and batch>=64 f16_tc_n32; routes smaller
+//   decode batches and fallbacks to moe_internal::launch_grouped_* in gemv_moe_nvfp4_decode.cu.
+
 #include "gemv_moe_nvfp4_internal.cuh"
 
 namespace extensa::ops {

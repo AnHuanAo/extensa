@@ -1,3 +1,8 @@
+// Module: Shared internal header for split GEMM translation units.
+// Siblings: gemm.cu (BlasContext, dequant/quant, cublasLt), gemm_blackwell.cu (sm_120a prefill kernels).
+// Shared helpers: gemm_internal::{warp_max_f32, opaque_u32} (REDUX.MAX.U32 on sm_80+, opaque reg pin on sm_89+).
+// Targets: portable CUDA across sm_61/sm_75/sm_86/sm_89/sm_120a.
+
 #pragma once
 
 #include "extensa/ops/fp_unpack.cuh"
