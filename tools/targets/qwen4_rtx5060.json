@@ -1,0 +1,20 @@
+{
+  "name": "qwen4_rtx5060",
+  "description": "Qwen4-35B-A3B NVFP4 (qwen4_moe) on RTX 5060 Laptop (sm_120a, 8 GiB, 115W cap)",
+  "models_flag": "qwen4_moe,inkling2_mini",
+  "model_dir": "~/.local/share/models/qwen4-35b-a3b-nvfp4",
+  "dflash_dir": "~/.local/share/models/qwen4-35b-a3b-dflash2",
+  "vocab": 248320,
+  "kld_limit": 0.025,
+  "kld_prompt": "Write a Python function to merge two sorted linked lists. Explain the time complexity in one sentence.",
+  "kld_dump_args": ["--kv-mode", "int8", "--ctx", "4096"],
+  "gold_logits_path": "~/.cache/extensa/gold_qwen4_bf16_int8kv.f32",
+  "gold_env": {"EXTENSA_DENSE_BF16": "1"},
+  "gpu_lock_path": "/tmp/extensa-gpu.lock",
+  "gpu_lock_timeout_s": 3600,
+  "bench_ab_args": ["--no-profile", "--kv-mode", "int4", "--ctx", "131072", "--effort", "off", "--temp", "0.7", "--max-tokens", "256", "--pairs", "1"],
+  "bench_prompt_file": null,
+  "protected_paths": ["tools/bench_ab.py", "tools/eval_kld.py", "tools/opt_loop.py", "docs/DEAD_ENDS.md"],
+  "base_ref": "main",
+  "timeouts_s": {"configure": 300, "build": 3600, "cpu_test": 900, "gpu_test": 1800, "dump_logits": 900, "eval_kld": 600, "bench_ab": 5400}
+}
