@@ -1678,6 +1678,99 @@ bool Qwen4Engine::save_warm_profile(const std::string& path, std::string& err) c
     return true;
 }
 
+namespace {
+
+// Rows may repeat. Keep the same page-gap and aligned bounce-slot limits for
+// decode and prefill, and map duplicates to the same bytes in the read buffer.
+IoReadReq plan_ple_run(const PleTableStore& ple, const uint64_t* rows, size_t count,
+                       size_t& next, size_t& bytes, size_t* offsets) {
+    using S = Qwen4A3BShape;
+    constexpr uint64_t kPageMask = ~4095ull;
+    const uint64_t first = rows[next];
+    EXTENSA_ASSERT(first < ple.total_rows && ple.rows_per_shard != 0);
+    const uint64_t shard = first / ple.rows_per_shard;
+    EXTENSA_ASSERT(shard < ple.shards.size());
+    const auto& sl = ple.shards[shard];
+    const uint64_t base = shard * ple.rows_per_shard;
+    const uint64_t start = sl.file_offset + (first - base) * S::kPleRowDim;
+    uint64_t end = start;
+    do {
+        const uint64_t local = rows[next] - base;
+        if (local >= ple.rows_per_shard) break;
+        EXTENSA_ASSERT(local < sl.rows);
+        const uint64_t off = sl.file_offset + local * S::kPleRowDim;
+        const uint64_t row_end = off + S::kPleRowDim;
+        if (off > end + 4096ull || ((row_end + 4095ull) & kPageMask) - (start & kPageMask) > 16384ull) break;
+        offsets[next++] = bytes + static_cast<size_t>(off - start);
+        end = row_end;
+    } while (next < count);
+    bytes += static_cast<size_t>(end - start);
+    return {sl.io_file_index, start, static_cast<uint32_t>(end - start), nullptr};
+}
+
+}  // namespace
+
+bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8_t* dst, std::string& err) {
+    using S = Qwen4A3BShape;
+    auto& batch = *decode_ple_;
+    EXTENSA_ASSERT(tokens <= kMaxVerifyWindow);
+    batch.misses = 0;
+    batch.count = 0;
+    for (uint32_t i = 0; i < tokens * S::kPleNumHeads; ++i) {
+        const uint32_t idx = ple_cache_layout_.index(rows[i]);
+        if (ple_cache_tags_[idx] == rows[i]) {
+            std::memcpy(dst + i * S::kPleRowDim,
+                        ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, S::kPleRowDim);
+            ++stats_.ple_ram_hits;
+        } else {
+            batch.positions[batch.misses++] = i;
+        }
+    }
+    if (!batch.misses) return true;
+    // The single-token path fills cache slots in head order. Batched fetches
+    // fill in sorted row order, which matters for direct-mapped collisions.
+    if (tokens > 1) {
+        std::sort(batch.positions, batch.positions + batch.misses,
+                  [rows](uint32_t a, uint32_t b) { return rows[a] < rows[b]; });
+    }
+    for (size_t i = 0; i < batch.misses; ++i) batch.rows[i] = rows[batch.positions[i]];
+
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t bytes = 0;
+    size_t next = 0;
+    while (next < batch.misses) {
+        const size_t start = bytes;
+        const size_t limit = tokens == 1 ? next + 1 : batch.misses;
+        auto& read = batch.reads[batch.count++];
+        read = plan_ple_run(w_->ple, batch.rows, limit, next, bytes, batch.offsets);
+        EXTENSA_ASSERT(bytes <= sizeof(batch.data));
+        read.dst = batch.data + start;
+    }
+    if (!w_->ple.io.submit_batch(batch.reads, batch.count, err)) return false;
+    stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+bool Qwen4Engine::finish_decode_ple(uint8_t* dst, std::string& err) {
+    using S = Qwen4A3BShape;
+    const auto& batch = *decode_ple_;
+    if (!batch.count) return true;
+    // Charge only the time on the host critical path, excluding overlapped work.
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!w_->ple.io.wait_batch(err)) return false;
+    stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    stats_.ple_ssd_reads += batch.count;
+    for (size_t i = 0; i < batch.misses; ++i) {
+        const uint8_t* src = batch.data + batch.offsets[i];
+        std::memcpy(dst + batch.positions[i] * S::kPleRowDim, src, S::kPleRowDim);
+        if (i && batch.rows[i] == batch.rows[i - 1]) continue;
+        const uint32_t idx = ple_cache_layout_.index(batch.rows[i]);
+        ple_cache_tags_[idx] = batch.rows[i];
+        std::memcpy(ple_cache_data_.data() + static_cast<size_t>(idx) * S::kPleRowDim, src, S::kPleRowDim);
+    }
+    return true;
+}
+
 bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                                              uint32_t n_tok,
                                              uint8_t* dst_fp8,
@@ -1749,67 +1842,24 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
         if (can_coalesce) {
             // Coalesce sorted unique rows sharing the same 4 KiB page or adjacent touched pages (<= 12 KiB aligned
             // span <= IoUringStore::kMaxBounceBytes = 16 KiB) into ONE batched io_uring read_batch call!
-            constexpr uint64_t kPageMask = ~4095ull;
-            constexpr uint64_t kMaxAlignedSpan = 16384ull;  // 4 x 4 KiB pages == IoUringStore::kMaxBounceBytes
-            struct CoalRun {
-                uint32_t file_index{0};
-                uint64_t file_offset{0};
-                uint32_t nbytes{0};
-                size_t buf_off{0};
-            };
-            std::vector<CoalRun> runs;
-            runs.reserve(uniq_rows.size());
+            std::vector<IoReadReq> reqs;
+            reqs.reserve(uniq_rows.size());
             std::vector<size_t> uniq_buf_off(uniq_rows.size());
             size_t total_coal_bytes = 0u;
-
             size_t u = 0u;
             while (u < uniq_rows.size()) {
-                const uint64_t gid0 = uniq_rows[u];
-                const uint32_t shard0 = static_cast<uint32_t>(gid0 / w_->ple.rows_per_shard);
-                const uint64_t local0 = gid0 - static_cast<uint64_t>(shard0) * w_->ple.rows_per_shard;
-                const auto& sl0 = w_->ple.shards[shard0];
-                const uint64_t off0 = sl0.file_offset + local0 * S::kPleRowDim;
-                const uint64_t aligned0 = off0 & kPageMask;
-
-                uint64_t cur_end = off0 + S::kPleRowDim;
-                size_t run_end_u = u + 1u;
-                while (run_end_u < uniq_rows.size()) {
-                    const uint64_t gid_n = uniq_rows[run_end_u];
-                    const uint32_t shard_n = static_cast<uint32_t>(gid_n / w_->ple.rows_per_shard);
-                    if (shard_n != shard0) break;
-                    const uint64_t local_n = gid_n - static_cast<uint64_t>(shard_n) * w_->ple.rows_per_shard;
-                    const uint64_t off_n = sl0.file_offset + local_n * S::kPleRowDim;
-                    // Only coalesce rows in the same or immediately adjacent 4 KiB page (0 wasted blocks!).
-                    if (off_n > cur_end + 4096ull) break;
-                    const uint64_t next_end = off_n + S::kPleRowDim;
-                    const uint64_t aligned_end = (next_end + 4095ull) & kPageMask;
-                    if (aligned_end - aligned0 > kMaxAlignedSpan) break;
-                    cur_end = next_end;
-                    ++run_end_u;
-                }
-                const uint32_t run_bytes = static_cast<uint32_t>(cur_end - off0);
-                const size_t base_buf_off = total_coal_bytes;
-                runs.push_back(CoalRun{sl0.io_file_index, off0, run_bytes, base_buf_off});
-                for (size_t k = u; k < run_end_u; ++k) {
-                    const uint64_t local_k = uniq_rows[k] - static_cast<uint64_t>(shard0) * w_->ple.rows_per_shard;
-                    const uint64_t off_k = sl0.file_offset + local_k * S::kPleRowDim;
-                    uniq_buf_off[k] = base_buf_off + static_cast<size_t>(off_k - off0);
-                }
-                total_coal_bytes += run_bytes;
-                u = run_end_u;
+                reqs.push_back(plan_ple_run(w_->ple, uniq_rows.data(), uniq_rows.size(), u,
+                                            total_coal_bytes, uniq_buf_off.data()));
             }
-
             std::vector<uint8_t> coal_buf(total_coal_bytes);
-            std::vector<IoReadReq> reqs(runs.size());
-            for (size_t r = 0u; r < runs.size(); ++r) {
-                reqs[r].file_index = runs[r].file_index;
-                reqs[r].file_offset = runs[r].file_offset;
-                reqs[r].nbytes = runs[r].nbytes;
-                reqs[r].dst = coal_buf.data() + runs[r].buf_off;
+            size_t offset = 0;
+            for (auto& req : reqs) {
+                req.dst = coal_buf.data() + offset;
+                offset += req.nbytes;
             }
             if (!w_->ple.io.read_batch(reqs.data(), reqs.size(), err)) return false;
             stats_.ple_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            stats_.ple_ssd_reads += runs.size();
+            stats_.ple_ssd_reads += reqs.size();
 
             for (size_t i = 0; i < sorted_pos.size(); ++i) {
                 const uint32_t u_idx = sorted_uidx[i];

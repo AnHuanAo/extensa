@@ -28,6 +28,18 @@ namespace extensa::models::qwen4_moe {
 
 namespace {
 
+// Any failure between submission and the PLE layer must retire the reads
+// before another decode can reuse the engine's scratch or the store's ring.
+struct ScopedPleWait {
+    IoUringStore* io{nullptr};
+    ~ScopedPleWait() {
+        if (io) {
+            std::string ignored;
+            (void)io->wait_batch(ignored);
+        }
+    }
+};
+
 // C++20 zero-overhead hooks for Phase 13A integration (compiles cleanly standalone on feat/p13b
 // and binds automatically to Qwen4Engine's Phase 13A methods/constants when merged!).
 template <typename EngineT>
@@ -408,6 +420,13 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         err = "token_id out of vocab range: " + std::to_string(token_id);
         return false;
     }
+    uint64_t ple_rows[S::kPleNumHeads];
+    compute_ple_row_ids(token_id, prev_tok1_, prev_tok2_, w_->ple, ple_rows);
+    ScopedPleWait ple_wait;
+    if (decode_ple_) {
+        if (!submit_decode_ple(ple_rows, 1, h_ple_fp8_, err)) return false;
+        ple_wait.io = &w_->ple.io;
+    }
     if (!wait_commit_on_stream(err)) return false;
     if (drafter_ && drafter_->has_pending_commit()) {
         if (!drafter_->flush_pending_commit(stream_, err)) return false;
@@ -416,9 +435,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 
     const float eps = w_->config.rms_norm_eps;
 
-    // Compute PLE row IDs now and update n-gram predecessor window.
-    uint64_t ple_rows[S::kPleNumHeads];
-    compute_ple_row_ids(token_id, prev_tok1_, prev_tok2_, w_->ple, ple_rows);
+    // Update n-gram predecessor window.
     prev_tok2_ = prev_tok1_;
     prev_tok1_ = token_id;
 
@@ -431,7 +448,10 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
     auto ensure_ple_ready = [&]() -> bool {
         if (ple_fetched) return true;
         ple_fetched = true;
-        if (!fetch_ple_with_cache(ple_rows, h_ple_fp8_, err)) return false;
+        if (ple_wait.io) {
+            if (!finish_decode_ple(h_ple_fp8_, err)) return false;
+            ple_wait.io = nullptr;
+        } else if (!fetch_ple_with_cache(ple_rows, h_ple_fp8_, err)) return false;
         return cuda_copy_h2d_async(d_ple_raw_fp8_, h_ple_fp8_, S::kPleEmbedDim, stream_, err);
     };
 
@@ -588,8 +608,8 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         if (!run_hyper_conn_read(lw.mlp_hc, /*has_inject=*/true, err, /*xn_ready=*/true)) return false;
         prof_end(stats_.prof_hc_ms);
 
-        // Overlap PLE NVMe io_uring fetch with Layer 0's GPU attention + hyper-connection work!
-        if (l == 0) {
+        // Early reads can overlap the MoE too. Reap them at the PLE layer.
+        if (l == 0 && !ple_wait.io) {
             if (!ensure_ple_ready()) return false;
         }
 
@@ -1616,7 +1636,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     }
 
     // 0. Validate token IDs & compute PLE row IDs upfront at round entry so NVMe io_uring PLE reads
-    //    can launch asynchronously BEFORE round housekeeping + Layer 0 (hiding ~0.6-0.7 ms/round!).
+    //    can launch asynchronously before round housekeeping and Layer 0.
     uint64_t ple_rows_stack[kMaxPrefillBatch * S::kPleNumHeads];
     std::vector<uint64_t> ple_rows_vec;
     uint64_t* ple_rows_ptr = ple_rows_stack;
@@ -1660,6 +1680,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
     }
 
+    ScopedPleWait ple_wait;
+    if (decode_ple_ && batch <= kMaxVerifyWindow) {
+        if (!submit_decode_ple(ple_rows_ptr, batch, h_b_ple_fp8_, err)) return false;
+        ple_wait.io = &w_->ple.io;
+    }
     if (!wait_commit_on_stream(err)) return false;
     if (drafter_ && drafter_->has_pending_commit()) {
         if (!drafter_->flush_pending_commit(stream_, err)) return false;
@@ -1731,7 +1756,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     auto ensure_ple_batch_ready = [&]() -> bool {
         if (ple_batch_fetched) return true;
         ple_batch_fetched = true;
-        if (!fetch_ple_batch_with_cache(ple_rows_ptr, batch, h_b_ple_fp8_, err)) return false;
+        if (ple_wait.io) {
+            if (!finish_decode_ple(h_b_ple_fp8_, err)) return false;
+            ple_wait.io = nullptr;
+        } else if (!fetch_ple_batch_with_cache(ple_rows_ptr, batch, h_b_ple_fp8_, err)) return false;
         return cuda_copy_h2d_async(d_b_ple_fp8_, h_b_ple_fp8_, batch * S::kPleEmbedDim, stream_, err);
     };
 
@@ -2142,7 +2170,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!decode_graphs_.run_or_capture_layer_pre_moe(gkey, l, is_sparse_now_g, cbs, stream_, err)) {
                 return false;
             }
-            if (l == 0u) {
+            if (l == 0u && !ple_wait.io) {
                 if (!ensure_ple_batch_ready()) return false;
             }
         } else {
@@ -2403,8 +2431,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             return false;
         prof_end(stats_.prof_hc_ms);
 
-        // Fetch PLE after layer 0 attention and before its MoE work.
-        if (l == 0) {
+        // Only the synchronous path fetches before Layer 0 MoE.
+        if (l == 0 && !ple_wait.io) {
             if (!ensure_ple_batch_ready()) return false;
         }
         }
