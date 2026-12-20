@@ -852,7 +852,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     ple_cache_data_.resize(static_cast<size_t>(ple_cache_layout_.entries) * S::kPleRowDim);
 #ifndef _WIN32
     decode_ple_.reset();
-    if (const char* early = std::getenv("EXTENSA_PLE_EARLY_SUBMIT"); early && std::atoi(early) != 0) {
+    const char* early = std::getenv("EXTENSA_PLE_EARLY_SUBMIT");
+    if (!early || std::atoi(early) != 0) {
         decode_ple_ = std::make_unique<DecodePleBatch>();
     }
 #endif
