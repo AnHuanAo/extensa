@@ -7,7 +7,9 @@ python3 tools/bench_suite.py --model MODEL --flags='--dflash DRAFT --kv-mode int
 
 Supply actual hardware and version labels. Both binaries run locally on the
 same hardware. Engine-specific EXTENSA_* overrides are cleared. Use --prompts
-with a JSON array (creative x2, technical x2, coding x2) for custom suites.
+with a JSON array of six prompts (creative x2, technical x2, coding x2) or a
+manifest object like tools/suites/chat_6prompt.json; manifest per-prompt seeds
+and generation settings are applied and validated against the pinned harness.
 """
 import argparse
 import hashlib
@@ -45,9 +47,63 @@ def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx):
     if reserved.intersection(extra):
         raise ValueError("flags must preserve unprofiled chat, seed, context and token budget")
     cmd = [binary, "generate", model, *extra, *fixed]
-    config = (f"Extensa version={version} quant={quant} GPU={gpu} clocks={clocks} "
-              f"flags={shlex.join(cmd)}")
-    return cmd, config
+    prefix = f"Extensa version={version} quant={quant} GPU={gpu} clocks={clocks} "
+    return cmd, prefix + f"flags={shlex.join(cmd)}", prefix
+
+
+def reseed(engine_result, seed):
+    """Return (cmd, config) for one run with an explicit sampling seed."""
+    cmd, _, prefix = engine_result
+    cmd = list(cmd)
+    cmd[cmd.index("--seed") + 1] = str(seed)
+    return cmd, prefix + "flags=" + shlex.join(cmd)
+
+
+def parse_prompts(data, ctx):
+    """Normalize --prompts JSON into six {name, prompt, seed} entries plus manifest metadata.
+
+    Accepts the bare six-string array or a manifest object (chat_6prompt.json
+    style) whose prompts carry per-prompt ids and seeds. Manifest generation
+    settings must match what this harness pins; mismatches are errors.
+    """
+    if isinstance(data, list):
+        if len(data) != 6 or not all(isinstance(p, str) and p.strip() for p in data):
+            raise ValueError("--prompts array requires six nonempty prompt strings")
+        return [dict(name=n, prompt=p, seed=None) for n, p in zip(NAMES, data)], None
+    if not isinstance(data, dict) or not isinstance(data.get("prompts"), list):
+        raise ValueError("--prompts requires a JSON array or a manifest object with a prompts array")
+    manifest = data
+    prompts = manifest["prompts"]
+    if len(prompts) != 6:
+        raise ValueError("manifest requires exactly six chat prompts")
+    entries = []
+    for item in prompts:
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not item["id"].strip() or not isinstance(item.get("prompt"), str)
+                or not item["prompt"].strip() or isinstance(item.get("seed"), bool)
+                or not isinstance(item.get("seed"), int) or item["seed"] < 0):
+            raise ValueError("manifest prompts require nonempty id, prompt and a nonnegative integer seed")
+        entries.append(dict(name=item["id"], prompt=item["prompt"], seed=item["seed"]))
+    for key, pinned in (("temperature", 0.7), ("max_tokens", 256), ("ctx", ctx)):
+        if key in manifest and manifest[key] != pinned:
+            raise ValueError(f"manifest {key} {manifest[key]!r} does not match harness {pinned!r}")
+    return entries, manifest
+
+
+def validate_manifest_flags(manifest, flags):
+    """Manifest-declared kv_mode/effort must match the operator's --flags."""
+    extra = shlex.split(flags)
+    for key, flag_name in (("kv_mode", "--kv-mode"), ("effort", "--effort")):
+        if key not in manifest:
+            continue
+        got = None
+        if flag_name in extra:
+            idx = extra.index(flag_name)
+            if idx + 1 < len(extra):
+                got = extra[idx + 1]
+        if got != manifest[key]:
+            raise ValueError(f"manifest {key}={manifest[key]!r} does not match --flags "
+                             f"({flag_name} {got!r}); pass matching flags")
 
 
 def measure(cmd, path):
@@ -61,21 +117,30 @@ def measure(cmd, path):
                 generated=int(dec[1]), decode_tps=float(dec[3]))
 
 
-def suite(prompts, primary, baseline=None, runner=measure):
-    if len(prompts) != 7 or not all(isinstance(p, str) and p.strip() for p in prompts):
+def suite(entries, primary, baseline=None, runner=measure):
+    if (len(entries) != 7 or not all(isinstance(e, dict) and isinstance(e.get("name"), str)
+                                     and e["name"].strip() and isinstance(e.get("prompt"), str)
+                                     and e["prompt"].strip() for e in entries)):
         raise ValueError("six nonempty chat prompts and one long prompt required")
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "prompt.txt"
-        for name, prompt in zip(NAMES, prompts):
-            data = prompt.encode()
+        for entry in entries:
+            cmd, config = primary[:2]
+            seed = entry.get("seed")
+            if seed is not None:
+                cmd, config = reseed(primary, seed)
+            data = entry["prompt"].encode()
             path.write_bytes(data)
-            row = dict(name=name, sha256=hashlib.sha256(data).hexdigest(),
-                       config=primary[1], result=runner(primary[0], path))
+            row = dict(name=entry["name"], sha256=hashlib.sha256(data).hexdigest(),
+                       seed=seed, config=config, result=runner(cmd, path))
             if baseline:
-                row.update(baseline_config=baseline[1], baseline=runner(baseline[0], path))
+                bcmd, bconfig = baseline[:2]
+                if seed is not None:
+                    bcmd, bconfig = reseed(baseline, seed)
+                row.update(baseline_config=bconfig, baseline=runner(bcmd, path))
             rows.append(row)
-    report = dict(rows=rows, prompts=prompts[:6])
+    report = dict(rows=rows, prompts=[e["prompt"] for e in entries[:6]])
     for key in ("result", "baseline"):
         if key in rows[0]:
             report[key + "_chat_mean_tps"] = statistics.mean(r[key]["decode_tps"] for r in rows[:6])
@@ -125,8 +190,9 @@ def self_test():
         pass
     else:
         raise AssertionError("missing version accepted")
+    bundle = [dict(name=n, prompt=p, seed=None) for n, p in zip(NAMES, CHAT + [LONG])]
     for baseline in (None, b):
-        report = json.loads(json.dumps(suite(CHAT + [LONG], a, baseline, fake)))
+        report = json.loads(json.dumps(suite(bundle, a, baseline, fake)))
         md = markdown(report)
         assert len(report["rows"]) == 7 and report["result_chat_mean_tps"] == 10
         assert "| long |" in md
@@ -134,6 +200,38 @@ def self_test():
             assert all(row["baseline_config"] == b[1] for row in report["rows"])
             assert md.count(b[1]) == 8
             assert all(x in b[1] for x in ("abc", "NVFP4", "test GPU", "2000/3000 MHz", "--kv-mode int4"))
+    manifest = {"name": "chat_6prompt", "temperature": 0.7, "max_tokens": 256, "effort": "off",
+                "kv_mode": "int4", "ctx": 16384,
+                "prompts": [{"id": f"chat_{i}", "category": "coding", "seed": 100 + i,
+                             "prompt": f"manifest prompt {i}"} for i in range(6)]}
+    entries, meta = parse_prompts(json.loads(json.dumps(manifest)), 16384)
+    assert meta["name"] == "chat_6prompt" and [e["seed"] for e in entries] == [100, 101, 102, 103, 104, 105]
+    assert entries[0]["name"] == "chat_0" and entries[5]["prompt"] == "manifest prompt 5"
+    array_entries, array_meta = parse_prompts(list(CHAT), 16384)
+    assert array_meta is None and len(array_entries) == 6 and all(e["seed"] is None for e in array_entries)
+    for bad in ({"temperature": 0.7}, {**manifest, "temperature": 0.5}, {**manifest, "max_tokens": 128},
+                {**manifest, "ctx": 32768}, {**manifest, "prompts": manifest["prompts"][:5]},
+                {**manifest, "prompts": [{**manifest["prompts"][0], "seed": "100"}]},
+                {**manifest, "prompts": [{**manifest["prompts"][0], "prompt": "  "}]}):
+        try:
+            parse_prompts(bad, 16384)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"bad manifest accepted: {bad}")
+    validate_manifest_flags(meta, "--kv-mode int4 --effort off")
+    for bad_flags in ("--kv-mode int8", "--effort high", "--kv-mode int4"):
+        try:
+            validate_manifest_flags(meta, bad_flags)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"bad flags accepted: {bad_flags}")
+    seeded = json.loads(json.dumps(suite(entries + [dict(name="long", prompt=LONG, seed=None)],
+                                         a, None, fake)))
+    assert [r["seed"] for r in seeded["rows"]] == [100, 101, 102, 103, 104, 105, None]
+    assert all(f"--seed {100 + i} " in seeded["rows"][i]["config"] for i in range(6))
+    assert "--seed 42 " not in seeded["rows"][0]["config"] and "--seed 42 " in seeded["rows"][6]["config"]
     print("PASS six chats + long probe, JSON, Markdown, inline baseline config and separate means")
 
 
@@ -161,14 +259,23 @@ def main():
             flags = args.flags if args.baseline_flags is None else args.baseline_flags
             baseline = engine(args.baseline_bin, args.baseline_model or args.model, args.baseline_version,
                               args.baseline_quant, flags, *hardware)
-        chat = json.loads(args.prompts.read_text(encoding="utf-8")) if args.prompts else CHAT
-        if not isinstance(chat, list):
-            raise ValueError("--prompts requires a JSON array")
+        manifest = None
+        prompt_sha = None
+        if args.prompts:
+            raw = args.prompts.read_bytes()
+            chat_entries, manifest = parse_prompts(json.loads(raw.decode("utf-8")), args.ctx)
+            prompt_sha = hashlib.sha256(raw).hexdigest()
+        else:
+            chat_entries = [dict(name=n, prompt=p, seed=None) for n, p in zip(NAMES, CHAT)]
+        if manifest:
+            validate_manifest_flags(manifest, args.flags)
         long = args.long_file.read_text(encoding="utf-8") if args.long_file else LONG
-        report = suite(chat + [long], primary, baseline)
+        report = suite(chat_entries + [dict(name="long", prompt=long, seed=None)], primary, baseline)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
     report.update(chat_source=str(args.prompts or "bundled-mix-v1"), long_source=str(args.long_file or "bundled-v1"))
+    if prompt_sha:
+        report["prompts_sha256"] = prompt_sha
     md = markdown(report)
     args.out.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     args.out.with_suffix(".md").write_text(md, encoding="utf-8")
