@@ -9,6 +9,35 @@ This file holds the chronological milestone log and the detailed architecture no
 - "Bit-exact" or "`0.00e+00`" means zero measured divergence from the path it replaces. Only such claims use that wording.
 - Earlier versions of the README quoted `12–16×`, `~165×` and `~189×` speedups over `llama.cpp`. Those were ratios against reference figures (`10–15 tok/s` decode, `~30 tok/s` prefill for `Q4_K_XL`), not controlled same-run comparisons, and the large ratios applied only to cold prefill. They are kept below only where they are part of the historical record, with that qualification.
 
+## `v0.7.3` → `v0.8.0` — release receipts
+
+Measured on an 8 GB RTX 5060 Laptop (`sm_120a`, 115 W, `30 GiB` usable RAM, `--kv-mode int4 --dflash`, strict 8/8 routed experts, single-stream `c=1`).
+
+Shipped changes:
+
+- **4-pass codebase de-bloat:** Removed ~19K LOC and 95 dead-end/legacy toggles (`180 → 86` `EXTENSA_*` symbols), split monolithic CUDA/engine units by kernel family for fast incremental builds, and gated experimental Intel NPU vision (`--enable-npu-vision`) and Vulkan iGPU (`--enable-vk-igpu`) backends off by default at configure time.
+- **Stage A — deterministic measurement & workflow discipline:**
+  - Deterministic `extensa dump-logits` (`set_deterministic_promotions(true)` draining async promotions at fixed boundaries), cutting KLD run-to-run noise from `0.03–0.04` to `0.000102` (closed Debt #7).
+  - PID-isolated test fixtures (`extensa-test --cpu-only` parallel-safe across worktrees) and removal of inert `DecodeGraphKey::hc_1launch` (closed Debt #9).
+  - Added headless verifier [`tools/opt_loop.py`](../tools/opt_loop.py) with `nice -n 19` builds, quiet-CPU gating, `--fast-screen` 1-pair early exit, and deterministic `T=0.0` `--warmup` gating alongside [`tools/bench_suite.py`](../tools/bench_suite.py) and [`tools/eval_kld.py`](../tools/eval_kld.py).
+- **Stage B (Waves 3A–3D) — decode & I/O breakthroughs:**
+  - **Direct `io_uring` decode PLE:** Early submission before Layer 0 with kernel `io-wq` `IOSQE_ASYNC`, pre-draft anchor submit, `COOP_TASKRUN|TASKRUN_FLAG`, and 16 `io-wq` workers.
+  - **Blackwell DFlash2 & serial GPU:** FP16-in NVFP4 DFlash2 projections (`-19.6%` draft latency), 2-stage pipelined DFlash2 GEMVs/`lm_head`, 2-token QSA CUDA graph, coalesced GDN warp conv, and two-plane pipelined `lm_head` top-K loads.
+  - **Zero-copy CPU/GPU join:** Mapped router/Q8 publication with hybrid `UMWAIT` doorbell, inline fused MoE combine + next `attn_hc` block inject, staged 16-row CPU `down_proj` prefetch, and 12T hybrid probe arm.
+  - **Hyper-Connection NVFP4 & VRAM headroom:** `hc_up_nvfp4` default (`+43` VRAM expert slots → `3,411`, `hc 2.08 → 1.82 ms/r`), 64-CTA 2-stage `LDG.128`/`STS.64` `hc_up`, 2-stage double-buffered decode HC loads, and early PDL trigger.
+  - **Short-prefill & lossless `T>0` speculation:** `kMaxDecodeChunk` `8 → 16`, auto short-prefill hybrid threshold `256 → 96`, lossless zero-extra-`V` residual 2-branch `T>0` speculation tree + `SpecCostModel` defaults, and P0/P1 audit hardening (lossless Branch B EOS/`</think>` handling, Q8 doorbell rollback/reset, DFlash2 SWA/conv guards, `LIBURING_UDATA_TIMEOUT`, non-PDL-v2 HC launch, `alignas(16) s_lo`).
+- **Zero-dependency `extensa setup` CLI:** Native setup helper (`src/core/agent_setup.cpp`) supporting `pi`, `omp`, `claude-code`, `codex`, and `opencode` (`--list`, default `--dry-run`, atomic `0600` `--apply`, `--check`, `--uninstall`).
+
+Verified `v0.8.0` results:
+
+- 6-prompt interactive chat (`chat_6prompt.json`, `T=0.7`, 2-pass): **`200.6 tok/s` mean** (`195.1` median; coding `197–225`, reasoning `292 tok/s`).
+- Bundled 6-chat (`tools/bench_suite.py`, `T=0.7`): **`191.2 tok/s` mean** (creative `142–148`, tech `178–187`, coding `218–274 tok/s`).
+- 10.4K long-context (`tools/bench_suite.py`, `T=0.7`): **`162.4 tok/s` decode** and **`5,723 tok/s` cold prefill** (`1.82 s`).
+- Greedy decode (`T=0.0`): **`286.1 tok/s`** (`293.8 tok/s` peak; `329 tok/s` on 2-turn coding edits via suffix cache).
+- 470K / 650K long-context NIAH: `155.9 tok/s` decode @ 470K (`3/3` needles; `236.5K tok/s` NVMe prefix restore).
+- Output fidelity (`tools/eval_kld.py` vs BF16 + INT8 KV gold): **`KLD = 0.0237 <= 0.025`** (`100%` top-5, deterministic `0.0001` run-to-run noise).
+- Rejected ideas recorded through entry `#34` in [DEAD_ENDS.md](DEAD_ENDS.md).
+
 ## `v0.7.2` → `v0.7.3` — release receipts
 
 Measured on an 8 GB RTX 5060 Laptop (`30 GiB` usable RAM, `--kv-mode int4 --dflash`, strict 8/8 experts, no lossy routing).

@@ -21,8 +21,9 @@ One row per file or directory; open the named file directly. Public headers mirr
 
 | Path | Owns |
 |---|---|
-| `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve` subcommands |
+| `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `setup` subcommands |
 | `src/core/` | Model-agnostic runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring` NVMe reads, radix prefix cache, JSON |
+| `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, check, uninstall) |
 | `src/ops/` | Model-agnostic kernels and CPU compute, grouped below |
 | `src/ops/gemv_q6.cu` | Q6 decode GEMV: single/batch-8 tensor-core GEMVs, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
 | `src/ops/gemv_q6_lmhead.cu` | Q6 `lm_head`: argmax/top-k, bit-plane repack and registry, screened `lm_head` |
@@ -75,5 +76,5 @@ One row per file or directory; open the named file directly. Public headers mirr
 
 ## Releases & Git Hygiene
 - **Cut GitHub releases at milestones:** After a meaningful batch of user-facing features, platform ports, or major performance/architecture milestones lands on `main` (with green CI), create an annotated semver tag (`vX.Y.Z`) and publish a GitHub Release (`gh release create`) summarizing the changes since the previous tag.
-- **Keep README & benchmark assets in sync:** Whenever a release or user-visible performance/feature milestone lands on `main` (unless the user explicitly asks to skip docs/assets), update `README.md` and regenerate `assets/benchmark-5060.{svg,png,gif}` in the approved Omarchy Last Horizon style (keeping verified numbers current and omitting CPU temperature references). Visually inspect the rendered `assets/benchmark-5060.png` before committing.
+- **Keep README & benchmark assets in sync:** Whenever a release or user-visible performance/feature milestone lands on `main` (unless the user explicitly asks to skip docs/assets), update `README.md` and regenerate `assets/benchmark-5060-{dark,light}.{svg,png}` and `assets/benchmark-5060.{svg,png}` in the approved Monochrome Engraving style (keeping verified numbers current and omitting CPU temperature references). Visually inspect the rendered benchmark PNGs before committing.
 - **No AI co-author trailers:** Do not add `Co-Authored-By:` or session trailers for AI agents/models to commit messages, and strip them when merging external PRs if present.

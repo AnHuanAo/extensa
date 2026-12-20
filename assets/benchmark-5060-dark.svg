@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 484" width="1200" height="484">
+  <defs>
+    <style>
+      .serif { font-family: "Noto Serif", Georgia, "Liberation Serif", serif; }
+      .mono  { font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, monospace; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="484" fill="#000000"/>
+
+  <!-- Stark monochrome TUI frame + double-engraved corner ticks -->
+  <rect x="28" y="24" width="1144" height="436" fill="#050505" stroke="#2b2b2b" stroke-width="1"/>
+  <path d="M28 38 V24 H42 M1158 24 H1172 V38 M28 446 V460 H42 M1158 460 H1172 V446" fill="none" stroke="#f0f0ee" stroke-width="1.5"/>
+
+  <!-- Engraved classical header + TUI metadata -->
+  <text x="60" y="66" class="serif" font-size="24" font-weight="700" fill="#f0f0ee" letter-spacing="4.2">EXTENSA<tspan dx="12" class="mono" font-size="12" font-weight="600" fill="#a83232" letter-spacing="1.0">v0.8.0</tspan></text>
+  <text x="1140" y="64" text-anchor="end" class="mono" font-size="11.5" fill="#8c8c8a">[ Qwen4-35B-A3B · 36 GB → 8 GB Laptop GPU ]</text>
+  <line x1="28" y1="86" x2="1172" y2="86" stroke="#2b2b2b" stroke-width="1"/>
+
+  <!-- 4 Engraved KPIs -->
+  
+  
+  <text x="60" y="122" class="mono" font-size="10.5" font-weight="600" fill="#8c8c8a" letter-spacing="1.2">CHAT MEAN</text>
+  <text x="60" y="166" class="serif" font-size="40" font-weight="700" fill="#a83232" letter-spacing="-0.8">200.6<tspan dx="7" class="mono" font-size="12.5" font-weight="400" fill="#8c8c8a" letter-spacing="0">tok/s</tspan></text>
+  <text x="60" y="190" class="mono" font-size="10.5" fill="#545452">T=0.7 · 6 prompts</text>
+  <line x1="314" y1="108" x2="314" y2="202" stroke="#1b1b1b" stroke-width="1"/>
+  <text x="336" y="122" class="mono" font-size="10.5" font-weight="600" fill="#8c8c8a" letter-spacing="1.2">PEAK DECODE</text>
+  <text x="336" y="166" class="serif" font-size="40" font-weight="700" fill="#f0f0ee" letter-spacing="-0.8">294<tspan dx="7" class="mono" font-size="12.5" font-weight="400" fill="#8c8c8a" letter-spacing="0">tok/s</tspan></text>
+  <text x="336" y="190" class="mono" font-size="10.5" fill="#545452">286 greedy · 329 edits</text>
+  <line x1="590" y1="108" x2="590" y2="202" stroke="#1b1b1b" stroke-width="1"/>
+  <text x="612" y="122" class="mono" font-size="10.5" font-weight="600" fill="#8c8c8a" letter-spacing="1.2">PREFILL</text>
+  <text x="612" y="166" class="serif" font-size="40" font-weight="700" fill="#f0f0ee" letter-spacing="-0.8">5,723<tspan dx="7" class="mono" font-size="12.5" font-weight="400" fill="#8c8c8a" letter-spacing="0">tok/s</tspan></text>
+  <text x="612" y="190" class="mono" font-size="10.5" fill="#545452">10.4K tokens in 1.8 s</text>
+  <line x1="866" y1="108" x2="866" y2="202" stroke="#1b1b1b" stroke-width="1"/>
+  <text x="888" y="122" class="mono" font-size="10.5" font-weight="600" fill="#8c8c8a" letter-spacing="1.2">CONTEXT</text>
+  <text x="888" y="166" class="serif" font-size="40" font-weight="700" fill="#f0f0ee" letter-spacing="-0.8">1M<tspan dx="7" class="mono" font-size="12.5" font-weight="400" fill="#8c8c8a" letter-spacing="0">tokens</tspan></text>
+  <text x="888" y="190" class="mono" font-size="10.5" fill="#545452">KLD 0.0237 vs BF16</text>
+
+  <line x1="28" y1="224" x2="1172" y2="224" stroke="#2b2b2b" stroke-width="1"/>
+
+  <!-- Decode bar chart -->
+  <text x="60" y="252" class="mono" font-size="11" font-weight="600" fill="#8c8c8a" letter-spacing="1.4">DECODE THROUGHPUT</text>
+  <text x="1140" y="252" text-anchor="end" class="mono" font-size="10.5" fill="#545452">RTX 5060 Laptop (8 GB) · NVFP4 + DFlash2</text>
+
+  <line x1="310.0" y1="264" x2="310.0" y2="404" stroke="#1b1b1b" stroke-width="1"/><text x="310.0" y="420" text-anchor="start" class="mono" font-size="10.5" fill="#545452">0</text><line x1="538.3" y1="264" x2="538.3" y2="404" stroke="#1b1b1b" stroke-width="1" stroke-dasharray="1,4"/><text x="538.3" y="420" text-anchor="middle" class="mono" font-size="10.5" fill="#545452">100</text><line x1="766.7" y1="264" x2="766.7" y2="404" stroke="#1b1b1b" stroke-width="1" stroke-dasharray="1,4"/><text x="766.7" y="420" text-anchor="middle" class="mono" font-size="10.5" fill="#545452">200</text><line x1="980.8" y1="264" x2="980.8" y2="404" stroke="#a83232" stroke-width="1" stroke-dasharray="2,3" opacity="0.75"/><text x="980.8" y="420" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#a83232">294 peak</text>
+  
+  <g transform="translate(0, 290)">
+    <text x="60" y="0" class="mono" font-size="12.5" font-weight="600" fill="#8c8c8a" letter-spacing="1.0">10K CONTEXT</text>
+    <text x="60" y="15" class="mono" font-size="10.5" fill="#545452">T=0.7 · 10.4K prompt</text>
+    <rect x="310" y="-5" width="685" height="14" fill="#141414"/>
+    <rect x="310" y="-5" width="370.8" height="14" fill="#5c5c5a"/>
+    <text x="1140" y="6" text-anchor="end" class="mono" font-size="14" font-weight="600" fill="#f0f0ee">162 tok/s</text>
+  </g>
+  <g transform="translate(0, 334)">
+    <text x="60" y="0" class="mono" font-size="12.5" font-weight="600" fill="#f0f0ee" letter-spacing="1.0">CHAT MEAN</text>
+    <text x="60" y="15" class="mono" font-size="10.5" fill="#545452">T=0.7 · 6 prompts</text>
+    <rect x="310" y="-5" width="685" height="14" fill="#141414"/>
+    <rect x="310" y="-5" width="458.0" height="14" fill="#a83232"/>
+    <text x="1140" y="6" text-anchor="end" class="mono" font-size="14" font-weight="600" fill="#a83232">201 tok/s</text>
+  </g>
+  <g transform="translate(0, 378)">
+    <text x="60" y="0" class="mono" font-size="12.5" font-weight="600" fill="#f0f0ee" letter-spacing="1.0">CODING</text>
+    <text x="60" y="15" class="mono" font-size="10.5" fill="#545452">T=0.7 · 218–274</text>
+    <rect x="310" y="-5" width="685" height="14" fill="#141414"/>
+    <rect x="310" y="-5" width="561.2" height="14" fill="#f0f0ee"/>
+    <text x="1140" y="6" text-anchor="end" class="mono" font-size="14" font-weight="600" fill="#f0f0ee">246 tok/s</text>
+  </g>
+
+  <!-- Stark 1-line footer -->
+  <line x1="28" y1="432" x2="1172" y2="432" stroke="#1b1b1b" stroke-width="1"/>
+  <text x="60" y="450" class="mono" font-size="10.5" fill="#545452">Raw Hugging Face weights · Zero Python runtime</text>
+  <text x="1140" y="450" text-anchor="end" class="mono" font-size="10.5" fill="#545452">Apache-2.0 · KLD ≤ 0.025</text>
+</svg>
