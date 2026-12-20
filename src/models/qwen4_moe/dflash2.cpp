@@ -1574,11 +1574,20 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
                 const auto& L = layers_[l];
 
+                const bool fused_conv_dyn = fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u);
                 if (fast_tc) {
-                    if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_a_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
-                    if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, nullptr, B, H,
-                                                    cfg_.conv_group_size, stream, err, d_bh_f16)) {
-                        return false;
+                    if (fused_conv_dyn) {
+                        if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
+                                L.conv_a_fp4, d_xn_f16, d_xn_, L.base_a, d_dyn_, conv_out, d_bh_f16,
+                                B, H, cfg_.conv_group_size, stream, err)) {
+                            return false;
+                        }
+                    } else {
+                        if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_a_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
+                        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, nullptr, B, H,
+                                                        cfg_.conv_group_size, stream, err, d_bh_f16)) {
+                            return false;
+                        }
                     }
                     if (!dflash2_kernels::df2_nvfp4_qkv_fused_f16in(L.q, L.kv_fp4, d_bh_f16, d_q_, d_kvb_, B, stream, err)) {
                         return false;
@@ -1630,10 +1639,18 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
                 if (fast_tc) {
-                    if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_f_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
-                    if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, nullptr, B, H,
-                                                    cfg_.conv_group_size, stream, err, d_bh_f16)) {
-                        return false;
+                    if (fused_conv_dyn) {
+                        if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
+                                L.conv_f_fp4, d_xn_f16, d_xn_, L.base_f, d_dyn_, conv_out, d_bh_f16,
+                                B, H, cfg_.conv_group_size, stream, err)) {
+                            return false;
+                        }
+                    } else {
+                        if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_f_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
+                        if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, nullptr, B, H,
+                                                        cfg_.conv_group_size, stream, err, d_bh_f16)) {
+                            return false;
+                        }
                     }
                     if (!dflash2_kernels::df2_nvfp4_gate_up_swiglu_f16in_f16out(L.gate, L.up, d_bh_f16, d_mlp_h_f16, B,
                                                                                 stream, err)) {

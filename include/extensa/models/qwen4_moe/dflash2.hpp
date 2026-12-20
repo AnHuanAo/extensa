@@ -858,6 +858,20 @@ bool df2_nvfp4_gemv_f16in(const ops::Nvfp4Matrix& w,
                           void* stream,
                           std::string& err);
 
+// Fused conv_a/conv_f NVFP4 GEMV + pre-block dyn_conv2 -> FP16 out (eliminates 10 launches/round!).
+bool df2_nvfp4_conv_dyn_f16in_f16out(const ops::Nvfp4Matrix& conv_w,
+                                     const uint16_t* x_f16_dev,
+                                     const float* x_f32_dev,
+                                     const float* base_dev,
+                                     float* dyn_post_out_dev,
+                                     uint32_t ld_dyn,
+                                     uint16_t* out_f16_dev,
+                                     uint32_t batch,
+                                     uint32_t H,
+                                     uint32_t group,
+                                     void* stream,
+                                     std::string& err);
+
 bool df2_nvfp4_qkv_fused_f16in(const ops::Nvfp4Matrix& q_w,
                                const ops::Nvfp4Matrix& kv_w,
                                const uint16_t* x_f16_dev,
