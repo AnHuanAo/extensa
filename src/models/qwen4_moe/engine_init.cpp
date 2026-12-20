@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <thread>
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
@@ -75,45 +76,6 @@ PleCacheLayout compute_ple_cache_layout(uint32_t requested_mb) {
     layout.mask = entries - 1u;
     layout.hash_shift = 64u - log2_entries;
     return layout;
-}
-
-uint32_t compute_dynamic_verify_window(const float* draft_probs,
-                                       uint32_t max_V,
-                                       float conf_thresh,
-                                       uint32_t min_V) {
-    if (max_V <= 1u) return max_V;
-    const uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 1u), max_V);
-    if (draft_probs == nullptr || conf_thresh <= 0.0f || max_V <= eff_min) {
-        return max_V;
-    }
-    float cum = 1.0f;
-    uint32_t adapt_V = 1u;
-    for (uint32_t p = 0u; p + 1u < max_V; ++p) {
-        const float pr = std::clamp(draft_probs[p], 0.0f, 1.0f);
-        cum *= pr;
-        const uint32_t next_V = p + 2u;
-        if (next_V <= eff_min) {
-            adapt_V = next_V;
-            continue;
-        }
-        if (cum < conf_thresh) break;
-        adapt_V = next_V;
-    }
-    return adapt_V;
-}
-
-uint32_t compute_stochastic_verify_window(const float* draft_probs, uint32_t max_V) {
-    if (draft_probs == nullptr || max_V <= 3u) return max_V;
-    float cum = 1.0f;
-    uint32_t adapt_V = 1u;
-    const uint32_t min_V = (draft_probs[0] >= 0.35f) ? 4u : 3u;
-    for (uint32_t p = 0u; p + 1u < max_V; ++p) {
-        const float pr = draft_probs[p];
-        cum *= pr;
-        ++adapt_V;
-        if (adapt_V >= min_V && (cum < 0.015f || pr < 0.14f)) break;
-    }
-    return adapt_V;
 }
 
 uint32_t compute_promo_burst_limit(float round_miss_rate,
@@ -189,8 +151,6 @@ void Qwen4Engine::release() {
     if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
     if (stream_) {
-        std::string ignore_err;
-        (void) reset_stream_l2_persist_window(stream_, ignore_err);
         cuda_stream_destroy(stream_);
         stream_ = nullptr;
     }
@@ -247,9 +207,6 @@ void Qwen4Engine::release() {
     in_place_round_promos_.clear();
     d_decode_pcie_stage_ = nullptr;
     d_p_unique_slots_ = nullptr;
-    ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
-    lmhead_cluster_scratch_vram_.release();
-    if (drafter_) drafter_->set_lmhead_cluster_index(nullptr, nullptr);
     runtime_vram_.release();
     vk_igpu_.release();
     w_ = nullptr;
@@ -326,9 +283,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
 
     // Compute exact runtime VRAM requirement (Phase 9B FP16 transposed GDN state halves 60 -> 30 MiB!).
     gdn_state_fp16_ = true;
-    if (const char* env_f32 = std::getenv("EXTENSA_GDN_STATE_FP32"); env_f32 && env_f32[0] == '1' && env_f32[1] == '\0') {
-        gdn_state_fp16_ = false;
-    }
     const uint64_t gdn_state_elem_bytes = gdn_state_fp16_ ? sizeof(uint16_t) : sizeof(float);
     const uint64_t gdn_state_per_layer =
         static_cast<uint64_t>(S::kGdnValHeads) * S::kGdnHeadDim * S::kGdnHeadDim * gdn_state_elem_bytes;
@@ -358,13 +312,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const uint64_t idx_scores_bytes =
         align_up(static_cast<uint64_t>(kMaxLogitsRows) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
     vram_reclaim_ = vram_reclaim_enabled();
-    const bool vram_reclaim_v2 = vram_reclaim_ && []() {
-        if (const char* v = std::getenv("EXTENSA_VRAM_RECLAIM_V2"); v != nullptr && v[0] != '\0') {
-            return std::atoi(v) != 0;
-        }
-        return true;
-    }();
-    cache_policy_v2_ = cache_policy_v2_enabled();
     decode_pcie_min_cnt_ = 4u;
     if (const char* env_pm = std::getenv("EXTENSA_DECODE_PCIE_MIN_CNT"); env_pm && env_pm[0] != '\0') {
         const int v = std::atoi(env_pm);
@@ -389,7 +336,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // Guaranteed disjoint from QSA Split-KV (finishes before ev_router_ sync) and lm_head (runs after L39 MoE).
     // Frees 3.38 MiB (+2 VRAM slots) AND expands decode_pcie_stage_slots_ from 2 -> 4 for free!
     const bool alias_pcie_stage_in_logits =
-        want_decode_pcie_stage && vram_reclaim_v2 && (max_aliased_stage_slots >= 2u);
+        want_decode_pcie_stage && vram_reclaim_ && (max_aliased_stage_slots >= 2u);
     decode_pcie_stage_slots_ = !want_decode_pcie_stage
                                    ? 0u
                                    : (alias_pcie_stage_in_logits
@@ -408,7 +355,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     const uint64_t verify_gdn_qkv_bytes = vram_reclaim_
         ? 0ull
         : align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256);
-    const uint64_t verify_misc_bytes = vram_reclaim_v2 ? (640ull << 10) : (512ull << 10);
+    const uint64_t verify_misc_bytes = vram_reclaim_ ? (640ull << 10) : (512ull << 10);
     const uint64_t verify_extra_bytes = drafter_ ? (
         (kMaxVerifyWindow - 1u) * align_up(idx_tail_total, 256) +
         align_up(static_cast<uint64_t>(S::kNumGdnLayers) * kMaxVerifyWindow * S::kGdnQkvDim * sizeof(float), 256) +
@@ -419,7 +366,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         pcie_stage_bytes +
         verify_misc_bytes) : logits_bytes;
     // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
-    const uint64_t base_scratch_bytes = vram_reclaim_v2 ? (4992ull << 10) : (6656ull << 10);
+    const uint64_t base_scratch_bytes = vram_reclaim_ ? (4992ull << 10) : (6656ull << 10);
     const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
@@ -458,68 +405,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (w_ != nullptr && w_->lm_head.blocks != nullptr && w_->lm_head.bf16_ref == nullptr &&
         ops::screened_lmhead_enabled() && !blas_.is_sm61()) {
         if (!ops::q6_repack_bitplane_inplace(w_->lm_head, stream_, err)) return false;
-    }
-
-    // 1c. Wave 2: Exact Clustered Cauchy-Schwarz lm_head index (~9 MiB VRAM + ~1.5 MiB scratch),
-    //     allocated cleanly BEFORE w_->allocate_expert_cache() so VRAM budget accounts for it automatically!
-    if (w_ != nullptr && w_->lm_head.blocks != nullptr && w_->lm_head.bf16_ref == nullptr &&
-        ops::lmhead_cluster_enabled() && !blas_.is_sm61()) {
-        std::string cs_path;
-        if (const char* env_cs = std::getenv("EXTENSA_LMHEAD_CLUSTER_CACHE"); env_cs && env_cs[0] != '\0') {
-            cs_path = env_cs;
-        } else {
-            const std::string pcd = default_prefix_cache_dir();
-            if (!pcd.empty()) {
-                std::error_code ec;
-                const auto cache_parent = std::filesystem::path(pcd).parent_path();
-                std::filesystem::create_directories(cache_parent, ec);
-                cs_path = (cache_parent / "lmhead_cs4096.bin").string();
-            }
-        }
-        bool loaded_cs = false;
-        if (!cs_path.empty()) {
-            std::string lerr;
-            if (ops::q6_lmhead_cluster_load(cs_path, lmhead_cluster_idx_, lerr)) {
-                if (lmhead_cluster_idx_.rows == w_->lm_head.rows &&
-                    lmhead_cluster_idx_.cols == w_->lm_head.cols &&
-                    lmhead_cluster_idx_.num_clusters == 4096u) {
-                    loaded_cs = true;
-                } else {
-                    ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
-                }
-            }
-        }
-        if (!loaded_cs) {
-            const auto t_cs0 = std::chrono::steady_clock::now();
-            std::string berr;
-            if (ops::q6_lmhead_cluster_build(w_->lm_head, 4096u, lmhead_cluster_idx_, stream_, berr,
-                                             /*permute_inplace=*/false)) {
-                const double cs_ms =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cs0).count();
-                if (!cs_path.empty()) {
-                    std::string serr;
-                    (void) ops::q6_lmhead_cluster_save(lmhead_cluster_idx_, cs_path, serr);
-                }
-                std::fprintf(stderr, "[extensa] lm_head clustered CS index built: C=%u (%.2f MiB VRAM, %.0f ms)\n",
-                             lmhead_cluster_idx_.num_clusters,
-                             static_cast<double>(lmhead_cluster_idx_.vram_bytes()) / (1024.0 * 1024.0), cs_ms);
-            } else {
-                std::fprintf(stderr, "[extensa] lm_head clustered CS build skipped: %s\n", berr.c_str());
-            }
-        }
-        if (lmhead_cluster_idx_.valid()) {
-            const uint64_t sb = ops::gemv_q6_lmhead_cluster_scratch_bytes(
-                w_->lm_head.rows, w_->lm_head.cols, lmhead_cluster_idx_.num_clusters, kMaxLogitsRows, 64u);
-            std::string serr;
-            if (lmhead_cluster_scratch_vram_.init(sb, serr)) {
-                if (drafter_) {
-                    drafter_->set_lmhead_cluster_index(&lmhead_cluster_idx_, lmhead_cluster_scratch_vram_.base());
-                }
-            } else {
-                ops::q6_lmhead_cluster_free(lmhead_cluster_idx_);
-                std::fprintf(stderr, "[extensa] lm_head clustered CS scratch skipped: %s\n", serr.c_str());
-            }
-        }
     }
 
     // 2. Stage 4 R1: Allocate Unified VRAM Expert Cache AFTER runtime_vram_ and blas_ are allocated!
@@ -757,29 +642,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         return false;
     }
 
-    // Deliverable 4: Blackwell 32 MB L2 persistence pinning (EXTENSA_L2_PIN=1 default on sm_120a).
-    // Pins the contiguous hot batched activation & routing workspace [d_x_bf16_scratch_ .. runtime_vram_.used())
-    // (~4.5 MiB) inside the persisting L2 partition so decode/verify activations stay L2-resident across layers!
-    if (l2_pin_enabled() && stream_ != nullptr && d_x_bf16_scratch_ != nullptr) {
-        const uint8_t* win_base = reinterpret_cast<const uint8_t*>(d_x_bf16_scratch_);
-        const uint8_t* win_end = runtime_vram_.base() + runtime_vram_.used();
-        const uint64_t win_bytes = (win_end > win_base) ? static_cast<uint64_t>(win_end - win_base) : 0ull;
-        const uint64_t req_l2 = l2_pin_requested_bytes();
-        if (win_bytes > 0ull && req_l2 > 0ull) {
-            uint64_t actual_l2 = 0ull;
-            std::string l2_err;
-            if (cuda_set_persisting_l2_size(req_l2, &actual_l2, l2_err) && actual_l2 > 0ull) {
-                const float hit_ratio = (win_bytes <= actual_l2)
-                                            ? 1.0f
-                                            : static_cast<float>(static_cast<double>(actual_l2) /
-                                                                 static_cast<double>(win_bytes));
-                if (!set_stream_l2_persist_window(stream_, win_base, win_bytes, hit_ratio, l2_err)) {
-                    std::fprintf(stderr, "[extensa] L2 persistence window skipped: %s\n", l2_err.c_str());
-                }
-            }
-        }
-    }
-
     // 4. Small pinned host block (decode + B=32 batch buffers + 4-slot async LRFU promo ring = ~7.8 MiB)
     const uint64_t pinned_total = (1ull << 20) + kPromoRing * slot_bytes;
     if (!cuda_alloc_pinned_small(h_pinned_block_, pinned_total, err)) return false;
@@ -841,16 +703,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
-    spec_conf_thresh_ = 0.18f;
-    spec_conf_override_ = false;
-    if (const char* env_sc = std::getenv("EXTENSA_SPEC_CONF"); env_sc && env_sc[0] != '\0') {
-        char* end = nullptr;
-        const float v = std::strtof(env_sc, &end);
-        if (end != env_sc && std::isfinite(v)) {
-            spec_conf_thresh_ = std::clamp(v, 0.0f, 0.99f);
-            spec_conf_override_ = true;
-        }
-    }
     promo_max_burst_ = 72u;
     if (const char* env_pb = std::getenv("EXTENSA_PROMO_BURST"); env_pb && env_pb[0] != '\0') {
         const int v = std::atoi(env_pb);
@@ -2109,18 +1961,6 @@ bool Qwen4Engine::reset(std::string& err) {
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
-    for (auto& e : stoch_beta_ema_) e.fill(0.0f);
-    if (stoch_calib_enabled()) {
-        stoch_beta_low_ = 0.75f;
-        stoch_beta_high_ = 0.85f;
-        stoch_beta_low_p1_ = 0.75f;
-        stoch_beta_high_p1_ = 0.85f;
-    } else {
-        stoch_beta_low_ = 0.45f;
-        stoch_beta_high_ = 0.45f;
-        stoch_beta_low_p1_ = 0.45f;
-        stoch_beta_high_p1_ = 0.45f;
-    }
     history_tokens_.clear();
     ngram_clear();
     // Phase 13A: Reclaim oversized SAM / history vectors after long 256K-1M runs (without churning small chats).
