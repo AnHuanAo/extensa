@@ -5563,5 +5563,15 @@ void test_b0_a2_pcie_link_calibration() {
     }
 
     std::printf("[PASS] b0_a2_pcie_link_calibration (Gen1-idle->Gen5=24, asymmetric Gen4=18, fallback, width cap)\n");
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    // Synchronous PCIe promotions are opt-in per engine, even without CUDA initialization.
+    extensa::models::qwen4_moe::Qwen4Engine eng;
+    EXTENSA_ASSERT(!eng.deterministic_promotions());
+    eng.set_deterministic_promotions(true);
+    EXTENSA_ASSERT(eng.deterministic_promotions());
+    eng.set_deterministic_promotions(false);
+    EXTENSA_ASSERT(!eng.deterministic_promotions());
+    std::printf("[PASS] qwen4_deterministic_promotions_toggle\n");
+#endif
 }
 

@@ -902,6 +902,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
+    eng.set_deterministic_promotions(true);
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         std::fprintf(stderr, "cannot open --out %s\n", out_path.c_str());

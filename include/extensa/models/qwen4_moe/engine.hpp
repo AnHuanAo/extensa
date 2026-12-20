@@ -575,6 +575,8 @@ public:
     const EngineStats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
     void set_profile(bool enabled) { profile_ = enabled; }
+    void set_deterministic_promotions(bool enabled) { deterministic_promotions_ = enabled; }
+    bool deterministic_promotions() const { return deterministic_promotions_; }
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
     void set_spec_relaxed(float tau, float min_entropy = 1.2f) {
@@ -763,6 +765,7 @@ private:
     uint32_t arm_probe_hits_{0u};
     bool commit_pending_{false};
     bool profile_{false};
+    bool deterministic_promotions_{false};
     uint32_t spec_window_{8};
     SpecRelaxedConfig spec_relaxed_{};
     bool spec_relaxed_override_{false};
@@ -1107,6 +1110,7 @@ private:
     void apply_deferred_round_bookkeeping();
     void seed_promo_backlog(const std::vector<float>& prompt_hits);
     void publish_in_place_promos();
+    bool drain_promo_ring(bool blocking, bool update_device_map, std::string& err);
     bool drain_round_promotions(bool blocking, std::string& err);
     bool flush_round_promotions(std::string& err);
 
