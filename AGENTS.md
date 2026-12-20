@@ -10,7 +10,7 @@
 - Configure: `python3 configure.py --models=qwen4_moe` (auto-detects `/opt/cuda` or `/usr/local/cuda`, `sm_120a`).
 - Build: `ninja` (produces `./build/extensa` and `./build/extensa-test`).
 - Experimental backends are opt-in at configure time and OFF by default: `--enable-npu-vision` (Intel NPU vision via the OpenVINO C API, `vision_npu.cpp`) and `--enable-vk-igpu` (Vulkan iGPU NVFP4 MoE co-processor, `vk_igpu_nvfp4.cpp`). Neither has CI hardware coverage.
-- Unit tests: `./build/extensa-test` (CPU-only subset: `./build/extensa-test --cpu-only`). The tests write fixtures at fixed temp paths (`/tmp/extensa_p14c_*`), so never run `extensa-test` concurrently across worktrees.
+- Unit tests: `./build/extensa-test` (CPU-only subset: `./build/extensa-test --cpu-only`). Test temp paths are isolated per PID, so `--cpu-only` is safe to run concurrently across worktrees.
 - Real-model Phase 1 verification (requires RTX 5060 + `~/.local/share/models/qwen4-35b-a3b-nvfp4`):
   - `./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4`
   - `./build/extensa tokenize ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "Write a Python function to merge two sorted linked lists. <think>"`
@@ -56,7 +56,7 @@ One row per file or directory; open the named file directly. Public headers mirr
 | `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp`), Anthropic protocol, tool calling, JSON grammar |
 | `src/tokenizer/` | tiktoken-style BPE tokenizer (`tiktoken_bpe.cpp`, PCRE2) |
 | `tests/` | `extensa-test` sources: `test_core_server.cpp` (core, server, CPU-only), `test_qwen4_kernels.cpp` and `test_qwen4_phases.cpp` (GPU kernel/parity), `test_prefill_qsa.cu`, `test_inkling2.cpp`; `test_w*.hpp`/`test_prefill_*.hpp` test groups included by `test_main.cpp` |
-| `tools/` | Dev-only Python: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (KLD over `dump-logits` output) |
+| `tools/` | Dev-only Python: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (KLD over `dump-logits` output), `opt_loop.py` + `targets/` (headless cheapest-first verifier & optimization runner) |
 
 ## Hardware Target (Primary Workstation)
 - NVIDIA GeForce RTX 5060 Laptop GPU (`sm_120a`, 26 SMs, 8 GiB GDDR7, 32 MiB L2, 384 GB/s, PCIe Gen5 x8)

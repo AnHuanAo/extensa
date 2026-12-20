@@ -33,18 +33,17 @@ Known shortcuts that are deferred on purpose. Each entry says what is wrong, why
 
 - `--expert-store mmap` is Linux-only; Windows rejects it.
 
-## 7. `dump-logits` is not deterministic past row 0
+## 7. `dump-logits` is not deterministic past row 0 — resolved in Stage A
 
-- State: on the same binary, `dump-logits` rows 1..72 vary by about `0.03-0.04` KLD run to run; row 0 is deterministic (`0.000007` KLD). `resolve_and_run_moe` (`src/models/qwen4_moe/engine_decode.cpp`) polls asynchronous host-to-device `promo_ring_` completions, so which experts are resident, and with it the numerics, depends on transfer timing.
-- Impact: this run-to-run noise alone exceeds the `KLD <= 0.025` gate, so `tools/eval_kld.py` comparisons beyond row 0 cannot separate a regression from timing.
-- To close: a synchronous, deterministic promotion mode for `dump-logits` (drain `promo_ring_` at fixed points), then re-baseline the KLD gate.
+- State: resolved. `Qwen4Engine::set_deterministic_promotions(true)` (enabled automatically by `cmd_dump_logits_qwen4` in `src/main.cpp`, off by default for `serve`/`generate`) drains `drain_round_promotions(blocking=true)` and `promo_ring_` synchronously via `drain_promo_ring()` at fixed boundaries.
+- Measured receipt: back-to-back `dump-logits` runs over 74 rows now measure `KLD = 0.000102` (`100.0%` top-1, `100.0%` top-5) vs the prior `0.03-0.04` KLD run-to-run timing noise, and `KLD = 0.0159` (`100.0%` top-5) against the cached BF16 + INT8 KV gold reference (`~/.cache/extensa/gold_qwen4_bf16_int8kv.f32`).
 
 ## 8. Tier-2 `n64`/`n128` FP4 tensor-core prefill kernels
 
 - State: about 1,388 lines in `src/ops/gemv_moe_nvfp4_prefill.cu` (the `nvfp4_grouped_*_fp4_tc_n64`/`n128` kernels). They are kept because `nvfp4_experts_batch_grouped_opt` (`src/ops/gemm_blackwell.cu`) is default-on only for `cc >= 120`; on `sm_100` (`cc >= 100`) it runs only by explicit `EXTENSA_PREFILL_MOE_OPT` opt-in and has not been verified there.
 - To close: verify `nvfp4_experts_batch_grouped_opt` on an `sm_100` card (parity and KLD), make it the default for `cc >= 100`, then delete the tier-2 kernels.
 
-## 9. Minor hygiene
+## 9. Minor hygiene — resolved in Stage A
 
-- `DecodeGraphKey::hc_1launch` (`include/extensa/models/qwen4_moe/decode_graph.hpp`) is inert: `engine_decode.cpp` always passes `false`, yet the field still takes part in key equality. Remove it.
-- `tests/test_core_server.cpp` writes fixtures at fixed temp paths (`/tmp/extensa_p14c_*`), so `./build/extensa-test --cpu-only` must not run concurrently across worktrees. Give each run a unique temp directory.
+- Removed inert `DecodeGraphKey::hc_1launch` (`include/extensa/models/qwen4_moe/decode_graph.hpp` and `src/models/qwen4_moe/engine_decode.cpp`).
+- Isolated all fixed temp fixture paths in `tests/test_core_server.cpp` (`p14c`, `async_store`) and `tests/test_w2_prefill.hpp` (`w2_logit_cache`) per PID so `./build/extensa-test --cpu-only` runs cleanly in parallel across worktrees.

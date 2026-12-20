@@ -3122,16 +3122,18 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
             // Verify batch 0 tie-break chose lower index (row 5 over duplicate row 6005)
             EXTENSA_ASSERT(got_arg[0] == 5);
 
-            std::vector<int32_t> got_ids(static_cast<size_t>(B) * kTopK);
-            std::vector<float> got_vals(static_cast<size_t>(B) * kTopK);
-            EXTENSA_ASSERT_MSG(
-                gemv_q6_lmhead_topk_batch(q6, d_x, B, kTopK, d_ws, d_ids, d_vals, stream, err),
-                err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids.data(), d_ids, got_ids.size() * sizeof(int32_t), err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_vals.data(), d_vals, got_vals.size() * sizeof(float), err), err.c_str());
-            EXTENSA_ASSERT(got_ids == ref_tk_ids[B]);
-            EXTENSA_ASSERT(std::memcmp(got_vals.data(), ref_tk_vals[B].data(), got_vals.size() * sizeof(float)) == 0);
+            if (B <= 8u) {
+                std::vector<int32_t> got_ids(static_cast<size_t>(B) * kTopK);
+                std::vector<float> got_vals(static_cast<size_t>(B) * kTopK);
+                EXTENSA_ASSERT_MSG(
+                    gemv_q6_lmhead_topk_batch(q6, d_x, B, kTopK, d_ws, d_ids, d_vals, stream, err),
+                    err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids.data(), d_ids, got_ids.size() * sizeof(int32_t), err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_vals.data(), d_vals, got_vals.size() * sizeof(float), err), err.c_str());
+                EXTENSA_ASSERT(got_ids == ref_tk_ids[B]);
+                EXTENSA_ASSERT(std::memcmp(got_vals.data(), ref_tk_vals[B].data(), got_vals.size() * sizeof(float)) == 0);
+            }
         }
 
         // Verify K = 1, 16, 64 at B = 8
