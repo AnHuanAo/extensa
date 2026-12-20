@@ -9,7 +9,8 @@ Supply actual hardware and version labels. Both binaries run locally on the
 same hardware. Engine-specific EXTENSA_* overrides are cleared. Use --prompts
 with a JSON array of six prompts (creative x2, technical x2, coding x2) or a
 manifest object like tools/suites/chat_6prompt.json; manifest per-prompt seeds
-and generation settings are applied and validated against the pinned harness.
+are applied, and manifest generation settings are validated against the pinned
+harness with missing flags auto-populated.
 """
 import argparse
 import hashlib
@@ -87,23 +88,39 @@ def parse_prompts(data, ctx):
     for key, pinned in (("temperature", 0.7), ("max_tokens", 256), ("ctx", ctx)):
         if key in manifest and manifest[key] != pinned:
             raise ValueError(f"manifest {key} {manifest[key]!r} does not match harness {pinned!r}")
+    for key in ("kv_mode", "effort"):
+        if key in manifest and (not isinstance(manifest[key], str) or not manifest[key].strip()):
+            raise ValueError(f"manifest {key} must be a nonempty string")
     return entries, manifest
 
 
-def validate_manifest_flags(manifest, flags):
-    """Manifest-declared kv_mode/effort must match the operator's --flags."""
+def resolve_manifest_flags(flags, manifest):
+    """Resolve manifest-declared kv_mode/effort against the operator's flags.
+
+    Missing flags are populated from the manifest so the canonical suite runs
+    without extra --flags. Conflicting values are errors, and a flag repeated
+    in --flags is rejected because the engine would silently use the last one.
+    """
     extra = shlex.split(flags)
     for key, flag_name in (("kv_mode", "--kv-mode"), ("effort", "--effort")):
         if key not in manifest:
             continue
-        got = None
-        if flag_name in extra:
-            idx = extra.index(flag_name)
-            if idx + 1 < len(extra):
-                got = extra[idx + 1]
-        if got != manifest[key]:
-            raise ValueError(f"manifest {key}={manifest[key]!r} does not match --flags "
-                             f"({flag_name} {got!r}); pass matching flags")
+        want = manifest[key]
+        hits = [i for i, tok in enumerate(extra) if tok == flag_name]
+        if len(hits) > 1:
+            raise ValueError(f"{flag_name} appears {len(hits)} times in flags; "
+                             "the engine uses the last value; pass it once")
+        if hits:
+            idx = hits[0]
+            if idx + 1 >= len(extra) or extra[idx + 1].startswith("--"):
+                raise ValueError(f"{flag_name} in flags has no value")
+            got = extra[idx + 1]
+            if got != want:
+                raise ValueError(f"manifest {key}={want!r} does not match --flags "
+                                 f"({flag_name} {got!r})")
+        else:
+            extra += [flag_name, str(want)]
+    return shlex.join(extra)
 
 
 def measure(cmd, path):
@@ -219,10 +236,14 @@ def self_test():
             pass
         else:
             raise AssertionError(f"bad manifest accepted: {bad}")
-    validate_manifest_flags(meta, "--kv-mode int4 --effort off")
-    for bad_flags in ("--kv-mode int8", "--effort high", "--kv-mode int4"):
+    resolved = resolve_manifest_flags("--kv-mode int4 --effort off", meta)
+    assert shlex.split(resolved) == ["--kv-mode", "int4", "--effort", "off"]
+    assert shlex.split(resolve_manifest_flags("--kv-mode int4", meta)) == ["--kv-mode", "int4", "--effort", "off"]
+    assert shlex.split(resolve_manifest_flags("", meta)) == ["--kv-mode", "int4", "--effort", "off"]
+    for bad_flags in ("--kv-mode int8", "--effort high", "--effort off --effort high",
+                      "--kv-mode int4 --kv-mode int4", "--effort"):
         try:
-            validate_manifest_flags(meta, bad_flags)
+            resolve_manifest_flags(bad_flags, meta)
         except ValueError:
             pass
         else:
@@ -253,22 +274,26 @@ def main():
         return self_test()
     hardware = (args.gpu, args.clocks, args.seed, args.ctx)
     try:
-        primary = engine(args.bin, args.model, args.version, args.quant, args.flags, *hardware)
-        baseline = None
-        if args.baseline_bin:
-            flags = args.flags if args.baseline_flags is None else args.baseline_flags
-            baseline = engine(args.baseline_bin, args.baseline_model or args.model, args.baseline_version,
-                              args.baseline_quant, flags, *hardware)
         manifest = None
         prompt_sha = None
+        chat_entries = None
         if args.prompts:
             raw = args.prompts.read_bytes()
             chat_entries, manifest = parse_prompts(json.loads(raw.decode("utf-8")), args.ctx)
             prompt_sha = hashlib.sha256(raw).hexdigest()
-        else:
+        if chat_entries is None:
             chat_entries = [dict(name=n, prompt=p, seed=None) for n, p in zip(NAMES, CHAT)]
-        if manifest:
-            validate_manifest_flags(manifest, args.flags)
+        flags = resolve_manifest_flags(args.flags, manifest) if manifest else args.flags
+        baseline = None
+        if args.baseline_bin:
+            baseline_flags = args.baseline_flags
+            if baseline_flags is None:
+                baseline_flags = flags
+            elif manifest:
+                baseline_flags = resolve_manifest_flags(baseline_flags, manifest)
+            baseline = engine(args.baseline_bin, args.baseline_model or args.model, args.baseline_version,
+                              args.baseline_quant, baseline_flags, *hardware)
+        primary = engine(args.bin, args.model, args.version, args.quant, flags, *hardware)
         long = args.long_file.read_text(encoding="utf-8") if args.long_file else LONG
         report = suite(chat_entries + [dict(name="long", prompt=long, seed=None)], primary, baseline)
     except (OSError, ValueError, RuntimeError) as exc:
