@@ -1987,7 +1987,16 @@ bool Qwen4Engine::reset(std::string& err) {
     if (drafter_) {
         if (!drafter_->reset(stream_, err)) return false;
     }
-    return cuda_stream_sync(stream_, err);
+    if (!cuda_stream_sync(stream_, err)) return false;
+    if (device_join_.h_arena != nullptr) {
+        for (int i = 0; i < 2; ++i) {
+            device_join_.h_arena->slots[i].gpu_router_seq = 0u;
+            device_join_.h_arena->slots[i].gpu_q8_done = 0u;
+            device_join_.slot_seq[i] = 0u;
+            device_join_.slot_q8_target[i] = 0u;
+        }
+    }
+    return true;
 }
 
 

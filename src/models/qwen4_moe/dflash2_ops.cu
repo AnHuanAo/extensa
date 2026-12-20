@@ -3,6 +3,7 @@
 #include "extensa/ops/fp_unpack.cuh"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
+#include "../../ops/gemv_common.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -38,20 +39,26 @@ __device__ __forceinline__ uint16_t f32_to_f16_dev(float f) {
     return *reinterpret_cast<const uint16_t*>(&h);
 }
 
+__device__ __forceinline__ uint2 f32x4_to_f16x4_u2(float4 v) {
+    const __half2 h0 = __floats2half2_rn(fminf(fmaxf(v.x, -65504.0f), 65504.0f),
+                                         fminf(fmaxf(v.y, -65504.0f), 65504.0f));
+    const __half2 h1 = __floats2half2_rn(fminf(fmaxf(v.z, -65504.0f), 65504.0f),
+                                         fminf(fmaxf(v.w, -65504.0f), 65504.0f));
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
 __device__ __forceinline__ float f16_to_f32_dev(uint16_t u) {
     return __half2float(*reinterpret_cast<const __half*>(&u));
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ uint2 i8x4_scaled_to_f16x4_u2(int32_t packed, float sc) {
-    const float f0 = static_cast<float>(static_cast<int8_t>(packed & 0xFF)) * sc;
-    const float f1 = static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFF)) * sc;
-    const float f2 = static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFF)) * sc;
-    const float f3 = static_cast<float>(static_cast<int8_t>((packed >> 24) & 0xFF)) * sc;
-    const __half2 h0 = __floats2half2_rn(fminf(fmaxf(f0, -65504.0f), 65504.0f),
-                                         fminf(fmaxf(f1, -65504.0f), 65504.0f));
-    const __half2 h1 = __floats2half2_rn(fminf(fmaxf(f2, -65504.0f), 65504.0f),
-                                         fminf(fmaxf(f3, -65504.0f), 65504.0f));
+__device__ __forceinline__ uint2 i8x4_to_f16x4_u2(int32_t packed) {
+    const float f0 = static_cast<float>(static_cast<int8_t>(packed & 0xFF));
+    const float f1 = static_cast<float>(static_cast<int8_t>((packed >> 8) & 0xFF));
+    const float f2 = static_cast<float>(static_cast<int8_t>((packed >> 16) & 0xFF));
+    const float f3 = static_cast<float>(static_cast<int8_t>((packed >> 24) & 0xFF));
+    const __half2 h0 = __floats2half2_rn(f0, f1);
+    const __half2 h1 = __floats2half2_rn(f2, f3);
     return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
 }
 #endif
@@ -96,11 +103,12 @@ __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __res
     if (i < n) out[i] = bf16_to_f32_dev(in[i]);
 }
 
-// Fused BF16->FP32 unpack + RMSNorm: Grid (rows), Block 256. Eliminates separate launch + d_x_ round-trip!
+// Fused BF16->FP32 unpack + RMSNorm: Grid (rows), Block 256. 128-bit vectorized + weight preload before pdl_wait!
 __global__ void bf16_to_f32_rmsnorm_kernel(const uint16_t* __restrict__ in,
                                            const float* __restrict__ w,
                                            float* __restrict__ out_f32,
                                            float* __restrict__ out_norm,
+                                           uint16_t* __restrict__ out_norm_f16,
                                            uint32_t cols,
                                            float eps) {
     const uint32_t row = blockIdx.x;
@@ -108,6 +116,49 @@ __global__ void bf16_to_f32_rmsnorm_kernel(const uint16_t* __restrict__ in,
     const uint16_t* ir = in + static_cast<size_t>(row) * cols;
     float* fr = out_f32 + static_cast<size_t>(row) * cols;
     float* nr = out_norm + static_cast<size_t>(row) * cols;
+    uint16_t* nf = (out_norm_f16 != nullptr) ? (out_norm_f16 + static_cast<size_t>(row) * cols) : nullptr;
+
+    if (cols == 2048u) {
+        const uint32_t c0 = tid * 4u;
+        const uint32_t c1 = c0 + 1024u;
+        const float4 w0 = *reinterpret_cast<const float4*>(w + c0);
+        const float4 w1 = *reinterpret_cast<const float4*>(w + c1);
+        ::extensa::pdl_wait();
+        const uint2 b0 = *reinterpret_cast<const uint2*>(ir + c0);
+        const uint2 b1 = *reinterpret_cast<const uint2*>(ir + c1);
+        const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b0.x));
+        const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b0.y));
+        const float2 a2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b1.x));
+        const float2 a3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b1.y));
+        const float4 v0 = make_float4(a0.x, a0.y, a1.x, a1.y);
+        const float4 v1 = make_float4(a2.x, a2.y, a3.x, a3.y);
+        *reinterpret_cast<float4*>(fr + c0) = v0;
+        *reinterpret_cast<float4*>(fr + c1) = v1;
+
+        float sq = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, fmaf(v0.w, v0.w,
+                   fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, v1.w * v1.w)))))));
+        __shared__ float smem[8];
+        sq = warp_sum(sq);
+        if ((tid & 31u) == 0u) smem[tid >> 5] = sq;
+        __syncthreads();
+        if (tid < 32u) {
+            float tot = (tid < 8u) ? smem[tid] : 0.0f;
+            tot = warp_sum(tot);
+            if (tid == 0u) smem[0] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+        }
+        __syncthreads();
+        const float inv = smem[0];
+        const float4 y0 = make_float4(v0.x * inv * w0.x, v0.y * inv * w0.y, v0.z * inv * w0.z, v0.w * inv * w0.w);
+        const float4 y1 = make_float4(v1.x * inv * w1.x, v1.y * inv * w1.y, v1.z * inv * w1.z, v1.w * inv * w1.w);
+        *reinterpret_cast<float4*>(nr + c0) = y0;
+        *reinterpret_cast<float4*>(nr + c1) = y1;
+        if (nf != nullptr) {
+            *reinterpret_cast<uint2*>(nf + c0) = f32x4_to_f16x4_u2(y0);
+            *reinterpret_cast<uint2*>(nf + c1) = f32x4_to_f16x4_u2(y1);
+        }
+        ::extensa::pdl_trigger();
+        return;
+    }
 
     ::extensa::pdl_wait();
     float reg[8];
@@ -145,11 +196,17 @@ __global__ void bf16_to_f32_rmsnorm_kernel(const uint16_t* __restrict__ in,
 #pragma unroll
         for (uint32_t k = 0u; k < 8u; ++k) {
             const uint32_t c = tid + k * 256u;
-            if (c < cols) nr[c] = reg[k] * inv * w[c];
+            if (c < cols) {
+                const float yv = reg[k] * inv * w[c];
+                nr[c] = yv;
+                if (nf != nullptr) nf[c] = f32_to_f16_dev(yv);
+            }
         }
     } else {
         for (uint32_t c = tid; c < cols; c += 256u) {
-            nr[c] = fr[c] * inv * w[c];
+            const float yv = fr[c] * inv * w[c];
+            nr[c] = yv;
+            if (nf != nullptr) nf[c] = f32_to_f16_dev(yv);
         }
     }
     ::extensa::pdl_trigger();
@@ -158,18 +215,68 @@ __global__ void bf16_to_f32_rmsnorm_kernel(const uint16_t* __restrict__ in,
 __global__ void rmsnorm_rows_kernel(const float* __restrict__ x,
                                     const float* __restrict__ w,
                                     float* __restrict__ out,
+                                    uint16_t* __restrict__ out_f16,
                                     uint32_t cols,
                                     float eps) {
     const uint32_t row = blockIdx.x;
     const uint32_t tid = threadIdx.x;
-    const float* xr = x + static_cast<size_t>(row) * cols;
-    float* yr = out + static_cast<size_t>(row) * cols;
+    const float* xr = ::extensa::ops::detail::pdl_coherent(x) + static_cast<size_t>(row) * cols;
+    float* yr = (out != nullptr) ? (out + static_cast<size_t>(row) * cols) : nullptr;
+    uint16_t* yf = (out_f16 != nullptr) ? (out_f16 + static_cast<size_t>(row) * cols) : nullptr;
+
+    if (cols == 2048u) {
+        const uint32_t c0 = tid * 4u;
+        const uint32_t c1 = c0 + 1024u;
+        const float4 w0 = *reinterpret_cast<const float4*>(w + c0);
+        const float4 w1 = *reinterpret_cast<const float4*>(w + c1);
+        ::extensa::pdl_wait();
+        const float4 v0 = ::extensa::ops::detail::ld_coherent_f4(xr + c0);
+        const float4 v1 = ::extensa::ops::detail::ld_coherent_f4(xr + c1);
+        float sq = fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, fmaf(v0.w, v0.w,
+                   fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, v1.w * v1.w)))))));
+        __shared__ float smem[8];
+        sq = warp_sum(sq);
+        if ((tid & 31u) == 0u) smem[tid >> 5] = sq;
+        __syncthreads();
+        if (tid < 32u) {
+            float tot = (tid < 8u) ? smem[tid] : 0.0f;
+            tot = warp_sum(tot);
+            if (tid == 0u) smem[0] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+        }
+        __syncthreads();
+        const float inv = smem[0];
+        const float4 y0 = make_float4(v0.x * inv * w0.x, v0.y * inv * w0.y, v0.z * inv * w0.z, v0.w * inv * w0.w);
+        const float4 y1 = make_float4(v1.x * inv * w1.x, v1.y * inv * w1.y, v1.z * inv * w1.z, v1.w * inv * w1.w);
+        if (yr != nullptr) {
+            *reinterpret_cast<float4*>(yr + c0) = y0;
+            *reinterpret_cast<float4*>(yr + c1) = y1;
+        }
+        if (yf != nullptr) {
+            *reinterpret_cast<uint2*>(yf + c0) = f32x4_to_f16x4_u2(y0);
+            *reinterpret_cast<uint2*>(yf + c1) = f32x4_to_f16x4_u2(y1);
+        }
+        ::extensa::pdl_trigger();
+        return;
+    }
 
     ::extensa::pdl_wait();
+    float reg[8];
     float sq = 0.0f;
-    for (uint32_t c = tid; c < cols; c += 256u) {
-        const float v = xr[c];
-        sq = fmaf(v, v, sq);
+    if (cols <= 2048u) {
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t c = tid + k * 256u;
+            if (c < cols) {
+                const float v = ::extensa::ops::detail::ld_coherent_f32(xr + c);
+                reg[k] = v;
+                sq = fmaf(v, v, sq);
+            }
+        }
+    } else {
+        for (uint32_t c = tid; c < cols; c += 256u) {
+            const float v = ::extensa::ops::detail::ld_coherent_f32(xr + c);
+            sq = fmaf(v, v, sq);
+        }
     }
     __shared__ float smem[8];
     sq = warp_sum(sq);
@@ -182,8 +289,22 @@ __global__ void rmsnorm_rows_kernel(const float* __restrict__ x,
     }
     __syncthreads();
     const float inv = smem[0];
-    for (uint32_t c = tid; c < cols; c += 256u) {
-        yr[c] = xr[c] * inv * w[c];
+    if (cols <= 2048u) {
+#pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t c = tid + k * 256u;
+            if (c < cols) {
+                const float yv = reg[k] * inv * w[c];
+                if (yr != nullptr) yr[c] = yv;
+                if (yf != nullptr) yf[c] = f32_to_f16_dev(yv);
+            }
+        }
+    } else {
+        for (uint32_t c = tid; c < cols; c += 256u) {
+            const float yv = xr[c] * inv * w[c];
+            if (yr != nullptr) yr[c] = yv;
+            if (yf != nullptr) yf[c] = f32_to_f16_dev(yv);
+        }
     }
     ::extensa::pdl_trigger();
 }
@@ -198,6 +319,7 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x,
                                  uint32_t ld_dyn,
                                  const float* __restrict__ base,
                                  float* __restrict__ out,
+                                 uint16_t* __restrict__ out_f16,
                                  uint32_t T,
                                  uint32_t H,
                                  uint32_t group,
@@ -209,14 +331,17 @@ __global__ void dyn_conv2_kernel(const float* __restrict__ x,
     const float b0 = base[c];
     const float b1 = (t > 0u) ? base[H + c] : 0.0f;
     ::extensa::pdl_wait();
-    const float* dt = dyn + static_cast<size_t>(t) * ld_dyn;
-    const float k0 = b0 + dt[g];
-    float acc = k0 * x[static_cast<size_t>(t) * H + c];
+    const float* dt = ::extensa::ops::detail::pdl_coherent(dyn) + static_cast<size_t>(t) * ld_dyn;
+    const float* xc = ::extensa::ops::detail::pdl_coherent(x);
+    const float k0 = b0 + ::extensa::ops::detail::ld_coherent_f32(dt + g);
+    float acc = k0 * ::extensa::ops::detail::ld_coherent_f32(xc + static_cast<size_t>(t) * H + c);
     if (t > 0u) {
-        const float k1 = b1 + dt[groups + g];
-        acc = fmaf(k1, x[static_cast<size_t>(t - 1u) * H + c], acc);
+        const float k1 = b1 + ::extensa::ops::detail::ld_coherent_f32(dt + groups + g);
+        acc = fmaf(k1, ::extensa::ops::detail::ld_coherent_f32(xc + static_cast<size_t>(t - 1u) * H + c), acc);
     }
-    out[static_cast<size_t>(t) * H + c] = acc;
+    const size_t oidx = static_cast<size_t>(t) * H + c;
+    if (out != nullptr) out[oidx] = acc;
+    if (out_f16 != nullptr) out_f16[oidx] = f32_to_f16_dev(acc);
     ::extensa::pdl_trigger();
 }
 
@@ -229,6 +354,7 @@ __global__ void dyn_conv2_add_rmsnorm_kernel(const float* __restrict__ x_conv,
                                              float* __restrict__ resid_inout,
                                              const float* __restrict__ ln_w,
                                              float* __restrict__ xn_out,
+                                             uint16_t* __restrict__ xn_out_f16,
                                              uint32_t H,
                                              uint32_t group,
                                              uint32_t groups,
@@ -237,10 +363,81 @@ __global__ void dyn_conv2_add_rmsnorm_kernel(const float* __restrict__ x_conv,
     const uint32_t t = out_row_start + blockIdx.x;
     const uint32_t tid = threadIdx.x;
     const float* dt = dyn + static_cast<size_t>(t) * ld_dyn;
-    const float* xc_cur = x_conv + static_cast<size_t>(t) * H;
-    const float* xc_prev = (t > 0u) ? (x_conv + static_cast<size_t>(t - 1u) * H) : nullptr;
+    const float* xc_cur = ::extensa::ops::detail::pdl_coherent(x_conv) + static_cast<size_t>(t) * H;
+    const float* xc_prev = (t > 0u) ? (::extensa::ops::detail::pdl_coherent(x_conv) + static_cast<size_t>(t - 1u) * H) : nullptr;
     float* res_row = resid_inout + static_cast<size_t>(t) * H;
-    float* xn_row = xn_out + static_cast<size_t>(blockIdx.x) * H;
+    float* xn_row = (xn_out != nullptr) ? (xn_out + static_cast<size_t>(blockIdx.x) * H) : nullptr;
+    uint16_t* xn_f16_row = (xn_out_f16 != nullptr) ? (xn_out_f16 + static_cast<size_t>(blockIdx.x) * H) : nullptr;
+
+    if (H == 2048u && (group & 3u) == 0u) {
+        const uint32_t c0 = tid * 4u;
+        const uint32_t c1 = c0 + 1024u;
+        const uint32_t g0 = c0 / group;
+        const uint32_t g1 = c1 / group;
+        // Preload static weights (base, ln_w), residual, and earlier-produced dyn BEFORE pdl_wait()!
+        const float4 b0_0 = *reinterpret_cast<const float4*>(base + c0);
+        const float4 b0_1 = *reinterpret_cast<const float4*>(base + c1);
+        const float4 b1_0 = (t > 0u) ? *reinterpret_cast<const float4*>(base + 2048u + c0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 b1_1 = (t > 0u) ? *reinterpret_cast<const float4*>(base + 2048u + c1) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 w0 = *reinterpret_cast<const float4*>(ln_w + c0);
+        const float4 w1 = *reinterpret_cast<const float4*>(ln_w + c1);
+        const float4 r0 = *reinterpret_cast<const float4*>(res_row + c0);
+        const float4 r1 = *reinterpret_cast<const float4*>(res_row + c1);
+        const float d0_0 = dt[g0];
+        const float d0_1 = dt[g1];
+        const float d1_0 = (t > 0u) ? dt[groups + g0] : 0.0f;
+        const float d1_1 = (t > 0u) ? dt[groups + g1] : 0.0f;
+
+        ::extensa::pdl_wait();
+        const float4 x0 = ::extensa::ops::detail::ld_coherent_f4(xc_cur + c0);
+        const float4 x1 = ::extensa::ops::detail::ld_coherent_f4(xc_cur + c1);
+        float4 acc0 = make_float4((b0_0.x + d0_0) * x0.x, (b0_0.y + d0_0) * x0.y,
+                                  (b0_0.z + d0_0) * x0.z, (b0_0.w + d0_0) * x0.w);
+        float4 acc1 = make_float4((b0_1.x + d0_1) * x1.x, (b0_1.y + d0_1) * x1.y,
+                                  (b0_1.z + d0_1) * x1.z, (b0_1.w + d0_1) * x1.w);
+        if (t > 0u) {
+            const float4 p0 = ::extensa::ops::detail::ld_coherent_f4(xc_prev + c0);
+            const float4 p1 = ::extensa::ops::detail::ld_coherent_f4(xc_prev + c1);
+            acc0.x = fmaf(b1_0.x + d1_0, p0.x, acc0.x);
+            acc0.y = fmaf(b1_0.y + d1_0, p0.y, acc0.y);
+            acc0.z = fmaf(b1_0.z + d1_0, p0.z, acc0.z);
+            acc0.w = fmaf(b1_0.w + d1_0, p0.w, acc0.w);
+            acc1.x = fmaf(b1_1.x + d1_1, p1.x, acc1.x);
+            acc1.y = fmaf(b1_1.y + d1_1, p1.y, acc1.y);
+            acc1.z = fmaf(b1_1.z + d1_1, p1.z, acc1.z);
+            acc1.w = fmaf(b1_1.w + d1_1, p1.w, acc1.w);
+        }
+        const float4 rv0 = make_float4(r0.x + acc0.x, r0.y + acc0.y, r0.z + acc0.z, r0.w + acc0.w);
+        const float4 rv1 = make_float4(r1.x + acc1.x, r1.y + acc1.y, r1.z + acc1.z, r1.w + acc1.w);
+        *reinterpret_cast<float4*>(res_row + c0) = rv0;
+        *reinterpret_cast<float4*>(res_row + c1) = rv1;
+
+        float sq = fmaf(rv0.x, rv0.x, fmaf(rv0.y, rv0.y, fmaf(rv0.z, rv0.z, fmaf(rv0.w, rv0.w,
+                   fmaf(rv1.x, rv1.x, fmaf(rv1.y, rv1.y, fmaf(rv1.z, rv1.z, rv1.w * rv1.w)))))));
+        __shared__ float smem[8];
+        sq = warp_sum(sq);
+        if ((tid & 31u) == 0u) smem[tid >> 5] = sq;
+        __syncthreads();
+        if (tid < 32u) {
+            float tot = (tid < 8u) ? smem[tid] : 0.0f;
+            tot = warp_sum(tot);
+            if (tid == 0u) smem[0] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+        }
+        __syncthreads();
+        const float inv = smem[0];
+        const float4 y0 = make_float4(rv0.x * inv * w0.x, rv0.y * inv * w0.y, rv0.z * inv * w0.z, rv0.w * inv * w0.w);
+        const float4 y1 = make_float4(rv1.x * inv * w1.x, rv1.y * inv * w1.y, rv1.z * inv * w1.z, rv1.w * inv * w1.w);
+        if (xn_row != nullptr) {
+            *reinterpret_cast<float4*>(xn_row + c0) = y0;
+            *reinterpret_cast<float4*>(xn_row + c1) = y1;
+        }
+        if (xn_f16_row != nullptr) {
+            *reinterpret_cast<uint2*>(xn_f16_row + c0) = f32x4_to_f16x4_u2(y0);
+            *reinterpret_cast<uint2*>(xn_f16_row + c1) = f32x4_to_f16x4_u2(y1);
+        }
+        ::extensa::pdl_trigger();
+        return;
+    }
 
     ::extensa::pdl_wait();
     float reg[8];
@@ -252,10 +449,10 @@ __global__ void dyn_conv2_add_rmsnorm_kernel(const float* __restrict__ x_conv,
             if (c < H) {
                 const uint32_t g = c / group;
                 const float k0 = base[c] + dt[g];
-                float acc = k0 * xc_cur[c];
+                float acc = k0 * ::extensa::ops::detail::ld_coherent_f32(xc_cur + c);
                 if (t > 0u) {
                     const float k1 = base[H + c] + dt[groups + g];
-                    acc = fmaf(k1, xc_prev[c], acc);
+                    acc = fmaf(k1, ::extensa::ops::detail::ld_coherent_f32(xc_prev + c), acc);
                 }
                 const float rv = res_row[c] + acc;
                 res_row[c] = rv;
@@ -267,10 +464,10 @@ __global__ void dyn_conv2_add_rmsnorm_kernel(const float* __restrict__ x_conv,
         for (uint32_t c = tid; c < H; c += 256u) {
             const uint32_t g = c / group;
             const float k0 = base[c] + dt[g];
-            float acc = k0 * xc_cur[c];
+            float acc = k0 * ::extensa::ops::detail::ld_coherent_f32(xc_cur + c);
             if (t > 0u) {
                 const float k1 = base[H + c] + dt[groups + g];
-                acc = fmaf(k1, xc_prev[c], acc);
+                acc = fmaf(k1, ::extensa::ops::detail::ld_coherent_f32(xc_prev + c), acc);
             }
             const float rv = res_row[c] + acc;
             res_row[c] = rv;
@@ -293,11 +490,17 @@ __global__ void dyn_conv2_add_rmsnorm_kernel(const float* __restrict__ x_conv,
 #pragma unroll
         for (uint32_t k = 0u; k < 8u; ++k) {
             const uint32_t c = tid + k * 256u;
-            if (c < H) xn_row[c] = reg[k] * inv * ln_w[c];
+            if (c < H) {
+                const float yv = reg[k] * inv * ln_w[c];
+                if (xn_row != nullptr) xn_row[c] = yv;
+                if (xn_f16_row != nullptr) xn_f16_row[c] = f32_to_f16_dev(yv);
+            }
         }
     } else {
         for (uint32_t c = tid; c < H; c += 256u) {
-            xn_row[c] = res_row[c] * inv * ln_w[c];
+            const float yv = res_row[c] * inv * ln_w[c];
+            if (xn_row != nullptr) xn_row[c] = yv;
+            if (xn_f16_row != nullptr) xn_f16_row[c] = f32_to_f16_dev(yv);
         }
     }
     ::extensa::pdl_trigger();
@@ -887,6 +1090,7 @@ __global__ void sliding_window_gqa_q4_split_kernel(const float* __restrict__ q,
 
 __global__ void sliding_window_gqa_q4_merge_kernel(const float* __restrict__ scratch,
                                                    float* __restrict__ out,
+                                                   uint16_t* __restrict__ out_f16,
                                                    uint32_t n_q,
                                                    uint32_t head_dim,
                                                    uint32_t n_splits,
@@ -899,7 +1103,7 @@ __global__ void sliding_window_gqa_q4_merge_kernel(const float* __restrict__ scr
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
     constexpr size_t kStride = 130u;
-    const float* base = scratch + (static_cast<size_t>(t) * n_q + h) * n_splits * kStride;
+    const float* base = ::extensa::ops::detail::pdl_coherent(scratch) + (static_cast<size_t>(t) * n_q + h) * n_splits * kStride;
 
     ::extensa::pdl_wait();
     uint32_t lim = n_splits;
@@ -912,20 +1116,23 @@ __global__ void sliding_window_gqa_q4_merge_kernel(const float* __restrict__ scr
     }
     float g_max = -FLT_MAX;
     for (uint32_t s = 0u; s < lim; ++s) {
-        const float ls = base[s * kStride + 1u];
-        if (ls > 0.0f) g_max = fmaxf(g_max, base[s * kStride + 0u]);
+        const float ls = ::extensa::ops::detail::ld_coherent_f32(base + s * kStride + 1u);
+        if (ls > 0.0f) g_max = fmaxf(g_max, ::extensa::ops::detail::ld_coherent_f32(base + s * kStride + 0u));
     }
     float g_sum = 0.0f;
     float g_val = 0.0f;
     for (uint32_t s = 0u; s < lim; ++s) {
-        const float ls = base[s * kStride + 1u];
+        const float ls = ::extensa::ops::detail::ld_coherent_f32(base + s * kStride + 1u);
         if (ls > 0.0f) {
-            const float f = exp2f(base[s * kStride + 0u] - g_max);
+            const float f = exp2f(::extensa::ops::detail::ld_coherent_f32(base + s * kStride + 0u) - g_max);
             g_sum += ls * f;
-            g_val = fmaf(base[s * kStride + 2u + tid], f, g_val);
+            g_val = fmaf(::extensa::ops::detail::ld_coherent_f32(base + s * kStride + 2u + tid), f, g_val);
         }
     }
-    out[(static_cast<size_t>(t) * n_q + h) * head_dim + tid] = (g_sum > 0.0f) ? (g_val / g_sum) : 0.0f;
+    const float res = (g_sum > 0.0f) ? (g_val / g_sum) : 0.0f;
+    const size_t oidx = (static_cast<size_t>(t) * n_q + h) * head_dim + tid;
+    if (out != nullptr) out[oidx] = res;
+    if (out_f16 != nullptr) out_f16[oidx] = f32_to_f16_dev(res);
     ::extensa::pdl_trigger();
 }
 
@@ -964,7 +1171,7 @@ __device__ __forceinline__ uint32_t df2_bf16x2_to_f16x2_u32(uint32_t bf2) {
 #endif
 
 template <bool Int8Ring>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, 3)
 sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
                                    const uint16_t* __restrict__ ring_k,
                                    const uint16_t* __restrict__ ring_v,
@@ -1072,12 +1279,16 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
 
     __shared__ uint16_t s_k[16][kSmemLd];
     __shared__ uint16_t s_v[16][kSmemLd];
+    __shared__ float s_ksc[Int8Ring ? 16 : 1];
+    __shared__ float s_vsc[Int8Ring ? 16 : 1];
 
     uint32_t cell_base = static_cast<uint32_t>(sp_lo) % ring_cap;
     for (int32_t tile_p = sp_lo; tile_p < sp_hi; tile_p += 16) {
         const int32_t tile_n = min(16, sp_hi - tile_p);
 
         // Cooperative BF16/INT8 -> FP16 load of 16 KV tokens by 128 threads (4 tokens per warp, 4 dims per lane).
+        // For Int8Ring: keep exact unscaled int8->fp16 in SMEM (0 rounding loss, 0 per-elem clamps/muls!)
+        // and apply per-token ksc/vsc ONCE on QK scores & P weights!
 #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const int32_t u = static_cast<int32_t>(warp + r * 4u);
@@ -1087,12 +1298,14 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
                 const size_t head_slot = static_cast<size_t>(cell) * n_kv + kv_h;
                 const size_t bo = head_slot * 128u;
                 if constexpr (Int8Ring) {
-                    const float ksc = f16_to_f32_dev(ring_k_sc[head_slot]);
-                    const float vsc = f16_to_f32_dev(ring_v_sc[head_slot]);
+                    if (lane == 0u) {
+                        s_ksc[u] = f16_to_f32_dev(ring_k_sc[head_slot]);
+                        s_vsc[u] = f16_to_f32_dev(ring_v_sc[head_slot]);
+                    }
                     const int32_t kp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_k) + bo)[lane];
                     const int32_t vp = reinterpret_cast<const int32_t*>(reinterpret_cast<const int8_t*>(ring_v) + bo)[lane];
-                    *reinterpret_cast<uint2*>(&s_k[u][lane * 4u]) = i8x4_scaled_to_f16x4_u2(kp, ksc);
-                    *reinterpret_cast<uint2*>(&s_v[u][lane * 4u]) = i8x4_scaled_to_f16x4_u2(vp, vsc);
+                    *reinterpret_cast<uint2*>(&s_k[u][lane * 4u]) = i8x4_to_f16x4_u2(kp);
+                    *reinterpret_cast<uint2*>(&s_v[u][lane * 4u]) = i8x4_to_f16x4_u2(vp);
                 } else {
                     const uint2 kb = reinterpret_cast<const uint2*>(ring_k + bo)[lane];
                     const uint2 vb = reinterpret_cast<const uint2*>(ring_v + bo)[lane];
@@ -1102,6 +1315,12 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
                         make_uint2(df2_bf16x2_to_f16x2_u32(vb.x), df2_bf16x2_to_f16x2_u32(vb.y));
                 }
             } else {
+                if constexpr (Int8Ring) {
+                    if (lane == 0u) {
+                        s_ksc[u] = 0.0f;
+                        s_vsc[u] = 0.0f;
+                    }
+                }
                 *reinterpret_cast<uint2*>(&s_k[u][lane * 4u]) = make_uint2(0u, 0u);
                 *reinterpret_cast<uint2*>(&s_v[u][lane * 4u]) = make_uint2(0u, 0u);
             }
@@ -1133,6 +1352,15 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
                     df2_mma_m16n8k16_f16(s0, ql0, ql1, ql2, ql3, b0_0, b0_1);
                     df2_mma_m16n8k16_f16(s1, q_hi[kt][0], q_hi[kt][1], q_hi[kt][2], q_hi[kt][3], b1_0, b1_1);
                     df2_mma_m16n8k16_f16(s1, ql0, ql1, ql2, ql3, b1_0, b1_1);
+                }
+
+                if constexpr (Int8Ring) {
+                    const float ks0 = s_ksc[2u * t4];
+                    const float ks1 = s_ksc[2u * t4 + 1u];
+                    const float ks2 = s_ksc[2u * t4 + 8u];
+                    const float ks3 = s_ksc[2u * t4 + 9u];
+                    s0[0] *= ks0; s0[1] *= ks1; s0[2] *= ks0; s0[3] *= ks1;
+                    s1[0] *= ks2; s1[1] *= ks3; s1[2] *= ks2; s1[3] *= ks3;
                 }
 
                 // Mask out-of-window / future causal / tail-padded positions
@@ -1187,6 +1415,15 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
                     w_max1 = new_m1;
                 } else {
                     corr1 = 1.0f;
+                }
+
+                if constexpr (Int8Ring) {
+                    const float vs0 = s_vsc[2u * t4];
+                    const float vs1 = s_vsc[2u * t4 + 1u];
+                    const float vs2 = s_vsc[2u * t4 + 8u];
+                    const float vs3 = s_vsc[2u * t4 + 9u];
+                    p00 *= vs0; p01 *= vs1; p02 *= vs2; p03 *= vs3;
+                    p10 *= vs0; p11 *= vs1; p12 *= vs2; p13 *= vs3;
                 }
 
                 uint32_t ah0, al0, ah1, al1, ah2, al2, ah3, al3;
@@ -1270,6 +1507,137 @@ __device__ __forceinline__ float df2_order_key_to_f32(uint64_t key) {
 
 __device__ __forceinline__ int32_t df2_order_key_to_id(uint64_t key) {
     return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFull));
+}
+
+// Zero-barrier, zero-SMEM 1-warp/head vectorized float4 GDN conv1d + SiLU + Q/K L2-norm + alpha/beta preprocess!
+// Preloads conv_w, hist, dt_bias, a_negexp BEFORE pdl_wait() to overlap with gemv_q6_gdn_inputs_fused tail!
+// 65 warps (64 heads + 1 alpha/beta) launched as 65 single-warp CTAs -> fills all 26 SMs cleanly (2-3 warps/SM),
+// eliminates all 16 __syncthreads() per Q/K head, and uses 128-bit coalesced float4 loads & stores!
+template <bool WriteHist>
+__global__ void __launch_bounds__(32)
+gdn_conv_silu_preprocess_warp_kernel(float* __restrict__ hist,
+                                     const float* __restrict__ qkv_in,
+                                     const float* __restrict__ conv_w,
+                                     float* __restrict__ qkv_out,
+                                     const float* __restrict__ alpha,
+                                     const float* __restrict__ beta_in,
+                                     const float* __restrict__ dt_bias,
+                                     const float* __restrict__ a_negexp,
+                                     float* __restrict__ gate_out,
+                                     float* __restrict__ beta_out,
+                                     uint32_t batch,
+                                     uint32_t qkv_stride,
+                                     uint32_t n_qk_heads,
+                                     uint32_t n_total_heads,
+                                     uint32_t h_v,
+                                     float eps) {
+    const uint32_t wid = blockIdx.x;
+    const uint32_t lane = threadIdx.x;  // 0..31
+
+    if (wid == n_total_heads) {
+        // Preload read-only dt_bias & a_negexp BEFORE pdl_wait() (for Qwen4 h_v == 32, 1 elem/lane!)
+        float dtb = 0.0f, aneg = 0.0f;
+        if (lane < h_v) {
+            dtb = dt_bias[lane];
+            aneg = a_negexp[lane];
+        }
+        ::extensa::pdl_wait();
+        const float* alpha_coh = ::extensa::ops::detail::pdl_coherent(alpha);
+        const float* beta_coh = ::extensa::ops::detail::pdl_coherent(beta_in);
+        if (h_v <= 32u) {
+            if (lane < h_v) {
+                for (uint32_t t = 0u; t < batch; ++t) {
+                    const size_t idx = static_cast<size_t>(t) * h_v + lane;
+                    const float a = ::extensa::ops::detail::ld_coherent_f32(alpha_coh + idx);
+                    const float b = ::extensa::ops::detail::ld_coherent_f32(beta_coh + idx);
+                    beta_out[idx] = df2_sigmoidf(b);
+                    const float v = a + dtb;
+                    const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                    gate_out[idx] = sp * aneg;
+                }
+            }
+        } else {
+            const uint32_t total_ab = batch * h_v;
+            for (uint32_t idx = lane; idx < total_ab; idx += 32u) {
+                const uint32_t hv = idx % h_v;
+                const float a = ::extensa::ops::detail::ld_coherent_f32(alpha_coh + idx);
+                const float b = ::extensa::ops::detail::ld_coherent_f32(beta_coh + idx);
+                beta_out[idx] = df2_sigmoidf(b);
+                const float v = a + dt_bias[hv];
+                const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                gate_out[idx] = sp * a_negexp[hv];
+            }
+        }
+        ::extensa::pdl_trigger();
+        return;
+    }
+
+    // 4 warp-strided channels per lane (c = wid*128 + k*32 + lane) -> 100% coalesced 128-byte qkv_in/qkv_out
+    // transactions and 4x fewer conv_w/hist sectors than lane*4! Preloaded BEFORE pdl_wait().
+    const uint32_t c0 = wid * 128u + lane;
+    const float4 cw0 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 0u) * 4u);
+    const float4 cw1 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 32u) * 4u);
+    const float4 cw2 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 64u) * 4u);
+    const float4 cw3 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 96u) * 4u);
+
+    float* hp0 = hist + static_cast<size_t>(c0 + 0u) * 3u;
+    float* hp1 = hist + static_cast<size_t>(c0 + 32u) * 3u;
+    float* hp2 = hist + static_cast<size_t>(c0 + 64u) * 3u;
+    float* hp3 = hist + static_cast<size_t>(c0 + 96u) * 3u;
+    float h0_0 = hp0[0], h0_1 = hp0[1], h0_2 = hp0[2];
+    float h1_0 = hp1[0], h1_1 = hp1[1], h1_2 = hp1[2];
+    float h2_0 = hp2[0], h2_1 = hp2[1], h2_2 = hp2[2];
+    float h3_0 = hp3[0], h3_1 = hp3[1], h3_2 = hp3[2];
+
+    const bool do_l2 = (wid < n_qk_heads);
+
+    ::extensa::pdl_wait();
+    const float* qin_coh = ::extensa::ops::detail::pdl_coherent(qkv_in);
+
+    for (uint32_t t = 0u; t < batch; ++t) {
+        const size_t off = static_cast<size_t>(t) * qkv_stride + c0;
+        const float v0 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 0u);
+        const float v1 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 32u);
+        const float v2 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 64u);
+        const float v3 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 96u);
+
+        const float s0 = fmaf(h0_0, cw0.x, fmaf(h0_1, cw0.y, fmaf(h0_2, cw0.z, v0 * cw0.w)));
+        const float s1 = fmaf(h1_0, cw1.x, fmaf(h1_1, cw1.y, fmaf(h1_2, cw1.z, v1 * cw1.w)));
+        const float s2 = fmaf(h2_0, cw2.x, fmaf(h2_1, cw2.y, fmaf(h2_2, cw2.z, v2 * cw2.w)));
+        const float s3 = fmaf(h3_0, cw3.x, fmaf(h3_1, cw3.y, fmaf(h3_2, cw3.z, v3 * cw3.w)));
+
+        float y0 = s0 * df2_sigmoidf(s0);
+        float y1 = s1 * df2_sigmoidf(s1);
+        float y2 = s2 * df2_sigmoidf(s2);
+        float y3 = s3 * df2_sigmoidf(s3);
+
+        h0_0 = h0_1; h0_1 = h0_2; h0_2 = v0;
+        h1_0 = h1_1; h1_1 = h1_2; h1_2 = v1;
+        h2_0 = h2_1; h2_1 = h2_2; h2_2 = v2;
+        h3_0 = h3_1; h3_1 = h3_2; h3_2 = v3;
+
+        if (do_l2) {
+            float sq = fmaf(y0, y0, fmaf(y1, y1, fmaf(y2, y2, y3 * y3)));
+            sq = warp_sum(sq);
+            const float inv = rsqrtf(sq + eps);
+            y0 *= inv;
+            y1 *= inv;
+            y2 *= inv;
+            y3 *= inv;
+        }
+        qkv_out[off + 0u] = y0;
+        qkv_out[off + 32u] = y1;
+        qkv_out[off + 64u] = y2;
+        qkv_out[off + 96u] = y3;
+    }
+
+    ::extensa::pdl_trigger();
+    if constexpr (WriteHist) {
+        hp0[0] = h0_0; hp0[1] = h0_1; hp0[2] = h0_2;
+        hp1[0] = h1_0; hp1[1] = h1_1; hp1[2] = h1_2;
+        hp2[0] = h2_0; hp2[1] = h2_1; hp2[2] = h2_2;
+        hp3[0] = h3_0; hp3[1] = h3_1; hp3[2] = h3_2;
+    }
 }
 
 __global__ void __launch_bounds__(128)
@@ -2091,6 +2459,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ uint32_t s_eval_p;
     __shared__ int32_t s_eval_prev;
     __shared__ uint32_t s_should_run;
+    __shared__ uint32_t s_cut_sh;
 
     ::extensa::pdl_wait();
     // Avoid copying DraftStochParams (64 B) onto every thread's local stack (qwengine 057977c!).
@@ -2115,6 +2484,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     const bool has_rp = (rep_penalty != 1.0f);
     const bool tree_mode = (tree_cfg_dev != nullptr &&
                             (tree_cfg_dev->tree_enabled != 0u || tree_cfg_dev->causal_6p2_enabled != 0u));
+    // Fast linear PCIe prefetch path: overlap slot p+1's 16 succ_cb rows with slot p's pred_cb load!
+    // Cuts 14 serial PCIe round-trips down to 7 on standard T>0 decode (identical math, 0 ULP diff).
+    const bool can_prefetch = (!tree_mode && !p0_kcand40 && !kcand32 && eff_k_p1 <= 16u);
 
     uint32_t linear_step = 0u;
     uint32_t tree_cursor = 0u;
@@ -2127,6 +2499,16 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         s_eval_p = 0u;
         s_eval_prev = s_node_tok[0];
         s_should_run = 0u;
+        s_cut_sh = 0u;
+    }
+
+    // Issue slot-0 successor loads up front in parallel with tid==0 init!
+    uint4 succ_cur = make_uint4(0u, 0u, 0u, 0u);
+    if (can_prefetch && n_pos > 0u && warp < eff_k_p1) {
+        const int32_t cid0 = cand_ids[warp];
+        const uint32_t cid0_u =
+            (cid0 >= 0 && static_cast<uint32_t>(cid0) < vocab_size) ? static_cast<uint32_t>(cid0) : 0u;
+        succ_cur = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid0_u) * 256u)[lane];
     }
     __syncthreads();
 
@@ -2183,6 +2565,14 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                                   ? eff_k
                                   : (kcand32 ? min(eff_k, 32u) : min(eff_k, 16u));
 
+        // Prefetch slot p+1's successor rows over PCIe in parallel with slot p's pred_cb row load!
+        uint4 succ_next = make_uint4(0u, 0u, 0u, 0u);
+        if (can_prefetch && p + 1u < n_pos && warp < eff_k_p1) {
+            const int32_t cid_n = cand_ids[static_cast<size_t>(p + 1u) * cand_stride + warp];
+            const uint32_t cid_nu =
+                (cid_n >= 0 && static_cast<uint32_t>(cid_n) < vocab_size) ? static_cast<uint32_t>(cid_n) : 0u;
+            succ_next = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid_nu) * 256u)[lane];
+        }
         if (tid < 256u) {
             const uint32_t prev_u =
                 (prev >= 0 && static_cast<uint32_t>(prev) < vocab_size) ? static_cast<uint32_t>(prev) : 0u;
@@ -2191,14 +2581,22 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         }
         __syncthreads();
 
-        // B2 + Wave 2: 16 warps loop over n_bi candidates (40 at p=0 under p0_kcand40, 16 at p>=1) for exact bilinear dots!
-        for (uint32_t c = warp; c < n_bi; c += 16u) {
-            const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
-            const uint32_t cid_u =
-                (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
-            const uint4 raw = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
-            const float dot = warp_sum(df2_dot8_bf16_u4(raw, s_ph, lane * 8u));
-            if (lane == 0u) s_dot[c] = dot;
+        if (can_prefetch) {
+            if (warp < n_bi) {
+                const float dot = warp_sum(df2_dot8_bf16_u4(succ_cur, s_ph, lane * 8u));
+                if (lane == 0u) s_dot[warp] = dot;
+            }
+            if (p + 1u < n_pos) succ_cur = succ_next;
+        } else {
+            // B2 + Wave 2: 16 warps loop over n_bi candidates (40 at p=0 under p0_kcand40, 16 at p>=1) for exact bilinear dots!
+            for (uint32_t c = warp; c < n_bi; c += 16u) {
+                const int32_t cid = cand_ids[static_cast<size_t>(p) * cand_stride + c];
+                const uint32_t cid_u =
+                    (cid >= 0 && static_cast<uint32_t>(cid) < vocab_size) ? static_cast<uint32_t>(cid) : 0u;
+                const uint4 raw = reinterpret_cast<const uint4*>(succ_cb + static_cast<size_t>(cid_u) * 256u)[lane];
+                const float dot = warp_sum(df2_dot8_bf16_u4(raw, s_ph, lane * 8u));
+                if (lane == 0u) s_dot[c] = dot;
+            }
         }
         __syncthreads();
 
@@ -2374,19 +2772,12 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             const float alpha_hat = fminf(0.99f, fmaxf(0.25f, 1.0f - 0.14f * H_p));
 
             if (!tree_mode) {
+                s_cut_sh = cut;
                 if (out_dists != nullptr) {
                     DraftPosDist& dist = out_dists[p];
                     dist.count = cut;
                     dist.raw_count = eff_k;
                     dist.entropy = H_p;
-                    for (uint32_t i = 0u; i < cut; ++i) {
-                        dist.ids[i] = dist_ids[i];
-                        dist.probs[i] = probs[i];
-                    }
-                    for (uint32_t i = 0u; i < eff_k; ++i) {
-                        dist.raw_ids[i] = s_cid[i];
-                        dist.raw_scores[i] = s_score[i];
-                    }
                 }
 
                 const uint32_t sample_pos = static_cast<uint32_t>(params->base_pos + 1 + static_cast<int32_t>(p));
@@ -2637,6 +3028,18 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             }
         }
         __syncthreads();
+        if (!tree_mode && out_dists != nullptr) {
+            DraftPosDist& dist = out_dists[p];
+            const uint32_t cut_v = s_cut_sh;
+            if (tid < cut_v) {
+                dist.ids[tid] = s_dist_ids[tid];
+                dist.probs[tid] = s_probs[tid];
+            }
+            if (tid < eff_k) {
+                dist.raw_ids[tid] = s_cid[tid];
+                dist.raw_scores[tid] = s_score[tid];
+            }
+        }
     }
 
     if (tid == 0u) {
@@ -2711,11 +3114,12 @@ bool bf16_to_f32_rmsnorm(const uint16_t* in_bf16,
                          uint32_t cols,
                          float eps,
                          void* stream,
-                         std::string& err) {
+                         std::string& err,
+                         uint16_t* out_norm_f16) {
     if (rows == 0u || cols == 0u) return true;
     return ::extensa::pdl_launch("bf16_to_f32_rmsnorm", err, bf16_to_f32_rmsnorm_kernel,
                                  dim3(rows), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                                 in_bf16, w_dev, out_f32, out_norm, cols, eps);
+                                 in_bf16, w_dev, out_f32, out_norm, out_norm_f16, cols, eps);
 }
 
 bool rmsnorm_rows(const float* x_dev,
@@ -2725,10 +3129,11 @@ bool rmsnorm_rows(const float* x_dev,
                   uint32_t cols,
                   float eps,
                   void* stream,
-                  std::string& err) {
+                  std::string& err,
+                  uint16_t* out_f16_dev) {
     return ::extensa::pdl_launch("rmsnorm_rows", err, rmsnorm_rows_kernel,
                                  dim3(rows), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                                 x_dev, w_dev, out_dev, cols, eps);
+                                 x_dev, w_dev, out_dev, out_f16_dev, cols, eps);
 }
 
 bool add_inplace(float* dst_dev, const float* src_dev, uint32_t count, void* stream, std::string& err) {
@@ -2745,12 +3150,13 @@ bool dyn_conv2(const float* x_dev,
                uint32_t H,
                uint32_t group,
                void* stream,
-               std::string& err) {
+               std::string& err,
+               uint16_t* out_f16_dev) {
     const uint32_t groups = H / group;
     const dim3 grid((H + 255u) / 256u, T);
     return ::extensa::pdl_launch("dyn_conv2", err, dyn_conv2_kernel,
                                  grid, dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                                 x_dev, dyn_dev, ld_dyn, base_dev, out_dev, T, H, group, groups);
+                                 x_dev, dyn_dev, ld_dyn, base_dev, out_dev, out_f16_dev, T, H, group, groups);
 }
 
 bool dyn_conv2_add_rmsnorm(const float* x_conv_dev,
@@ -2766,13 +3172,14 @@ bool dyn_conv2_add_rmsnorm(const float* x_conv_dev,
                            float eps,
                            uint32_t out_row_start,
                            void* stream,
-                           std::string& err) {
+                           std::string& err,
+                           uint16_t* xn_out_f16_dev) {
     if (T <= out_row_start || H == 0u) return true;
     const uint32_t groups = H / group;
     return ::extensa::pdl_launch("dyn_conv2_add_rmsnorm", err, dyn_conv2_add_rmsnorm_kernel,
                                  dim3(T - out_row_start), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                                 x_conv_dev, dyn_dev, ld_dyn, base_dev, resid_inout_dev, ln_w_dev, xn_out_dev,
-                                 H, group, groups, eps, out_row_start);
+                                 x_conv_dev, dyn_dev, ld_dyn, base_dev, resid_inout_dev, ln_w_dev,
+                                 xn_out_dev, xn_out_f16_dev, H, group, groups, eps, out_row_start);
 }
 
 bool qk_rope_ring_write(const float* q_in,
@@ -2846,7 +3253,8 @@ bool sliding_window_gqa(const float* q_dev,
                         float* split_scratch_dev,
                         uint32_t split_scratch_floats,
                         const uint16_t* ring_k_sc,
-                        const uint16_t* ring_v_sc) {
+                        const uint16_t* ring_v_sc,
+                        uint16_t* out_f16_dev) {
     if (head_dim != 128u) {
         err = "sliding_window_gqa currently requires head_dim == 128";
         return false;
@@ -2893,7 +3301,7 @@ bool sliding_window_gqa(const float* q_dev,
             }
             return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err, sliding_window_gqa_q4_merge_kernel,
                                          dim3(n_q, T), dim3(128u), 0, cs,
-                                         split_scratch_dev, out_dev, n_q, head_dim, n_splits,
+                                         split_scratch_dev, out_dev, out_f16_dev, n_q, head_dim, n_splits,
                                          T, pos0, pos0_dev, window, true);
         }
     }
@@ -2929,7 +3337,7 @@ bool sliding_window_gqa(const float* q_dev,
                 }
                 return ::extensa::pdl_launch("sliding_window_gqa_q4_merge", err, sliding_window_gqa_q4_merge_kernel,
                                              dim3(n_q, T), dim3(128u), 0, cs,
-                                             split_scratch_dev, out_dev, n_q, head_dim, n_splits,
+                                             split_scratch_dev, out_dev, out_f16_dev, n_q, head_dim, n_splits,
                                              T, pos0, pos0_dev, window, false);
             }
         }
@@ -2941,7 +3349,12 @@ bool sliding_window_gqa(const float* q_dev,
             sliding_window_gqa_q4_kernel<false><<<grid, 128u, 0, cs>>>(
                 q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
         }
-        return check_launch("sliding_window_gqa_q4", err);
+        if (!check_launch("sliding_window_gqa_q4", err)) return false;
+        if (out_f16_dev != nullptr && out_dev != nullptr) {
+            ::extensa::ops::detail::launch_f32_to_f16_vec(out_dev, out_f16_dev, T * n_q * head_dim, cs);
+            return check_launch("sliding_window_gqa_q4_f16", err);
+        }
+        return true;
     }
     const dim3 grid(n_q, T);
     if (use_i8) {
@@ -2951,7 +3364,12 @@ bool sliding_window_gqa(const float* q_dev,
         sliding_window_gqa_kernel<false><<<grid, 128u, 0, cs>>>(
             q_dev, ring_k, ring_v, ring_k_sc, ring_v_sc, out_dev, T, pos0, pos0_dev, window, ring_cap, causal, n_q, n_kv, head_dim);
     }
-    return check_launch("sliding_window_gqa", err);
+    if (!check_launch("sliding_window_gqa", err)) return false;
+    if (out_f16_dev != nullptr && out_dev != nullptr) {
+        ::extensa::ops::detail::launch_f32_to_f16_vec(out_dev, out_f16_dev, T * n_q * head_dim, cs);
+        return check_launch("sliding_window_gqa_f16", err);
+    }
+    return true;
 }
 
 bool topk_logprobs(const float* logits_dev,
@@ -3115,6 +3533,24 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
     }
     const uint32_t n_total_heads = qkv_stride / head_dim;
     const uint32_t n_qk_heads = 2u * h_k;
+    const bool has_branch = tree.has_branch() || (branch_split > 0u);
+    const bool conv_w_aligned16 = (reinterpret_cast<uintptr_t>(conv_w_dev) & 15u) == 0u;
+    if (!has_branch && conv_w_aligned16) {
+        if (write_hist) {
+            return ::extensa::pdl_launch("gdn_conv_silu_preprocess_warp_w", err,
+                                         gdn_conv_silu_preprocess_warp_kernel<true>,
+                                         dim3(n_total_heads + 1u), dim3(32u), 0, static_cast<cudaStream_t>(stream),
+                                         hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
+                                         alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
+                                         batch, qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
+        }
+        return ::extensa::pdl_launch("gdn_conv_silu_preprocess_warp", err,
+                                     gdn_conv_silu_preprocess_warp_kernel<false>,
+                                     dim3(n_total_heads + 1u), dim3(32u), 0, static_cast<cudaStream_t>(stream),
+                                     hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
+                                     alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
+                                     batch, qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
+    }
     return ::extensa::pdl_launch("gdn_conv_silu_preprocess_window", err, gdn_conv_silu_preprocess_window_kernel,
                                  dim3(n_total_heads + 1u), dim3(128u), 0, static_cast<cudaStream_t>(stream),
                                  hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
@@ -3234,6 +3670,1598 @@ bool topk_vals_to_logprobs(float* vals_inplace_dev,
         return false;
     }
     return true;
+}
+
+// =============================================================================
+// Blackwell / Ampere+ FP16-Activation NVFP4 DFlash2 GEMVs, Multi-Projection
+// Fusions, and Persistent 104-CTA Fused 40K Q6_32 lm_head + LSE + Top-16
+// =============================================================================
+namespace {
+
+__device__ __forceinline__ void df2_f16x2_from_e2m1x4(uint32_t w, uint32_t (&o)[4]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}"
+        : "=r"(o[0]), "=r"(o[1]), "=r"(o[2]), "=r"(o[3])
+        : "r"(w));
+#else
+    const __half2_raw h0 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>(w & 0xFFu));
+    const __half2_raw h1 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>((w >> 8) & 0xFFu));
+    const __half2_raw h2 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>((w >> 16) & 0xFFu));
+    const __half2_raw h3 = ::extensa::ops::fp4x2_e2m1_to_halfraw2(static_cast<uint8_t>(w >> 24));
+    o[0] = *reinterpret_cast<const uint32_t*>(&h0);
+    o[1] = *reinterpret_cast<const uint32_t*>(&h1);
+    o[2] = *reinterpret_cast<const uint32_t*>(&h2);
+    o[3] = *reinterpret_cast<const uint32_t*>(&h3);
+#endif
+}
+
+__device__ __forceinline__ void df2_nvfp4_mma_chunk128_f16in(
+    float (&d)[4],
+    const uint4& q0, uint16_t s0_pair,
+    const uint4& q1, uint16_t s1_pair,
+    const uint16_t* x_ptr) {
+    const __half2 s0_h2 = __half2(::extensa::ops::fp8x2_e4m3_to_halfraw2(s0_pair));
+    const __half2 s1_h2 = __half2(::extensa::ops::fp8x2_e4m3_to_halfraw2(s1_pair));
+    const uint32_t w0[4] = {q0.x, q0.y, q0.z, q0.w};
+    const uint32_t w1[4] = {q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        uint32_t a[4], b[4];
+        df2_f16x2_from_e2m1x4(w0[w], a);
+        df2_f16x2_from_e2m1x4(w1[w], b);
+        const __half2 sc0 = (w < 2) ? __low2half2(s0_h2) : __high2half2(s0_h2);
+        const __half2 sc1 = (w < 2) ? __low2half2(s1_h2) : __high2half2(s1_h2);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const __half2 ca = __hmul2(*reinterpret_cast<const __half2*>(&a[k]), sc0);
+            const __half2 cb = __hmul2(*reinterpret_cast<const __half2*>(&b[k]), sc1);
+            a[k] = *reinterpret_cast<const uint32_t*>(&ca);
+            b[k] = *reinterpret_cast<const uint32_t*>(&cb);
+        }
+        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+        if (x_ptr != nullptr) {
+            xv = ::extensa::ops::detail::ld_coherent_u4(x_ptr + w * 8u);
+        }
+        ::extensa::ops::detail::mma_m16n8k16_f16(d, a[0], b[0], a[1], b[1], xv.x, xv.y);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d, a[2], b[2], a[3], b[3], xv.z, xv.w);
+    }
+}
+
+__device__ __forceinline__ void df2_nvfp4_mma_chunk128_f32in(
+    float (&d)[4],
+    const uint4& q0, uint16_t s0_pair,
+    const uint4& q1, uint16_t s1_pair,
+    const float* x_ptr) {
+    const __half2 s0_h2 = __half2(::extensa::ops::fp8x2_e4m3_to_halfraw2(s0_pair));
+    const __half2 s1_h2 = __half2(::extensa::ops::fp8x2_e4m3_to_halfraw2(s1_pair));
+    const uint32_t w0[4] = {q0.x, q0.y, q0.z, q0.w};
+    const uint32_t w1[4] = {q1.x, q1.y, q1.z, q1.w};
+    auto cl = [](float v) -> float { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        uint32_t a[4], b[4];
+        df2_f16x2_from_e2m1x4(w0[w], a);
+        df2_f16x2_from_e2m1x4(w1[w], b);
+        const __half2 sc0 = (w < 2) ? __low2half2(s0_h2) : __high2half2(s0_h2);
+        const __half2 sc1 = (w < 2) ? __low2half2(s1_h2) : __high2half2(s1_h2);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const __half2 ca = __hmul2(*reinterpret_cast<const __half2*>(&a[k]), sc0);
+            const __half2 cb = __hmul2(*reinterpret_cast<const __half2*>(&b[k]), sc1);
+            a[k] = *reinterpret_cast<const uint32_t*>(&ca);
+            b[k] = *reinterpret_cast<const uint32_t*>(&cb);
+        }
+        uint4 xv = make_uint4(0u, 0u, 0u, 0u);
+        if (x_ptr != nullptr) {
+            const float4 f0 = ::extensa::ops::detail::ld_coherent_f4(x_ptr + w * 8u);
+            const float4 f1 = ::extensa::ops::detail::ld_coherent_f4(x_ptr + w * 8u + 4u);
+            const __half2 h0 = __floats2half2_rn(cl(f0.x), cl(f0.y));
+            const __half2 h1 = __floats2half2_rn(cl(f0.z), cl(f0.w));
+            const __half2 h2 = __floats2half2_rn(cl(f1.x), cl(f1.y));
+            const __half2 h3 = __floats2half2_rn(cl(f1.z), cl(f1.w));
+            xv = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+                            *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+        }
+        ::extensa::ops::detail::mma_m16n8k16_f16(d, a[0], b[0], a[1], b[1], xv.x, xv.y);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d, a[2], b[2], a[3], b[3], xv.z, xv.w);
+    }
+}
+
+// 1. FP16-in NVFP4 Batched GEMV (batch <= 8, cols % 128 == 0, 128-bit weight loads + PDL v2 weight preload).
+template <uint32_t Warps>
+__global__ void __launch_bounds__(Warps * 32u, (Warps == 4u) ? 8 : 4)
+df2_nvfp4_gemv_f16in_kernel(const uint8_t* __restrict__ w_data,
+                            const uint8_t* __restrict__ w_gsc,
+                            const float* __restrict__ w_rsc,
+                            const uint16_t* __restrict__ x_f16,
+                            float* __restrict__ y,
+                            uint32_t batch,
+                            uint32_t rows,
+                            uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+
+    const uint32_t row0 = blockIdx.x * 16u;
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const bool r0_ok = (r0 < rows);
+    const bool r1_ok = (r1 < rows);
+    const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
+    const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
+
+    const size_t row_d_bytes = static_cast<size_t>(cols >> 1);
+    const size_t row_s_bytes = static_cast<size_t>(cols >> 4);
+    const uint8_t* wd0 = w_data + static_cast<size_t>(r0_s) * row_d_bytes;
+    const uint8_t* wd1 = w_data + static_cast<size_t>(r1_s) * row_d_bytes;
+    const uint8_t* ws0 = w_gsc + static_cast<size_t>(r0_s) * row_s_bytes;
+    const uint8_t* ws1 = w_gsc + static_cast<size_t>(r1_s) * row_s_bytes;
+    const uint32_t n_kchunks = cols >> 7;
+
+    // PDL v2: preload chunk 0 weights + scales BEFORE pdl_wait()!
+    uint4 q0_pre = make_uint4(0u, 0u, 0u, 0u), q1_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t s0_pre = 0u, s1_pre = 0u;
+    if (warp < n_kchunks) {
+        const uint32_t c0 = (warp << 2) + t;
+        q0_pre = *reinterpret_cast<const uint4*>(wd0 + (c0 << 4));
+        q1_pre = *reinterpret_cast<const uint4*>(wd1 + (c0 << 4));
+        s0_pre = *reinterpret_cast<const uint16_t*>(ws0 + (c0 << 1));
+        s1_pre = *reinterpret_cast<const uint16_t*>(ws1 + (c0 << 1));
+    }
+    const float sc0 = (warp == 0u && r0_ok) ? w_rsc[r0_s] : 0.0f;
+    const float sc1 = (warp == 0u && r1_ok) ? w_rsc[r1_s] : 0.0f;
+
+    ::extensa::pdl_wait();
+    const uint16_t* x_coh = ::extensa::ops::detail::pdl_coherent(x_f16);
+    const uint16_t* x_g = (g < batch) ? (x_coh + static_cast<size_t>(g) * cols) : nullptr;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 q0 = q0_pre, q1 = q1_pre;
+    uint16_t s0 = s0_pre, s1 = s1_pre;
+#pragma unroll 1
+    for (uint32_t kc = warp; kc < n_kchunks; kc += Warps) {
+        const uint32_t kc_n = kc + Warps;
+        uint4 q0_n = make_uint4(0u, 0u, 0u, 0u), q1_n = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t s0_n = 0u, s1_n = 0u;
+        if (kc_n < n_kchunks) {
+            const uint32_t cn = (kc_n << 2) + t;
+            q0_n = *reinterpret_cast<const uint4*>(wd0 + (cn << 4));
+            q1_n = *reinterpret_cast<const uint4*>(wd1 + (cn << 4));
+            s0_n = *reinterpret_cast<const uint16_t*>(ws0 + (cn << 1));
+            s1_n = *reinterpret_cast<const uint16_t*>(ws1 + (cn << 1));
+        }
+        const uint32_t c = (kc << 2) + t;
+        df2_nvfp4_mma_chunk128_f16in(d, q0, s0, q1, s1, x_g ? (x_g + (c << 5)) : nullptr);
+        q0 = q0_n; q1 = q1_n; s0 = s0_n; s1 = s1_n;
+    }
+
+    __shared__ float s_red[Warps][4][32];
+#pragma unroll
+    for (uint32_t v = 0u; v < 4u; ++v) s_red[warp][v][lane] = d[v];
+    __syncthreads();
+
+    if (warp == 0u) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t ww = 0u; ww < Warps; ++ww) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) s[v] += s_red[ww][v][lane];
+        }
+        const uint32_t col0 = 2u * t;
+        const uint32_t col1 = col0 + 1u;
+        if (r0_ok) {
+            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r0] = s[0] * sc0;
+            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r0] = s[1] * sc0;
+        }
+        if (r1_ok) {
+            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r1] = s[2] * sc1;
+            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r1] = s[3] * sc1;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+// 1b. Fused conv_a/conv_f NVFP4 GEMV + pre-block dyn_conv2 -> FP16 out (16 CTAs x 8 warps = 4 groups/CTA).
+// Eliminates 10 kernel launches/round + 10x d_dyn_[:, 0..127] global write+read round-trips!
+__global__ void __launch_bounds__(256, 4)
+df2_nvfp4_conv_dyn_f16in_f16out_kernel(const uint8_t* __restrict__ w_data,
+                                       const uint8_t* __restrict__ w_gsc,
+                                       const float* __restrict__ w_rsc,
+                                       const uint16_t* __restrict__ x_f16,
+                                       const float* __restrict__ x_f32,
+                                       const float* __restrict__ base,
+                                       float* __restrict__ dyn_post_out,
+                                       uint32_t ld_dyn,
+                                       uint16_t* __restrict__ out_f16,
+                                       uint32_t batch,
+                                       uint32_t H,
+                                       uint32_t group,
+                                       uint32_t groups) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+
+    // Each CTA owns 4 contiguous groups (g0..g0+3 -> 16 rows of conv_w, 4*group = 128 channels!).
+    const uint32_t g0 = blockIdx.x * 4u;
+    const uint32_t r0 = (g < 4u) ? (g0 + g) : (groups + g0 + (g - 4u));
+    const uint32_t r1 = (g < 4u) ? (2u * groups + g0 + g) : (3u * groups + g0 + (g - 4u));
+
+    const size_t row_d_bytes = static_cast<size_t>(H >> 1);
+    const size_t row_s_bytes = static_cast<size_t>(H >> 4);
+    const uint8_t* wd0 = w_data + static_cast<size_t>(r0) * row_d_bytes;
+    const uint8_t* wd1 = w_data + static_cast<size_t>(r1) * row_d_bytes;
+    const uint8_t* ws0 = w_gsc + static_cast<size_t>(r0) * row_s_bytes;
+    const uint8_t* ws1 = w_gsc + static_cast<size_t>(r1) * row_s_bytes;
+    const uint32_t n_kchunks = H >> 7;
+
+    // Preload chunk 0 weights, row_scales, and static base_dev BEFORE pdl_wait()!
+    uint4 q0 = make_uint4(0u, 0u, 0u, 0u), q1 = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t s0 = 0u, s1 = 0u;
+    if (warp < n_kchunks) {
+        const uint32_t c0 = (warp << 2) + t;
+        q0 = *reinterpret_cast<const uint4*>(wd0 + (c0 << 4));
+        q1 = *reinterpret_cast<const uint4*>(wd1 + (c0 << 4));
+        s0 = *reinterpret_cast<const uint16_t*>(ws0 + (c0 << 1));
+        s1 = *reinterpret_cast<const uint16_t*>(ws1 + (c0 << 1));
+    }
+    const float sc0 = (warp == 0u) ? w_rsc[r0] : 0.0f;
+    const float sc1 = (warp == 0u) ? w_rsc[r1] : 0.0f;
+    const uint32_t c_loc = tid & 127u;
+    const uint32_t c_abs = g0 * group + c_loc;
+    const float b0_c = base[c_abs];
+    const float b1_c = base[H + c_abs];
+
+    ::extensa::pdl_wait();
+    const uint16_t* x_coh = ::extensa::ops::detail::pdl_coherent(x_f16);
+    const uint16_t* x_g = (g < batch) ? (x_coh + static_cast<size_t>(g) * H) : nullptr;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+    for (uint32_t kc = warp; kc < n_kchunks; kc += 8u) {
+        const uint32_t kc_n = kc + 8u;
+        uint4 q0_n = make_uint4(0u, 0u, 0u, 0u), q1_n = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t s0_n = 0u, s1_n = 0u;
+        if (kc_n < n_kchunks) {
+            const uint32_t cn = (kc_n << 2) + t;
+            q0_n = *reinterpret_cast<const uint4*>(wd0 + (cn << 4));
+            q1_n = *reinterpret_cast<const uint4*>(wd1 + (cn << 4));
+            s0_n = *reinterpret_cast<const uint16_t*>(ws0 + (cn << 1));
+            s1_n = *reinterpret_cast<const uint16_t*>(ws1 + (cn << 1));
+        }
+        const uint32_t c = (kc << 2) + t;
+        df2_nvfp4_mma_chunk128_f16in(d, q0, s0, q1, s1, x_g ? (x_g + (c << 5)) : nullptr);
+        q0 = q0_n; q1 = q1_n; s0 = s0_n; s1 = s1_n;
+    }
+
+    __shared__ float s_red[8][4][32];
+    __shared__ float s_k0[8][4];
+    __shared__ float s_k1[8][4];
+#pragma unroll
+    for (uint32_t v = 0u; v < 4u; ++v) s_red[warp][v][lane] = d[v];
+    __syncthreads();
+
+    if (warp == 0u) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t ww = 0u; ww < 8u; ++ww) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) s[v] += s_red[ww][v][lane];
+        }
+        const uint32_t col0 = 2u * t;
+        const uint32_t col1 = col0 + 1u;
+        const float v0_0 = s[0] * sc0;
+        const float v0_1 = s[1] * sc0;
+        const float v1_0 = s[2] * sc1;
+        const float v1_1 = s[3] * sc1;
+        if (g < 4u) {
+            if (col0 < batch) s_k0[col0][g] = v0_0;
+            if (col1 < batch) s_k0[col1][g] = v0_1;
+        } else {
+            if (col0 < batch) s_k1[col0][g - 4u] = v0_0;
+            if (col1 < batch) s_k1[col1][g - 4u] = v0_1;
+        }
+        // Write post-block dyn [2*groups..4*groups-1] for dyn_conv2_add_rmsnorm!
+        if (col0 < batch) dyn_post_out[static_cast<size_t>(col0) * ld_dyn + r1] = v1_0;
+        if (col1 < batch) dyn_post_out[static_cast<size_t>(col1) * ld_dyn + r1] = v1_1;
+    }
+    __syncthreads();
+
+    // Immediately compute pre-block dyn_conv2 for all 128 channels x batch tokens -> FP16 out!
+    const float* xf_coh = ::extensa::ops::detail::pdl_coherent(x_f32);
+    const uint32_t gi = c_loc / group;
+    const uint32_t t_half = tid >> 7;  // 0 or 1 -> 2 tokens concurrently across 256 threads!
+    for (uint32_t ti = t_half; ti < batch; ti += 2u) {
+        const float k0 = b0_c + s_k0[ti][gi];
+        float acc = k0 * ::extensa::ops::detail::ld_coherent_f32(xf_coh + static_cast<size_t>(ti) * H + c_abs);
+        if (ti > 0u) {
+            const float k1 = b1_c + s_k1[ti][gi];
+            acc = fmaf(k1, ::extensa::ops::detail::ld_coherent_f32(xf_coh + static_cast<size_t>(ti - 1u) * H + c_abs), acc);
+        }
+        out_f16[static_cast<size_t>(ti) * H + c_abs] = f32_to_f16_dev(acc);
+    }
+    ::extensa::pdl_trigger();
+}
+
+// 2. Fused Q + KV NVFP4 FP16-in GEMV (fuses 128 Q CTAs + 32 KV CTAs = 160 CTAs -> eliminates 5 launches/round!).
+__global__ void __launch_bounds__(128, 8)
+df2_nvfp4_qkv_fused_f16in_kernel(const uint8_t* __restrict__ q_data,
+                                 const uint8_t* __restrict__ q_gsc,
+                                 const float* __restrict__ q_rsc,
+                                 uint32_t q_rows,
+                                 const uint8_t* __restrict__ kv_data,
+                                 const uint8_t* __restrict__ kv_gsc,
+                                 const float* __restrict__ kv_rsc,
+                                 uint32_t kv_rows,
+                                 const uint16_t* __restrict__ x_f16,
+                                 float* __restrict__ q_out,
+                                 float* __restrict__ kv_out,
+                                 uint32_t batch,
+                                 uint32_t cols) {
+    const uint32_t q_blocks = (q_rows + 15u) >> 4;
+    const bool is_q = (blockIdx.x < q_blocks);
+    const uint32_t tile = is_q ? blockIdx.x : (blockIdx.x - q_blocks);
+    const uint8_t* w_data = is_q ? q_data : kv_data;
+    const uint8_t* w_gsc = is_q ? q_gsc : kv_gsc;
+    const float* w_rsc = is_q ? q_rsc : kv_rsc;
+    float* y = is_q ? q_out : kv_out;
+    const uint32_t rows = is_q ? q_rows : kv_rows;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+
+    const uint32_t row0 = tile * 16u;
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const bool r0_ok = (r0 < rows);
+    const bool r1_ok = (r1 < rows);
+    const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
+    const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
+
+    const size_t row_d_bytes = static_cast<size_t>(cols >> 1);
+    const size_t row_s_bytes = static_cast<size_t>(cols >> 4);
+    const uint8_t* wd0 = w_data + static_cast<size_t>(r0_s) * row_d_bytes;
+    const uint8_t* wd1 = w_data + static_cast<size_t>(r1_s) * row_d_bytes;
+    const uint8_t* ws0 = w_gsc + static_cast<size_t>(r0_s) * row_s_bytes;
+    const uint8_t* ws1 = w_gsc + static_cast<size_t>(r1_s) * row_s_bytes;
+    const uint32_t n_kchunks = cols >> 7;
+
+    uint4 q0_pre = make_uint4(0u, 0u, 0u, 0u), q1_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t s0_pre = 0u, s1_pre = 0u;
+    if (warp < n_kchunks) {
+        const uint32_t c0 = (warp << 2) + t;
+        q0_pre = *reinterpret_cast<const uint4*>(wd0 + (c0 << 4));
+        q1_pre = *reinterpret_cast<const uint4*>(wd1 + (c0 << 4));
+        s0_pre = *reinterpret_cast<const uint16_t*>(ws0 + (c0 << 1));
+        s1_pre = *reinterpret_cast<const uint16_t*>(ws1 + (c0 << 1));
+    }
+    const float sc0 = (warp == 0u && r0_ok) ? w_rsc[r0_s] : 0.0f;
+    const float sc1 = (warp == 0u && r1_ok) ? w_rsc[r1_s] : 0.0f;
+
+    ::extensa::pdl_wait();
+    const uint16_t* x_coh = ::extensa::ops::detail::pdl_coherent(x_f16);
+    const uint16_t* x_g = (g < batch) ? (x_coh + static_cast<size_t>(g) * cols) : nullptr;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 q0 = q0_pre, q1 = q1_pre;
+    uint16_t s0 = s0_pre, s1 = s1_pre;
+#pragma unroll 1
+    for (uint32_t kc = warp; kc < n_kchunks; kc += 4u) {
+        const uint32_t kc_n = kc + 4u;
+        uint4 q0_n = make_uint4(0u, 0u, 0u, 0u), q1_n = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t s0_n = 0u, s1_n = 0u;
+        if (kc_n < n_kchunks) {
+            const uint32_t cn = (kc_n << 2) + t;
+            q0_n = *reinterpret_cast<const uint4*>(wd0 + (cn << 4));
+            q1_n = *reinterpret_cast<const uint4*>(wd1 + (cn << 4));
+            s0_n = *reinterpret_cast<const uint16_t*>(ws0 + (cn << 1));
+            s1_n = *reinterpret_cast<const uint16_t*>(ws1 + (cn << 1));
+        }
+        const uint32_t c = (kc << 2) + t;
+        df2_nvfp4_mma_chunk128_f16in(d, q0, s0, q1, s1, x_g ? (x_g + (c << 5)) : nullptr);
+        q0 = q0_n; q1 = q1_n; s0 = s0_n; s1 = s1_n;
+    }
+
+    __shared__ float s_red[4][4][32];
+#pragma unroll
+    for (uint32_t v = 0u; v < 4u; ++v) s_red[warp][v][lane] = d[v];
+    __syncthreads();
+
+    if (warp == 0u) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t ww = 0u; ww < 4u; ++ww) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) s[v] += s_red[ww][v][lane];
+        }
+        const uint32_t col0 = 2u * t;
+        const uint32_t col1 = col0 + 1u;
+        if (r0_ok) {
+            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r0] = s[0] * sc0;
+            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r0] = s[1] * sc0;
+        }
+        if (r1_ok) {
+            if (col0 < batch) y[static_cast<size_t>(col0) * rows + r1] = s[2] * sc1;
+            if (col1 < batch) y[static_cast<size_t>(col1) * rows + r1] = s[3] * sc1;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+// 3. Fused NVFP4 Gate + Up + SwiGLU (FP16 in -> FP16 out, MMA rows 0..7 = Gate, rows 8..15 = Up, 8 CTAs/SM!).
+__global__ void __launch_bounds__(128, 8)
+df2_nvfp4_gate_up_swiglu_f16in_f16out_kernel(const uint8_t* __restrict__ g_data,
+                                             const uint8_t* __restrict__ g_gsc,
+                                             const float* __restrict__ g_rsc,
+                                             const uint8_t* __restrict__ u_data,
+                                             const uint8_t* __restrict__ u_gsc,
+                                             const float* __restrict__ u_rsc,
+                                             const uint16_t* __restrict__ x_f16,
+                                             uint16_t* __restrict__ out_f16,
+                                             uint32_t batch,
+                                             uint32_t rows,
+                                             uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+
+    const uint32_t row = blockIdx.x * 8u + g;
+    const bool row_ok = (row < rows);
+    const uint32_t row_s = row_ok ? row : (rows - 1u);
+
+    const size_t row_d_off = static_cast<size_t>(row_s) * (cols >> 1);
+    const size_t row_s_off = static_cast<size_t>(row_s) * (cols >> 4);
+    const uint8_t* gd = g_data + row_d_off;
+    const uint8_t* gs = g_gsc + row_s_off;
+    const uint8_t* ud = u_data + row_d_off;
+    const uint8_t* us = u_gsc + row_s_off;
+    const uint32_t n_kchunks = cols >> 7;
+
+    uint4 qg_pre = make_uint4(0u, 0u, 0u, 0u), qu_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t sg_pre = 0u, su_pre = 0u;
+    if (warp < n_kchunks) {
+        const uint32_t c0 = (warp << 2) + t;
+        qg_pre = *reinterpret_cast<const uint4*>(gd + (c0 << 4));
+        qu_pre = *reinterpret_cast<const uint4*>(ud + (c0 << 4));
+        sg_pre = *reinterpret_cast<const uint16_t*>(gs + (c0 << 1));
+        su_pre = *reinterpret_cast<const uint16_t*>(us + (c0 << 1));
+    }
+    const float g_sc = (warp == 0u && row_ok) ? g_rsc[row_s] : 0.0f;
+    const float u_sc = (warp == 0u && row_ok) ? u_rsc[row_s] : 0.0f;
+
+    ::extensa::pdl_wait();
+    const uint16_t* x_coh = ::extensa::ops::detail::pdl_coherent(x_f16);
+    const uint16_t* x_g = (g < batch) ? (x_coh + static_cast<size_t>(g) * cols) : nullptr;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 qg = qg_pre, qu = qu_pre;
+    uint16_t sg = sg_pre, su = su_pre;
+#pragma unroll 1
+    for (uint32_t kc = warp; kc < n_kchunks; kc += 4u) {
+        const uint32_t kc_n = kc + 4u;
+        uint4 qg_n = make_uint4(0u, 0u, 0u, 0u), qu_n = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t sg_n = 0u, su_n = 0u;
+        if (kc_n < n_kchunks) {
+            const uint32_t cn = (kc_n << 2) + t;
+            qg_n = *reinterpret_cast<const uint4*>(gd + (cn << 4));
+            qu_n = *reinterpret_cast<const uint4*>(ud + (cn << 4));
+            sg_n = *reinterpret_cast<const uint16_t*>(gs + (cn << 1));
+            su_n = *reinterpret_cast<const uint16_t*>(us + (cn << 1));
+        }
+        const uint32_t c = (kc << 2) + t;
+        df2_nvfp4_mma_chunk128_f16in(d, qg, sg, qu, su, x_g ? (x_g + (c << 5)) : nullptr);
+        qg = qg_n; qu = qu_n; sg = sg_n; su = su_n;
+    }
+
+    __shared__ float s_red[4][4][32];
+#pragma unroll
+    for (uint32_t v = 0u; v < 4u; ++v) s_red[warp][v][lane] = d[v];
+    __syncthreads();
+
+    if (warp == 0u && row_ok) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t ww = 0u; ww < 4u; ++ww) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) s[v] += s_red[ww][v][lane];
+        }
+        const uint32_t col0 = 2u * t;
+        const uint32_t col1 = col0 + 1u;
+        if (col0 < batch) {
+            const float gv = s[0] * g_sc;
+            const float uv = s[2] * u_sc;
+            out_f16[static_cast<size_t>(col0) * rows + row] = f32_to_f16_dev((gv / (1.0f + expf(-gv))) * uv);
+        }
+        if (col1 < batch) {
+            const float gv = s[1] * g_sc;
+            const float uv = s[3] * u_sc;
+            out_f16[static_cast<size_t>(col1) * rows + row] = f32_to_f16_dev((gv / (1.0f + expf(-gv))) * uv);
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+// 4. Fused Commit FC: reads directly from d_taps_ via d_commit_meta_ indirection (skips compact_taps_by_meta!).
+__global__ void __launch_bounds__(128, 6)
+df2_nvfp4_commit_fc_kernel(const uint8_t* __restrict__ w_data,
+                           const uint8_t* __restrict__ w_gsc,
+                           const float* __restrict__ w_rsc,
+                           const float* __restrict__ taps_dev,
+                           const DFlashCommitMeta* __restrict__ meta_dev,
+                           float* __restrict__ ctx_raw,
+                           uint32_t max_rows,
+                           uint32_t rows,
+                           uint32_t cols) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+
+    const uint32_t row0 = blockIdx.x * 16u;
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const bool r0_ok = (r0 < rows);
+    const bool r1_ok = (r1 < rows);
+    const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
+    const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
+
+    const size_t row_d_bytes = static_cast<size_t>(cols >> 1);
+    const size_t row_s_bytes = static_cast<size_t>(cols >> 4);
+    const uint8_t* wd0 = w_data + static_cast<size_t>(r0_s) * row_d_bytes;
+    const uint8_t* wd1 = w_data + static_cast<size_t>(r1_s) * row_d_bytes;
+    const uint8_t* ws0 = w_gsc + static_cast<size_t>(r0_s) * row_s_bytes;
+    const uint8_t* ws1 = w_gsc + static_cast<size_t>(r1_s) * row_s_bytes;
+    const uint32_t n_kchunks = cols >> 7;
+
+    uint4 q0_pre = make_uint4(0u, 0u, 0u, 0u), q1_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t s0_pre = 0u, s1_pre = 0u;
+    if (warp < n_kchunks) {
+        const uint32_t c0 = (warp << 2) + t;
+        q0_pre = *reinterpret_cast<const uint4*>(wd0 + (c0 << 4));
+        q1_pre = *reinterpret_cast<const uint4*>(wd1 + (c0 << 4));
+        s0_pre = *reinterpret_cast<const uint16_t*>(ws0 + (c0 << 1));
+        s1_pre = *reinterpret_cast<const uint16_t*>(ws1 + (c0 << 1));
+    }
+    const float sc0 = (warp == 0u && r0_ok) ? w_rsc[r0_s] : 0.0f;
+    const float sc1 = (warp == 0u && r1_ok) ? w_rsc[r1_s] : 0.0f;
+
+    ::extensa::pdl_wait();
+    const uint32_t count = min(max_rows, ::extensa::ops::detail::ld_coherent_u32(&meta_dev->count));
+    if (count == 0u) {
+        ::extensa::pdl_trigger();
+        return;
+    }
+    const float* taps_coh = ::extensa::ops::detail::pdl_coherent(taps_dev);
+    const float* x_g = nullptr;
+    if (g < count) {
+        const uint64_t packed = ::extensa::ops::detail::ld_coherent_u64(&meta_dev->path_packed);
+        const uint32_t bbs = ::extensa::ops::detail::ld_coherent_u32(&meta_dev->branch_b_start);
+        uint32_t src_r = g;
+        if (packed != 0ull) {
+            src_r = static_cast<uint32_t>((packed >> (8u * g)) & 0xFFull);
+        } else if (bbs > 0u && g > 0u) {
+            src_r = bbs + g - 1u;
+        }
+        x_g = taps_coh + static_cast<size_t>(src_r) * cols;
+    }
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 q0 = q0_pre, q1 = q1_pre;
+    uint16_t s0 = s0_pre, s1 = s1_pre;
+#pragma unroll 1
+    for (uint32_t kc = warp; kc < n_kchunks; kc += 4u) {
+        const uint32_t kc_n = kc + 4u;
+        uint4 q0_n = make_uint4(0u, 0u, 0u, 0u), q1_n = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t s0_n = 0u, s1_n = 0u;
+        if (kc_n < n_kchunks) {
+            const uint32_t cn = (kc_n << 2) + t;
+            q0_n = *reinterpret_cast<const uint4*>(wd0 + (cn << 4));
+            q1_n = *reinterpret_cast<const uint4*>(wd1 + (cn << 4));
+            s0_n = *reinterpret_cast<const uint16_t*>(ws0 + (cn << 1));
+            s1_n = *reinterpret_cast<const uint16_t*>(ws1 + (cn << 1));
+        }
+        const uint32_t c = (kc << 2) + t;
+        df2_nvfp4_mma_chunk128_f32in(d, q0, s0, q1, s1, x_g ? (x_g + (c << 5)) : nullptr);
+        q0 = q0_n; q1 = q1_n; s0 = s0_n; s1 = s1_n;
+    }
+
+    __shared__ float s_red[4][4][32];
+#pragma unroll
+    for (uint32_t v = 0u; v < 4u; ++v) s_red[warp][v][lane] = d[v];
+    __syncthreads();
+
+    if (warp == 0u) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t ww = 0u; ww < 4u; ++ww) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) s[v] += s_red[ww][v][lane];
+        }
+        const uint32_t col0 = 2u * t;
+        const uint32_t col1 = col0 + 1u;
+        if (r0_ok) {
+            if (col0 < count) ctx_raw[static_cast<size_t>(col0) * rows + r0] = s[0] * sc0;
+            if (col1 < count) ctx_raw[static_cast<size_t>(col1) * rows + r0] = s[1] * sc0;
+        }
+        if (r1_ok) {
+            if (col0 < count) ctx_raw[static_cast<size_t>(col0) * rows + r1] = s[2] * sc1;
+            if (col1 < count) ctx_raw[static_cast<size_t>(col1) * rows + r1] = s[3] * sc1;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+struct Df2Nvfp4Ptrs5 {
+    const uint8_t* data[5];
+    const uint8_t* gsc[5];
+    const float* rsc[5];
+};
+
+// 5. Fused 5-Layer Commit KV NVFP4 FP16-in GEMV (5x 32-CTA launches -> 1x 160-CTA launch!).
+__global__ void __launch_bounds__(128, 8)
+df2_nvfp4_commit_kv5_f16in_kernel(Df2Nvfp4Ptrs5 ptrs,
+                                  const uint16_t* __restrict__ ctx_f16,
+                                  float* __restrict__ kv_all_out,
+                                  const DFlashCommitMeta* __restrict__ meta_dev,
+                                  uint32_t max_rows,
+                                  uint32_t rows,
+                                  uint32_t cols) {
+    const uint32_t layer = blockIdx.y;
+    const uint32_t tile = blockIdx.x;
+    const uint8_t* w_data = ptrs.data[layer];
+    const uint8_t* w_gsc = ptrs.gsc[layer];
+    const float* w_rsc = ptrs.rsc[layer];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t t = lane & 3u;
+
+    const uint32_t row0 = tile * 16u;
+    const uint32_t r0 = row0 + g;
+    const uint32_t r1 = row0 + g + 8u;
+    const bool r0_ok = (r0 < rows);
+    const bool r1_ok = (r1 < rows);
+    const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
+    const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
+
+    const size_t row_d_bytes = static_cast<size_t>(cols >> 1);
+    const size_t row_s_bytes = static_cast<size_t>(cols >> 4);
+    const uint8_t* wd0 = w_data + static_cast<size_t>(r0_s) * row_d_bytes;
+    const uint8_t* wd1 = w_data + static_cast<size_t>(r1_s) * row_d_bytes;
+    const uint8_t* ws0 = w_gsc + static_cast<size_t>(r0_s) * row_s_bytes;
+    const uint8_t* ws1 = w_gsc + static_cast<size_t>(r1_s) * row_s_bytes;
+    const uint32_t n_kchunks = cols >> 7;
+
+    uint4 q0_pre = make_uint4(0u, 0u, 0u, 0u), q1_pre = make_uint4(0u, 0u, 0u, 0u);
+    uint16_t s0_pre = 0u, s1_pre = 0u;
+    if (warp < n_kchunks) {
+        const uint32_t c0 = (warp << 2) + t;
+        q0_pre = *reinterpret_cast<const uint4*>(wd0 + (c0 << 4));
+        q1_pre = *reinterpret_cast<const uint4*>(wd1 + (c0 << 4));
+        s0_pre = *reinterpret_cast<const uint16_t*>(ws0 + (c0 << 1));
+        s1_pre = *reinterpret_cast<const uint16_t*>(ws1 + (c0 << 1));
+    }
+    const float sc0 = (warp == 0u && r0_ok) ? w_rsc[r0_s] : 0.0f;
+    const float sc1 = (warp == 0u && r1_ok) ? w_rsc[r1_s] : 0.0f;
+
+    ::extensa::pdl_wait();
+    const uint32_t count = min(max_rows, ::extensa::ops::detail::ld_coherent_u32(&meta_dev->count));
+    if (count == 0u) {
+        ::extensa::pdl_trigger();
+        return;
+    }
+    const uint16_t* x_coh = ::extensa::ops::detail::pdl_coherent(ctx_f16);
+    const uint16_t* x_g = (g < count) ? (x_coh + static_cast<size_t>(g) * cols) : nullptr;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint4 q0 = q0_pre, q1 = q1_pre;
+    uint16_t s0 = s0_pre, s1 = s1_pre;
+#pragma unroll 1
+    for (uint32_t kc = warp; kc < n_kchunks; kc += 4u) {
+        const uint32_t kc_n = kc + 4u;
+        uint4 q0_n = make_uint4(0u, 0u, 0u, 0u), q1_n = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t s0_n = 0u, s1_n = 0u;
+        if (kc_n < n_kchunks) {
+            const uint32_t cn = (kc_n << 2) + t;
+            q0_n = *reinterpret_cast<const uint4*>(wd0 + (cn << 4));
+            q1_n = *reinterpret_cast<const uint4*>(wd1 + (cn << 4));
+            s0_n = *reinterpret_cast<const uint16_t*>(ws0 + (cn << 1));
+            s1_n = *reinterpret_cast<const uint16_t*>(ws1 + (cn << 1));
+        }
+        const uint32_t c = (kc << 2) + t;
+        df2_nvfp4_mma_chunk128_f16in(d, q0, s0, q1, s1, x_g ? (x_g + (c << 5)) : nullptr);
+        q0 = q0_n; q1 = q1_n; s0 = s0_n; s1 = s1_n;
+    }
+
+    __shared__ float s_red[4][4][32];
+#pragma unroll
+    for (uint32_t v = 0u; v < 4u; ++v) s_red[warp][v][lane] = d[v];
+    __syncthreads();
+
+    if (warp == 0u) {
+        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (uint32_t ww = 0u; ww < 4u; ++ww) {
+#pragma unroll
+            for (uint32_t v = 0u; v < 4u; ++v) s[v] += s_red[ww][v][lane];
+        }
+        float* y = kv_all_out + static_cast<size_t>(layer) * max_rows * rows;
+        const uint32_t col0 = 2u * t;
+        const uint32_t col1 = col0 + 1u;
+        if (r0_ok) {
+            if (col0 < count) y[static_cast<size_t>(col0) * rows + r0] = s[0] * sc0;
+            if (col1 < count) y[static_cast<size_t>(col1) * rows + r0] = s[1] * sc0;
+        }
+        if (r1_ok) {
+            if (col0 < count) y[static_cast<size_t>(col0) * rows + r1] = s[2] * sc1;
+            if (col1 < count) y[static_cast<size_t>(col1) * rows + r1] = s[3] * sc1;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+struct Df2CommitRingPtrs5 {
+    const float* k_norm[5];
+    uint16_t* ring_k[5];
+    uint16_t* ring_v[5];
+    uint16_t* ring_k_sc[5];
+    uint16_t* ring_v_sc[5];
+};
+
+// 6. Fused 5-Layer Commit K-RMSNorm + RoPE + KV Ring Write (5x 16-CTA launches -> 1x 80-CTA launch!).
+template <bool Int8Ring>
+__global__ void __launch_bounds__(128)
+df2_qk_rope_ring_write_commit5_kernel(const float* __restrict__ kv_all_in,
+                                      Df2CommitRingPtrs5 ptrs,
+                                      const DFlashCommitMeta* __restrict__ meta_dev,
+                                      uint32_t max_rows,
+                                      uint32_t ring_cap,
+                                      uint32_t n_kv,
+                                      uint32_t head_dim,
+                                      float eps,
+                                      double rope_theta) {
+    const uint32_t h = blockIdx.x;      // 0..n_kv-1
+    const uint32_t t = blockIdx.y;      // 0..max_rows-1
+    const uint32_t layer = blockIdx.z;  // 0..4
+    const uint32_t d = threadIdx.x;     // 0..head_dim-1
+    const uint32_t half = head_dim >> 1;
+
+    ::extensa::pdl_wait();
+    const uint32_t count = min(max_rows, ::extensa::ops::detail::ld_coherent_u32(&meta_dev->count));
+    if (t >= count) {
+        ::extensa::pdl_trigger();
+        return;
+    }
+    const int32_t pos = ::extensa::ops::detail::ld_coherent_i32(&meta_dev->pos0) + static_cast<int32_t>(t);
+    const uint32_t kv_stride = 2u * n_kv * head_dim;
+    const float* kv_coh = ::extensa::ops::detail::pdl_coherent(kv_all_in);
+    const float* kv_row = kv_coh + (static_cast<size_t>(layer) * max_rows + t) * kv_stride;
+    const float* k_src = kv_row + static_cast<size_t>(h) * head_dim;
+    const float* v_src = kv_row + static_cast<size_t>(n_kv + h) * head_dim;
+
+    const float x = ::extensa::ops::detail::ld_coherent_f32(k_src + d);
+    float sq = x * x;
+    sq = warp_sum(sq);
+    __shared__ float s_w[4];
+    __shared__ float s_buf[128];
+    if ((d & 31u) == 0u) s_w[d >> 5] = sq;
+    __syncthreads();
+    if (d < 32u) {
+        float tot = (d < (head_dim >> 5)) ? s_w[d] : 0.0f;
+        tot = warp_sum(tot);
+        if (d == 0u) s_w[0] = rsqrtf(tot / static_cast<float>(head_dim) + eps);
+    }
+    __syncthreads();
+    s_buf[d] = x * s_w[0] * ptrs.k_norm[layer][d];
+    __syncthreads();
+
+    const uint32_t pair = (d < half) ? d : (d - half);
+    float co = 0.0f, si = 0.0f;
+    if (head_dim == 128u && rope_theta == 10000000.0) {
+        if (pos >= -262144 && pos < 262144) {
+            __sincosf(static_cast<float>(pos) * kDflashRopeInvFreq128[pair], &si, &co);
+        } else {
+            const double ang = static_cast<double>(pos) * kDflashRopeInvFreq128F64[pair];
+            co = static_cast<float>(cos(ang));
+            si = static_cast<float>(sin(ang));
+        }
+    } else {
+        const double inv_f = pow(rope_theta, -static_cast<double>(2u * pair) / static_cast<double>(head_dim));
+        const double ang = static_cast<double>(pos) * inv_f;
+        co = static_cast<float>(cos(ang));
+        si = static_cast<float>(sin(ang));
+    }
+    const float x0 = s_buf[pair];
+    const float x1 = s_buf[pair + half];
+    const float y_k = (d < half) ? (x0 * co - x1 * si) : (x1 * co + x0 * si);
+
+    const uint32_t cell = static_cast<uint32_t>(pos % static_cast<int32_t>(ring_cap));
+    const size_t sc_off = static_cast<size_t>(cell) * n_kv + h;
+    const size_t dst_off = sc_off * head_dim + d;
+    const float v_val = ::extensa::ops::detail::ld_coherent_f32(v_src + d);
+
+    if constexpr (Int8Ring) {
+        float ka = fabsf(y_k);
+        float va = fabsf(v_val);
+        ka = warp_max_f(ka);
+        va = warp_max_f(va);
+        __shared__ float s_km[4];
+        __shared__ float s_vm[4];
+        if ((d & 31u) == 0u) {
+            s_km[d >> 5] = ka;
+            s_vm[d >> 5] = va;
+        }
+        __syncthreads();
+        const float k_max = fmaxf(fmaxf(s_km[0], s_km[1]), fmaxf(s_km[2], s_km[3]));
+        const float v_max = fmaxf(fmaxf(s_vm[0], s_vm[1]), fmaxf(s_vm[2], s_vm[3]));
+        const uint16_t k_sc_h = f32_to_f16_dev(k_max * (1.0f / 127.0f));
+        const uint16_t v_sc_h = f32_to_f16_dev(v_max * (1.0f / 127.0f));
+        const float k_sc = f16_to_f32_dev(k_sc_h);
+        const float v_sc = f16_to_f32_dev(v_sc_h);
+        const float k_inv = (k_sc > 0.0f) ? (1.0f / k_sc) : 0.0f;
+        const float v_inv = (v_sc > 0.0f) ? (1.0f / v_sc) : 0.0f;
+        if (d == 0u) {
+            ptrs.ring_k_sc[layer][sc_off] = k_sc_h;
+            ptrs.ring_v_sc[layer][sc_off] = v_sc_h;
+        }
+        const int32_t kq = max(-127, min(127, __float2int_rn(y_k * k_inv)));
+        const int32_t vq = max(-127, min(127, __float2int_rn(v_val * v_inv)));
+        reinterpret_cast<int8_t*>(ptrs.ring_k[layer])[dst_off] = static_cast<int8_t>(kq);
+        reinterpret_cast<int8_t*>(ptrs.ring_v[layer])[dst_off] = static_cast<int8_t>(vq);
+    } else {
+        ptrs.ring_k[layer][dst_off] = f32_to_bf16_dev(y_k);
+        ptrs.ring_v[layer][dst_off] = f32_to_bf16_dev(v_val);
+    }
+    ::extensa::pdl_trigger();
+}
+
+// -----------------------------------------------------------------------------
+// 7. Persistent 104-CTA Fused 40K Q6_32 lm_head + Supplement + Exact LSE + Top-16
+//    Supports BOTH bit-plane (Q6ScreenBlock1024Pod + Q6Lo2Block1024Pod) and plain Q6Block1024Pod!
+// -----------------------------------------------------------------------------
+struct Df2Q6ScreenBlock1024Pod {
+    uint2 hi4[64];
+    uint8_t gs[32];
+};
+static_assert(sizeof(Df2Q6ScreenBlock1024Pod) == 544);
+
+struct Df2Q6Lo2Block1024Pod {
+    uint2 lo2_pair[32];
+};
+static_assert(sizeof(Df2Q6Lo2Block1024Pod) == 256);
+
+__device__ __forceinline__ uint32_t df2_q6_bp_h2_unpack(uint32_t hi4_s, uint32_t lo2_s, __half2 sc) {
+    const uint32_t raw = (((hi4_s & 0x000F000Fu) << 2) | (lo2_s & 0x00030003u)) | 0x64006400u;
+    const __half2 h_bias = __floats2half2_rn(1056.0f, 1056.0f);
+    const __half2 h_w = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&raw), h_bias), sc);
+    return *reinterpret_cast<const uint32_t*>(&h_w);
+}
+
+__device__ __forceinline__ uint32_t df2_q6_h2_unpack(uint32_t lo_s, uint32_t hi_s, __half2 sc) {
+    const uint32_t raw = ((lo_s & 0x000F000Fu) | (hi_s & 0x00300030u)) | 0x64006400u;
+    const __half2 h_bias = __floats2half2_rn(1056.0f, 1056.0f);
+    const __half2 h_w = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&raw), h_bias), sc);
+    return *reinterpret_cast<const uint32_t*>(&h_w);
+}
+
+template <bool BitPlane>
+__device__ __forceinline__ void df2_mma_q6_chunk16(float (&d)[4],
+                                                   uint2 a0, uint32_t p0, __half2 sc0,
+                                                   uint2 a1, uint32_t p1, __half2 sc1,
+                                                   uint4 xv0, uint4 xv1) {
+    if constexpr (BitPlane) {
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_bp_h2_unpack(a0.x,       p0,       sc0),
+            df2_q6_bp_h2_unpack(a1.x,       p1,       sc1),
+            df2_q6_bp_h2_unpack(a0.x >> 4,  p0 >> 2,  sc0),
+            df2_q6_bp_h2_unpack(a1.x >> 4,  p1 >> 2,  sc1),
+            xv0.x, xv0.y);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_bp_h2_unpack(a0.x >> 8,  p0 >> 4,  sc0),
+            df2_q6_bp_h2_unpack(a1.x >> 8,  p1 >> 4,  sc1),
+            df2_q6_bp_h2_unpack(a0.x >> 12, p0 >> 6,  sc0),
+            df2_q6_bp_h2_unpack(a1.x >> 12, p1 >> 6,  sc1),
+            xv0.z, xv0.w);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_bp_h2_unpack(a0.y,       p0 >> 8,  sc0),
+            df2_q6_bp_h2_unpack(a1.y,       p1 >> 8,  sc1),
+            df2_q6_bp_h2_unpack(a0.y >> 4,  p0 >> 10, sc0),
+            df2_q6_bp_h2_unpack(a1.y >> 4,  p1 >> 10, sc1),
+            xv1.x, xv1.y);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_bp_h2_unpack(a0.y >> 8,  p0 >> 12, sc0),
+            df2_q6_bp_h2_unpack(a1.y >> 8,  p1 >> 12, sc1),
+            df2_q6_bp_h2_unpack(a0.y >> 12, p0 >> 14, sc0),
+            df2_q6_bp_h2_unpack(a1.y >> 12, p1 >> 14, sc1),
+            xv1.z, xv1.w);
+    } else {
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_h2_unpack(a0.x,       p0 << 4,  sc0),
+            df2_q6_h2_unpack(a1.x,       p1 << 4,  sc1),
+            df2_q6_h2_unpack(a0.x >> 4,  p0 << 2,  sc0),
+            df2_q6_h2_unpack(a1.x >> 4,  p1 << 2,  sc1),
+            xv0.x, xv0.y);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_h2_unpack(a0.x >> 8,  p0,       sc0),
+            df2_q6_h2_unpack(a1.x >> 8,  p1,       sc1),
+            df2_q6_h2_unpack(a0.x >> 12, p0 >> 2,  sc0),
+            df2_q6_h2_unpack(a1.x >> 12, p1 >> 2,  sc1),
+            xv0.z, xv0.w);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_h2_unpack(a0.y,       p0 >> 4,  sc0),
+            df2_q6_h2_unpack(a1.y,       p1 >> 4,  sc1),
+            df2_q6_h2_unpack(a0.y >> 4,  p0 >> 6,  sc0),
+            df2_q6_h2_unpack(a1.y >> 4,  p1 >> 6,  sc1),
+            xv1.x, xv1.y);
+        ::extensa::ops::detail::mma_m16n8k16_f16(d,
+            df2_q6_h2_unpack(a0.y >> 8,  p0 >> 8,  sc0),
+            df2_q6_h2_unpack(a1.y >> 8,  p1 >> 8,  sc1),
+            df2_q6_h2_unpack(a0.y >> 12, p0 >> 10, sc0),
+            df2_q6_h2_unpack(a1.y >> 12, p1 >> 10, sc1),
+            xv1.z, xv1.w);
+    }
+}
+
+__device__ __forceinline__ uint64_t df2_hw16_bitonic_sort_asc(uint64_t v, uint32_t hl) {
+#pragma unroll
+    for (uint32_t k = 2u; k <= 16u; k <<= 1) {
+        const bool dir_asc = ((hl & k) == 0u);
+#pragma unroll
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+            const uint64_t o = __shfl_xor_sync(0xffffffffu, v, static_cast<int>(j), 32);
+            const bool is_lo = ((hl & j) == 0u);
+            const bool want_min = (is_lo == dir_asc);
+            v = want_min ? ((v < o) ? v : o) : ((v > o) ? v : o);
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint64_t df2_hw16_bitonic_merge_desc(uint64_t v, uint32_t hl) {
+#pragma unroll
+    for (uint32_t j = 8u; j > 0u; j >>= 1) {
+        const uint64_t o = __shfl_xor_sync(0xffffffffu, v, static_cast<int>(j), 32);
+        const bool is_lo = ((hl & j) == 0u);
+        v = is_lo ? ((v > o) ? v : o) : ((v < o) ? v : o);
+    }
+    return v;
+}
+
+// Warp-convergent 16-lane half-warp register Top-16 merge (0 SMEM, skips sort in 2 insts when <= thresh!).
+__device__ __forceinline__ void df2_hw16_topk_merge(uint64_t& top_desc, uint64_t cand, uint32_t hl, uint32_t hb) {
+    const uint64_t thresh = __shfl_sync(0xffffffffu, top_desc, static_cast<int>(((hb & 1u) << 4) | 15u), 32);
+    if (__any_sync(0xffffffffu, cand > thresh)) {
+        const uint64_t cand_asc = df2_hw16_bitonic_sort_asc(cand, hl);
+        const uint64_t merged = (top_desc > cand_asc) ? top_desc : cand_asc;
+        top_desc = df2_hw16_bitonic_merge_desc(merged, hl);
+    }
+}
+
+constexpr uint32_t kDf2LmheadNumCtas = 104u;
+
+struct Df2LmheadStage {
+    uint2 gs0, gs1;
+    uint2 pr0[2], pr1[2];
+    uint2 a0[2], a1[2];
+    uint2 b0[2], b1[2];
+};
+
+template <bool BitPlane>
+__device__ __forceinline__ void df2_lmhead_load_stage(Df2LmheadStage& s,
+                                                      const Df2Q6ScreenBlock1024Pod* p0_base,
+                                                      const Df2Q6Lo2Block1024Pod* p1_base,
+                                                      const ::extensa::ops::detail::Q6Block1024Pod* plain_base,
+                                                      uint32_t r0_s, uint32_t r1_s, uint32_t blk, uint32_t nblk,
+                                                      uint32_t warp, uint32_t c) {
+    const uint8_t* gs0_ptr;
+    const uint8_t* gs1_ptr;
+    const uint2* a0_ptr;
+    const uint2* a1_ptr;
+    const uint2* pr0_ptr;
+    const uint2* pr1_ptr;
+    if constexpr (BitPlane) {
+        const Df2Q6ScreenBlock1024Pod* bp0 = p0_base + static_cast<size_t>(r0_s) * nblk + blk;
+        const Df2Q6ScreenBlock1024Pod* bp1 = p0_base + static_cast<size_t>(r1_s) * nblk + blk;
+        const Df2Q6Lo2Block1024Pod* lp0 = p1_base + static_cast<size_t>(r0_s) * nblk + blk;
+        const Df2Q6Lo2Block1024Pod* lp1 = p1_base + static_cast<size_t>(r1_s) * nblk + blk;
+        gs0_ptr = bp0->gs; gs1_ptr = bp1->gs;
+        a0_ptr = bp0->hi4; a1_ptr = bp1->hi4;
+        pr0_ptr = lp0->lo2_pair; pr1_ptr = lp1->lo2_pair;
+    } else {
+        const auto* bp0 = plain_base + static_cast<size_t>(r0_s) * nblk + blk;
+        const auto* bp1 = plain_base + static_cast<size_t>(r1_s) * nblk + blk;
+        gs0_ptr = bp0->gs; gs1_ptr = bp1->gs;
+        a0_ptr = bp0->lo; a1_ptr = bp1->lo;
+        pr0_ptr = bp0->hi_pair; pr1_ptr = bp1->hi_pair;
+    }
+    s.gs0 = reinterpret_cast<const uint2*>(gs0_ptr)[c];
+    s.gs1 = reinterpret_cast<const uint2*>(gs1_ptr)[c];
+#pragma unroll
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const uint32_t p = warp + 4u * i;
+        s.pr0[i] = pr0_ptr[p * 4u + c];
+        s.pr1[i] = pr1_ptr[p * 4u + c];
+        s.a0[i] = a0_ptr[p * 8u + c];
+        s.a1[i] = a1_ptr[p * 8u + c];
+        s.b0[i] = a0_ptr[p * 8u + 4u + c];
+        s.b1[i] = a1_ptr[p * 8u + 4u + c];
+    }
+}
+
+__device__ __forceinline__ void df2_lmhead_resolve_tile(uint32_t tile,
+                                                        uint32_t n_main_tiles,
+                                                        uint32_t eff_vocab,
+                                                        uint32_t total_rows,
+                                                        uint32_t n_supp,
+                                                        const int32_t* __restrict__ supp_ids,
+                                                        uint32_t g,
+                                                        int32_t& id0, int32_t& id1,
+                                                        bool& r0_ok, bool& r1_ok,
+                                                        uint32_t& r0_s, uint32_t& r1_s) {
+    id0 = -1; id1 = -1;
+    r0_ok = false; r1_ok = false;
+    if (tile < n_main_tiles) {
+        const uint32_t row0 = tile * 16u;
+        const uint32_t r0 = row0 + g;
+        const uint32_t r1 = row0 + g + 8u;
+        r0_ok = (r0 < eff_vocab);
+        r1_ok = (r1 < eff_vocab);
+        id0 = r0_ok ? static_cast<int32_t>(r0) : -1;
+        id1 = r1_ok ? static_cast<int32_t>(r1) : -1;
+    } else {
+        const uint32_t s0 = (tile - n_main_tiles) * 16u;
+        const uint32_t i0 = s0 + g;
+        const uint32_t i1 = s0 + g + 8u;
+        if (i0 < n_supp) {
+            const int32_t sid = supp_ids[i0];
+            if (sid >= static_cast<int32_t>(eff_vocab) && static_cast<uint32_t>(sid) < total_rows) {
+                id0 = sid;
+                r0_ok = true;
+            }
+        }
+        if (i1 < n_supp) {
+            const int32_t sid = supp_ids[i1];
+            if (sid >= static_cast<int32_t>(eff_vocab) && static_cast<uint32_t>(sid) < total_rows) {
+                id1 = sid;
+                r1_ok = true;
+            }
+        }
+    }
+    r0_s = r0_ok ? static_cast<uint32_t>(id0) : 0u;
+    r1_s = r1_ok ? static_cast<uint32_t>(id1) : 0u;
+}
+
+template <bool BitPlane>
+__global__ void __launch_bounds__(128, 4)
+df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
+                              const float* __restrict__ r_scales,
+                              uint32_t total_rows,
+                              uint32_t eff_vocab,
+                              const int32_t* __restrict__ supp_ids,
+                              const uint32_t* __restrict__ supp_count_dev,
+                              uint32_t max_supp,
+                              const uint16_t* __restrict__ x_f16,
+                              uint32_t batch,
+                              uint32_t cols,
+                              float* __restrict__ scratch) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = col0 + 1u;
+    const uint32_t hb = tid >> 4;    // 0..7 -> batch index
+    const uint32_t hl = tid & 15u;   // 0..15 -> tile row / top-16 slot
+    const uint32_t nblk = cols >> 10;
+
+    const auto* p0_base = reinterpret_cast<const Df2Q6ScreenBlock1024Pod*>(blocks);
+    const auto* p1_base = reinterpret_cast<const Df2Q6Lo2Block1024Pod*>(
+        blocks + static_cast<size_t>(total_rows) * nblk * 544ull);
+    const auto* plain_base = reinterpret_cast<const ::extensa::ops::detail::Q6Block1024Pod*>(blocks);
+
+    const uint32_t n_main_tiles = (eff_vocab + 15u) >> 4;
+
+    // 2-stage register pipeline prologue: preload static tile-0 blk-0 weights BEFORE pdl_wait()!
+    Df2LmheadStage stage{};
+    if (blockIdx.x < n_main_tiles) {
+        const uint32_t row0 = blockIdx.x * 16u;
+        const uint32_t r0_s = (row0 + g < eff_vocab) ? (row0 + g) : 0u;
+        const uint32_t r1_s = (row0 + g + 8u < eff_vocab) ? (row0 + g + 8u) : 0u;
+        df2_lmhead_load_stage<BitPlane>(stage, p0_base, p1_base, plain_base, r0_s, r1_s, 0u, nblk, warp, c);
+    }
+
+    ::extensa::pdl_wait();
+    const uint16_t* x_coh = ::extensa::ops::detail::pdl_coherent(x_f16);
+    const uint32_t n_supp = (supp_ids != nullptr && supp_count_dev != nullptr && max_supp > 0u)
+                                ? min(max_supp, ::extensa::ops::detail::ld_coherent_u32(supp_count_dev))
+                                : 0u;
+    const uint32_t n_supp_tiles = (n_supp + 15u) >> 4;
+    const uint32_t total_tiles = n_main_tiles + n_supp_tiles;
+
+    // Handle edge case where blockIdx.x >= n_main_tiles but < total_tiles (never true for 40K vocab).
+    if (blockIdx.x >= n_main_tiles && blockIdx.x < total_tiles) {
+        int32_t id0, id1; bool r0_ok, r1_ok; uint32_t r0_s, r1_s;
+        df2_lmhead_resolve_tile(blockIdx.x, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, g,
+                                id0, id1, r0_ok, r1_ok, r0_s, r1_s);
+        df2_lmhead_load_stage<BitPlane>(stage, p0_base, p1_base, plain_base, r0_s, r1_s, 0u, nblk, warp, c);
+    }
+
+    __shared__ float s_red[2][4][16][8];
+    __shared__ int32_t s_tid_buf[2][16];
+    __shared__ float s_tsc_buf[2][16];
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    uint64_t top_key = 0ull;
+    float lse_max_l2 = -FLT_MAX;
+    float lse_sum = 0.0f;
+    uint32_t buf = 0u;
+
+    int32_t cur_id0 = -1, cur_id1 = -1;
+    bool cur_r0_ok = false, cur_r1_ok = false;
+    uint32_t cur_r0_s = 0u, cur_r1_s = 0u;
+    if (blockIdx.x < total_tiles) {
+        df2_lmhead_resolve_tile(blockIdx.x, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, g,
+                                cur_id0, cur_id1, cur_r0_ok, cur_r1_ok, cur_r0_s, cur_r1_s);
+    }
+
+    for (uint32_t tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
+        const uint32_t next_tile = tile + gridDim.x;
+        int32_t nxt_id0 = -1, nxt_id1 = -1;
+        bool nxt_r0_ok = false, nxt_r1_ok = false;
+        uint32_t nxt_r0_s = 0u, nxt_r1_s = 0u;
+        if (next_tile < total_tiles) {
+            df2_lmhead_resolve_tile(next_tile, n_main_tiles, eff_vocab, total_rows, n_supp, supp_ids, g,
+                                    nxt_id0, nxt_id1, nxt_r0_ok, nxt_r1_ok, nxt_r0_s, nxt_r1_s);
+        }
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t blk = 0u; blk < nblk; ++blk) {
+            // Issue NEXT stage's Q6 weight loads BEFORE current stage's MMAs (hides DRAM behind MMA + epilogue!)
+            Df2LmheadStage next_st{};
+            const bool has_next_blk = (blk + 1u < nblk);
+            if (has_next_blk) {
+                df2_lmhead_load_stage<BitPlane>(next_st, p0_base, p1_base, plain_base,
+                                                cur_r0_s, cur_r1_s, blk + 1u, nblk, warp, c);
+            } else if (next_tile < total_tiles) {
+                df2_lmhead_load_stage<BitPlane>(next_st, p0_base, p1_base, plain_base,
+                                                nxt_r0_s, nxt_r1_s, 0u, nblk, warp, c);
+            }
+
+#pragma unroll
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                const uint32_t p = warp + 4u * i;
+                const uint32_t src_lane = (g << 2) | (p >> 1);
+                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? stage.gs0.y : stage.gs0.x, src_lane);
+                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? stage.gs1.y : stage.gs1.x, src_lane);
+                {
+                    uint4 xv0 = make_uint4(0u, 0u, 0u, 0u), xv1 = make_uint4(0u, 0u, 0u, 0u);
+                    if (g < batch) {
+                        const uint16_t* xp = x_coh + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u;
+                        xv0 = ::extensa::ops::detail::ld_coherent_u4(xp);
+                        xv1 = ::extensa::ops::detail::ld_coherent_u4(xp + 8u);
+                    }
+                    const uint32_t sh = (c >> 1) * 8u;
+                    const __half2 sc0 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    df2_mma_q6_chunk16<BitPlane>(d, stage.a0[i], stage.pr0[i].x, sc0, stage.a1[i], stage.pr1[i].x, sc1, xv0, xv1);
+                }
+                {
+                    uint4 xv0 = make_uint4(0u, 0u, 0u, 0u), xv1 = make_uint4(0u, 0u, 0u, 0u);
+                    if (g < batch) {
+                        const uint16_t* xp = x_coh + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u;
+                        xv0 = ::extensa::ops::detail::ld_coherent_u4(xp);
+                        xv1 = ::extensa::ops::detail::ld_coherent_u4(xp + 8u);
+                    }
+                    const uint32_t sh = (2u + (c >> 1)) * 8u;
+                    const __half2 sc0 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    df2_mma_q6_chunk16<BitPlane>(d, stage.b0[i], stage.pr0[i].y, sc0, stage.b1[i], stage.pr1[i].y, sc1, xv0, xv1);
+                }
+            }
+            stage = next_st;
+        }
+
+        s_red[buf][warp][g][col0] = d[0];
+        s_red[buf][warp][g][col1] = d[1];
+        s_red[buf][warp][g + 8u][col0] = d[2];
+        s_red[buf][warp][g + 8u][col1] = d[3];
+        if (warp == 0u && c == 0u) {
+            s_tid_buf[buf][g] = cur_id0;
+            s_tsc_buf[buf][g] = cur_r0_ok ? r_scales[cur_r0_s] : 0.0f;
+            s_tid_buf[buf][g + 8u] = cur_id1;
+            s_tsc_buf[buf][g + 8u] = cur_r1_ok ? r_scales[cur_r1_s] : 0.0f;
+        }
+        __syncthreads();
+
+        // 8 half-warps = 8 batch rows x 16 tile elements: exact exp2f online LSE + register top-16 merge!
+        uint64_t new_key = 0ull;
+        const int32_t r_id = s_tid_buf[buf][hl];
+        if (hb < batch && r_id >= 0) {
+            const float val = (s_red[buf][0][hl][hb] + s_red[buf][1][hl][hb] +
+                               s_red[buf][2][hl][hb] + s_red[buf][3][hl][hb]) * s_tsc_buf[buf][hl];
+            const float v_l2 = val * kLog2e;
+            if (lse_sum == 0.0f) {
+                lse_max_l2 = v_l2;
+                lse_sum = 1.0f;
+            } else if (v_l2 > lse_max_l2) {
+                lse_sum = lse_sum * exp2f(lse_max_l2 - v_l2) + 1.0f;
+                lse_max_l2 = v_l2;
+            } else {
+                lse_sum += exp2f(v_l2 - lse_max_l2);
+            }
+            new_key = ::extensa::ops::detail::q6_lmhead_order_key(val, static_cast<uint32_t>(r_id));
+        }
+        df2_hw16_topk_merge(top_key, new_key, hl, hb);
+        buf ^= 1u;
+
+        cur_id0 = nxt_id0; cur_id1 = nxt_id1;
+        cur_r0_ok = nxt_r0_ok; cur_r1_ok = nxt_r1_ok;
+        cur_r0_s = nxt_r0_s; cur_r1_s = nxt_r1_s;
+    }
+
+    // Reduce (lse_max_l2, lse_sum) across 16 lanes of half-warp hb (4 shuffles, warp-convergent!)
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) {
+        const float o_max = __shfl_xor_sync(0xffffffffu, lse_max_l2, off, 32);
+        const float o_sum = __shfl_xor_sync(0xffffffffu, lse_sum, off, 32);
+        if (o_sum > 0.0f) {
+            if (lse_sum == 0.0f) {
+                lse_max_l2 = o_max;
+                lse_sum = o_sum;
+            } else {
+                const float nm = fmaxf(lse_max_l2, o_max);
+                lse_sum = lse_sum * exp2f(lse_max_l2 - nm) + o_sum * exp2f(o_max - nm);
+                lse_max_l2 = nm;
+            }
+        }
+    }
+
+    const uint32_t num_ctas = gridDim.x;
+    auto* cta_keys = reinterpret_cast<uint64_t*>(scratch);
+    float* cta_max = reinterpret_cast<float*>(cta_keys + static_cast<size_t>(batch) * num_ctas * 16u);
+    float* cta_sum = cta_max + static_cast<size_t>(batch) * num_ctas;
+    if (hb < batch) {
+        cta_keys[(static_cast<size_t>(hb) * num_ctas + blockIdx.x) * 16u + hl] = top_key;
+        if (hl == 0u) {
+            cta_max[static_cast<size_t>(hb) * num_ctas + blockIdx.x] = lse_max_l2;
+            cta_sum[static_cast<size_t>(hb) * num_ctas + blockIdx.x] = lse_sum;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+// Stage 2: Grid (batch), Block 128 (~3 us). Exact global LSE + Top-16 merge across 104 CTAs!
+__global__ void __launch_bounds__(128)
+df2_lmhead_topk_lse_finalize_kernel(const float* __restrict__ scratch,
+                                    uint32_t batch,
+                                    uint32_t num_ctas,
+                                    uint32_t top_k,
+                                    int32_t* __restrict__ out_ids,
+                                    float* __restrict__ out_lp,
+                                    float* __restrict__ out_lse) {
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t hb = tid >> 4;
+    const uint32_t hl = tid & 15u;
+
+    ::extensa::pdl_wait();
+    const float* sc_coh = ::extensa::ops::detail::pdl_coherent(scratch);
+    const auto* cta_keys = reinterpret_cast<const uint64_t*>(sc_coh);
+    const float* cta_max = reinterpret_cast<const float*>(cta_keys + static_cast<size_t>(batch) * num_ctas * 16u);
+    const float* cta_sum = cta_max + static_cast<size_t>(batch) * num_ctas;
+
+    // 1. Exact global LogSumExp across all num_ctas partials (cta_max stored in log2 domain!)
+    const float* bm = cta_max + static_cast<size_t>(b) * num_ctas;
+    const float* bs = cta_sum + static_cast<size_t>(b) * num_ctas;
+    float mx = -FLT_MAX;
+    for (uint32_t c = tid; c < num_ctas; c += 128u) {
+        const float cs = ::extensa::ops::detail::ld_coherent_f32(bs + c);
+        if (cs > 0.0f) mx = fmaxf(mx, ::extensa::ops::detail::ld_coherent_f32(bm + c));
+    }
+    mx = warp_max_f(mx);
+    __shared__ float s_w[4];
+    if (lane == 0u) s_w[warp] = mx;
+    __syncthreads();
+    const float g_max_l2 = fmaxf(fmaxf(s_w[0], s_w[1]), fmaxf(s_w[2], s_w[3]));
+
+    float sum = 0.0f;
+    for (uint32_t c = tid; c < num_ctas; c += 128u) {
+        const float cs = ::extensa::ops::detail::ld_coherent_f32(bs + c);
+        if (cs > 0.0f) {
+            const float cm = ::extensa::ops::detail::ld_coherent_f32(bm + c);
+            sum += cs * exp2f(cm - g_max_l2);
+        }
+    }
+    sum = warp_sum(sum);
+    if (lane == 0u) s_w[warp] = sum;
+    __syncthreads();
+    const float g_sum = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+    const float lse = (g_sum > 0.0f) ? (g_max_l2 * 0.6931471805599453f + logf(g_sum)) : 0.0f;
+    if (tid == 0u && out_lse != nullptr) out_lse[b] = lse;
+
+    // 2. Half-warp strided register top-16 merge over all num_ctas, then 128-key SMEM bitonic sort!
+    const uint64_t* row_keys = cta_keys + static_cast<size_t>(b) * num_ctas * 16u;
+    uint64_t top_key = 0ull;
+    for (uint32_t c = hb; c < num_ctas; c += 8u) {
+        const uint64_t k = ::extensa::ops::detail::ld_coherent_u64(row_keys + c * 16u + hl);
+        df2_hw16_topk_merge(top_key, k, hl, hb);
+    }
+
+    __shared__ uint64_t s_keys[128];
+    s_keys[tid] = top_key;
+    __syncthreads();
+    ::extensa::ops::detail::bitonic_sort_128_desc_128t(s_keys, tid);
+
+    if (tid < top_k) {
+        const uint64_t k = s_keys[tid];
+        if (k != 0ull) {
+            out_ids[static_cast<size_t>(b) * top_k + tid] = ::extensa::ops::detail::q6_lmhead_key_to_id(k);
+            out_lp[static_cast<size_t>(b) * top_k + tid] = ::extensa::ops::detail::q6_lmhead_key_to_f32(k) - lse;
+        } else {
+            out_ids[static_cast<size_t>(b) * top_k + tid] = -1;
+            out_lp[static_cast<size_t>(b) * top_k + tid] = -FLT_MAX;
+        }
+    }
+    ::extensa::pdl_trigger();
+}
+
+}  // namespace
+
+bool df2_fast_tc_supported() {
+    static int s_cc_major = -1;
+    if (s_cc_major < 0) {
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            s_cc_major = maj;
+        } else {
+            s_cc_major = 0;
+        }
+    }
+    return s_cc_major >= 8;
+}
+
+bool df2_nvfp4_gemv_f16in(const ops::Nvfp4Matrix& w,
+                          const uint16_t* x_f16_dev,
+                          float* y_dev,
+                          uint32_t batch,
+                          void* stream,
+                          std::string& err) {
+    if (batch == 0u || w.rows == 0u) return true;
+    if (batch > 8u || (w.cols & 127u) != 0u) {
+        err = "df2_nvfp4_gemv_f16in requires 1 <= batch <= 8 and cols % 128 == 0";
+        return false;
+    }
+    const uint32_t grid = (w.rows + 15u) >> 4;
+    const uint32_t n_kchunks = w.cols >> 7;
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (w.rows <= 512u && n_kchunks >= 8u) {
+        return ::extensa::pdl_launch("df2_nvfp4_gemv_f16in_w8", err, df2_nvfp4_gemv_f16in_kernel<8u>,
+                                     dim3(grid), dim3(256u), 0, cs,
+                                     w.data, w.group_scales, w.row_scales, x_f16_dev, y_dev, batch, w.rows, w.cols);
+    }
+    return ::extensa::pdl_launch("df2_nvfp4_gemv_f16in_w4", err, df2_nvfp4_gemv_f16in_kernel<4u>,
+                                 dim3(grid), dim3(128u), 0, cs,
+                                 w.data, w.group_scales, w.row_scales, x_f16_dev, y_dev, batch, w.rows, w.cols);
+}
+
+bool df2_nvfp4_conv_dyn_f16in_f16out(const ops::Nvfp4Matrix& conv_w,
+                                     const uint16_t* x_f16_dev,
+                                     const float* x_f32_dev,
+                                     const float* base_dev,
+                                     float* dyn_post_out_dev,
+                                     uint32_t ld_dyn,
+                                     uint16_t* out_f16_dev,
+                                     uint32_t batch,
+                                     uint32_t H,
+                                     uint32_t group,
+                                     void* stream,
+                                     std::string& err) {
+    if (batch == 0u || H == 0u) return true;
+    const uint32_t groups = H / group;
+    if (batch > 8u || (H & 127u) != 0u || group != 32u || (groups & 3u) != 0u ||
+        conv_w.rows != 4u * groups || conv_w.cols != H) {
+        err = "df2_nvfp4_conv_dyn_f16in_f16out: unsupported shape";
+        return false;
+    }
+    return ::extensa::pdl_launch("df2_nvfp4_conv_dyn_f16in_f16out", err, df2_nvfp4_conv_dyn_f16in_f16out_kernel,
+                                 dim3(groups >> 2), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                                 conv_w.data, conv_w.group_scales, conv_w.row_scales,
+                                 x_f16_dev, x_f32_dev, base_dev, dyn_post_out_dev, ld_dyn, out_f16_dev,
+                                 batch, H, group, groups);
+}
+
+bool df2_nvfp4_qkv_fused_f16in(const ops::Nvfp4Matrix& q_w,
+                               const ops::Nvfp4Matrix& kv_w,
+                               const uint16_t* x_f16_dev,
+                               float* q_out_dev,
+                               float* kv_out_dev,
+                               uint32_t batch,
+                               void* stream,
+                               std::string& err) {
+    if (batch == 0u) return true;
+    if (batch > 8u || q_w.cols != kv_w.cols || (q_w.cols & 127u) != 0u) {
+        err = "df2_nvfp4_qkv_fused_f16in requires 1 <= batch <= 8 and matching cols % 128 == 0";
+        return false;
+    }
+    const uint32_t grid = ((q_w.rows + 15u) >> 4) + ((kv_w.rows + 15u) >> 4);
+    return ::extensa::pdl_launch("df2_nvfp4_qkv_fused_f16in", err, df2_nvfp4_qkv_fused_f16in_kernel,
+                                 dim3(grid), dim3(128u), 0, static_cast<cudaStream_t>(stream),
+                                 q_w.data, q_w.group_scales, q_w.row_scales, q_w.rows,
+                                 kv_w.data, kv_w.group_scales, kv_w.row_scales, kv_w.rows,
+                                 x_f16_dev, q_out_dev, kv_out_dev, batch, q_w.cols);
+}
+
+bool df2_nvfp4_gate_up_swiglu_f16in_f16out(const ops::Nvfp4Matrix& gate_w,
+                                           const ops::Nvfp4Matrix& up_w,
+                                           const uint16_t* x_f16_dev,
+                                           uint16_t* out_f16_dev,
+                                           uint32_t batch,
+                                           void* stream,
+                                           std::string& err) {
+    if (batch == 0u || gate_w.rows == 0u) return true;
+    if (batch > 8u || gate_w.rows != up_w.rows || gate_w.cols != up_w.cols || (gate_w.cols & 127u) != 0u) {
+        err = "df2_nvfp4_gate_up_swiglu_f16in_f16out requires 1 <= batch <= 8 and matching cols % 128 == 0";
+        return false;
+    }
+    const uint32_t grid = (gate_w.rows + 7u) >> 3;
+    return ::extensa::pdl_launch("df2_nvfp4_gate_up_swiglu_f16in_f16out", err,
+                                 df2_nvfp4_gate_up_swiglu_f16in_f16out_kernel,
+                                 dim3(grid), dim3(128u), 0, static_cast<cudaStream_t>(stream),
+                                 gate_w.data, gate_w.group_scales, gate_w.row_scales,
+                                 up_w.data, up_w.group_scales, up_w.row_scales,
+                                 x_f16_dev, out_f16_dev, batch, gate_w.rows, gate_w.cols);
+}
+
+bool df2_nvfp4_commit_fc(const ops::Nvfp4Matrix& fc_w,
+                         const float* taps_dev,
+                         const DFlashCommitMeta* meta_dev,
+                         float* ctx_raw_dev,
+                         uint32_t max_rows,
+                         void* stream,
+                         std::string& err) {
+    if (max_rows == 0u || fc_w.rows == 0u) return true;
+    if (max_rows > 8u || (fc_w.cols & 127u) != 0u) {
+        err = "df2_nvfp4_commit_fc requires 1 <= max_rows <= 8 and cols % 128 == 0";
+        return false;
+    }
+    const uint32_t grid = (fc_w.rows + 15u) >> 4;
+    return ::extensa::pdl_launch("df2_nvfp4_commit_fc", err, df2_nvfp4_commit_fc_kernel,
+                                 dim3(grid), dim3(128u), 0, static_cast<cudaStream_t>(stream),
+                                 fc_w.data, fc_w.group_scales, fc_w.row_scales,
+                                 taps_dev, meta_dev, ctx_raw_dev, max_rows, fc_w.rows, fc_w.cols);
+}
+
+bool df2_nvfp4_commit_kv5_f16in(const ops::Nvfp4Matrix* kv_w5,
+                                const uint16_t* ctx_f16_dev,
+                                float* kv_all_out_dev,
+                                const DFlashCommitMeta* meta_dev,
+                                uint32_t max_rows,
+                                void* stream,
+                                std::string& err) {
+    if (max_rows == 0u) return true;
+    const uint32_t rows = kv_w5[0].rows;
+    const uint32_t cols = kv_w5[0].cols;
+    if (max_rows > 8u || (cols & 127u) != 0u) {
+        err = "df2_nvfp4_commit_kv5_f16in requires 1 <= max_rows <= 8 and cols % 128 == 0";
+        return false;
+    }
+    Df2Nvfp4Ptrs5 ptrs{};
+    for (uint32_t l = 0u; l < 5u; ++l) {
+        ptrs.data[l] = kv_w5[l].data;
+        ptrs.gsc[l] = kv_w5[l].group_scales;
+        ptrs.rsc[l] = kv_w5[l].row_scales;
+    }
+    const dim3 grid((rows + 15u) >> 4, 5u);
+    return ::extensa::pdl_launch("df2_nvfp4_commit_kv5_f16in", err, df2_nvfp4_commit_kv5_f16in_kernel,
+                                 grid, dim3(128u), 0, static_cast<cudaStream_t>(stream),
+                                 ptrs, ctx_f16_dev, kv_all_out_dev, meta_dev, max_rows, rows, cols);
+}
+
+bool df2_qk_rope_ring_write_commit5(const float* kv_all_in_dev,
+                                    const float* const* k_norm5,
+                                    uint16_t* const* ring_k5,
+                                    uint16_t* const* ring_v5,
+                                    uint16_t* const* ring_k_sc5,
+                                    uint16_t* const* ring_v_sc5,
+                                    const DFlashCommitMeta* meta_dev,
+                                    uint32_t max_rows,
+                                    uint32_t ring_cap,
+                                    uint32_t n_kv,
+                                    uint32_t head_dim,
+                                    float eps,
+                                    double rope_theta,
+                                    void* stream,
+                                    std::string& err) {
+    if (max_rows == 0u) return true;
+    if (head_dim != 128u) {
+        err = "df2_qk_rope_ring_write_commit5 requires head_dim == 128";
+        return false;
+    }
+    Df2CommitRingPtrs5 ptrs{};
+    bool use_i8 = true;
+    for (uint32_t l = 0u; l < 5u; ++l) {
+        ptrs.k_norm[l] = k_norm5[l];
+        ptrs.ring_k[l] = ring_k5[l];
+        ptrs.ring_v[l] = ring_v5[l];
+        ptrs.ring_k_sc[l] = (ring_k_sc5 != nullptr) ? ring_k_sc5[l] : nullptr;
+        ptrs.ring_v_sc[l] = (ring_v_sc5 != nullptr) ? ring_v_sc5[l] : nullptr;
+        if (ptrs.ring_k_sc[l] == nullptr || ptrs.ring_v_sc[l] == nullptr) use_i8 = false;
+    }
+    const dim3 grid(n_kv, max_rows, 5u);
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (use_i8) {
+        return ::extensa::pdl_launch("df2_qk_rope_ring_write_commit5_i8", err,
+                                     df2_qk_rope_ring_write_commit5_kernel<true>,
+                                     grid, dim3(head_dim), 0, cs,
+                                     kv_all_in_dev, ptrs, meta_dev, max_rows, ring_cap, n_kv, head_dim, eps, rope_theta);
+    }
+    return ::extensa::pdl_launch("df2_qk_rope_ring_write_commit5", err,
+                                 df2_qk_rope_ring_write_commit5_kernel<false>,
+                                 grid, dim3(head_dim), 0, cs,
+                                 kv_all_in_dev, ptrs, meta_dev, max_rows, ring_cap, n_kv, head_dim, eps, rope_theta);
+}
+
+bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
+                            uint32_t eff_vocab,
+                            const int32_t* supp_ids_dev,
+                            const uint32_t* supp_count_dev,
+                            uint32_t max_supp,
+                            const uint16_t* x_f16_dev,
+                            uint32_t batch,
+                            uint32_t top_k,
+                            float* scratch_dev,
+                            int32_t* out_ids_dev,
+                            float* out_lp_dev,
+                            float* out_lse_dev,
+                            void* stream,
+                            std::string& err) {
+    if (batch == 0u || top_k == 0u) return true;
+    if (batch > 8u || top_k > 16u || (lm_head.cols & 1023u) != 0u || lm_head.bf16_ref != nullptr) {
+        err = "df2_lmhead_bp_topk_lse requires 1 <= batch <= 8, 1 <= top_k <= 16, cols % 1024 == 0, non-bf16_ref";
+        return false;
+    }
+    const bool is_bp = ops::q6_is_bitplane(lm_head);
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (is_bp) {
+        if (!::extensa::pdl_launch("df2_lmhead_bp_topk_lse", err, df2_lmhead_bp_topk_lse_kernel<true>,
+                                   dim3(kDf2LmheadNumCtas), dim3(128u), 0, cs,
+                                   lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
+                                   supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
+            return false;
+        }
+    } else {
+        if (!::extensa::pdl_launch("df2_lmhead_q6_topk_lse", err, df2_lmhead_bp_topk_lse_kernel<false>,
+                                   dim3(kDf2LmheadNumCtas), dim3(128u), 0, cs,
+                                   lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
+                                   supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
+            return false;
+        }
+    }
+    return ::extensa::pdl_launch("df2_lmhead_topk_lse_finalize", err, df2_lmhead_topk_lse_finalize_kernel,
+                                 dim3(batch), dim3(128u), 0, cs,
+                                 scratch_dev, batch, kDf2LmheadNumCtas, top_k, out_ids_dev, out_lp_dev, out_lse_dev);
 }
 
 }  // namespace extensa::models::qwen4_moe::dflash2_kernels

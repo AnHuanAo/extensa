@@ -76,13 +76,17 @@ private:
 
     struct MtPool;
     bool ensure_mt_pool(std::string& err);
-    bool read_batch_mt(const IoReadReq* reqs, size_t count, std::string& err);
+    bool submit_batch_mt(const IoReadReq* reqs, size_t count, std::string& err);
+    bool wait_batch_mt(std::string& err);
     void cancel_and_drain(size_t submitted, size_t done);
     void fallback_to_sync();
 
     io_uring* ring_{nullptr};
     const IoReadReq* active_reqs_{nullptr};
     size_t active_count_{0};
+    bool active_mt_{false};
+    bool fixed_buf_{false};
+    bool fixed_files_{false};
     std::vector<int> fds_;
     std::vector<Pending> pending_;
     std::unique_ptr<MtPool> mt_pool_;

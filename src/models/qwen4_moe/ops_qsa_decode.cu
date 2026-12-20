@@ -1842,7 +1842,8 @@ qsa_dense_splitkv_2tok_i4_tc_kernel(const float* __restrict__ q_all,
                                     uint32_t h_kv,
                                     QsaKvView kv,
                                     const float* __restrict__ q_full_all = nullptr,
-                                    float* __restrict__ out_all = nullptr) {
+                                    float* __restrict__ out_all = nullptr,
+                                    const int32_t* __restrict__ base_pos_dev = nullptr) {
     union QsaDense2TokSmem {
         alignas(16) uint8_t s_q_init[2][8][256];           //  4,096 B
         struct {
@@ -1874,14 +1875,21 @@ qsa_dense_splitkv_2tok_i4_tc_kernel(const float* __restrict__ q_all,
     const uint32_t grp = lane >> 2;
     const uint32_t t4 = lane & 3u;
 
+    if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
     const int32_t seq_len0 = base_pos + static_cast<int32_t>(step0) + 1;
     const int32_t seq_len1 = seq_len0 + 1;
     const int32_t n_cells = has_q1 ? seq_len1 : seq_len0;
 
-    const int32_t per_sp = SingleSplit ? n_cells
-                                       : ((n_cells + static_cast<int32_t>(n_splits) - 1) / static_cast<int32_t>(n_splits));
+    const uint32_t eff_splits = SingleSplit
+                                    ? 1u
+                                    : min(n_splits, max(1u, static_cast<uint32_t>((n_cells + 31) >> 5)));
+    const int32_t per_sp = SingleSplit
+                               ? n_cells
+                               : ((n_cells + static_cast<int32_t>(eff_splits) - 1) / static_cast<int32_t>(eff_splits));
     const int32_t idx_lo = SingleSplit ? 0 : (static_cast<int32_t>(sp) * per_sp);
-    const int32_t idx_hi = SingleSplit ? n_cells : ((idx_lo < n_cells) ? min(n_cells, idx_lo + per_sp) : idx_lo);
+    const int32_t idx_hi = SingleSplit
+                               ? n_cells
+                               : ((sp < eff_splits && idx_lo < n_cells) ? min(n_cells, idx_lo + per_sp) : idx_lo);
     const int32_t n_toks = idx_hi - idx_lo;
 
     pdl_wait();
@@ -2691,6 +2699,10 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
     __shared__ float s_fac[32];
     __shared__ float s_inv_gl;
 
+    // Preload q_full output gate + sigmoid BEFORE pdl_wait() (written 3+ kernels earlier!).
+    const float* q_full = q_full_all + static_cast<size_t>(step) * h_q * 2u * head_dim;
+    const float gate_sig = sigmoidf(q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid]);
+
     const float* base = split_scratch + (static_cast<size_t>(step) * h_q + qh) * n_splits * 258u;
     pdl_wait();
     // Warp 0 only (tid < 32 is strictly warp-uniform!).
@@ -2714,9 +2726,7 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
         }
     }
     const float attn_d = go * s_inv_gl;
-    const float* q_full = q_full_all + static_cast<size_t>(step) * h_q * 2u * head_dim;
-    const float gate_raw = q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid];
-    out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = attn_d * sigmoidf(gate_raw);
+    out_all[(static_cast<size_t>(step) * h_q + qh) * head_dim + tid] = attn_d * gate_sig;
     pdl_trigger();
 }
 
@@ -2924,14 +2934,19 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
             qmma_sf, all_dense, q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
             q_full_dev, out_dev, base_pos, batch, h_q, h_kv, selected_cells_batch, budget, kv, cs, err);
     }
-    // 2-Token Packed m16n8k32 Dense QSA Verify (pos <= 2048) + Single-Split Reduce Skip!
-    if (base_pos_dev == nullptr && !is_sm61_qsa() && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u &&
+    // 2-Token Packed m16n8k32 Dense QSA Verify (pos <= 2048, BOTH non-graph & CUDA Graph base_pos_dev!)
+    // + 1-Wave 3-CTA/SM split sizing (<= 78 CTAs on 26 SMs) + dynamic eff_splits cap!
+    if (!is_sm61_qsa() && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u &&
         branch_split == 0u && !tree.has_branch() && batch >= 2u && batch < 16u) {
-        const bool all_dense =
-            (selected_cells_batch == nullptr) || (budget <= 0) ||
-            (base_pos + static_cast<int32_t>(batch) <= budget);
-        if (all_dense && (base_pos + static_cast<int32_t>(batch) >= 48)) {
-            const uint32_t max_cells = static_cast<uint32_t>(std::max<int32_t>(1, base_pos + static_cast<int32_t>(batch)));
+        const bool graph_dense = (base_pos_dev != nullptr && selected_cells_batch == nullptr && budget == 0);
+        const bool host_dense = (base_pos_dev == nullptr) &&
+                                ((selected_cells_batch == nullptr) || (budget <= 0) ||
+                                 (base_pos + static_cast<int32_t>(batch) <= budget)) &&
+                                (base_pos + static_cast<int32_t>(batch) >= 48);
+        if (graph_dense || host_dense) {
+            const uint32_t max_cells = graph_dense
+                ? 2048u
+                : static_cast<uint32_t>(std::max<int32_t>(1, base_pos + static_cast<int32_t>(batch)));
             const uint32_t n_pairs = (batch + 1u) >> 1;
             uint32_t n_splits = 1u;
             if (max_cells > 32u && split_scratch_dev != nullptr && split_scratch_floats > 0u) {
@@ -2939,10 +2954,12 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                 const uint32_t max_fit = (per_split_floats > 0ull)
                     ? static_cast<uint32_t>(split_scratch_floats / per_split_floats) : 0u;
                 if (max_fit >= 2u) {
+                    // Size splits for 1 full wave at 3 CTAs/SM on 26 SMs (<= 78 CTAs total).
                     uint32_t want = 6u;
-                    if (n_pairs <= 1u) want = 26u;
-                    else if (n_pairs <= 2u) want = 20u;
-                    else if (n_pairs <= 4u) want = 13u;
+                    if (n_pairs <= 1u) want = 26u;       // 52 CTAs
+                    else if (n_pairs == 2u) want = 19u;  // 76 CTAs
+                    else if (n_pairs == 3u) want = 13u;  // 78 CTAs
+                    else if (n_pairs == 4u) want = 9u;   // 72 CTAs (avoids 104-CTA 2-wave tail!)
                     const uint32_t useful = std::max<uint32_t>(1u, (max_cells + 31u) / 32u);
                     n_splits = std::max<uint32_t>(1u, std::min<uint32_t>(std::min<uint32_t>(want, max_fit),
                                                                          std::min<uint32_t>(useful, 32u)));
@@ -2954,11 +2971,11 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                     ? pdl_launch("qsa_dense_splitkv_2tok_i4_tc_1sp", err, qsa_dense_splitkv_2tok_i4_tc_kernel<true, true>,
                                  dim3(h_kv, 1u, n_pairs), dim3(128u), 0, cs,
                                  q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-                                 split_scratch_dev, base_pos, batch, h_q, h_kv, kv, q_full_dev, out_dev)
+                                 split_scratch_dev, base_pos, batch, h_q, h_kv, kv, q_full_dev, out_dev, base_pos_dev)
                     : pdl_launch("qsa_dense_splitkv_2tok_i4_tc_1sp", err, qsa_dense_splitkv_2tok_i4_tc_kernel<true, false>,
                                  dim3(h_kv, 1u, n_pairs), dim3(128u), 0, cs,
                                  q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
-                                 split_scratch_dev, base_pos, batch, h_q, h_kv, kv, q_full_dev, out_dev);
+                                 split_scratch_dev, base_pos, batch, h_q, h_kv, kv, q_full_dev, out_dev, base_pos_dev);
             }
             EXTENSA_ASSERT(static_cast<uint64_t>(batch) * h_q * n_splits * QsaKvView::kSplitStrideFloats <=
                            split_scratch_floats);
@@ -2967,12 +2984,12 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                              dim3(h_kv, n_splits, n_pairs), dim3(128u), 0, cs,
                              q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
                              split_scratch_dev, base_pos, batch, h_q, h_kv, kv,
-                             static_cast<const float*>(nullptr), static_cast<float*>(nullptr))
+                             static_cast<const float*>(nullptr), static_cast<float*>(nullptr), base_pos_dev)
                 : pdl_launch("qsa_dense_splitkv_2tok_i4_tc", err, qsa_dense_splitkv_2tok_i4_tc_kernel<false, false>,
                              dim3(h_kv, n_splits, n_pairs), dim3(128u), 0, cs,
                              q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
                              split_scratch_dev, base_pos, batch, h_q, h_kv, kv,
-                             static_cast<const float*>(nullptr), static_cast<float*>(nullptr));
+                             static_cast<const float*>(nullptr), static_cast<float*>(nullptr), base_pos_dev);
             if (!ok) return false;
             return pdl_launch("qsa_sparse_splitkv_reduce", err, qsa_sparse_splitkv_reduce_kernel,
                               dim3(h_q, batch), dim3(head_dim), 0, cs,

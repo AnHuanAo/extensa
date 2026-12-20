@@ -64,6 +64,8 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
         return false;
     }
     if (queue_depth < 16) queue_depth = 16;
+    // Allow full V<=16 decode PLE batches (up to 256 misses) to stay single-shot async without mid-batch sync.
+    if (queue_depth >= 128u && queue_depth < 256u) queue_depth = 256u;
 
     timeout_ms_ = kDefaultTimeoutMs;
     if (const char* env_to = std::getenv("EXTENSA_IOURING_TIMEOUT_MS"); env_to && env_to[0] != '\0') {
@@ -413,7 +415,6 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -448,8 +449,10 @@ uint32_t desired_io_workers() {
 }  // namespace
 
 struct IoUringStore::MtPool {
-    struct Worker {
+    struct alignas(64) Worker {
         std::thread th;
+        std::atomic<uint32_t> wake_gen{0u};
+        std::atomic<uint32_t> stop{0u};
         bool ok{true};
         bool timed_out{false};
         std::string err;
@@ -461,19 +464,14 @@ struct IoUringStore::MtPool {
     bool direct_io{false};
     uint32_t num_workers{0u};
 
-    std::mutex mu;
-    std::condition_variable cv_start;
-    std::condition_variable cv_done;
-    uint64_t job_gen{0u};
-    uint32_t workers_done{0u};
-    bool stop{false};
-
-    // Active batch parameters (immutable during a generation while workers run)
+    // Active batch parameters (immutable during a generation while active workers run)
     const IoReadReq* reqs{nullptr};
     size_t count{0u};
+    uint32_t active_workers{0u};
     uint32_t timeout_ms{kDefaultTimeoutMs};
 
-    std::vector<Worker> workers;
+    alignas(64) std::atomic<uint32_t> workers_done{0u};
+    std::unique_ptr<Worker[]> workers;
     std::atomic<uint32_t> init_ready{0u};
     std::atomic<bool> init_failed{false};
     std::mutex init_err_mu;
@@ -482,16 +480,17 @@ struct IoUringStore::MtPool {
     ~MtPool() { shutdown(); }
 
     void shutdown() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
-            ++job_gen;
+        if (!workers) return;
+        for (uint32_t i = 0u; i < num_workers; ++i) {
+            workers[i].stop.store(1u, std::memory_order_release);
+            workers[i].wake_gen.fetch_add(1u, std::memory_order_release);
+            workers[i].wake_gen.notify_one();
         }
-        cv_start.notify_all();
-        for (auto& w : workers) {
-            if (w.th.joinable()) w.th.join();
+        for (uint32_t i = 0u; i < num_workers; ++i) {
+            if (workers[i].th.joinable()) workers[i].th.join();
         }
-        workers.clear();
+        workers.reset();
+        num_workers = 0u;
     }
 
     void worker_main(uint32_t wid) {
@@ -557,27 +556,23 @@ struct IoUringStore::MtPool {
 
         init_ready.fetch_add(1u, std::memory_order_release);
 
-        uint64_t seen_gen = 0u;
+        uint32_t seen_gen = 0u;
+        auto& w = workers[wid];
         for (;;) {
-            const IoReadReq* cur_reqs = nullptr;
-            size_t cur_count = 0u;
-            uint32_t cur_timeout_ms = kDefaultTimeoutMs;
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv_start.wait(lk, [&]() { return job_gen != seen_gen; });
-                if (stop) break;
-                seen_gen = job_gen;
-                cur_reqs = reqs;
-                cur_count = count;
-                cur_timeout_ms = timeout_ms;
-            }
+            w.wake_gen.wait(seen_gen, std::memory_order_acquire);
+            if (w.stop.load(std::memory_order_acquire) != 0u) break;
+            seen_gen = w.wake_gen.load(std::memory_order_acquire);
 
-            auto& w = workers[wid];
+            const IoReadReq* cur_reqs = reqs;
+            const size_t cur_count = count;
+            const uint32_t cur_nw = active_workers;
+            const uint32_t cur_timeout_ms = timeout_ms;
+
             w.ok = true;
             w.timed_out = false;
             w.err.clear();
 
-            const size_t chunk = (cur_count + num_workers - 1u) / num_workers;
+            const size_t chunk = (cur_count + cur_nw - 1u) / cur_nw;
             const size_t s_idx = static_cast<size_t>(wid) * chunk;
             const size_t e_idx = std::min(cur_count, s_idx + chunk);
 
@@ -598,8 +593,8 @@ struct IoUringStore::MtPool {
                     const size_t total = e_idx - s_idx;
                     constexpr uint32_t kMinBatch = 16u;
 
-                    while (completed < total && w.ok && !w.timed_out) {
-                        while (n_free > 0u && next_sub < e_idx) {
+                    while ((w.ok ? (completed < total) : (n_free < qd)) && !w.timed_out) {
+                        while (w.ok && n_free > 0u && next_sub < e_idx) {
                             const size_t req_i = next_sub++;
                             const auto& r = cur_reqs[req_i];
                             if (r.nbytes == 0u) {
@@ -614,6 +609,7 @@ struct IoUringStore::MtPool {
                             if (!sqe) {
                                 w.err = "worker io_uring_get_sqe returned null";
                                 w.ok = false;
+                                free_slots[n_free++] = slot;
                                 break;
                             }
                             const int fd_arg = fixed_files ? static_cast<int>(r.file_index) : fds[r.file_index];
@@ -643,11 +639,11 @@ struct IoUringStore::MtPool {
                             io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(slot));
                             slot_inflight[slot] = 1u;
                         }
-                        if (!w.ok) break;
                         const uint32_t inflight = qd - n_free;
                         if (inflight == 0u) break;
 
-                        const uint32_t want = std::min<uint32_t>(kMinBatch, inflight);
+                        const uint32_t want =
+                            (!w.ok || next_sub == e_idx) ? inflight : std::min<uint32_t>(kMinBatch, inflight);
                         __kernel_timespec ts{};
                         ts.tv_sec = static_cast<long long>(cur_timeout_ms / 1000u);
                         ts.tv_nsec = static_cast<long long>((cur_timeout_ms % 1000u) * 1000000ull);
@@ -697,7 +693,7 @@ struct IoUringStore::MtPool {
                                         w.err = "short O_DIRECT worker io_uring read";
                                         w.ok = false;
                                     }
-                                } else {
+                                } else if (w.ok) {
                                     std::memcpy(r.dst, p.bounce_ptr + p.head_skip, r.nbytes);
                                 }
                             } else if (static_cast<uint32_t>(res) != r.nbytes) {
@@ -714,12 +710,12 @@ struct IoUringStore::MtPool {
                             io_uring_cq_advance(&ring, drained);
                         }
 
-                        if (rc == -ETIME && drained == 0u) {
+                        if (rc == -ETIME && (drained == 0u || !w.ok || next_sub == e_idx) && completed < total) {
                             // Genuine stall: exit ring to cancel in-flight SQEs, then finish remaining reqs via pread.
                             io_uring_queue_exit(&ring);
                             ring_alive = false;
                             w.timed_out = true;
-                            for (uint32_t s = 0u; s < qd; ++s) {
+                            for (uint32_t s = 0u; s < qd && w.ok; ++s) {
                                 if (slot_inflight[s]) {
                                     if (!owner->pread_one(cur_reqs[pend[s].req_idx], w.err)) {
                                         w.ok = false;
@@ -735,15 +731,17 @@ struct IoUringStore::MtPool {
                             }
                             break;
                         }
-                        if (rc < 0 && rc != -ETIME && w.ok) {
-                            w.err = std::string("worker io_uring_submit_and_wait_timeout failed: ") +
-                                    std::strerror(-rc);
-                            w.ok = false;
+                        if (rc < 0 && rc != -ETIME) {
+                            if (w.ok) {
+                                w.err = std::string("worker io_uring_submit_and_wait_timeout failed: ") +
+                                        std::strerror(-rc);
+                                w.ok = false;
+                            }
                             break;
                         }
                     }
 
-                    // If a non-timeout error occurred with SQEs still inflight, exit ring so bounce_pool stays safe.
+                    // If an error occurred with SQEs still inflight, exit ring so bounce_pool stays safe.
                     if (!w.ok && ring_alive && n_free < qd) {
                         io_uring_queue_exit(&ring);
                         ring_alive = false;
@@ -751,12 +749,8 @@ struct IoUringStore::MtPool {
                 }
             }
 
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                ++workers_done;
-                if (workers_done == num_workers) {
-                    cv_done.notify_one();
-                }
+            if (workers_done.fetch_add(1u, std::memory_order_release) + 1u == cur_nw) {
+                workers_done.notify_one();
             }
         }
 
@@ -776,6 +770,10 @@ IoUringStore::~IoUringStore() {
 }
 
 void IoUringStore::close() {
+    if (active_mt_) {
+        std::string ignored;
+        (void) wait_batch_mt(ignored);
+    }
     mt_pool_.reset();
     if (active_count_ != 0) cancel_and_drain(active_count_, 0);
     if (ring_ != nullptr) {
@@ -783,6 +781,9 @@ void IoUringStore::close() {
         delete ring_;
         ring_ = nullptr;
     }
+    fixed_buf_ = false;
+    fixed_files_ = false;
+    active_mt_ = false;
     for (int fd : fds_) {
         if (fd >= 0) ::close(fd);
     }
@@ -809,6 +810,8 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
         return false;
     }
     if (queue_depth < 16) queue_depth = 16;
+    // Allow full V<=16 decode PLE batches (up to 256 misses) to stay single-shot async without mid-batch sync.
+    if (queue_depth >= 128u && queue_depth < 256u) queue_depth = 256u;
 
     timeout_ms_ = kDefaultTimeoutMs;
     if (const char* env_to = std::getenv("EXTENSA_IOURING_TIMEOUT_MS"); env_to && env_to[0] != '\0') {
@@ -861,6 +864,20 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
             return false;
         }
         bounce_pool_ = static_cast<uint8_t*>(p);
+        iovec iov{bounce_pool_, bounce_pool_bytes_};
+        if (io_uring_register_buffers(ring_, &iov, 1u) == 0) {
+            fixed_buf_ = true;
+        }
+    }
+    if (!fds_.empty() && io_uring_register_files(ring_, fds_.data(), static_cast<unsigned>(fds_.size())) == 0) {
+        fixed_files_ = true;
+    }
+    // Cap bounded io-wq workers for IOSQE_ASYNC direct decode batches so kernel work-stealing
+    // saturates btrfs/dm-crypt parallelism without oversubscribing AVX-VNNI CPU MoE threads.
+    {
+        const uint32_t nw = std::clamp<uint32_t>(desired_io_workers(), 4u, 8u);
+        unsigned iowq_vals[2] = {nw, 0u};
+        (void) io_uring_register_iowq_max_workers(ring_, iowq_vals);
     }
 
     // Pre-initialize multi-ring worker pool at load time (when queue_depth >= 128, i.e. real PLE store)
@@ -945,7 +962,7 @@ bool IoUringStore::ensure_mt_pool(std::string& err) {
     pool->qd = std::clamp<uint32_t>(queue_depth_, 32u, 64u);
     pool->direct_io = direct_io_;
     pool->num_workers = nw;
-    pool->workers.resize(nw);
+    pool->workers = std::make_unique<MtPool::Worker[]>(nw);
 
     for (uint32_t i = 0u; i < nw; ++i) {
         pool->workers[i].th = std::thread([p = pool.get(), i]() { p->worker_main(i); });
@@ -962,29 +979,42 @@ bool IoUringStore::ensure_mt_pool(std::string& err) {
     return true;
 }
 
-bool IoUringStore::read_batch_mt(const IoReadReq* reqs, size_t count, std::string& err) {
+bool IoUringStore::submit_batch_mt(const IoReadReq* reqs, size_t count, std::string& err) {
     std::string init_err;
     if (!ensure_mt_pool(init_err)) {
         return false;
     }
     MtPool& pool = *mt_pool_;
-    {
-        std::lock_guard<std::mutex> lk(pool.mu);
-        pool.reqs = reqs;
-        pool.count = count;
-        pool.timeout_ms = timeout_ms_;
-        pool.workers_done = 0u;
-        ++pool.job_gen;
+    const uint32_t nw = pool.num_workers;
+    pool.reqs = reqs;
+    pool.count = count;
+    pool.active_workers = nw;
+    pool.timeout_ms = timeout_ms_;
+    pool.workers_done.store(0u, std::memory_order_relaxed);
+    for (uint32_t i = 0u; i < nw; ++i) {
+        pool.workers[i].wake_gen.fetch_add(1u, std::memory_order_release);
+        pool.workers[i].wake_gen.notify_one();
     }
-    pool.cv_start.notify_all();
-    {
-        std::unique_lock<std::mutex> lk(pool.mu);
-        pool.cv_done.wait(lk, [&]() { return pool.workers_done == pool.num_workers; });
+    active_mt_ = true;
+    (void) err;
+    return true;
+}
+
+bool IoUringStore::wait_batch_mt(std::string& err) {
+    if (!active_mt_) return true;
+    active_mt_ = false;
+    MtPool& pool = *mt_pool_;
+    const uint32_t nw = pool.active_workers;
+    for (;;) {
+        const uint32_t done = pool.workers_done.load(std::memory_order_acquire);
+        if (done >= nw) break;
+        pool.workers_done.wait(done, std::memory_order_acquire);
     }
 
     bool any_timeout = false;
     bool all_ok = true;
-    for (const auto& w : pool.workers) {
+    for (uint32_t i = 0u; i < nw; ++i) {
+        const auto& w = pool.workers[i];
         if (w.timed_out) any_timeout = true;
         if (!w.ok && all_ok) {
             all_ok = false;
@@ -998,6 +1028,8 @@ bool IoUringStore::read_batch_mt(const IoReadReq* reqs, size_t count, std::strin
             delete ring_;
             ring_ = nullptr;
         }
+        fixed_buf_ = false;
+        fixed_files_ = false;
         fallback_to_pread_ = true;
         ++pread_fallback_events_;
         std::fprintf(stderr,
@@ -1011,6 +1043,8 @@ void IoUringStore::fallback_to_sync() {
     io_uring_queue_exit(ring_);
     delete ring_;
     ring_ = nullptr;
+    fixed_buf_ = false;
+    fixed_files_ = false;
     fallback_to_pread_ = true;
     ++pread_fallback_events_;
 }
@@ -1054,7 +1088,7 @@ bool IoUringStore::read_batch(const IoReadReq* reqs, size_t count, std::string& 
 
 bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string& err) {
     EXTENSA_ASSERT(ring_ != nullptr || fallback_to_pread_);
-    if (active_count_) {
+    if (active_count_ || active_mt_) {
         err = "IoUringStore already has an outstanding batch";
         return false;
     }
@@ -1063,8 +1097,10 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
     if (fallback_to_pread_) return read_batch_pread(reqs, count, err);
     if (count >= 512u && io_prefill_v2_enabled() && desired_io_workers() > 1u) {
         std::string mt_err;
-        if (ensure_mt_pool(mt_err)) return read_batch_mt(reqs, count, err);
+        if (ensure_mt_pool(mt_err)) return submit_batch_mt(reqs, count, err);
     }
+
+    const bool use_async_iowq = direct_io_ && (count <= queue_depth_);
 
     size_t offset = 0;
     while (offset < count) {
@@ -1081,6 +1117,7 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
                 fallback_to_sync();
                 return false;
             }
+            const int fd_arg = fixed_files_ ? static_cast<int>(r.file_index) : fds_[r.file_index];
             if (direct_io_) {
                 const uint64_t aligned_off = r.file_offset & ~(static_cast<uint64_t>(kBlockAlign) - 1);
                 const size_t head_skip = static_cast<size_t>(r.file_offset - aligned_off);
@@ -1089,10 +1126,16 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
                 const auto read_len = static_cast<uint32_t>(span);
                 uint8_t* slot = bounce_pool_ + i * kMaxBounceBytes;
                 pending_[i] = {i, head_skip, read_len, slot};
-                io_uring_prep_read(sqe, fds_[r.file_index], slot, read_len, aligned_off);
+                if (fixed_buf_) {
+                    io_uring_prep_read_fixed(sqe, fd_arg, slot, read_len, aligned_off, 0);
+                } else {
+                    io_uring_prep_read(sqe, fd_arg, slot, read_len, aligned_off);
+                }
             } else {
-                io_uring_prep_read(sqe, fds_[r.file_index], r.dst, r.nbytes, r.file_offset);
+                io_uring_prep_read(sqe, fd_arg, r.dst, r.nbytes, r.file_offset);
             }
+            if (fixed_files_) sqe->flags |= IOSQE_FIXED_FILE;
+            if (use_async_iowq) sqe->flags |= IOSQE_ASYNC;
             io_uring_sqe_set_data64(sqe, i);
         }
 
@@ -1119,6 +1162,7 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
 }
 
 bool IoUringStore::wait_batch(std::string& err) {
+    if (active_mt_) return wait_batch_mt(err);
     if (!active_count_) return true;
     const auto* reqs = active_reqs_;
     const size_t batch = active_count_;
@@ -1126,31 +1170,96 @@ bool IoUringStore::wait_batch(std::string& err) {
     active_count_ = 0;
     bool batch_ok = true;
     std::string batch_err;
-    for (size_t done = 0; done < batch; ++done) {
+    size_t done = 0;
+
+    auto drain_ready = [&]() -> unsigned {
+        unsigned head = 0u;
+        unsigned drained = 0u;
+        unsigned completed_batch = 0u;
         io_uring_cqe* cqe = nullptr;
-        int rc = io_uring_peek_cqe(ring_, &cqe);
-        if (rc == -EAGAIN) {
-            __kernel_timespec ts{};
-            ts.tv_sec = static_cast<long long>(timeout_ms_ / 1000u);
-            ts.tv_nsec = static_cast<long long>((timeout_ms_ % 1000u) * 1000000ull);
-            rc = io_uring_wait_cqe_timeout(ring_, &cqe, &ts);
-            if (rc == -EINTR) {
-                const auto deadline =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
-                while (rc == -EINTR) {
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now >= deadline) {
-                        rc = -ETIME;
-                        break;
-                    }
-                    const auto rem_ns =
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-                    ts.tv_sec = static_cast<long long>(rem_ns / 1000000000ll);
-                    ts.tv_nsec = static_cast<long long>(rem_ns % 1000000000ll);
-                    rc = io_uring_wait_cqe_timeout(ring_, &cqe, &ts);
+        io_uring_for_each_cqe(ring_, head, cqe) {
+            const uint64_t slot_idx = io_uring_cqe_get_data64(cqe);
+            const int32_t res = cqe->res;
+            ++drained;
+#ifdef LIBURING_UDATA_TIMEOUT
+            if (slot_idx == LIBURING_UDATA_TIMEOUT) {
+                continue;
+            }
+#endif
+            ++completed_batch;
+            if (slot_idx < batch) completed_[slot_idx] = 1u;
+            if (res < 0) {
+                if (batch_ok) {
+                    batch_ok = false;
+                    batch_err = std::string("io_uring read failed: ") + std::strerror(-res);
                 }
+                continue;
+            }
+            if (slot_idx >= batch) {
+                if (batch_ok) {
+                    batch_ok = false;
+                    batch_err = "io_uring returned out-of-range CQE slot index";
+                }
+                continue;
+            }
+            const auto& p = pending_[slot_idx];
+            const auto& r = reqs[slot_idx];
+            if (direct_io_) {
+                if (static_cast<uint64_t>(res) < p.head_skip + r.nbytes) {
+                    if (batch_ok) {
+                        batch_ok = false;
+                        batch_err = "short O_DIRECT io_uring read";
+                    }
+                    continue;
+                }
+                if (batch_ok) {
+                    std::memcpy(r.dst, p.bounce_ptr + p.head_skip, r.nbytes);
+                }
+            } else if (static_cast<uint32_t>(res) != r.nbytes) {
+                if (batch_ok) {
+                    batch_ok = false;
+                    batch_err = "short buffered io_uring read";
+                }
+                continue;
             }
         }
+        if (drained > 0u) {
+            io_uring_cq_advance(ring_, drained);
+            done += completed_batch;
+        }
+        return completed_batch;
+    };
+
+    while (done < batch) {
+        if (drain_ready() > 0u && done >= batch) break;
+        const unsigned want = static_cast<unsigned>(batch - done);
+        __kernel_timespec ts{};
+        ts.tv_sec = static_cast<long long>(timeout_ms_ / 1000u);
+        ts.tv_nsec = static_cast<long long>((timeout_ms_ % 1000u) * 1000000ull);
+        io_uring_cqe* cqe_ptr = nullptr;
+        int rc = io_uring_wait_cqes(ring_, &cqe_ptr, want, &ts, nullptr);
+        if (rc == -EINTR) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_);
+            while (rc == -EINTR) {
+                if (drain_ready() > 0u && done >= batch) {
+                    rc = 0;
+                    break;
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    rc = -ETIME;
+                    break;
+                }
+                const auto rem_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+                ts.tv_sec = static_cast<long long>(rem_ns / 1000000000ll);
+                ts.tv_nsec = static_cast<long long>(rem_ns % 1000000000ll);
+                rc = io_uring_wait_cqes(ring_, &cqe_ptr, static_cast<unsigned>(batch - done), &ts, nullptr);
+            }
+        }
+        drain_ready();
+        if (done >= batch) break;
 
         if (rc == -ETIME) {
             cancel_and_drain(batch, done);
@@ -1174,47 +1283,8 @@ bool IoUringStore::wait_batch(std::string& err) {
         if (rc < 0) {
             cancel_and_drain(batch, done);
             fallback_to_sync();
-            err = batch_ok ? (std::string("io_uring_wait_cqe_timeout failed: ") + std::strerror(-rc)) : batch_err;
+            err = batch_ok ? (std::string("io_uring_wait_cqes failed: ") + std::strerror(-rc)) : batch_err;
             return false;
-        }
-        const uint64_t slot_idx = io_uring_cqe_get_data64(cqe);
-        const int32_t res = cqe->res;
-        io_uring_cqe_seen(ring_, cqe);
-
-        if (slot_idx < batch) completed_[slot_idx] = 1u;
-        if (res < 0) {
-            if (batch_ok) {
-                batch_ok = false;
-                batch_err = std::string("io_uring read failed: ") + std::strerror(-res);
-            }
-            continue;
-        }
-        if (slot_idx >= batch) {
-            if (batch_ok) {
-                batch_ok = false;
-                batch_err = "io_uring returned out-of-range CQE slot index";
-            }
-            continue;
-        }
-        const auto& p = pending_[slot_idx];
-        const auto& r = reqs[slot_idx];
-        if (direct_io_) {
-            if (static_cast<uint64_t>(res) < p.head_skip + r.nbytes) {
-                if (batch_ok) {
-                    batch_ok = false;
-                    batch_err = "short O_DIRECT io_uring read";
-                }
-                continue;
-            }
-            if (batch_ok) {
-                std::memcpy(r.dst, p.bounce_ptr + p.head_skip, r.nbytes);
-            }
-        } else if (static_cast<uint32_t>(res) != r.nbytes) {
-            if (batch_ok) {
-                batch_ok = false;
-                batch_err = "short buffered io_uring read";
-            }
-            continue;
         }
     }
     if (!batch_ok) {
