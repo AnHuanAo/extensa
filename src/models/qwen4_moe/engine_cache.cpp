@@ -26,39 +26,13 @@ bool prefix_logit_cache_enabled() {
     return true;
 }
 
-bool prefix_no_oversplit_enabled() {
-    if (const char* env = std::getenv("EXTENSA_PREFIX_NO_OVERSPLIT"); env && env[0] != '\0') {
-        return !(env[0] == '0' && env[1] == '\0');
-    }
-    return true;
-}
-
-bool prefill_s57_pace_enabled() {
-    if (const char* env = std::getenv("EXTENSA_PREFILL_S57_PACE"); env && env[0] != '\0') {
-        return !(env[0] == '0' && env[1] == '\0');
-    }
-    return true;
-}
-
 std::vector<uint32_t> compact_prefill_ckpt_bounds(uint32_t start_off,
                                                   uint32_t prompt_len,
                                                   uint32_t sys_prefix_hint,
                                                   const std::vector<uint32_t>& sorted_unique_bounds,
-                                                  bool no_oversplit) {
+                                                  bool /*no_oversplit*/) {
     std::vector<uint32_t> out;
     if (start_off >= prompt_len || sorted_unique_bounds.empty()) return out;
-
-    if (!no_oversplit) {
-        uint32_t cur = start_off;
-        for (uint32_t b : sorted_unique_bounds) {
-            if (b <= cur || b >= prompt_len) continue;
-            const bool is_sys = (b == sys_prefix_hint);
-            if (!is_sys && (b - cur) < 128u) continue;
-            out.push_back(b);
-            cur = b;
-        }
-        return out;
-    }
 
     // Cold/multi-turn no-oversplit compaction:
     // Keep AT MOST ONE high-value intermediate boundary strictly inside (start_off, prompt_len),
@@ -758,18 +732,6 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         round_decode_hits_ = 0;
         round_decode_misses_ = 0;
         decode_miss_ema_ = 0.25f;
-        for (auto& e : stoch_beta_ema_) e.fill(0.0f);
-        if (stoch_calib_enabled()) {
-            stoch_beta_low_ = 0.75f;
-            stoch_beta_high_ = 0.85f;
-            stoch_beta_low_p1_ = 0.75f;
-            stoch_beta_high_p1_ = 0.85f;
-        } else {
-            stoch_beta_low_ = 0.45f;
-            stoch_beta_high_ = 0.45f;
-            stoch_beta_low_p1_ = 0.45f;
-            stoch_beta_high_p1_ = 0.45f;
-        }
 
         out_restored_tokens = static_cast<uint32_t>(history_tokens_.size());
         const double restore_ms =
@@ -868,18 +830,6 @@ bool Qwen4Engine::restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& er
     round_decode_hits_ = 0;
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
-    for (auto& e : stoch_beta_ema_) e.fill(0.0f);
-    if (stoch_calib_enabled()) {
-        stoch_beta_low_ = 0.75f;
-        stoch_beta_high_ = 0.85f;
-        stoch_beta_low_p1_ = 0.75f;
-        stoch_beta_high_p1_ = 0.85f;
-    } else {
-        stoch_beta_low_ = 0.45f;
-        stoch_beta_high_ = 0.45f;
-        stoch_beta_low_p1_ = 0.45f;
-        stoch_beta_high_p1_ = 0.45f;
-    }
     const uint64_t page_bytes = kv_page_bytes();
     const uint64_t layer_stride = kv_layer_stride();
     const uint64_t idx_pool_off = kv_idx_pool_off();
@@ -1209,7 +1159,7 @@ int32_t Qwen4Engine::try_claim_inplace_victim(uint32_t layer_idx, float proj_sco
             skipped[n_skipped++] = static_cast<uint32_t>(cand);
             break;  // Heap is min-ordered: remaining resident slots have score >= old_sc.
         }
-        if (cache_policy_v2_ && static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
+        if (static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
             is_victim_slot_locked(slot_last_hit_round_[cand], round_bookkeep_counter_, 4u)) {
             skipped[n_skipped++] = static_cast<uint32_t>(cand);
             continue;
@@ -1252,10 +1202,6 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
         expert_last_miss_step_.assign(S::kTotalExperts, 0u);
     }
 
-    static const bool reuse_gate_enabled = []() {
-        const char* env = std::getenv("EXTENSA_CACHE_REUSE_GATE");
-        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
-    }();
     const uint32_t cur_step = static_cast<uint32_t>(lrfu_step_counter_);
     const bool cache_full = (free_slot_cursor_ >= active_expert_slots_);
     const bool severe_spike = (decode_miss_ema_ >= 0.42f ||
@@ -1285,7 +1231,6 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
         }
 
         const float min_victim_sc = cache_full ? heap_min_score() : -1.0f;
-        const float legacy_thresh = min_victim_sc * (severe_spike ? 1.02f : 1.05f);
         constexpr uint32_t kMaxLayerPromoCand = 2u;
         uint32_t cand_gids[kMaxLayerPromoCand]{};
         float cand_scores[kMaxLayerPromoCand]{};
@@ -1305,17 +1250,9 @@ void Qwen4Engine::apply_deferred_round_bookkeeping() {
             if (promo_queued_bit_[gid] != 0u) continue;
 
             if (cache_full) {
-                if (reuse_gate_enabled) {
-                    if (!should_admit_expert_swap_v2(sc, min_victim_sc, cnt, steps_since, severe_spike)) {
-                        miss_seen_bit_[gid] = 1;
-                        continue;
-                    }
-                } else {
-                    if (cnt < 3u && miss_seen_bit_[gid] == 0) {
-                        miss_seen_bit_[gid] = 1;
-                        continue;
-                    }
-                    if (sc < legacy_thresh) continue;
+                if (!should_admit_expert_swap_v2(sc, min_victim_sc, cnt, steps_since, severe_spike)) {
+                    miss_seen_bit_[gid] = 1;
+                    continue;
                 }
             }
 
@@ -1479,19 +1416,17 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
     decode_miss_ema_ = 0.70f * decode_miss_ema_ + 0.30f * round_miss_rate;
 
     // B7: Apply deferred off-critical-path LRFU + heap updates + backlog admission during idle-DDR5 window!
-    if (cache_policy_v2_) {
-        apply_deferred_round_bookkeeping();
-        for (uint32_t gid : promo_queue_) {
-            if (expert_to_slot_[gid] < 0) promo_backlog_.push_back(gid);
-            else promo_queued_bit_[gid] = 0;
-        }
-        promo_queue_.clear();
+    apply_deferred_round_bookkeeping();
+    for (uint32_t gid : promo_queue_) {
+        if (expert_to_slot_[gid] < 0) promo_backlog_.push_back(gid);
+        else promo_queued_bit_[gid] = 0;
     }
+    promo_queue_.clear();
 
-    auto& active_q = cache_policy_v2_ ? promo_backlog_ : promo_queue_;
+    auto& active_q = promo_backlog_;
     if (active_q.empty()) return true;
     auto finalize_queue = [&](bool clear_all) {
-        if (!cache_policy_v2_ || clear_all) {
+        if (clear_all) {
             for (uint32_t gid : active_q) promo_queued_bit_[gid] = 0;
             active_q.clear();
             return;
@@ -1515,12 +1450,12 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         }
     };
     if (!drain_round_promotions(/*blocking=*/false, err)) {
-        finalize_queue(/*clear_all=*/!cache_policy_v2_);
+        finalize_queue(/*clear_all=*/false);
         return false;
     }
     if (!pending_round_promos_.empty() || active_expert_slots_ < S::kTopK || !w_ ||
         !w_->expert_cache_vram.base() || !w_->pinned_experts.host_base()) {
-        finalize_queue(/*clear_all=*/!cache_policy_v2_);
+        finalize_queue(/*clear_all=*/false);
         return true;
     }
 
@@ -1531,22 +1466,17 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
     // Miss-spike-aware round-boundary burst promoter (PCIe-BW-calibrated under B7):
     // Steady-state 12-24/round fits inside the lm_head + DFlash2 draft overlap window (0 DDR5/PCIe spillover);
     // bursts up to 54-72/round transiently during post-prefill cold warm-up or sudden miss spikes!
-    const uint32_t base_burst = cache_policy_v2_ ? pcie_base_burst_ : 18u;
+    const uint32_t base_burst = pcie_base_burst_;
     const uint32_t max_burst = compute_promo_burst_limit(
         round_miss_rate, decode_miss_ema_, rounds_since_prefill_, base_burst, promo_max_burst_);
     if (max_burst == 0u) {
-        finalize_queue(/*clear_all=*/!cache_policy_v2_);
+        finalize_queue(/*clear_all=*/false);
         return true;
     }
-    static const bool reuse_gate_enabled = []() {
-        const char* env = std::getenv("EXTENSA_CACHE_REUSE_GATE");
-        return !(env != nullptr && env[0] == '0' && env[1] == '\0');
-    }();
     const bool severe_spike = (decode_miss_ema_ >= 0.42f ||
                                (rounds_since_prefill_ <= 4u && round_miss_rate >= 0.30f) ||
                                (round_miss_rate >= decode_miss_ema_ + 0.08f && round_miss_rate >= 0.35f));
-    const float hyst = reuse_gate_enabled ? (severe_spike ? 1.06f : 1.15f)
-                                          : (severe_spike ? 1.02f : 1.05f);
+    const float hyst = severe_spike ? 1.06f : 1.15f;
     uint8_t* cache_base = w_->expert_cache_vram.base();
     const uint8_t* host_base = w_->pinned_experts.host_base();
     const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
@@ -1607,41 +1537,33 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
         if (free_slot_cursor_ < active_expert_slots_) {
             victim = static_cast<int32_t>(free_slot_cursor_++);
         } else if (!heap_slot_.empty()) {
-            if (!cache_policy_v2_) {
-                const float min_sc = heap_min_score();
-                if (expert_lrfu_[gid] < min_sc * hyst) {
-                    break;
-                }
-                victim = heap_pop_min();
-            } else {
-                // B7 anti-thrashing victim lock: scan up to 64 coldest slots, never evicting a slot hit in the last 4 rounds.
-                constexpr size_t kMaxVictimScan = 64u;
-                uint32_t skipped[kMaxVictimScan];
-                size_t n_skipped = 0u;
-                const float cand_sc = expert_lrfu_[gid];
-                while (!heap_slot_.empty() && n_skipped < kMaxVictimScan) {
-                    const int32_t cand = heap_pop_min();
-                    if (cand < 0) break;
-                    const int32_t old_g = slot_to_expert_[cand];
-                    if (old_g < 0) {
-                        victim = cand;
-                        break;
-                    }
-                    if (cand_sc < expert_lrfu_[old_g] * hyst) {
-                        skipped[n_skipped++] = static_cast<uint32_t>(cand);
-                        break;
-                    }
-                    if (static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
-                        is_victim_slot_locked(slot_last_hit_round_[cand], round_bookkeep_counter_, 4u)) {
-                        skipped[n_skipped++] = static_cast<uint32_t>(cand);
-                        continue;
-                    }
+            // B7 anti-thrashing victim lock: scan up to 64 coldest slots, never evicting a slot hit in the last 4 rounds.
+            constexpr size_t kMaxVictimScan = 64u;
+            uint32_t skipped[kMaxVictimScan];
+            size_t n_skipped = 0u;
+            const float cand_sc = expert_lrfu_[gid];
+            while (!heap_slot_.empty() && n_skipped < kMaxVictimScan) {
+                const int32_t cand = heap_pop_min();
+                if (cand < 0) break;
+                const int32_t old_g = slot_to_expert_[cand];
+                if (old_g < 0) {
                     victim = cand;
                     break;
                 }
-                for (size_t si = 0u; si < n_skipped; ++si) {
-                    heap_push(skipped[si]);
+                if (cand_sc < expert_lrfu_[old_g] * hyst) {
+                    skipped[n_skipped++] = static_cast<uint32_t>(cand);
+                    break;
                 }
+                if (static_cast<size_t>(cand) < slot_last_hit_round_.size() &&
+                    is_victim_slot_locked(slot_last_hit_round_[cand], round_bookkeep_counter_, 4u)) {
+                    skipped[n_skipped++] = static_cast<uint32_t>(cand);
+                    continue;
+                }
+                victim = cand;
+                break;
+            }
+            for (size_t si = 0u; si < n_skipped; ++si) {
+                heap_push(skipped[si]);
             }
             if (victim >= 0) {
                 const int32_t old_exp = slot_to_expert_[victim];
@@ -1821,11 +1743,7 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
             }
         }
 
-        static const bool ple_coalesce = []() {
-            const char* env = std::getenv("EXTENSA_PLE_COALESCE");
-            return !(env != nullptr && env[0] == '0' && env[1] == '\0');
-        }();
-        const bool can_coalesce = ple_coalesce && (w_->ple.rows_per_shard > 0u) && (uniq_rows.size() > 1u);
+        const bool can_coalesce = (w_->ple.rows_per_shard > 0u) && (uniq_rows.size() > 1u);
 
         const auto t0 = std::chrono::steady_clock::now();
         if (can_coalesce) {
