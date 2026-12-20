@@ -1449,7 +1449,7 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
             active_q.resize(kMaxPromoBacklog);
         }
     };
-    if (!drain_round_promotions(/*blocking=*/false, err)) {
+    if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) {
         finalize_queue(/*clear_all=*/false);
         return false;
     }

@@ -84,6 +84,29 @@ bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_injec
     return true;
 }
 
+// All ring copies share copy_stream_. Wait once on the first active slot when
+// blocking, then publish in ring order regardless of individual DMA timing.
+bool Qwen4Engine::drain_promo_ring(bool blocking, bool update_device_map, std::string& err) {
+    bool synced = false;
+    for (auto& ps : promo_ring_) {
+        if (!ps.active) continue;
+        if (blocking) {
+            if (!synced && !cuda_stream_sync(copy_stream_, err)) return false;
+            synced = true;
+        } else if (!cuda_event_query_ready(ps.ev_done)) {
+            continue;
+        }
+        if (ps.vram_slot < active_expert_slots_) {
+            slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
+            expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
+            heap_push(ps.vram_slot);
+            if (update_device_map) device_expert_map_dirty_ = true;
+        }
+        ps.active = false;
+    }
+    return true;
+}
+
 bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
     using S = Qwen4A3BShape;
     const auto& lw = w_->layers[layer_idx];
@@ -202,18 +225,8 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
         if (!cuda_event_sync(ev_router_, err)) return false;
     }
 
-    // Complete any finished background LRFU VRAM promotions (race-free).
-    if (!drain_round_promotions(/*blocking=*/false, err)) return false;
-    for (auto& ps : promo_ring_) {
-        if (ps.active && cuda_event_query_ready(ps.ev_done)) {
-            if (ps.vram_slot < active_expert_slots_) {
-                slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
-                expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
-                heap_push(ps.vram_slot);
-            }
-            ps.active = false;
-        }
-    }
+    if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) return false;
+    if (!drain_promo_ring(deterministic_promotions_, /*update_device_map=*/deterministic_promotions_, err)) return false;
 
     // 3. Classify the 8 experts into VRAM hits (GPU) vs host RAM misses (parallel AVX2 CPU!).
     const uint32_t n_slots = active_expert_slots_;
@@ -371,6 +384,10 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
             free_ps->vram_slot = static_cast<uint32_t>(victim);
             free_ps->expert_gid = gid;
             free_ps->active = true;
+        }
+        // Publish this layer's promotions before the next layer or token can select victims.
+        if (deterministic_promotions_ && !drain_promo_ring(/*blocking=*/true, /*update_device_map=*/true, err)) {
+            return false;
         }
     }
     return true;
@@ -960,18 +977,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
 
     // Drain completed inter-round and legacy ring promotions (when not frozen by use_device_plan)
     if (!use_device_plan) {
-        if (!drain_round_promotions(/*blocking=*/false, err)) return false;
-        for (auto& ps : promo_ring_) {
-            if (ps.active && cuda_event_query_ready(ps.ev_done)) {
-                if (ps.vram_slot < active_expert_slots_) {
-                    slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
-                    expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
-                    heap_push(ps.vram_slot);
-                    device_expert_map_dirty_ = true;
-                }
-                ps.active = false;
-            }
-        }
+        if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) return false;
+        if (!drain_promo_ring(deterministic_promotions_, /*update_device_map=*/true, err)) return false;
     }
 
     // 3. Group BOTH VRAM hits (GPU) AND host misses (CPU) by unique expert ID using zero-heap stack arrays!
@@ -1570,6 +1577,9 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 free_ps->active = true;
                 ++promoted_this_layer;
             }
+            if (deterministic_promotions_ && !drain_promo_ring(/*blocking=*/true, /*update_device_map=*/true, err)) {
+                return false;
+            }
         }
     }
     return true;
@@ -1654,39 +1664,22 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     if (drafter_ && drafter_->has_pending_commit()) {
         if (!drafter_->flush_pending_commit(stream_, err)) return false;
     }
-    // Phase 9C NOWAIT drain: victims are already detached from expert_to_slot_ when DMA launches, so if a burst
-    // promo batch is still in flight on copy_stream_, never stall the next verify round waiting on it!
-    if (!drain_round_promotions(/*blocking=*/false, err)) return false;
+    // Normally leave unfinished round copies in flight until the next poll.
+    if (!drain_round_promotions(/*blocking=*/deterministic_promotions_, err)) return false;
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) return false;
-    // Stage 5B + B3: Sync 40 KB expert_to_slot_ mirror to GPU ONCE per round when frozen mid-round (or all_vram)!
-    if ((verify_mode || free_slot_cursor_ >= S::kTotalExperts) &&
-        (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
-        d_expert_to_slot_ != nullptr) {
-        bool any_ring = false;
-        for (const auto& ps : promo_ring_) {
-            if (ps.active) { any_ring = true; break; }
+    // Freeze the expert map only after publishing all outstanding ring copies.
+    const bool freeze_map = (verify_mode || free_slot_cursor_ >= S::kTotalExperts) &&
+                            (free_slot_cursor_ >= active_expert_slots_ || free_slot_cursor_ >= S::kTotalExperts) &&
+                            d_expert_to_slot_ != nullptr;
+    if (freeze_map || deterministic_promotions_) {
+        if (!drain_promo_ring(/*blocking=*/true, /*update_device_map=*/true, err)) return false;
+    }
+    if (freeze_map && device_expert_map_dirty_) {
+        if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
+                                 S::kTotalExperts * sizeof(int32_t), stream_, err)) {
+            return false;
         }
-        if (any_ring) {
-            if (!cuda_stream_sync(copy_stream_, err)) return false;
-            for (auto& ps : promo_ring_) {
-                if (ps.active) {
-                    if (ps.vram_slot < active_expert_slots_) {
-                        slot_to_expert_[ps.vram_slot] = static_cast<int32_t>(ps.expert_gid);
-                        expert_to_slot_[ps.expert_gid] = static_cast<int32_t>(ps.vram_slot);
-                        heap_push(ps.vram_slot);
-                        device_expert_map_dirty_ = true;
-                    }
-                    ps.active = false;
-                }
-            }
-        }
-        if (device_expert_map_dirty_) {
-            if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
-                                     S::kTotalExperts * sizeof(int32_t), stream_, err)) {
-                return false;
-            }
-            device_expert_map_dirty_ = false;
-        }
+        device_expert_map_dirty_ = false;
     }
     const float eps = w_->config.rms_norm_eps;
     const int32_t base_pos = pos_;
