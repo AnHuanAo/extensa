@@ -558,7 +558,8 @@ bool tap_copy_mixed(const float* mixed_dev,
 // Convert BF16 [count] -> FP32 [count].
 bool bf16_to_f32(const uint16_t* in_bf16, float* out_f32, uint32_t count, void* stream, std::string& err);
 
-// Fused BF16->FP32 unpack + RMSNorm: writes FP32 residual to `out_f32` and RMSNorm(out_f32)*w to `out_norm`.
+// Fused BF16->FP32 unpack + RMSNorm: writes FP32 residual to `out_f32` and RMSNorm(out_f32)*w to `out_norm`
+// (and optionally clamped FP16 copy to `out_norm_f16` for FP16-in NVFP4 GEMVs).
 bool bf16_to_f32_rmsnorm(const uint16_t* in_bf16,
                          const float* w_dev,
                          float* out_f32,
@@ -567,9 +568,11 @@ bool bf16_to_f32_rmsnorm(const uint16_t* in_bf16,
                          uint32_t cols,
                          float eps,
                          void* stream,
-                         std::string& err);
+                         std::string& err,
+                         uint16_t* out_norm_f16 = nullptr);
 
 // Standard RMSNorm (NO +1.0f): out[r, d] = x[r, d] * rsqrt(mean(x[r]^2) + eps) * weight[d].
+// When `out_f16` is non-null, writes clamped FP16 directly to `out_f16` (and skips `out_dev` if null).
 bool rmsnorm_rows(const float* x_dev,
                   const float* w_dev,
                   float* out_dev,
@@ -577,7 +580,8 @@ bool rmsnorm_rows(const float* x_dev,
                   uint32_t cols,
                   float eps,
                   void* stream,
-                  std::string& err);
+                  std::string& err,
+                  uint16_t* out_f16 = nullptr);
 
 // In-place residual add: dst[i] += src[i].
 bool add_inplace(float* dst_dev, const float* src_dev, uint32_t count, void* stream, std::string& err);
@@ -585,6 +589,7 @@ bool add_inplace(float* dst_dev, const float* src_dev, uint32_t count, void* str
 // DFlash2 two-tap grouped dynamic convolution along a block's rows:
 //   out[t, c] = (base[0, c] + dyn[t, c / group]) * x[t, c]
 //             + (t > 0 ? (base[1, c] + dyn[t, groups + c / group]) * x[t - 1, c] : 0)
+// When `out_f16` is non-null, writes clamped FP16 directly to `out_f16` (and skips `out_dev` if null).
 bool dyn_conv2(const float* x_dev,
                const float* dyn_dev,
                uint32_t ld_dyn,
@@ -594,11 +599,13 @@ bool dyn_conv2(const float* x_dev,
                uint32_t H,
                uint32_t group,
                void* stream,
-               std::string& err);
+               std::string& err,
+               uint16_t* out_f16 = nullptr);
 
 // Fused DFlash2 post-block dyn_conv2 + in-place residual add + next RMSNorm in ONE launch!
 // Updates resid_inout_dev[t, :] += conv_out[t, :] for t in [out_row_start..T) and writes
-// xn_out_dev[t - out_row_start, :] = RMSNorm(resid_inout_dev[t, :]) * ln_w_dev.
+// xn_out_dev[t - out_row_start, :] = RMSNorm(resid_inout_dev[t, :]) * ln_w_dev
+// (plus optional clamped FP16 copy to `xn_out_f16`!).
 bool dyn_conv2_add_rmsnorm(const float* x_conv_dev,
                            const float* dyn_dev,
                            uint32_t ld_dyn,
@@ -612,7 +619,8 @@ bool dyn_conv2_add_rmsnorm(const float* x_conv_dev,
                            float eps,
                            uint32_t out_row_start,
                            void* stream,
-                           std::string& err);
+                           std::string& err,
+                           uint16_t* xn_out_f16 = nullptr);
 
 // Q/K RMSNorm (NO +1) + full head_dim NeoX half-split RoPE + write K & V (BF16) into circular ring at (pos0+t) % cap.
 // If q_in == nullptr (commit mode), only K and V are processed and written to the ring.
@@ -674,7 +682,8 @@ bool sliding_window_gqa(const float* q_dev,
                         float* split_scratch_dev = nullptr,
                         uint32_t split_scratch_floats = 0u,
                         const uint16_t* ring_k_sc = nullptr,
-                        const uint16_t* ring_v_sc = nullptr);
+                        const uint16_t* ring_v_sc = nullptr,
+                        uint16_t* out_f16_dev = nullptr);
 
 // Exact 2-stage shared-memory log-softmax + top-K (id, log_prob) selection across vocab logits.
 // Scratch size required: topk_logprobs_scratch_floats(rows, vocab, top_k) floats.
@@ -838,6 +847,84 @@ bool topk_vals_to_logprobs(float* vals_inplace_dev,
                            uint32_t k,
                            void* stream,
                            std::string& err);
+
+// Blackwell / Ampere+ FP16-activation NVFP4 DFlash2 GEMV + multi-projection fusion + fused 40K bitplane lm_head.
+bool df2_fast_tc_supported();
+
+bool df2_nvfp4_gemv_f16in(const ops::Nvfp4Matrix& w,
+                          const uint16_t* x_f16_dev,
+                          float* y_dev,
+                          uint32_t batch,
+                          void* stream,
+                          std::string& err);
+
+bool df2_nvfp4_qkv_fused_f16in(const ops::Nvfp4Matrix& q_w,
+                               const ops::Nvfp4Matrix& kv_w,
+                               const uint16_t* x_f16_dev,
+                               float* q_out_dev,
+                               float* kv_out_dev,
+                               uint32_t batch,
+                               void* stream,
+                               std::string& err);
+
+bool df2_nvfp4_gate_up_swiglu_f16in_f16out(const ops::Nvfp4Matrix& gate_w,
+                                           const ops::Nvfp4Matrix& up_w,
+                                           const uint16_t* x_f16_dev,
+                                           uint16_t* out_f16_dev,
+                                           uint32_t batch,
+                                           void* stream,
+                                           std::string& err);
+
+// Fused commit FC: reads directly from d_taps_ via d_commit_meta_ indirection (skips compact_taps_by_meta!).
+bool df2_nvfp4_commit_fc(const ops::Nvfp4Matrix& fc_w,
+                         const float* taps_dev,
+                         const DFlashCommitMeta* meta_dev,
+                         float* ctx_raw_dev,
+                         uint32_t max_rows,
+                         void* stream,
+                         std::string& err);
+
+// Fused 5-layer commit KV projection + fused 5-layer commit RoPE & KV-ring write (10 launches -> 2 launches!).
+bool df2_nvfp4_commit_kv5_f16in(const ops::Nvfp4Matrix* kv_w5,
+                                const uint16_t* ctx_f16_dev,
+                                float* kv_all_out_dev,
+                                const DFlashCommitMeta* meta_dev,
+                                uint32_t max_rows,
+                                void* stream,
+                                std::string& err);
+
+bool df2_qk_rope_ring_write_commit5(const float* kv_all_in_dev,
+                                    const float* const* k_norm5,
+                                    uint16_t* const* ring_k5,
+                                    uint16_t* const* ring_v5,
+                                    uint16_t* const* ring_k_sc5,
+                                    uint16_t* const* ring_v_sc5,
+                                    const DFlashCommitMeta* meta_dev,
+                                    uint32_t max_rows,
+                                    uint32_t ring_cap,
+                                    uint32_t n_kv,
+                                    uint32_t head_dim,
+                                    float eps,
+                                    double rope_theta,
+                                    void* stream,
+                                    std::string& err);
+
+// Persistent 104-CTA fused 40K bitplane Q6_32 lm_head + dynamic supplement + exact LogSumExp + Top-16!
+// Eliminates gemv_q6_batch + gemv_q6_gather_batch + topk_chunk + 2.3 MB d_logits_buf round-trip!
+bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
+                            uint32_t eff_vocab,
+                            const int32_t* supp_ids_dev,
+                            const uint32_t* supp_count_dev,
+                            uint32_t max_supp,
+                            const uint16_t* x_f16_dev,
+                            uint32_t batch,
+                            uint32_t top_k,
+                            float* scratch_dev,
+                            int32_t* out_ids_dev,
+                            float* out_lp_dev,
+                            float* out_lse_dev,
+                            void* stream,
+                            std::string& err);
 
 }  // namespace dflash2_kernels
 

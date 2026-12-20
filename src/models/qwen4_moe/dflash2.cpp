@@ -1074,21 +1074,36 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_cand_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(B) * DraftPosDist::kMaxK * sizeof(int32_t), 256));
     d_cand_lp_ = alloc_f32(static_cast<uint64_t>(B) * DraftPosDist::kMaxK);
     d_cand_lse_ = alloc_f32(B);
-    d_stoch_params_ = static_cast<DraftStochParams*>(runtime_vram_.alloc(sizeof(DraftStochParams), 256));
     d_draft_dists_ = static_cast<DraftPosDist*>(runtime_vram_.alloc(16ull * sizeof(DraftPosDist), 256));
-    d_tree_cfg_ = static_cast<DraftTreeConfig*>(runtime_vram_.alloc(sizeof(DraftTreeConfig), 256));
-    d_out_tree_ = static_cast<TreeSpecDesc*>(runtime_vram_.alloc(sizeof(TreeSpecDesc), 256));
-    d_commit_meta_ = static_cast<DFlashCommitMeta*>(runtime_vram_.alloc(sizeof(DFlashCommitMeta), 256));
     d_online_bias_ = nullptr;
     d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK));
     d_sp_logits_ = alloc_f32(static_cast<uint64_t>(B) * kMaxSuppTokens);
-    d_anchor_pos_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
+    // Contiguous 1024-byte H2D control slab (exact same layout on host h_pinned_ -> 1 H2D DMA instead of 4!):
+    //   +0:   anchor_pos (256 B)
+    //   +256: commit_meta (256 B)
+    //   +512: stoch_params (256 B)
+    //   +768: tree_cfg (256 B)
+    static_assert(sizeof(DFlashCommitMeta) <= 256);
+    static_assert(sizeof(DraftStochParams) <= 256);
+    static_assert(sizeof(DraftTreeConfig) <= 256);
+    static_assert(sizeof(TreeSpecDesc) <= 256);
+    auto* d_ctrl_slab = static_cast<uint8_t*>(runtime_vram_.alloc(1024, 256));
+    d_anchor_pos_ = reinterpret_cast<int32_t*>(d_ctrl_slab + 0);
+    d_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(d_ctrl_slab + 256);
+    d_stoch_params_ = reinterpret_cast<DraftStochParams*>(d_ctrl_slab + 512);
+    d_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(d_ctrl_slab + 768);
+
     d_supp_ids_ = static_cast<int32_t*>(runtime_vram_.alloc(static_cast<uint64_t>(kMaxSuppTokens) * sizeof(int32_t), 256));
     d_supp_count_ = static_cast<uint32_t*>(runtime_vram_.alloc(256, 256));
-    d_out_draft_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
+    // Contiguous 512-byte D2H output slab (exact same layout on host h_pinned_ -> 1 D2H DMA instead of 2!):
+    //   +0:   out_draft / out_probs / out_conf / out_conf_exp (256 B)
+    //   +256: out_tree (256 B)
+    auto* d_out_slab = static_cast<uint8_t*>(runtime_vram_.alloc(512, 256));
+    d_out_draft_ = reinterpret_cast<int32_t*>(d_out_slab + 0);
     d_out_probs_ = reinterpret_cast<float*>(d_out_draft_ + 16);
     d_out_conf_ = d_out_probs_ + 16;
     d_out_conf_exp_ = d_out_probs_ + 32;
+    d_out_tree_ = reinterpret_cast<TreeSpecDesc*>(d_out_slab + 256);
 
     if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_);
@@ -1096,18 +1111,20 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);      // up to 4 KB (16 * 64 * 4)
     h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);         // up to 4 KB (16 * 64 * 4)
     h_sel_h_ = reinterpret_cast<float*>(hb + 73728);           // 8 KB (8 * 256 * 4)
-    h_anchor_pos_ = reinterpret_cast<int32_t*>(hb + 81920);    // 8 bytes ([0]=pos, [1]=anchor_tok)
     h_supp_ids_ = reinterpret_cast<int32_t*>(hb + 82176);      // 4352 B (1088 * 4; 5120 B reserved -> 87296)
     h_supp_count_ = reinterpret_cast<uint32_t*>(hb + 87296);   // 4 bytes
+    // Contiguous 512-byte D2H output slab (matches d_out_slab)
     h_out_draft_ = reinterpret_cast<int32_t*>(hb + 87552);     // 64 bytes
-    h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);// 64 bytes (contiguous with h_out_draft_!)
-    h_out_conf_ = h_out_probs_ + 16;                           // 64 bytes (contiguous, 256 B total slab)
+    h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);// 64 bytes
+    h_out_conf_ = h_out_probs_ + 16;                           // 64 bytes
     h_out_conf_exp_ = h_out_probs_ + 32;                       // 64 bytes
-    h_cand_lse_ = reinterpret_cast<float*>(hb + 87808);        // 64 bytes
-    h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + 88064); // 64 bytes
-    h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + 88320);      // <= 256 bytes
-    h_out_tree_ = reinterpret_cast<TreeSpecDesc*>(hb + 88576);         // 64 bytes
-    h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + 88832);  // 64 bytes
+    h_out_tree_ = reinterpret_cast<TreeSpecDesc*>(hb + 87552 + 256); // 64 bytes (contiguous with h_out_draft_!)
+    h_cand_lse_ = reinterpret_cast<float*>(hb + 88064);        // 64 bytes
+    // Contiguous 1024-byte H2D control slab (matches d_ctrl_slab)
+    h_anchor_pos_ = reinterpret_cast<int32_t*>(hb + 88320);            // +0
+    h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + 88576);  // +256
+    h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + 88832); // +512
+    h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + 89088);      // +768
     pending_commit_ = {};
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
@@ -1339,7 +1356,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     }
     h_anchor_pos_[0] = pos;
     h_anchor_pos_[1] = anchor_tok;
-    if (!cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, 2u * sizeof(int32_t), stream, err)) return false;
 
     const bool use_pruned = (draft_vocab_limit_ > 0u && draft_vocab_limit_ < target_w.lm_head.rows &&
                              target_w.lm_head.rows >= 248108u);
@@ -1391,7 +1407,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         sp.flags = (any_tree_en ? 2u : 0u) | 4u;
         sp.top_p_p0_high_h = top_p_p0_high_h;
         *h_stoch_params_ = sp;
-        if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err)) return false;
 
         DraftTreeConfig tc{};
         if (tree_cfg != nullptr) {
@@ -1401,7 +1416,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         }
         tc.online_spec_alpha = online_alpha;
         *h_tree_cfg_ = tc;
-        if (!cuda_copy_h2d_async(d_tree_cfg_, h_tree_cfg_, sizeof(DraftTreeConfig), stream, err)) return false;
     }
 
     // Track C2: Fuse deferred commit (1..8 rows) directly into the draft() CUDA Graph!
@@ -1409,10 +1423,15 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     if (fused_commit) {
         *h_commit_meta_ = pending_commit_;
         pending_commit_ = {};
-        if (!cuda_copy_h2d_async(d_commit_meta_, h_commit_meta_, sizeof(DFlashCommitMeta), stream, err)) return false;
     } else if (pending_commit_.count > 8u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
+
+    // Upload anchor_pos + commit_meta + stoch_params + tree_cfg in ONE contiguous H2D DMA!
+    const uint64_t ctrl_h2d_bytes = (stochastic && gpu_sel_active)
+                                        ? (768ull + sizeof(DraftTreeConfig))
+                                        : (fused_commit ? (256ull + sizeof(DFlashCommitMeta)) : (2ull * sizeof(int32_t)));
+    if (!cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, ctrl_h2d_bytes, stream, err)) return false;
 
     const void* g_pen_ids = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_ids_dev) : nullptr;
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
@@ -1448,67 +1467,138 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
         auto record_body = [&]() -> bool {
             const uint32_t KV = cfg_.num_key_value_heads * cfg_.head_dim;
+            const uint32_t FF = cfg_.intermediate_size;
+            const bool fast_tc = nvfp4_all_active_ && dflash2_kernels::df2_fast_tc_supported() &&
+                                 (B <= 8u) && ((H & 127u) == 0u) && ((FF & 127u) == 0u);
+            const bool fast_commit5 = fast_tc && (cfg_.num_hidden_layers == 5u) && (cfg_.head_dim == 128u) &&
+                                      ((fc_fp4_.cols & 127u) == 0u) &&
+                                      (5ull * 8ull * 2ull * KV <= static_cast<uint64_t>(B) * FF);
+            const bool swa_split_ok = (cfg_.sliding_window >= 512u &&
+                                       cfg_.num_attention_heads == cfg_.num_key_value_heads * 8u);
+            const bool use_fast_lmhead =
+                fast_tc && use_pruned && (D1 <= 8u) && (k_cand <= 16u) && (row0_k_cand == 0u) &&
+                (target_w.lm_head.bf16_ref == nullptr) && !target_w.lm_head.is_nvfp4() &&
+                ((target_w.lm_head.cols & 1023u) == 0u) &&
+                (dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK) >=
+                 static_cast<uint64_t>(D1) * 104ull * 34ull);
+
+            // Zero-VRAM FP16 activation aliases reusing unused d_up_ / d_gate_ and in-place FP16 intermediates!
+            uint16_t* d_xn_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_up_) : nullptr;
+            uint16_t* d_ctx_f16 = d_xn_f16;
+            float* d_commit_kv_all = d_gate_;
+            uint16_t* d_bh_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_bh_) : nullptr;
+            uint16_t* d_ao_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_ao_) : nullptr;
+            uint16_t* d_mlp_h_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_mlp_h_) : nullptr;
+
             if (fused_commit) {
                 constexpr uint32_t kCommitBatch = 8u;
-                const uint32_t row_floats = static_cast<uint32_t>(cfg_.target_layer_ids.size()) * H;
-                float* compacted_taps = d_taps_ + static_cast<size_t>(16u) * row_floats;
-                if (!dflash2_kernels::compact_taps_by_meta(d_taps_, compacted_taps, d_commit_meta_,
-                                                           kCommitBatch, row_floats, stream, err)) {
-                    return false;
-                }
-                if (nvfp4_all_active_) {
-                    if (!ops::gemv_nvfp4_batch(fc_fp4_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) {
+                if (fast_commit5) {
+                    // Fused 4-launch commit (down from 13!): indirect FC -> RMSNorm(FP16) -> 5L KV -> 5L RoPE/Ring
+                    if (!dflash2_kernels::df2_nvfp4_commit_fc(fc_fp4_, d_taps_, d_commit_meta_, d_ctx_raw_,
+                                                              kCommitBatch, stream, err)) {
+                        return false;
+                    }
+                    if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, nullptr, kCommitBatch, H,
+                                                       cfg_.rms_norm_eps, stream, err, d_ctx_f16)) {
+                        return false;
+                    }
+                    ops::Nvfp4Matrix kv_w5[5];
+                    const float* k_norm5[5];
+                    uint16_t* ring_k5[5];
+                    uint16_t* ring_v5[5];
+                    uint16_t* ring_k_sc5[5];
+                    uint16_t* ring_v_sc5[5];
+                    for (uint32_t l = 0u; l < 5u; ++l) {
+                        kv_w5[l] = layers_[l].kv_fp4;
+                        k_norm5[l] = layers_[l].k_norm;
+                        ring_k5[l] = d_ring_k_[l];
+                        ring_v5[l] = d_ring_v_[l];
+                        ring_k_sc5[l] = d_ring_k_sc_[l];
+                        ring_v_sc5[l] = d_ring_v_sc_[l];
+                    }
+                    if (!dflash2_kernels::df2_nvfp4_commit_kv5_f16in(kv_w5, d_ctx_f16, d_commit_kv_all,
+                                                                     d_commit_meta_, kCommitBatch, stream, err)) {
+                        return false;
+                    }
+                    if (!dflash2_kernels::df2_qk_rope_ring_write_commit5(
+                            d_commit_kv_all, k_norm5, ring_k5, ring_v5, ring_k_sc5, ring_v_sc5,
+                            d_commit_meta_, kCommitBatch, ring_cap_, cfg_.num_key_value_heads, cfg_.head_dim,
+                            cfg_.rms_norm_eps, cfg_.rope_theta, stream, err)) {
                         return false;
                     }
                 } else {
-                    if (!ops::gemv_q6_batch(fc_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) return false;
-                }
-                if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, kCommitBatch, H,
-                                                   cfg_.rms_norm_eps, stream, err)) {
-                    return false;
-                }
-                for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
-                    const auto& L = layers_[l];
-                    if (nvfp4_all_active_) {
-                        if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
-                    } else {
-                        if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
-                    }
-                    if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
-                                                             d_ring_k_[l], d_ring_v_[l], kCommitBatch, 0, ring_cap_,
-                                                             0u, cfg_.num_key_value_heads, cfg_.head_dim,
-                                                             cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
-                                                             &d_commit_meta_->pos0, 2u * KV,
-                                                             d_ring_k_sc_[l], d_ring_v_sc_[l], &d_commit_meta_->count)) {
+                    const uint32_t row_floats = static_cast<uint32_t>(cfg_.target_layer_ids.size()) * H;
+                    float* compacted_taps = d_taps_ + static_cast<size_t>(16u) * row_floats;
+                    if (!dflash2_kernels::compact_taps_by_meta(d_taps_, compacted_taps, d_commit_meta_,
+                                                               kCommitBatch, row_floats, stream, err)) {
                         return false;
+                    }
+                    if (nvfp4_all_active_) {
+                        if (!ops::gemv_nvfp4_batch(fc_fp4_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) {
+                            return false;
+                        }
+                    } else {
+                        if (!ops::gemv_q6_batch(fc_, compacted_taps, d_ctx_raw_, kCommitBatch, stream, err)) return false;
+                    }
+                    if (!dflash2_kernels::rmsnorm_rows(d_ctx_raw_, hidden_norm_, d_ctx_, kCommitBatch, H,
+                                                       cfg_.rms_norm_eps, stream, err)) {
+                        return false;
+                    }
+                    for (uint32_t l = 0u; l < cfg_.num_hidden_layers; ++l) {
+                        const auto& L = layers_[l];
+                        if (nvfp4_all_active_) {
+                            if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
+                        } else {
+                            if (!ops::gemv_q6_batch(L.kv, d_ctx_, d_kvb_, kCommitBatch, stream, err)) return false;
+                        }
+                        if (!dflash2_kernels::qk_rope_ring_write(nullptr, d_kvb_, d_kvb_ + KV, nullptr, L.k_norm, nullptr,
+                                                                 d_ring_k_[l], d_ring_v_[l], kCommitBatch, 0, ring_cap_,
+                                                                 0u, cfg_.num_key_value_heads, cfg_.head_dim,
+                                                                 cfg_.rms_norm_eps, cfg_.rope_theta, stream, err,
+                                                                 &d_commit_meta_->pos0, 2u * KV,
+                                                                 d_ring_k_sc_[l], d_ring_v_sc_[l], &d_commit_meta_->count)) {
+                            return false;
+                        }
                     }
                 }
             }
-            // Fused BF16->FP32 unpack + Layer 0 input RMSNorm (saves 1 launch + d_x_ round-trip!)
+            // Fused BF16->FP32 unpack + Layer 0 input RMSNorm (+ dual FP16 write on fast_tc!)
             if (!dflash2_kernels::bf16_to_f32_rmsnorm(d_emb_bf16_, layers_[0].input_ln, d_x_, d_xn_,
-                                                      B, H, cfg_.rms_norm_eps, stream, err)) {
+                                                      B, H, cfg_.rms_norm_eps, stream, err, d_xn_f16)) {
                 return false;
             }
 
-            // 2. Run 5 DFlash2 layers (fused L.kv, fused dyn_conv2_add_rmsnorm, multi-split SWA, PDL!)
+            // 2. Run 5 DFlash2 layers (Blackwell FP16-in 128-bit NVFP4 GEMVs, fused QKV, fused Gate+Up+SwiGLU FP16!)
             const uint32_t swa_scratch_floats = static_cast<uint32_t>(
                 std::min<uint64_t>(static_cast<uint64_t>(D1) * target_w.lm_head.rows, 0xFFFFFFFFull));
             for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
                 const auto& L = layers_[l];
 
-                if (nvfp4_all_active_) {
-                    if (!ops::gemv_nvfp4_batch(L.conv_a_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
+                if (fast_tc) {
+                    if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_a_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
+                    if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, nullptr, B, H,
+                                                    cfg_.conv_group_size, stream, err, d_bh_f16)) {
+                        return false;
+                    }
+                    if (!dflash2_kernels::df2_nvfp4_qkv_fused_f16in(L.q, L.kv_fp4, d_bh_f16, d_q_, d_kvb_, B, stream, err)) {
+                        return false;
+                    }
                 } else {
-                    if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
-                }
-                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H, cfg_.conv_group_size, stream, err))
-                    return false;
-
-                if (!ops::gemv_nvfp4_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
-                if (nvfp4_all_active_) {
-                    if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_bh_, d_kvb_, B, stream, err)) return false;
-                } else {
-                    if (!ops::gemv_q6_batch(L.kv, d_bh_, d_kvb_, B, stream, err)) return false;
+                    if (nvfp4_all_active_) {
+                        if (!ops::gemv_nvfp4_batch(L.conv_a_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
+                    } else {
+                        if (!ops::gemv_q6_batch(L.conv_a, d_xn_, d_dyn_, B, stream, err)) return false;
+                    }
+                    if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_a, d_bh_, B, H,
+                                                    cfg_.conv_group_size, stream, err)) {
+                        return false;
+                    }
+                    if (!ops::gemv_nvfp4_batch(L.q, d_bh_, d_q_, B, stream, err)) return false;
+                    if (nvfp4_all_active_) {
+                        if (!ops::gemv_nvfp4_batch(L.kv_fp4, d_bh_, d_kvb_, B, stream, err)) return false;
+                    } else {
+                        if (!ops::gemv_q6_batch(L.kv, d_bh_, d_kvb_, B, stream, err)) return false;
+                    }
                 }
                 if (!dflash2_kernels::qk_rope_ring_write(d_q_, d_kvb_, d_kvb_ + KV, L.q_norm, L.k_norm, d_qo_,
                                                          d_ring_k_[l], d_ring_v_[l], B, 0, ring_cap_,
@@ -1517,45 +1607,83 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                          d_anchor_pos_, 2u * KV, d_ring_k_sc_[l], d_ring_v_sc_[l])) {
                     return false;
                 }
-                if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l], d_ao_,
+                if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l],
+                                                         (fast_tc && swa_split_ok) ? nullptr : d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                                                          stream, err, d_anchor_pos_, d_logits_buf, swa_scratch_floats,
-                                                         d_ring_k_sc_[l], d_ring_v_sc_[l])) {
+                                                         d_ring_k_sc_[l], d_ring_v_sc_[l], d_ao_f16)) {
                     return false;
                 }
-                if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
+                if (fast_tc) {
+                    if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.o, d_ao_f16, d_tmp_, B, stream, err)) return false;
+                } else {
+                    if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
+                }
                 if (!dflash2_kernels::dyn_conv2_add_rmsnorm(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_a + 2u * H,
                                                             d_x_, L.post_ln, d_xn_, B, H, cfg_.conv_group_size,
-                                                            cfg_.rms_norm_eps, 0u, stream, err)) {
+                                                            cfg_.rms_norm_eps, 0u, stream, err, d_xn_f16)) {
                     return false;
                 }
 
-                if (nvfp4_all_active_) {
-                    if (!ops::gemv_nvfp4_batch(L.conv_f_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
-                } else {
-                    if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
-                }
-                if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H, cfg_.conv_group_size, stream, err))
-                    return false;
-                if (!ops::gemv_nvfp4_gate_up_swiglu_batch(L.gate, L.up, d_bh_, d_mlp_h_, B, stream, err)) return false;
-                if (!ops::gemv_nvfp4_batch(L.down, d_mlp_h_, d_tmp_, B, stream, err)) return false;
                 const bool is_last = (l + 1u == cfg_.num_hidden_layers);
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
-                if (!dflash2_kernels::dyn_conv2_add_rmsnorm(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
-                                                            d_x_, next_ln, d_xn_, B, H, cfg_.conv_group_size,
-                                                            cfg_.rms_norm_eps, out_row_start, stream, err)) {
-                    return false;
+                if (fast_tc) {
+                    if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.conv_f_fp4, d_xn_f16, d_dyn_, B, stream, err)) return false;
+                    if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, nullptr, B, H,
+                                                    cfg_.conv_group_size, stream, err, d_bh_f16)) {
+                        return false;
+                    }
+                    if (!dflash2_kernels::df2_nvfp4_gate_up_swiglu_f16in_f16out(L.gate, L.up, d_bh_f16, d_mlp_h_f16, B,
+                                                                                stream, err)) {
+                        return false;
+                    }
+                    if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.down, d_mlp_h_f16, d_tmp_, B, stream, err)) return false;
+                    float* final_xn_f32 = (is_last && use_fast_lmhead) ? nullptr : d_xn_;
+                    if (!dflash2_kernels::dyn_conv2_add_rmsnorm(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
+                                                                d_x_, next_ln, final_xn_f32, B, H, cfg_.conv_group_size,
+                                                                cfg_.rms_norm_eps, out_row_start, stream, err, d_xn_f16)) {
+                        return false;
+                    }
+                } else {
+                    if (nvfp4_all_active_) {
+                        if (!ops::gemv_nvfp4_batch(L.conv_f_fp4, d_xn_, d_dyn_, B, stream, err)) return false;
+                    } else {
+                        if (!ops::gemv_q6_batch(L.conv_f, d_xn_, d_dyn_, B, stream, err)) return false;
+                    }
+                    if (!dflash2_kernels::dyn_conv2(d_xn_, d_dyn_, conv_out, L.base_f, d_bh_, B, H,
+                                                    cfg_.conv_group_size, stream, err)) {
+                        return false;
+                    }
+                    if (!ops::gemv_nvfp4_gate_up_swiglu_batch(L.gate, L.up, d_bh_, d_mlp_h_, B, stream, err)) return false;
+                    if (!ops::gemv_nvfp4_batch(L.down, d_mlp_h_, d_tmp_, B, stream, err)) return false;
+                    if (!dflash2_kernels::dyn_conv2_add_rmsnorm(d_tmp_, d_dyn_ + 2u * groups, conv_out, L.base_f + 2u * H,
+                                                                d_x_, next_ln, d_xn_, B, H, cfg_.conv_group_size,
+                                                                cfg_.rms_norm_eps, out_row_start, stream, err)) {
+                        return false;
+                    }
                 }
             }
 
             // 3. Score rows 1..7 through pruned Q6_32 lm_head + dynamic 1024-token supplement (or full lm_head).
-            //    Note: d_xn_ ALREADY holds RMSNorm(d_x_[1..B-1]) * norm_ from final layer's fused dyn_conv2_add_rmsnorm!
-            if (use_pruned) {
+            //    On fast_tc, run tiny sel_h_fp4_ FIRST while d_xn_f16 (28 KB) is still L2-hot!
+            if (fast_tc) {
+                if (!dflash2_kernels::df2_nvfp4_gemv_f16in(sel_h_fp4_, d_xn_f16, d_sel_h_out_, D1, stream, err)) {
+                    return false;
+                }
+            }
+            if (use_fast_lmhead) {
+                if (!dflash2_kernels::df2_lmhead_bp_topk_lse(
+                        target_w.lm_head, eff_vocab, d_supp_ids_, d_supp_count_, kMaxSuppTokens,
+                        d_xn_f16, D1, k_cand, d_topk_scratch_, d_cand_ids_, d_cand_lp_,
+                        stochastic ? d_cand_lse_ : nullptr, stream, err)) {
+                    return false;
+                }
+            } else if (use_pruned) {
                 ops::Q6Matrix lm_lo = target_w.lm_head;
                 lm_lo.rows = eff_vocab;
-                if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err, d_xn_f16)) return false;
                 if (!ops::gemv_q6_gather_batch(target_w.lm_head, d_supp_ids_, d_supp_count_, kMaxSuppTokens,
                                                d_xn_, d_sp_logits_, D1, stream, err)) {
                     return false;
@@ -1569,7 +1697,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
             } else {
-                if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
+                if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err, d_xn_f16)) return false;
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, k_cand,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     nullptr, 0u, 0u, nullptr, nullptr, 0u,
@@ -1578,13 +1706,15 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
             }
-            if (nvfp4_all_active_) {
-                if (!ops::gemv_nvfp4_batch(sel_h_fp4_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
-            } else {
-                if (!ops::gemv_q6_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+            if (!fast_tc) {
+                if (nvfp4_all_active_) {
+                    if (!ops::gemv_nvfp4_batch(sel_h_fp4_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+                } else {
+                    if (!ops::gemv_q6_batch(sel_h_, d_xn_, d_sel_h_out_, D1, stream, err)) return false;
+                }
             }
 
-            // 4. GPU Lazy Rank-256 Selector (reads 60.9 KB over PCIe, D2Hs only 128 B!) or CPU fallback
+            // 4. GPU Lazy Rank-256 Selector (reads 60.9 KB over PCIe, D2Hs contiguous slab in ONE DMA!)
             if (gpu_sel_active) {
                 if (stochastic) {
                     if (!dflash2_kernels::lazy_sample_candidate_path(
@@ -1598,7 +1728,9 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             d_online_bias_)) {
                         return false;
                     }
-                    if (!cuda_copy_d2h_async(h_out_tree_, d_out_tree_, sizeof(TreeSpecDesc), stream, err)) return false;
+                    if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 256ull + sizeof(TreeSpecDesc), stream, err)) {
+                        return false;
+                    }
                 } else {
                     if (!dflash2_kernels::lazy_select_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_sel_h_out_,
@@ -1609,8 +1741,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                             reanchor_active ? 2u : 0u, d_out_conf_, d_out_conf_exp_)) {
                         return false;
                     }
+                    if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) {
+                        return false;
+                    }
                 }
-                if (!cuda_copy_d2h_async(h_out_draft_, d_out_draft_, 64u * sizeof(uint32_t), stream, err)) return false;
             } else {
                 const uint64_t cand_n = static_cast<uint64_t>(D1) * cand_stride;
                 if (!cuda_copy_d2h_async(h_cand_ids_, d_cand_ids_, cand_n * sizeof(int32_t), stream, err)) return false;

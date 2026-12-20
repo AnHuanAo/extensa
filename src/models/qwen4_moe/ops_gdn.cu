@@ -746,8 +746,8 @@ __device__ __forceinline__ float reduce4_halfwarp(float p0, float p1, float p2, 
     return acc;
 }
 
-template <bool HasBranch>
-__global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
+template <bool HasBranch, bool WriteState>
+__global__ __launch_bounds__(128, HasBranch ? 4 : 5) void gdn_recurrent_window_f16_kernel(
     uint16_t* __restrict__ state_f16,
     const float* __restrict__ qkv,
     const float* __restrict__ gate,
@@ -758,7 +758,6 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
     uint32_t key_dim,
     uint32_t h_v,
     uint32_t ratio_v_per_k,
-    bool write_state,
     uint32_t branch_split,
     uint8_t save0_mask,
     uint8_t save1_mask,
@@ -784,18 +783,24 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
     __shared__ alignas(16) uint4 s_fork[HasBranch ? 2 : 1][HasBranch ? 32 : 1][HasBranch ? 16 : 1];
 
     uint16_t* row_base = state_f16 + (static_cast<size_t>(head) * S + dv0) * S;
-    pdl_wait();
-    if (tid < 16u && tid < batch) {
-        s_g[tid] = expf(gate[static_cast<size_t>(tid) * h_v + head]);
-        s_b[tid] = beta[static_cast<size_t>(tid) * h_v + head];
-    }
 
+    // PDL v2 preload: state_f16 (1.05 MB/layer) is NOT written by the predecessor conv/preprocess kernel;
+    // issue all 4x 128-bit state loads & FP16->FP32 unpack BEFORE pdl_wait() to hide GDDR7 latency!
     float4 s0[4], s1[4];
 #pragma unroll
     for (uint32_t r = 0u; r < 4u; ++r) {
         const uint4 raw = reinterpret_cast<const uint4*>(row_base + static_cast<size_t>(r) * S)[l16];
         s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
         s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+    }
+
+    pdl_wait();
+    const float* qkv_coh = ::extensa::ops::detail::pdl_coherent(qkv);
+    const float* gate_coh = ::extensa::ops::detail::pdl_coherent(gate);
+    const float* beta_coh = ::extensa::ops::detail::pdl_coherent(beta);
+    if (tid < 16u && tid < batch) {
+        s_g[tid] = expf(::extensa::ops::detail::ld_coherent_f32(gate_coh + static_cast<size_t>(tid) * h_v + head));
+        s_b[tid] = ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(tid) * h_v + head);
     }
     __syncthreads();  // Single hoist barrier; ZERO barriers inside the token loop!
 
@@ -818,21 +823,22 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
                 }
             }
         }
-        const float* qt = qkv + static_cast<size_t>(t) * qkv_stride;
+        const float* qt = qkv_coh + static_cast<size_t>(t) * qkv_stride;
         const float* kp = qt + key_dim + static_cast<size_t>(qh) * S + dk0;
-        const float4 k0 = *reinterpret_cast<const float4*>(kp);
-        const float4 k1 = *reinterpret_cast<const float4*>(kp + 4u);
-        const float v_mine = qt[2u * key_dim + static_cast<size_t>(head) * S + dv0 + (l16 >> 2)];
+        const float4 k0 = ::extensa::ops::detail::ld_coherent_f4(kp);
+        const float4 k1 = ::extensa::ops::detail::ld_coherent_f4(kp + 4u);
+        const float v_mine = ::extensa::ops::detail::ld_coherent_f32(
+            qt + 2u * key_dim + static_cast<size_t>(head) * S + dv0 + (l16 >> 2));
         float4 q0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 q1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (raw_out != nullptr) {
             const float* qp = qt + static_cast<size_t>(qh) * S + dk0;
-            q0 = *reinterpret_cast<const float4*>(qp);
-            q1 = *reinterpret_cast<const float4*>(qp + 4u);
+            q0 = ::extensa::ops::detail::ld_coherent_f4(qp);
+            q1 = ::extensa::ops::detail::ld_coherent_f4(qp + 4u);
         }
 
-        const float g_val = (t < 16u) ? s_g[t] : expf(gate[static_cast<size_t>(t) * h_v + head]);
-        const float b_val = (t < 16u) ? s_b[t] : beta[static_cast<size_t>(t) * h_v + head];
+        const float g_val = (t < 16u) ? s_g[t] : expf(::extensa::ops::detail::ld_coherent_f32(gate_coh + static_cast<size_t>(t) * h_v + head));
+        const float b_val = (t < 16u) ? s_b[t] : ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(t) * h_v + head);
 
         float kv_p[4];
 #pragma unroll
@@ -892,7 +898,8 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
         }
     }
 
-    if (write_state) {
+    pdl_trigger();
+    if constexpr (WriteState) {
 #pragma unroll
         for (uint32_t r = 0u; r < 4u; ++r) {
             const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
@@ -900,7 +907,6 @@ __global__ __launch_bounds__(128, 4) void gdn_recurrent_window_f16_kernel(
             reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
         }
     }
-    pdl_trigger();
 }
 
 __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
@@ -1057,10 +1063,10 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
         s_b[tid] = beta_layer[static_cast<size_t>(row) * h_v + head];
     }
 
-    // Load 4-tap conv weights and pre-round conv history for K[tid] (0..127) and V[vtile*32 + tid] (0..31)
+    // Load 4-tap conv weights (vectorized float4!) and pre-round conv history for K[tid] (0..127) and V[vtile*32 + tid] (0..31)
     const uint32_t c_k = key_dim + qh * S + tid;
-    const float* wk = conv_w + static_cast<size_t>(c_k) * 4u;
-    const float wk0 = wk[0], wk1 = wk[1], wk2 = wk[2], wk3 = wk[3];
+    const float4 wk_v = reinterpret_cast<const float4*>(conv_w)[c_k];
+    const float wk0 = wk_v.x, wk1 = wk_v.y, wk2 = wk_v.z, wk3 = wk_v.w;
     const float* hk_p = hist_layer + static_cast<size_t>(c_k) * 3u;
     float hk0 = hk_p[0], hk1 = hk_p[1], hk2 = hk_p[2];
 
@@ -1068,8 +1074,8 @@ __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_inline_kerne
     float wv0 = 0.0f, wv1 = 0.0f, wv2 = 0.0f, wv3 = 0.0f;
     float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
     if (tid < 32u) {
-        const float* wv = conv_w + static_cast<size_t>(c_v) * 4u;
-        wv0 = wv[0]; wv1 = wv[1]; wv2 = wv[2]; wv3 = wv[3];
+        const float4 wv_v = reinterpret_cast<const float4*>(conv_w)[c_v];
+        wv0 = wv_v.x; wv1 = wv_v.y; wv2 = wv_v.z; wv3 = wv_v.w;
         const float* hv_p = hist_layer + static_cast<size_t>(c_v) * 3u;
         hv0 = hv_p[0]; hv1 = hv_p[1]; hv2 = hv_p[2];
     }
@@ -1189,6 +1195,7 @@ __global__ void gdn_out_norm_gate_kernel(const float* __restrict__ attn,
 // Eliminates both __syncthreads(), SMEM traffic, and scalar 32-bit loads/stores (4x wider 128-bit LDG/STG).
 // Packs 4 warps/CTA (128 threads = 4 heads/CTA) at B>=4 (64 CTAs on 26 SMs -> 4x lower CTA launch overhead)
 // and 1 warp/CTA at B<4 (32..96 CTAs -> full 26-SM coverage!).
+template <bool PreloadZ>
 __global__ void __launch_bounds__(128)
 gdn_out_norm_gate_v2_kernel(const float* __restrict__ attn,
                             const float* __restrict__ z,
@@ -1198,21 +1205,41 @@ gdn_out_norm_gate_v2_kernel(const float* __restrict__ attn,
                             float eps) {
     const uint32_t head_idx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const uint32_t lane = threadIdx.x & 31u;  // 0..31 (4 floats/lane = 128 floats/head)
-    // Preload read-only gamma weights before pdl_wait() to hide launch/tail latency.
+    // Preload read-only gamma (and z + sigmoid(z) when z was produced prior to the immediately preceding kernel!)
+    // BEFORE pdl_wait() to hide launch/tail latency behind gdn_recurrent_window_f16!
     const float4 g = reinterpret_cast<const float4*>(gamma)[lane];
+    const size_t base4 = static_cast<size_t>(head_idx) * 32u + lane;
+    float4 g_sig = g;
+    if constexpr (PreloadZ) {
+        if (head_idx < total_heads) {
+            const float4 zv = reinterpret_cast<const float4*>(z)[base4];
+            g_sig.x = g.x * sigmoidf(zv.x);
+            g_sig.y = g.y * sigmoidf(zv.y);
+            g_sig.z = g.z * sigmoidf(zv.z);
+            g_sig.w = g.w * sigmoidf(zv.w);
+        }
+    }
     pdl_wait();
     if (head_idx < total_heads) {
-        const size_t base4 = static_cast<size_t>(head_idx) * 32u + lane;
-        const float4 a = reinterpret_cast<const float4*>(attn)[base4];
-        const float4 zv = reinterpret_cast<const float4*>(z)[base4];
+        const float* attn_coh = ::extensa::ops::detail::pdl_coherent(attn);
+        const float4 a = ::extensa::ops::detail::ld_coherent_f4(attn_coh + base4 * 4u);
         float sum_sq = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, a.w * a.w)));
         sum_sq = warp_sum(sum_sq);
         const float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
         float4 outv;
-        outv.x = (a.x * inv_rms * g.x) * sigmoidf(zv.x);
-        outv.y = (a.y * inv_rms * g.y) * sigmoidf(zv.y);
-        outv.z = (a.z * inv_rms * g.z) * sigmoidf(zv.z);
-        outv.w = (a.w * inv_rms * g.w) * sigmoidf(zv.w);
+        if constexpr (PreloadZ) {
+            outv.x = (a.x * inv_rms) * g_sig.x;
+            outv.y = (a.y * inv_rms) * g_sig.y;
+            outv.z = (a.z * inv_rms) * g_sig.z;
+            outv.w = (a.w * inv_rms) * g_sig.w;
+        } else {
+            const float* z_coh = ::extensa::ops::detail::pdl_coherent(z);
+            const float4 zv = ::extensa::ops::detail::ld_coherent_f4(z_coh + base4 * 4u);
+            outv.x = (a.x * inv_rms * g.x) * sigmoidf(zv.x);
+            outv.y = (a.y * inv_rms * g.y) * sigmoidf(zv.y);
+            outv.z = (a.z * inv_rms * g.z) * sigmoidf(zv.z);
+            outv.w = (a.w * inv_rms * g.w) * sigmoidf(zv.w);
+        }
         reinterpret_cast<float4*>(out)[base4] = outv;
     }
     pdl_trigger();
@@ -1228,7 +1255,8 @@ static bool launch_gdn_out_norm_gate(const char* name,
                                      float eps,
                                      uint32_t batch,
                                      cudaStream_t cs,
-                                     std::string& err) {
+                                     std::string& err,
+                                     bool preload_z = false) {
     if (batch == 0u || h_v == 0u) return true;
     const bool aligned16 =
         ((reinterpret_cast<uintptr_t>(attn_dev) | reinterpret_cast<uintptr_t>(z_dev) |
@@ -1237,7 +1265,12 @@ static bool launch_gdn_out_norm_gate(const char* name,
         const uint32_t total_heads = h_v * batch;
         const uint32_t warps_per_cta = (total_heads >= 128u) ? 4u : 1u;
         const uint32_t grid_x = (total_heads + warps_per_cta - 1u) / warps_per_cta;
-        return pdl_launch(name, err, gdn_out_norm_gate_v2_kernel,
+        if (preload_z) {
+            return pdl_launch(name, err, gdn_out_norm_gate_v2_kernel<true>,
+                              dim3(grid_x), dim3(warps_per_cta * 32u), 0, cs,
+                              attn_dev, z_dev, gamma_dev, out_dev, total_heads, eps);
+        }
+        return pdl_launch(name, err, gdn_out_norm_gate_v2_kernel<false>,
                           dim3(grid_x), dim3(warps_per_cta * 32u), 0, cs,
                           attn_dev, z_dev, gamma_dev, out_dev, total_heads, eps);
     }
@@ -2502,7 +2535,7 @@ bool gdn_recurrent_window(float* state_dev,
         }
         if (fuse_norm_gate) {
             return launch_gdn_out_norm_gate("gdn_out_norm_gate_4cta", raw_dst, z_dev, gamma_dev, out_dev,
-                                            h_v, 128u, eps, batch, cs, err);
+                                            h_v, 128u, eps, batch, cs, err, /*preload_z=*/(raw_dst != z_dev));
         }
         return true;
     }
@@ -2543,25 +2576,45 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
     float* raw_dst = apply_norm_gate ? ((raw_out_scratch_dev != nullptr) ? raw_out_scratch_dev : out_dev) : out_dev;
     const bool has_branch = tree.has_branch() || (branch_split > 0u);
     if (has_branch) {
-        if (!pdl_launch("gdn_recurrent_window_f16_branch", err, gdn_recurrent_window_f16_kernel<true>,
-                        dim3(4u * h_v), dim3(128u), 0, cs,
-                        state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, branch_split,
-                        tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
-            return false;
+        if (write_state) {
+            if (!pdl_launch("gdn_recurrent_window_f16_branch_w", err, gdn_recurrent_window_f16_kernel<true, true>,
+                            dim3(4u * h_v), dim3(128u), 0, cs,
+                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                            batch, qkv_stride, key_dim, h_v, h_v / h_k, branch_split,
+                            tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
+                return false;
+            }
+        } else {
+            if (!pdl_launch("gdn_recurrent_window_f16_branch", err, gdn_recurrent_window_f16_kernel<true, false>,
+                            dim3(4u * h_v), dim3(128u), 0, cs,
+                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                            batch, qkv_stride, key_dim, h_v, h_v / h_k, branch_split,
+                            tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
+                return false;
+            }
         }
     } else {
-        if (!pdl_launch("gdn_recurrent_window_f16", err, gdn_recurrent_window_f16_kernel<false>,
-                        dim3(4u * h_v), dim3(128u), 0, cs,
-                        state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                        batch, qkv_stride, key_dim, h_v, h_v / h_k, write_state, 0u,
-                        static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u))) {
-            return false;
+        if (write_state) {
+            if (!pdl_launch("gdn_recurrent_window_f16_w", err, gdn_recurrent_window_f16_kernel<false, true>,
+                            dim3(4u * h_v), dim3(128u), 0, cs,
+                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                            batch, qkv_stride, key_dim, h_v, h_v / h_k, 0u,
+                            static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u))) {
+                return false;
+            }
+        } else {
+            if (!pdl_launch("gdn_recurrent_window_f16", err, gdn_recurrent_window_f16_kernel<false, false>,
+                            dim3(4u * h_v), dim3(128u), 0, cs,
+                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                            batch, qkv_stride, key_dim, h_v, h_v / h_k, 0u,
+                            static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u))) {
+                return false;
+            }
         }
     }
     if (apply_norm_gate) {
         return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
-                                        h_v, 128u, eps, batch, cs, err);
+                                        h_v, 128u, eps, batch, cs, err, /*preload_z=*/(raw_dst != z_dev));
     }
     return true;
 }
