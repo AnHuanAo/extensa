@@ -636,7 +636,8 @@ bool launch_hc_down_splitk_nvfp4(const Nvfp4Matrix& down,
                                  cudaStream_t cs,
                                  std::string& err,
                                  const uint16_t* block_inject_bf16,
-                                 float* inject_out_dev);
+                                 float* inject_out_dev,
+                                 bool use_pdl_v2 = false);
 
 bool launch_hc_up_silu_mix_4sk_nvfp4(const Nvfp4Matrix& up,
                                      const float* partial_dev,
@@ -644,7 +645,9 @@ bool launch_hc_up_silu_mix_4sk_nvfp4(const Nvfp4Matrix& up,
                                      float* mixed_dev,
                                      uint32_t batch,
                                      cudaStream_t cs,
-                                     std::string& err);
+                                     std::string& err,
+                                     uint16_t* mixed_f16_dev = nullptr,
+                                     bool use_pdl_v2 = false);
 
 // B6 lossless VRAM reclamation: Q6_32 256-col block hc.up + silu(x/4) + pre_gated_mix launcher (-35.4 MiB vs FP8!).
 bool launch_hc_up_silu_mix_4sk_q6_256(const Fp8Matrix& up,

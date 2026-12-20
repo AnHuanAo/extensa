@@ -1375,7 +1375,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     const bool use_pdl_v2 = pdl_v2_enabled();
     if (down.is_nvfp4()) {
         if (!detail::launch_hc_down_splitk_nvfp4(
-                down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev)) {
+                down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev, use_pdl_v2)) {
             return false;
         }
     } else {
@@ -1392,9 +1392,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         if (!ok) return false;
     }
     if (up.is_nvfp4()) {
-        if (!detail::launch_hc_up_silu_mix_4sk_nvfp4(up.as_nvfp4(), partial_dev, xn_dev, mixed_dev, batch, cs, err)) return false;
-        if (mixed_f16_dev != nullptr) launch_f32_to_f16_vec(mixed_dev, mixed_f16_dev, batch * 2048u, cs);
-        return true;
+        return detail::launch_hc_up_silu_mix_4sk_nvfp4(
+            up.as_nvfp4(), partial_dev, xn_dev, mixed_dev, batch, cs, err, mixed_f16_dev, use_pdl_v2);
     }
     if (up.is_q6_256()) {
         if (!detail::launch_hc_up_silu_mix_4sk_q6_256(up, partial_dev, xn_dev, mixed_dev, batch, cs, err)) return false;
