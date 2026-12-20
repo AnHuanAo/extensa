@@ -900,17 +900,15 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
     auto cs = static_cast<cudaStream_t>(stream);
     const uint32_t n_gu_blocks = (gate_w.rows + 15u) / 16u;
     const uint32_t n_dn_blocks = (down_w.rows + 15u) / 16u;
-    const bool use_sh = stream_hints_enabled();
     const bool use_pdl_v2 = pdl_v2_enabled();
     const bool xf_ready = x_f16_ready && (x_f16_dev != nullptr);
 
-    auto dispatch = [&](auto two_n_tag, auto sh_tag, auto pdl_tag) -> bool {
+    auto dispatch = [&](auto two_n_tag, auto pdl_tag) -> bool {
         constexpr bool TwoN = decltype(two_n_tag)::value;
-        constexpr bool SH = decltype(sh_tag)::value;
         constexpr bool PDL = decltype(pdl_tag)::value;
         if (xf_ready) {
             if (!::extensa::pdl_launch("shared_gate_up_swiglu_gate_nvfp4_tc", err,
-                                       shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, SH, PDL, true>,
+                                       shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, false, PDL, true>,
                                        dim3(n_gu_blocks + 1u), dim3(256u), 0, cs,
                                        gate_w.data, gate_w.group_scales, gate_w.row_scales,
                                        up_w.data, up_w.group_scales, up_w.row_scales,
@@ -920,7 +918,7 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
             }
         } else {
             if (!::extensa::pdl_launch("shared_gate_up_swiglu_gate_nvfp4_tc", err,
-                                       shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, SH, PDL, false>,
+                                       shared_gate_up_swiglu_gate_nvfp4_tc_kernel<TwoN, false, PDL, false>,
                                        dim3(n_gu_blocks + 1u), dim3(256u), 0, cs,
                                        gate_w.data, gate_w.group_scales, gate_w.row_scales,
                                        up_w.data, up_w.group_scales, up_w.row_scales,
@@ -931,28 +929,24 @@ bool shared_expert_fused_nvfp4_batch(const Nvfp4Matrix& gate_w,
         }
         if (apply_sigmoid_gate) {
             return ::extensa::pdl_launch("shared_down_nvfp4_f16in_tc_gated", err,
-                                         shared_down_nvfp4_f16in_tc_kernel<TwoN, true, SH, PDL>,
+                                         shared_down_nvfp4_f16in_tc_kernel<TwoN, true, false, PDL>,
                                          dim3(n_dn_blocks), dim3(128u), 0, cs,
                                          down_w.data, down_w.group_scales, down_w.row_scales,
                                          inter_f16_dev, gate_scalar_dev, out_dev, batch, down_w.rows, down_w.cols);
         }
         return ::extensa::pdl_launch("shared_down_nvfp4_f16in_tc", err,
-                                     shared_down_nvfp4_f16in_tc_kernel<TwoN, false, SH, PDL>,
+                                     shared_down_nvfp4_f16in_tc_kernel<TwoN, false, false, PDL>,
                                      dim3(n_dn_blocks), dim3(128u), 0, cs,
                                      down_w.data, down_w.group_scales, down_w.row_scales,
                                      inter_f16_dev, gate_scalar_dev, out_dev, batch, down_w.rows, down_w.cols);
     };
 
     if (batch <= 8u) {
-        if (use_sh && use_pdl_v2) return dispatch(std::false_type{}, std::true_type{}, std::true_type{});
-        if (use_sh)               return dispatch(std::false_type{}, std::true_type{}, std::false_type{});
-        if (use_pdl_v2)           return dispatch(std::false_type{}, std::false_type{}, std::true_type{});
-        return dispatch(std::false_type{}, std::false_type{}, std::false_type{});
+        if (use_pdl_v2) return dispatch(std::false_type{}, std::true_type{});
+        return dispatch(std::false_type{}, std::false_type{});
     } else {
-        if (use_sh && use_pdl_v2) return dispatch(std::true_type{}, std::true_type{}, std::true_type{});
-        if (use_sh)               return dispatch(std::true_type{}, std::true_type{}, std::false_type{});
-        if (use_pdl_v2)           return dispatch(std::true_type{}, std::false_type{}, std::true_type{});
-        return dispatch(std::true_type{}, std::false_type{}, std::false_type{});
+        if (use_pdl_v2) return dispatch(std::true_type{}, std::true_type{});
+        return dispatch(std::true_type{}, std::false_type{});
     }
 }
 

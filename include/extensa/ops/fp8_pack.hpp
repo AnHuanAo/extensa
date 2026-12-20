@@ -146,7 +146,7 @@ struct Q6Matrix {
     uint32_t rows{0};
     uint32_t cols{0};
     uint16_t* bf16_ref{nullptr};     // optional unquantized BF16 reference (EXTENSA_DENSE_BF16=1 for KLD measurement)
-    uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales (Phase 14A: EXTENSA_QSA/HC_NVFP4=1)
+    uint8_t* nvfp4_gscales{nullptr}; // optional NVFP4 [rows, cols / 16] UE4M3 group scales (Phase 14A)
 
     bool is_nvfp4() const { return nvfp4_gscales != nullptr; }
     Nvfp4Matrix as_nvfp4() const { return Nvfp4Matrix{blocks, nvfp4_gscales, row_scales, rows, cols}; }

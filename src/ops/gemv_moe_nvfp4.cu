@@ -524,8 +524,8 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
 
 // Bank-Conflict-Free part[2][kDownWarps][4][32] + Wave-Aligned DownPar={1,2,4} NVFP4 Down Decode Kernel:
 // - Grid: (ceil(hidden_size / 16)), Block: 4 * DownPar * 32 (4 K-groups x DownPar experts in flight).
-// - DownPar=1 (EXTENSA_MOE_S8_WAVE_ALIGN=1): 128 thr @ 8 CTAs/SM -> 128 CTAs fit in 1 wave on 26 SMs (0 wave tail!),
-//   100% warp utilization for any U, 4x cheaper __syncthreads()!
+// - DownPar=4 (default): 512 thr @ 2 CTAs/SM (4 K-groups x 4 experts in flight).
+//   DownPar=1/2 wave-align modes were rejected (DEAD_ENDS #20).
 // - ZERO global atomicAdd contention, ZERO cudaMemsetAsync when ZeroOut == true, L2::evict_first, PDL v2, SC6!
 template <bool ZeroOut, uint32_t DownPar = 4u, bool StreamHints = true, bool PdlV2 = true, bool Sc6 = false>
 __global__ void __launch_bounds__(4u * DownPar * 32u, (DownPar == 1u) ? 8 : ((DownPar == 2u) ? 4 : 2))
@@ -754,81 +754,6 @@ moe_router_top8_first_kernel(const float* __restrict__ logits,
         const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
         ids[static_cast<size_t>(t) * 8u + lane] = my_sel_e;
         weights[static_cast<size_t>(t) * 8u + lane] = w_raw * inv_w;
-    }
-}
-
-__global__ void __launch_bounds__(32)
-moe_router_softmax_first_kernel(const float* __restrict__ logits,
-                                int32_t* __restrict__ ids,
-                                float* __restrict__ weights,
-                                uint32_t batch) {
-    const uint32_t t = blockIdx.x;
-    const uint32_t lane = threadIdx.x;
-    if (t >= batch) return;
-    const float* row = logits + static_cast<size_t>(t) * 256u;
-
-    float vals[8];
-    float mx = -FLT_MAX;
-#pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        vals[i] = row[lane + i * 32u];
-        mx = fmaxf(mx, vals[i]);
-    }
-    mx = warp_max(mx);
-
-    float sum = 0.0f;
-#pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        vals[i] = expf(vals[i] - mx);
-        sum += vals[i];
-    }
-    const float inv_sum = 1.0f / warp_sum(sum);
-
-    uint64_t keys[8];
-    uint64_t my_best = 0ull;
-#pragma unroll
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        vals[i] *= inv_sum;
-        keys[i] = q6_lmhead_order_key(vals[i], lane + i * 32u);
-        if (keys[i] > my_best) my_best = keys[i];
-    }
-
-    int32_t my_sel_e = 0;
-    float my_sel_w = 0.0f;
-#pragma unroll
-    for (uint32_t k = 0u; k < 8u; ++k) {
-        uint64_t win = my_best;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint64_t other = __shfl_xor_sync(0xffffffffu, win, off);
-            if (other > win) win = other;
-        }
-        if (lane == k) {
-            my_sel_e = q6_lmhead_key_to_id(win);
-            my_sel_w = q6_lmhead_key_to_f32(win);
-        }
-        if (my_best == win) {
-            uint64_t next = 0ull;
-#pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                if (keys[i] == win) {
-                    keys[i] = 0ull;
-                } else if (keys[i] > next) {
-                    next = keys[i];
-                }
-            }
-            my_best = next;
-        }
-    }
-
-    if (lane < 8u) {
-        float wsum = my_sel_w;
-        wsum += __shfl_xor_sync(0xffu, wsum, 4);
-        wsum += __shfl_xor_sync(0xffu, wsum, 2);
-        wsum += __shfl_xor_sync(0xffu, wsum, 1);
-        const float inv_w = (wsum > 6.103515625e-5f) ? (1.0f / wsum) : (1.0f / 6.103515625e-5f);
-        ids[static_cast<size_t>(t) * 8u + lane] = my_sel_e;
-        weights[static_cast<size_t>(t) * 8u + lane] = my_sel_w * inv_w;
     }
 }
 
@@ -1756,7 +1681,7 @@ quantize_f32_rows_to_nvfp4_kernel(const float* __restrict__ src,
 }
 
 // Quantize [n_rows, cols] FP16 intermediate activations -> packed NVFP4 (4 warps = 4 rows/block for cols=512!).
-__global__ void __launch_bounds__(128)
+[[maybe_unused]] __global__ void __launch_bounds__(128)
 quantize_f16_rows_to_nvfp4_kernel(const uint16_t* __restrict__ src_f16,
                                   uint8_t* __restrict__ dst_data,
                                   uint8_t* __restrict__ dst_scales,
@@ -4470,10 +4395,7 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
 }
 
 namespace {
-bool s_fp4_tc_legacy_override = false;
-bool s_fp4_tc_legacy_override_set = false;
 std::atomic<int> g_moe_stream8_override{-1};
-std::atomic<int> g_router_top8_first_override{-1};
 
 bool is_blackwell_gpu_cached() {
     static int s_is_blackwell = -1;
@@ -4504,35 +4426,6 @@ bool moe_stream8_enabled() {
     return is_blackwell_gpu_cached();
 }
 
-namespace {
-int moe_stream8_wave_align_mode() {
-    // 1 (default): DownPar=1 (128 thr @ 8 CTAs/SM -> 1 wave for H=2048 on 26 SMs, 0 wave tail!)
-    // 2: DownPar=2 (256 thr @ 4 CTAs/SM)
-    // 0: DownPar=4 (legacy 512 thr @ 2 CTAs/SM)
-    if (const char* env_v = std::getenv("EXTENSA_MOE_S8_WAVE_ALIGN"); env_v != nullptr && env_v[0] != '\0') {
-        const int v = std::atoi(env_v);
-        if (v <= 0) return 0;
-        if (v == 2) return 2;
-        return 1;
-    }
-    return 0;
-}
-}  // namespace
-
-void set_router_top8_first_override(int mode) {
-    g_router_top8_first_override.store(mode, std::memory_order_relaxed);
-}
-
-bool router_top8_first_enabled() {
-    const int ov = g_router_top8_first_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    const char* env_v = std::getenv("EXTENSA_ROUTER_TOP8_FIRST");
-    if (env_v != nullptr && env_v[0] != '\0') {
-        return std::atoi(env_v) != 0;
-    }
-    return true;
-}
-
 bool moe_router_top8_fast(const float* logits_dev,
                           int32_t* ids_dev,
                           float* weights_dev,
@@ -4541,11 +4434,7 @@ bool moe_router_top8_fast(const float* logits_dev,
                           std::string& err) {
     if (batch == 0u) return true;
     auto cs = static_cast<cudaStream_t>(stream);
-    if (router_top8_first_enabled()) {
-        moe_router_top8_first_kernel<<<batch, 32u, 0, cs>>>(logits_dev, ids_dev, weights_dev, batch);
-    } else {
-        moe_router_softmax_first_kernel<<<batch, 32u, 0, cs>>>(logits_dev, ids_dev, weights_dev, batch);
-    }
+    moe_router_top8_first_kernel<<<batch, 32u, 0, cs>>>(logits_dev, ids_dev, weights_dev, batch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("moe_router_top8_fast launch: ") + cudaGetErrorString(e);
@@ -4554,23 +4443,8 @@ bool moe_router_top8_fast(const float* logits_dev,
     return true;
 }
 
-void set_prefill_fp4_tc_legacy_mode(bool legacy) {
-    s_fp4_tc_legacy_override = legacy;
-    s_fp4_tc_legacy_override_set = true;
-}
-
-static bool use_prefill_fp4_tc_legacy() {
-    if (s_fp4_tc_legacy_override_set) return s_fp4_tc_legacy_override;
-    static int s_env_legacy = -1;
-    if (s_env_legacy < 0) {
-        const char* env_v = std::getenv("EXTENSA_PREFILL_FP4_TC_LEGACY");
-        s_env_legacy = (env_v && env_v[0] != '\0' && std::atoi(env_v) != 0) ? 1 : 0;
-    }
-    return s_env_legacy == 1;
-}
-
 uint32_t prefill_fp4_tc_min_cnt() {
-    return use_prefill_fp4_tc_legacy() ? 32u : 8u;
+    return 8u;
 }
 
 bool prefill_fp4_tc_enabled() {
@@ -4697,108 +4571,22 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                     }
 
                     const uint64_t i_data_b = (static_cast<uint64_t>(wave_total_pairs) * (inter_size >> 1) + 255ull) & ~255ull;
-                    const uint64_t i_sc_b = (static_cast<uint64_t>(wave_total_pairs) * (inter_size >> 4) + 255ull) & ~255ull;
                     uint8_t* inter_fp4_data = inter_fp4_scratch_dev;
                     uint8_t* inter_fp4_sc = inter_fp4_scratch_dev + i_data_b;
-                    auto* inter_fp4_rsc = reinterpret_cast<float*>(inter_fp4_scratch_dev + i_data_b + i_sc_b);
 
-                    if (use_prefill_fp4_tc_legacy()) {
-                        if (has_softcap) {
-                            nvfp4_grouped_gate_up_fp4_tc_n32_kernel<true, Sc6><<<grid_gu, 128u, 0, cs>>>(
-                                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                                x_fp4_data, x_fp4_sc, x_fp4_rsc, inter_f16, hidden_size, inter_size,
-                                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
-                                gate_softcap, up_softcap);
-                        } else {
-                            nvfp4_grouped_gate_up_fp4_tc_n32_kernel<false, Sc6><<<grid_gu, 128u, 0, cs>>>(
-                                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                                x_fp4_data, x_fp4_sc, x_fp4_rsc, inter_f16, hidden_size, inter_size,
-                                gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
-                        }
-                        e = cudaGetLastError();
-                        if (e != cudaSuccess) {
-                            err = std::string("nvfp4_grouped_gate_up_fp4_tc_n32 launch: ") + cudaGetErrorString(e);
-                            return false;
-                        }
-                        if (wave_has_small_cnt) {
-                            if (has_softcap) {
-                                nvfp4_grouped_gate_up_f16_tc_n32_kernel<true, 32u, Sc6><<<grid_gu, 128u, 0, cs>>>(
-                                    unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                                    x_f16_dev, inter_f16, hidden_size, inter_size,
-                                    gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
-                                    gate_softcap, up_softcap);
-                            } else {
-                                nvfp4_grouped_gate_up_f16_tc_n32_kernel<false, 32u, Sc6><<<grid_gu, 128u, 0, cs>>>(
-                                    unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
-                                    x_f16_dev, inter_f16, hidden_size, inter_size,
-                                    gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off);
-                            }
-                            e = cudaGetLastError();
-                            if (e != cudaSuccess) {
-                                err = std::string("nvfp4_grouped_gate_up_f16_tc_n32(small) launch: ") + cudaGetErrorString(e);
-                                return false;
-                            }
-                        }
-                        quantize_f16_rows_to_nvfp4_kernel<<<(wave_total_pairs + 3u) / 4u, 128u, 0, cs>>>(
-                            inter_f16, inter_fp4_data, inter_fp4_sc, inter_fp4_rsc, wave_total_pairs, inter_size);
-                        e = cudaGetLastError();
-                        if (e != cudaSuccess) {
-                            err = std::string("quantize_f16_rows_to_nvfp4 launch: ") + cudaGetErrorString(e);
-                            return false;
-                        }
-                        nvfp4_grouped_down_accum_fp4_tc_n32_kernel<Sc6><<<grid_d, 128u, 0, cs>>>(
-                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-                            inter_fp4_data, inter_fp4_sc, inter_fp4_rsc, out_dev, hidden_size, inter_size,
-                            down_data_off, down_scale_off, meta_off);
-                        e = cudaGetLastError();
-                        if (e != cudaSuccess) {
-                            err = std::string("nvfp4_grouped_down_accum_fp4_tc_n32 launch: ") + cudaGetErrorString(e);
-                            return false;
-                        }
-                        if (wave_has_small_cnt) {
-                            nvfp4_grouped_down_accum_f16_tc_n32_kernel<32u, Sc6><<<grid_d, 128u, 0, cs>>>(
-                                unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev, pair_w_dev,
-                                inter_f16, out_dev, hidden_size, inter_size,
-                                down_data_off, down_scale_off, meta_off);
-                            e = cudaGetLastError();
-                            if (e != cudaSuccess) {
-                                err = std::string("nvfp4_grouped_down_accum_f16_tc_n32(small) launch: ") + cudaGetErrorString(e);
-                                return false;
-                            }
-                        }
-                        return true;
-                    }
-
-                    static int s_env_n128 = -1;
-                    if (s_env_n128 < 0) {
-                        const char* env_v = std::getenv("EXTENSA_PREFILL_FP4_TC_N128");
-                        s_env_n128 = (env_v && env_v[0] != '\0' && std::atoi(env_v) == 0) ? 0 : 1;
-                    }
-                    static int s_env_zipf_split = -1;
-                    if (s_env_zipf_split < 0) {
-                        const char* env_z = std::getenv("EXTENSA_MOE_ZIPF_SPLIT");
-                        s_env_zipf_split = (env_z && env_z[0] != '\0' && std::atoi(env_z) == 0) ? 0 : 1;
-                    }
                     const uint32_t avg_cnt = (wave_total_pairs + num_unique - 1u) / num_unique;
-                    const uint32_t zipf_eff_cnt = (s_env_zipf_split != 0)
-                        ? ((num_unique >= 4u)
-                               ? std::min<uint32_t>(wave_total_pairs, std::max<uint32_t>(avg_cnt * 4u, 512u))
-                               : wave_total_pairs)
-                        : avg_cnt;
-                    const bool use_n128 = (s_env_n128 != 0) && ((hidden_size & 127u) == 0u) && ((inter_size & 127u) == 0u) && (avg_cnt >= 96u);
+                    const uint32_t zipf_eff_cnt = (num_unique >= 4u)
+                        ? std::min<uint32_t>(wave_total_pairs, std::max<uint32_t>(avg_cnt * 4u, 512u))
+                        : wave_total_pairs;
+                    const bool use_n128 = ((hidden_size & 127u) == 0u) && ((inter_size & 127u) == 0u) && (avg_cnt >= 96u);
 
                     if (use_n128) {
                         uint32_t z_split_gu = (zipf_eff_cnt + 127u) / 128u;
                         uint32_t z_split_d = (zipf_eff_cnt + 127u) / 128u;
-                        if (s_env_zipf_split != 0) {
-                            const uint32_t min_gu = (wave_total_pairs >= 512u) ? 4u : 1u;
-                            const uint32_t min_d = (wave_total_pairs >= 512u) ? 2u : 1u;
-                            z_split_gu = std::clamp<uint32_t>(z_split_gu, min_gu, 12u);
-                            z_split_d = std::clamp<uint32_t>(z_split_d, min_d, 8u);
-                        } else {
-                            z_split_gu = std::clamp<uint32_t>(z_split_gu, 1u, 8u);
-                            z_split_d = z_split_gu;
-                        }
+                        const uint32_t min_gu = (wave_total_pairs >= 512u) ? 4u : 1u;
+                        const uint32_t min_d = (wave_total_pairs >= 512u) ? 2u : 1u;
+                        z_split_gu = std::clamp<uint32_t>(z_split_gu, min_gu, 12u);
+                        z_split_d = std::clamp<uint32_t>(z_split_d, min_d, 8u);
                         const dim3 grid_gu128((inter_size + 63u) / 64u, z_split_gu, num_unique);
                         const dim3 grid_d128((hidden_size + 63u) / 64u, z_split_d, num_unique);
 
@@ -4868,15 +4656,10 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
 
                     uint32_t z_split_gu = (zipf_eff_cnt + 63u) / 64u;
                     uint32_t z_split_d = (zipf_eff_cnt + 63u) / 64u;
-                    if (s_env_zipf_split != 0) {
-                        const uint32_t min_gu = (wave_total_pairs >= 256u) ? 4u : 1u;
-                        const uint32_t min_d = (wave_total_pairs >= 256u) ? 2u : 1u;
-                        z_split_gu = std::clamp<uint32_t>(z_split_gu, min_gu, 12u);
-                        z_split_d = std::clamp<uint32_t>(z_split_d, min_d, 8u);
-                    } else {
-                        z_split_gu = std::clamp<uint32_t>(z_split_gu, 1u, 8u);
-                        z_split_d = z_split_gu;
-                    }
+                    const uint32_t min_gu = (wave_total_pairs >= 256u) ? 4u : 1u;
+                    const uint32_t min_d = (wave_total_pairs >= 256u) ? 2u : 1u;
+                    z_split_gu = std::clamp<uint32_t>(z_split_gu, min_gu, 12u);
+                    z_split_d = std::clamp<uint32_t>(z_split_d, min_d, 8u);
                     const dim3 grid_gu64((inter_size + 63u) / 64u, z_split_gu, num_unique);
                     const dim3 grid_d64((hidden_size + 127u) / 128u, z_split_d, num_unique);
 
@@ -4950,12 +4733,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                     launch_f32_to_f16_vec(x_dev, x_f16_dev, total_x, cs);
                 }
                 if (batch >= 64u) {
-                    static int s_env_zipf_f16 = -1;
-                    if (s_env_zipf_f16 < 0) {
-                        const char* env_z = std::getenv("EXTENSA_MOE_ZIPF_SPLIT");
-                        s_env_zipf_f16 = (env_z && env_z[0] != '\0' && std::atoi(env_z) == 0) ? 0 : 1;
-                    }
-                    const uint32_t f16_z = (s_env_zipf_f16 != 0 && batch >= 256u) ? 4u : 1u;
+                    const uint32_t f16_z = (batch >= 256u) ? 4u : 1u;
                     const dim3 grid_gu_z(grid_gu.x, grid_gu.y, f16_z);
                     const dim3 grid_d_z(grid_d.x, grid_d.y, f16_z);
                     if (has_softcap) {
@@ -4989,25 +4767,22 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                 if (use_stream8) {
                     const dim3 grid_gu_s8((inter_size + 7u) / 8u, num_unique);
                     const dim3 grid_d_s8((hidden_size + 15u) / 16u);
-                    const bool use_sh = stream_hints_enabled();
                     const bool use_pdl_v2 = pdl_v2_enabled();
-                    const int wa_mode = moe_stream8_wave_align_mode();
-                    auto launch_down = [&](auto sh_tag, auto pdl_tag, auto par_tag) -> bool {
-                        constexpr bool SH = decltype(sh_tag)::value;
+                    auto launch_down = [&](auto pdl_tag) -> bool {
                         constexpr bool PDL = decltype(pdl_tag)::value;
-                        constexpr uint32_t DownPar = decltype(par_tag)::value;
+                        constexpr uint32_t DownPar = 4u;
                         constexpr uint32_t kDownThr = 4u * DownPar * 32u;
                         if constexpr (PDL) {
                             if (zero_out) {
                                 return ::extensa::pdl_launch("nvfp4_grouped_down_stream8", err,
-                                                             nvfp4_grouped_down_stream8_kernel<true, DownPar, SH, true, Sc6>,
+                                                             nvfp4_grouped_down_stream8_kernel<true, DownPar, false, true, Sc6>,
                                                              grid_d_s8, dim3(kDownThr), 0, cs,
                                                              unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                                              inter_f16, out_dev, batch, hidden_size, inter_size,
                                                              down_data_off, down_scale_off, meta_off, num_unique_dev);
                             } else {
                                 return ::extensa::pdl_launch("nvfp4_grouped_down_stream8", err,
-                                                             nvfp4_grouped_down_stream8_kernel<false, DownPar, SH, true, Sc6>,
+                                                             nvfp4_grouped_down_stream8_kernel<false, DownPar, false, true, Sc6>,
                                                              grid_d_s8, dim3(kDownThr), 0, cs,
                                                              unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                                              inter_f16, out_dev, batch, hidden_size, inter_size,
@@ -5015,12 +4790,12 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                             }
                         } else {
                             if (zero_out) {
-                                nvfp4_grouped_down_stream8_kernel<true, DownPar, SH, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
+                                nvfp4_grouped_down_stream8_kernel<true, DownPar, false, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                     inter_f16, out_dev, batch, hidden_size, inter_size,
                                     down_data_off, down_scale_off, meta_off, num_unique_dev);
                             } else {
-                                nvfp4_grouped_down_stream8_kernel<false, DownPar, SH, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
+                                nvfp4_grouped_down_stream8_kernel<false, DownPar, false, false, Sc6><<<grid_d_s8, kDownThr, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, num_unique, pair_tok_dev, pair_w_dev,
                                     inter_f16, out_dev, batch, hidden_size, inter_size,
                                     down_data_off, down_scale_off, meta_off, num_unique_dev);
@@ -5033,13 +4808,12 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                             return true;
                         }
                     };
-                    auto launch_s8 = [&](auto sh_tag, auto pdl_tag) -> bool {
-                        constexpr bool SH = decltype(sh_tag)::value;
+                    auto launch_s8 = [&](auto pdl_tag) -> bool {
                         constexpr bool PDL = decltype(pdl_tag)::value;
                         if constexpr (PDL) {
                             if (has_softcap) {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
-                                                           nvfp4_grouped_gate_up_stream8_kernel<true, SH, true, Sc6>,
+                                                           nvfp4_grouped_gate_up_stream8_kernel<true, false, true, Sc6>,
                                                            grid_gu_s8, dim3(128u), 0, cs,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
@@ -5047,7 +4821,7 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                                            num_unique_dev, gate_softcap, up_softcap)) return false;
                             } else {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
-                                                           nvfp4_grouped_gate_up_stream8_kernel<false, SH, true, Sc6>,
+                                                           nvfp4_grouped_gate_up_stream8_kernel<false, false, true, Sc6>,
                                                            grid_gu_s8, dim3(128u), 0, cs,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
@@ -5056,13 +4830,13 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                             }
                         } else {
                             if (has_softcap) {
-                                nvfp4_grouped_gate_up_stream8_kernel<true, SH, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
+                                nvfp4_grouped_gate_up_stream8_kernel<true, false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
                                     gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
                                     gate_softcap, up_softcap);
                             } else {
-                                nvfp4_grouped_gate_up_stream8_kernel<false, SH, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
+                                nvfp4_grouped_gate_up_stream8_kernel<false, false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
                                     gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev);
@@ -5073,14 +4847,10 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                 return false;
                             }
                         }
-                        if (wa_mode == 1) return launch_down(sh_tag, pdl_tag, std::integral_constant<uint32_t, 1u>{});
-                        if (wa_mode == 2) return launch_down(sh_tag, pdl_tag, std::integral_constant<uint32_t, 2u>{});
-                        return launch_down(sh_tag, pdl_tag, std::integral_constant<uint32_t, 4u>{});
+                        return launch_down(pdl_tag);
                     };
-                    if (use_sh && use_pdl_v2) return launch_s8(std::true_type{}, std::true_type{});
-                    if (use_sh)               return launch_s8(std::true_type{}, std::false_type{});
-                    if (use_pdl_v2)           return launch_s8(std::false_type{}, std::true_type{});
-                    return launch_s8(std::false_type{}, std::false_type{});
+                    if (use_pdl_v2) return launch_s8(std::true_type{});
+                    return launch_s8(std::false_type{});
                 }
                 if (has_softcap) {
                     nvfp4_grouped_gate_up_f16_tc_kernel<true, Sc6><<<grid_gu, 128u, 0, cs>>>(

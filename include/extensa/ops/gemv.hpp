@@ -142,165 +142,20 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
 bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& err);
 bool q6_is_bitplane(const Q6Matrix& w);
 bool q6_is_bitplane_hi4(const Q6Matrix& w);
-bool q6_is_bitplane_hi3(const Q6Matrix& w);
 void q6_unregister_bitplane(const void* blocks_ptr);
 void q6_clear_bitplane_registry(bool free_device_mem = true);
 
-// Runtime toggle for Phase 9A bit-exact screened lm_head (EXTENSA_SCREENED_LMHEAD=1/0, default 1 for greedy T==0).
+// Phase 9A bit-exact screened lm_head (always enabled for greedy T==0 on non-sm_61 bitplane matrices).
 bool screened_lmhead_enabled();
-// Runtime toggle for screened lm_head on T>0 top-K (EXTENSA_SCREENED_LMHEAD_TOPK=1/0, default 0: unscreened wins at T>0).
-bool screened_lmhead_topk_enabled();
 
-// Runtime toggle for D5b exact ||r||_2 Cauchy-Schwarz 3-bit (hi3+gs / lo3) screened lm_head
-// (EXTENSA_LMHEAD_R2=1/0, default 1). Override: <0 = env/default, 0 = legacy hi4, >0 = hi3 + R_err.
-bool lmhead_r2_enabled();
-void lmhead_r2_set_override(int mode);
-
-// Runtime toggle for D5a wave-matched 1-launch fused decode HC + FP8-TC + PDL
-// (EXTENSA_HC_1LAUNCH=1/0, default 0). Override: <0 = env/default, 0 = 2-launch, >0 = 1-launch.
-bool hc_1launch_enabled();
-void hc_1launch_set_override(int mode);
-
-// Runtime toggles for Phase 2 Blackwell sm_120a dense/MoE/lm_head optimizations (all default 1 on sm_120a):
-bool lmhead_lo2_inc_enabled();
-void lmhead_lo2_inc_set_override(int mode);
-
-bool hc_up_fp8tc_enabled();
-void hc_up_fp8tc_set_override(int mode);
-
-bool stream_hints_enabled();
-void stream_hints_set_override(int mode);
-
+// Runtime overrides for Blackwell sm_120a dense/MoE/lm_head optimizations (used by internal parity tests):
 bool q6_fuse_inputs_enabled();
 void q6_fuse_inputs_set_override(int mode);
 
 bool pdl_v2_enabled();
 void pdl_v2_set_override(int mode);
 
-// Wave 2 runtime toggles (all default 1; override <0 = env/default, 0 = off, >0 = on):
-bool redux_f32_enabled();
-void redux_f32_set_override(int mode);
-
-bool lmhead_cluster_enabled();
-void lmhead_cluster_set_override(int mode);
-
-bool hc_wave_align_enabled();
-void hc_wave_align_set_override(int mode);
-
-// Device-side verification & micro-benchmark helper for Blackwell REDUX.MAX vs shfl_xor.
-// Computes warp max and warp max-abs for `num_warps` warps of 32 floats each.
-bool redux_f32_reduce_warps(const float* in_dev,
-                            float* out_max_dev,
-                            float* out_max_abs_dev,
-                            uint32_t num_warps,
-                            bool use_redux,
-                            void* stream,
-                            std::string& err);
-
-// =============================================================================
-// Wave 2: 2-Stage Exact Clustered Cauchy-Schwarz lm_head + SpecVocab Draft Index
-// =============================================================================
-// Partitions V vocab rows into C clusters (default C=4096, ~60 rows/cluster):
-//   - centroids_q8_dev:     [C, H] INT8 quantized centroids (~8.0 MiB for C=4096, H=2048!)
-//   - centroid_scales_dev:  [C] FP32 per-centroid scale (c_k[j] = q8[k,j] * scale[k])
-//   - radii_dev:            [C] FP32 provable Cauchy-Schwarz residual L2 radius
-//                           r_k >= max_{i in C_k} ||dequant(w_i) - c_k||_2 (bumped for IEEE-754 safety!)
-//   - cluster_offsets_dev:  [C + 1] uint32 cluster boundaries in clustered row order [0..V]
-//   - perm_to_vocab_dev:    [V] int32 clustered-row-index -> original vocab token ID
-//   - q6_permuted:          when true, Q6Matrix rows have been permuted in-place into cluster order
-//                           (0 B extra VRAM, 100% sequential 128-byte coalesced GDDR7 reads!).
-//                           when false, Q6Matrix stays untouched in original vocab order (clean fallback).
-struct Q6LmHeadClusterIndex {
-    int8_t* centroids_q8_dev{nullptr};
-    float* centroid_scales_dev{nullptr};
-    float* radii_dev{nullptr};
-    uint32_t* cluster_offsets_dev{nullptr};
-    int32_t* perm_to_vocab_dev{nullptr};
-    uint32_t rows{0};
-    uint32_t cols{0};
-    uint32_t num_clusters{0};
-    uint64_t weight_fingerprint{0};
-    bool q6_permuted{false};
-
-    bool valid() const {
-        return centroids_q8_dev != nullptr && centroid_scales_dev != nullptr &&
-               radii_dev != nullptr && cluster_offsets_dev != nullptr &&
-               perm_to_vocab_dev != nullptr && rows > 0u && cols > 0u && num_clusters > 0u;
-    }
-
-    uint64_t vram_bytes() const {
-        if (!valid()) return 0ull;
-        return static_cast<uint64_t>(num_clusters) * cols +
-               static_cast<uint64_t>(num_clusters) * 2ull * sizeof(float) +
-               static_cast<uint64_t>(num_clusters + 1u) * sizeof(uint32_t) +
-               static_cast<uint64_t>(rows) * sizeof(int32_t);
-    }
-};
-
-// Build clustered Cauchy-Schwarz index for a Q6_32 lm_head matrix (fast 2-level GPU L2 k-means + exact L2 radii).
-// If `permute_inplace` is true, also permutes `w.blocks` and `w.row_scales` in-place into cluster order (0 B extra VRAM).
-bool q6_lmhead_cluster_build(Q6Matrix& w,
-                             uint32_t num_clusters,
-                             Q6LmHeadClusterIndex& out,
-                             void* stream,
-                             std::string& err,
-                             bool permute_inplace = false);
-
-// Permute a Q6Matrix in-place to match a loaded/built Q6LmHeadClusterIndex (sets idx.q6_permuted = true).
-bool q6_lmhead_cluster_permute_inplace(Q6Matrix& w,
-                                       Q6LmHeadClusterIndex& idx,
-                                       void* stream,
-                                       std::string& err);
-
-// Persist / load compact binary cache (e.g. lmhead_cs4096.bin, ~9 MiB on disk).
-// Note: loaded index has q6_permuted=false until q6_lmhead_cluster_permute_inplace() is called if desired.
-bool q6_lmhead_cluster_save(const Q6LmHeadClusterIndex& idx, const std::string& path, std::string& err);
-bool q6_lmhead_cluster_load(const std::string& path, Q6LmHeadClusterIndex& out, std::string& err);
-void q6_lmhead_cluster_free(Q6LmHeadClusterIndex& idx);
-
-// Scratch bytes required for clustered exact top-K or SpecVocab draft top-K (< 1.5 MiB for V=248K, C=4096, B=8, K=64).
-uint64_t gemv_q6_lmhead_cluster_scratch_bytes(uint32_t rows,
-                                              uint32_t cols,
-                                              uint32_t num_clusters,
-                                              uint32_t max_batch,
-                                              uint32_t max_top_k = 64u);
-
-// 2-Stage Exact Clustered Cauchy-Schwarz Q6_32 lm_head top-K (1 <= batch <= 8, 1 <= top_k <= 64):
-// 100% bit-exact (0-ULP, 0 rank/logit diffs, exact lowest-vocab-ID tie-break) vs full gemv_q6_lmhead_topk_batch!
-// Automatically falls back to unscreened persistent Q6 when EXTENSA_LMHEAD_CLUSTER=0 or surviving clusters > 55%.
-// Optional `out_eval_clusters_dev` receives the uint32 count of evaluated clusters (seed + surviving) for telemetry.
-bool gemv_q6_lmhead_clustered_topk_batch(const Q6Matrix& w,
-                                         const Q6LmHeadClusterIndex& idx,
-                                         const float* x_dev,
-                                         uint32_t batch,
-                                         uint32_t top_k,
-                                         void* scratch_dev,
-                                         int32_t* out_ids_dev,
-                                         float* out_vals_dev,
-                                         void* stream,
-                                         std::string& err,
-                                         uint32_t* out_eval_clusters_dev = nullptr);
-
-// SpecVocab Draft Cluster Pruning API (reuses the EXACT same Q6LmHeadClusterIndex, 0 B extra VRAM!):
-// Scores ONLY the top `keep_ratio` clusters (default 0.15 -> ~614 clusters / ~37K rows) for DFlash2 draft lm_head.
-// 100% lossless in speculative decoding because the 35B target verifies every draft token!
-bool gemv_q6_draft_specvocab_topk_batch(const Q6Matrix& w,
-                                        const Q6LmHeadClusterIndex& idx,
-                                        const float* x_dev,
-                                        uint32_t batch,
-                                        uint32_t top_k,
-                                        void* scratch_dev,
-                                        int32_t* out_ids_dev,
-                                        float* out_vals_dev,
-                                        void* stream,
-                                        std::string& err,
-                                        float keep_ratio = 0.15f,
-                                        uint32_t* out_eval_clusters_dev = nullptr);
-
-// Device-side bit-exactness check comparing full-rate QMMA.SF (kind::mxf8f6f4 unit scale) vs legacy QMMA.
-bool qmmsf_bitexact_check(float* max_abs_diff_out, void* stream, std::string& err);
-
-// Scratch bytes required for bit-exact screened Q6_32 lm_head argmax or top-K (chunked at min(max_batch, 8)).
+// Scratch bytes required for bit-exact screened Q6_32 lm_head argmax (chunked at min(max_batch, 8)).
 uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows,
                                              uint32_t cols,
                                              uint32_t max_batch,
@@ -318,46 +173,6 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                           void* stream,
                                           std::string& err,
                                           uint32_t* out_survivors_dev = nullptr);
-
-// Bit-exact screened Q6_32 lm_head top-K (any batch >= 1, 1 <= top_k <= 64):
-// Produces 100% bit-exact top-K (ids, vals) vs full gemv_q6_lmhead_topk_batch!
-bool gemv_q6_lmhead_screened_topk_batch(const Q6Matrix& w,
-                                        const float* x_dev,
-                                        uint32_t batch,
-                                        uint32_t top_k,
-                                        void* scratch_dev,
-                                        int32_t* out_ids_dev,
-                                        float* out_vals_dev,
-                                        void* stream,
-                                        std::string& err,
-                                        uint32_t* out_survivors_dev = nullptr);
-
-// 2-bit screened exact-FP8-rescored lm_head operations (for 248K vocab in ~0.45 ms!):
-// Scratch buffer size needed in bytes for up to `max_batch <= 8` tokens.
-uint64_t lm_head_screen_scratch_bytes(uint32_t max_batch, uint32_t cols);
-
-// Greedy argmax over all vocab rows: 2-bit __dp4a screen -> 512 strided candidates -> exact FP8 rescore -> argmax!
-bool lm_head_screen_argmax_batch(const Screen2BitMatrix& screen,
-                                 const Fp8Matrix& exact_fp8,
-                                 const float* x_dev,
-                                 uint32_t batch,
-                                 int32_t* out_ids_dev,
-                                 void* scratch_dev,
-                                 void* stream,
-                                 std::string& err);
-
-// Top-K log-probabilities over all vocab rows (for DFlash2):
-// 2-bit __dp4a screen -> 1024 strided candidates -> exact FP8 rescore -> exact top-K (id, log_prob)!
-bool lm_head_screen_topk_logprobs_batch(const Screen2BitMatrix& screen,
-                                        const Fp8Matrix& exact_fp8,
-                                        const float* x_dev,
-                                        uint32_t batch,
-                                        uint32_t top_k,
-                                        int32_t* out_ids_dev,
-                                        float* out_lp_dev,
-                                        void* scratch_dev,
-                                        void* stream,
-                                        std::string& err);
 
 // Fused 4-way Split-K Q6_32 down + 2-tile 64-block FP8 up Hyper-Connection Read (batch <= 8):
 //   1. hc_down_splitk_q6_tc_kernel: 4-way Split-K Q6_32 down[256, 8192] + fused block_inject (64+4=68 blocks, 2.6 waves on 26 SMs!).
@@ -522,10 +337,7 @@ bool hc_read_fused_nvfp4_batch(const Nvfp4Matrix& down,
 // (default enabled on sm_100+, toggleable via EXTENSA_PREFILL_FP4_TC=1/0).
 bool prefill_fp4_tc_enabled();
 
-// Toggle legacy N=32 FP4 TC path (for A/B micro-benchmarks and diagnostics; default false = wide-tile fused N=64/N=128).
-void set_prefill_fp4_tc_legacy_mode(bool legacy);
-
-// Minimum token multiplicity per expert routed to native W4A4 FP4 TC (8 for wide-tile kernels, 32 for legacy N=32).
+// Minimum token multiplicity per expert routed to native W4A4 FP4 TC (wide-tile N=64/N=128 kernels).
 uint32_t prefill_fp4_tc_min_cnt();
 
 // Scratch bytes required for quantized NVFP4 activations of shape [n_rows, cols] (data + UE4M3 scales + FP32 row scales).

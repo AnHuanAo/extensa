@@ -227,95 +227,11 @@ private:
 // v0.8 Prefill Accelerators (Blackwell sm_120a + portable fallbacks)
 // -----------------------------------------------------------------------------
 
-// Runtime toggle for Blackwell L2 discard of dead prefill scratch buffers
-// (EXTENSA_PREFILL_L2_DISCARD=1/0, default 1 on sm_120a + CUDA >= 13.4, 0 otherwise).
+// Blackwell L2 discard of dead prefill scratch buffers (default ON on sm_120a + CUDA >= 13.4, OFF otherwise).
 bool prefill_l2_discard_enabled();
 
 // Drop dead dirty cachelines strictly inside [ptr, ptr + bytes) from L2 without DRAM write-back.
-// Safe no-op on non-Blackwell GPUs, CUDA < 13.4, or when EXTENSA_PREFILL_L2_DISCARD=0.
+// Safe no-op on non-Blackwell GPUs or CUDA < 13.4.
 bool discard_l2_buffer(void* ptr, size_t bytes, void* stream, std::string& err);
-
-// Runtime toggle for 2-Term Residual NVFP4 MoE Prefill (x ~= A_hi + A_lo, dual m16n8k64 FP4 TC MMA):
-// (EXTENSA_MOE_PREFILL_FP4_2TERM=1/0, default 1 on sm_100+/sm_120a, 0 otherwise).
-bool moe_prefill_fp4_2term_enabled();
-
-// Scratch bytes required for 2-term residual NVFP4 activations of shape [n_rows, cols]:
-//   c_hi[n_rows, cols/2] + c_lo[n_rows, cols/2] + s_hi[n_rows, cols/16] + s_lo[n_rows, cols/16] + s2[n_rows].
-inline uint64_t nvfp4_2term_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
-    const uint64_t c_b = (static_cast<uint64_t>(n_rows) * (cols >> 1) + 255ull) & ~255ull;
-    const uint64_t s_b = (static_cast<uint64_t>(n_rows) * (cols >> 4) + 255ull) & ~255ull;
-    const uint64_t r_b = (static_cast<uint64_t>(n_rows) * sizeof(float) + 255ull) & ~255ull;
-    return 2ull * c_b + 2ull * s_b + r_b;
-}
-
-// Scratch bytes required for 2-term residual NVFP4 intermediate + per-64-col block scale + exact tile table.
-inline uint64_t nvfp4_2term_inter_scratch_bytes(uint32_t max_pairs,
-                                                uint32_t inter_size,
-                                                uint32_t max_tiles = 1024u) {
-    const uint64_t c_b = (static_cast<uint64_t>(max_pairs) * (inter_size >> 1) + 255ull) & ~255ull;
-    const uint64_t s_b = (static_cast<uint64_t>(max_pairs) * (inter_size >> 4) + 255ull) & ~255ull;
-    const uint64_t b_b = (static_cast<uint64_t>(max_pairs) * (inter_size >> 6) * sizeof(float) + 255ull) & ~255ull;
-    const uint64_t t_b = (static_cast<uint64_t>(max_tiles) * 16ull + 256ull + 255ull) & ~255ull;
-    return 2ull * c_b + 2ull * s_b + b_b + t_b;
-}
-
-// 2-Term Residual NVFP4 Grouped MoE Prefill (Blackwell sm_120a):
-//   - Decomposes x ~= A_hi + A_lo (shared per-row s2) -> ~0.9% RMS error (11x tighter than 1-term FP4!).
-//   - Exact GPU tile table (TM=64) handles ALL cnt >= 1 uniformly with ZERO empty CTAs & ZERO F16 fallback.
-//   - Fetches each NVFP4 expert weight tile ONCE per dual m16n8k64 FP4 TC MMA with L2 Evict::first streaming.
-//   - Fuses Gate + Up + SwiGLU + per-64-col 2-term inter quantization directly into inter_2term_scratch_dev.
-//   - Requires hidden_size % 128 == 0 && inter_size % 128 == 0 on sm_100+/sm_120a.
-bool nvfp4_experts_batch_grouped_2term(const uint8_t* const* unique_slots_dev,
-                                       const uint32_t* unique_off_dev,
-                                       const uint32_t* unique_cnt_dev,
-                                       uint32_t num_unique,
-                                       const uint32_t* pair_tok_dev,
-                                       const float* pair_w_dev,
-                                       const float* x_dev,
-                                       float* out_dev,
-                                       uint32_t batch,
-                                       uint32_t hidden_size,
-                                       uint32_t inter_size,
-                                       uint64_t gate_data_off,
-                                       uint64_t gate_scale_off,
-                                       uint64_t up_data_off,
-                                       uint64_t up_scale_off,
-                                       uint64_t down_data_off,
-                                       uint64_t down_scale_off,
-                                       uint64_t meta_off,
-                                       void* stream,
-                                       std::string& err,
-                                       bool zero_out,
-                                       float gate_softcap,
-                                       float up_softcap,
-                                       uint8_t* x_2term_scratch_dev,
-                                       bool x_2term_ready,
-                                       uint8_t* inter_2term_scratch_dev,
-                                       uint32_t wave_total_pairs);
-
-// Track D1: Runtime toggle for Fused FP8-TC Hyper-Connection Prefill (hc.up + silu + gated mix + quant):
-// (EXTENSA_PREFILL_HC_FP8TC=1/0, default 1 on sm_120a, opt-in on sm_89, 0 on < sm_89).
-bool prefill_hc_fp8tc_enabled();
-
-// Track D1: Fused FP8-TC HC Prefill (eliminates 21+ GB hc_gate_bf16 materialization & 2 launches/tile):
-//   Computes gate[b,c,d] = up[c*H+d, :] @ silu(hc_lo[b, :] / 4) in FP8 Tensor Cores (m16n8k32),
-//   fuses mixed[b,d] = 0.25 * sum_c xn_bf16[b,c,d] * sigmoid(gate[b,c,d]) in registers,
-//   and emits requested mixed_f32 / mixed_bf16 / rowwise mixed_fp8 (+ mixed_scales).
-//   Requires hidden == 2048, hc_count == 4, up.rows == 8192, up.cols == 256,
-//   and native FP8 weights (!up.is_nvfp4() && !up.is_q6_256() && up.bf16_ref == nullptr).
-bool hc_up_silu_mix_quant_prefill_fp8_tc(const Fp8Matrix& up,
-                                         const float* hc_lo_f32_dev,
-                                         const uint16_t* xn_bf16_dev,
-                                         float* mixed_f32_dev,
-                                         uint16_t* mixed_bf16_dev,
-                                         uint8_t* mixed_fp8_dev,
-                                         float* mixed_scales_dev,
-                                         uint16_t* tmp_mixed_bf16_dev,
-                                         uint32_t batch,
-                                         uint32_t hidden,
-                                         uint32_t hc_count,
-                                         void* stream,
-                                         std::string& err,
-                                         bool discard_xn_l2 = false);
 
 }  // namespace extensa::ops
