@@ -985,12 +985,7 @@ bool IoUringStore::submit_batch_mt(const IoReadReq* reqs, size_t count, std::str
         return false;
     }
     MtPool& pool = *mt_pool_;
-    // Prefill (>=512 reads) uses all workers; decode (<512 reads) wakes only 2..5 workers (~20 reads each)
-    // to parallelize btrfs/dm-crypt submission asynchronously while leaving CPU cores free for Layer 0 MoE.
-    const uint32_t nw = (count >= 512u)
-                            ? pool.num_workers
-                            : std::clamp<uint32_t>(static_cast<uint32_t>((count + 19u) / 20u), 2u,
-                                                   std::min<uint32_t>(pool.num_workers, 5u));
+    const uint32_t nw = pool.num_workers;
     pool.reqs = reqs;
     pool.count = count;
     pool.active_workers = nw;
@@ -1180,11 +1175,18 @@ bool IoUringStore::wait_batch(std::string& err) {
     auto drain_ready = [&]() -> unsigned {
         unsigned head = 0u;
         unsigned drained = 0u;
+        unsigned completed_batch = 0u;
         io_uring_cqe* cqe = nullptr;
         io_uring_for_each_cqe(ring_, head, cqe) {
             const uint64_t slot_idx = io_uring_cqe_get_data64(cqe);
             const int32_t res = cqe->res;
             ++drained;
+#ifdef LIBURING_UDATA_TIMEOUT
+            if (slot_idx == LIBURING_UDATA_TIMEOUT) {
+                continue;
+            }
+#endif
+            ++completed_batch;
             if (slot_idx < batch) completed_[slot_idx] = 1u;
             if (res < 0) {
                 if (batch_ok) {
@@ -1223,9 +1225,9 @@ bool IoUringStore::wait_batch(std::string& err) {
         }
         if (drained > 0u) {
             io_uring_cq_advance(ring_, drained);
-            done += drained;
+            done += completed_batch;
         }
-        return drained;
+        return completed_batch;
     };
 
     while (done < batch) {

@@ -3116,11 +3116,11 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 const uint16_t* __restrict__ mapped_cpu_out_f16,
                                                 uint32_t has_gpu_mask,
                                                 uint32_t has_cpu_mask,
-                                                const float* __restrict__ inject,
+                                                const float* inject,
                                                 const float* __restrict__ next_gamma,
                                                 float* __restrict__ xn_out,
                                                 const uint16_t* __restrict__ next_block_inject_bf16,
-                                                float* __restrict__ next_inject_out,
+                                                float* next_inject_out,
                                                 float eps) {
     constexpr uint32_t kHidden = 2048u;
     constexpr uint32_t kHc = 4u;

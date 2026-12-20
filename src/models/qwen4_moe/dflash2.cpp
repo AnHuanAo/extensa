@@ -1574,9 +1574,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             for (uint32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
                 const auto& L = layers_[l];
 
-                const bool fused_conv_dyn = fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u);
+                const bool fused_conv_dyn_a =
+                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_a_fp4.rows == 4u * groups);
                 if (fast_tc) {
-                    if (fused_conv_dyn) {
+                    if (fused_conv_dyn_a) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
                                 L.conv_a_fp4, d_xn_f16, d_xn_, L.base_a, d_dyn_, conv_out, d_bh_f16,
                                 B, H, cfg_.conv_group_size, stream, err)) {
@@ -1616,15 +1617,17 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                                          d_anchor_pos_, 2u * KV, d_ring_k_sc_[l], d_ring_v_sc_[l])) {
                     return false;
                 }
+                const bool swa_f16_direct = fast_tc && swa_split_ok;
                 if (!dflash2_kernels::sliding_window_gqa(d_qo_, d_ring_k_[l], d_ring_v_[l],
-                                                         (fast_tc && swa_split_ok) ? nullptr : d_ao_,
+                                                         swa_f16_direct ? nullptr : d_ao_,
                                                          B, 0, cfg_.sliding_window, ring_cap_, cfg_.is_causal,
                                                          cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim,
                                                          stream, err, d_anchor_pos_, d_logits_buf, swa_scratch_floats,
-                                                         d_ring_k_sc_[l], d_ring_v_sc_[l], d_ao_f16)) {
+                                                         d_ring_k_sc_[l], d_ring_v_sc_[l],
+                                                         swa_f16_direct ? d_ao_f16 : nullptr)) {
                     return false;
                 }
-                if (fast_tc) {
+                if (swa_f16_direct) {
                     if (!dflash2_kernels::df2_nvfp4_gemv_f16in(L.o, d_ao_f16, d_tmp_, B, stream, err)) return false;
                 } else {
                     if (!ops::gemv_nvfp4_batch(L.o, d_ao_, d_tmp_, B, stream, err)) return false;
@@ -1638,8 +1641,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const bool is_last = (l + 1u == cfg_.num_hidden_layers);
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
+                const bool fused_conv_dyn_f =
+                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_f_fp4.rows == 4u * groups);
                 if (fast_tc) {
-                    if (fused_conv_dyn) {
+                    if (fused_conv_dyn_f) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
                                 L.conv_f_fp4, d_xn_f16, d_xn_, L.base_f, d_dyn_, conv_out, d_bh_f16,
                                 B, H, cfg_.conv_group_size, stream, err)) {

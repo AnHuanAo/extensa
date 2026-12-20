@@ -70,6 +70,9 @@ inline uint64_t host_tsc_per_us() {
     }();
     return cached;
 }
+#if defined(__clang__)
+__attribute__((target("waitpkg")))
+#endif
 inline void host_umwait_c02_u32_lt(uint32_t* addr, uint32_t target, uint64_t deadline_tsc) {
     _umonitor(static_cast<void*>(addr));
     if (static_cast<int32_t>(std::atomic_ref<uint32_t>(*addr).load(std::memory_order_acquire) - target) < 0) {
@@ -1080,8 +1083,12 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 return false;
         }
         if (use_mapped_pub) {
-            mapped_pub_seq = ++device_join_.slot_seq[mapped_slot_idx];
-            mapped_q8_target = (device_join_.slot_q8_target[mapped_slot_idx] += batch);
+            const uint32_t prev_seq = device_join_.slot_seq[mapped_slot_idx];
+            const uint32_t prev_q8_target = device_join_.slot_q8_target[mapped_slot_idx];
+            mapped_pub_seq = prev_seq + 1u;
+            mapped_q8_target = prev_q8_target + batch;
+            device_join_.slot_seq[mapped_slot_idx] = mapped_pub_seq;
+            device_join_.slot_q8_target[mapped_slot_idx] = mapped_q8_target;
             if (!kernels::moe_router_top8_q8_plan_publish(
                     d_b_small_a_, d_b_mixed_,
                     d_expert_to_slot_ + static_cast<size_t>(layer_idx) * S::kNumExperts,
@@ -1093,6 +1100,8 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                     d_mapped_slot->q8_bias12, d_mapped_slot->q8_scales,
                     &d_mapped_slot->gpu_router_seq, &d_mapped_slot->gpu_q8_done,
                     mapped_pub_seq, stream_, err)) {
+                device_join_.slot_seq[mapped_slot_idx] = prev_seq;
+                device_join_.slot_q8_target[mapped_slot_idx] = prev_q8_target;
                 return false;
             }
         } else if (fuse_router_q8) {
