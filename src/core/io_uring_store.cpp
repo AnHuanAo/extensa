@@ -842,7 +842,21 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
     }
 
     ring_ = new io_uring{};
-    const int rc = io_uring_queue_init(queue_depth, ring_, 0);
+    int rc = -1;
+    {
+        io_uring_params params{};
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+        params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+#elif defined(IORING_SETUP_COOP_TASKRUN)
+        params.flags = IORING_SETUP_COOP_TASKRUN;
+#endif
+        if (params.flags != 0u) {
+            rc = io_uring_queue_init_params(queue_depth, ring_, &params);
+        }
+        if (rc < 0) {
+            rc = io_uring_queue_init(queue_depth, ring_, 0);
+        }
+    }
     if (rc < 0) {
         delete ring_;
         ring_ = nullptr;
@@ -872,10 +886,15 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
     if (!fds_.empty() && io_uring_register_files(ring_, fds_.data(), static_cast<unsigned>(fds_.size())) == 0) {
         fixed_files_ = true;
     }
-    // Cap bounded io-wq workers for IOSQE_ASYNC direct decode batches so kernel work-stealing
-    // saturates btrfs/dm-crypt parallelism without oversubscribing AVX-VNNI CPU MoE threads.
+    // Size bounded io-wq workers for IOSQE_ASYNC direct decode batches (~64-112 concurrent 4 KiB reads):
+    // btrfs/dm-crypt workers spend most of their time blocked on extent/NVMe I/O wait, so scaling up to
+    // logical core count (clamped [8, 24]) doubles NVMe queue fill without starving AVX-VNNI MoE threads.
     {
-        const uint32_t nw = std::clamp<uint32_t>(desired_io_workers(), 4u, 8u);
+        uint32_t nw = std::clamp<uint32_t>(std::max<uint32_t>(1u, std::thread::hardware_concurrency()), 8u, 24u);
+        if (const char* env = std::getenv("EXTENSA_IOURING_WORKERS"); env && env[0] != '\0') {
+            const int v = std::atoi(env);
+            if (v >= 1) nw = static_cast<uint32_t>(std::clamp(v, 1, 32));
+        }
         unsigned iowq_vals[2] = {nw, 0u};
         (void) io_uring_register_iowq_max_workers(ring_, iowq_vals);
     }
