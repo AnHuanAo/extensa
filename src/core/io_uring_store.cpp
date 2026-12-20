@@ -64,6 +64,8 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
         return false;
     }
     if (queue_depth < 16) queue_depth = 16;
+    // Allow full V<=16 decode PLE batches (up to 256 misses) to stay single-shot async without mid-batch sync.
+    if (queue_depth >= 128u && queue_depth < 256u) queue_depth = 256u;
 
     timeout_ms_ = kDefaultTimeoutMs;
     if (const char* env_to = std::getenv("EXTENSA_IOURING_TIMEOUT_MS"); env_to && env_to[0] != '\0') {
@@ -808,6 +810,8 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
         return false;
     }
     if (queue_depth < 16) queue_depth = 16;
+    // Allow full V<=16 decode PLE batches (up to 256 misses) to stay single-shot async without mid-batch sync.
+    if (queue_depth >= 128u && queue_depth < 256u) queue_depth = 256u;
 
     timeout_ms_ = kDefaultTimeoutMs;
     if (const char* env_to = std::getenv("EXTENSA_IOURING_TIMEOUT_MS"); env_to && env_to[0] != '\0') {
@@ -867,6 +871,13 @@ bool IoUringStore::init(const std::vector<std::string>& paths, uint32_t queue_de
     }
     if (!fds_.empty() && io_uring_register_files(ring_, fds_.data(), static_cast<unsigned>(fds_.size())) == 0) {
         fixed_files_ = true;
+    }
+    // Cap bounded io-wq workers for IOSQE_ASYNC direct decode batches so kernel work-stealing
+    // saturates btrfs/dm-crypt parallelism without oversubscribing AVX-VNNI CPU MoE threads.
+    {
+        const uint32_t nw = std::clamp<uint32_t>(desired_io_workers(), 4u, 8u);
+        unsigned iowq_vals[2] = {nw, 0u};
+        (void) io_uring_register_iowq_max_workers(ring_, iowq_vals);
     }
 
     // Pre-initialize multi-ring worker pool at load time (when queue_depth >= 128, i.e. real PLE store)
@@ -1089,13 +1100,12 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
     if (count == 0) return true;
     if (!fallback_to_pread_ && timeout_ms_ == 0) fallback_to_sync();
     if (fallback_to_pread_) return read_batch_pread(reqs, count, err);
-    if (io_prefill_v2_enabled() && desired_io_workers() > 1u) {
-        const bool use_mt = (count >= 512u) || (mt_pool_ != nullptr && count >= kMtAsyncMinBatch);
-        if (use_mt) {
-            std::string mt_err;
-            if (ensure_mt_pool(mt_err)) return submit_batch_mt(reqs, count, err);
-        }
+    if (count >= 512u && io_prefill_v2_enabled() && desired_io_workers() > 1u) {
+        std::string mt_err;
+        if (ensure_mt_pool(mt_err)) return submit_batch_mt(reqs, count, err);
     }
+
+    const bool use_async_iowq = direct_io_ && (count <= queue_depth_);
 
     size_t offset = 0;
     while (offset < count) {
@@ -1130,6 +1140,7 @@ bool IoUringStore::submit_batch(const IoReadReq* reqs, size_t count, std::string
                 io_uring_prep_read(sqe, fd_arg, r.dst, r.nbytes, r.file_offset);
             }
             if (fixed_files_) sqe->flags |= IOSQE_FIXED_FILE;
+            if (use_async_iowq) sqe->flags |= IOSQE_ASYNC;
             io_uring_sqe_set_data64(sqe, i);
         }
 

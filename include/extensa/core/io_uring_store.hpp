@@ -75,7 +75,6 @@ private:
     };
 
     struct MtPool;
-    static constexpr size_t kMtAsyncMinBatch = 12u;
     bool ensure_mt_pool(std::string& err);
     bool submit_batch_mt(const IoReadReq* reqs, size_t count, std::string& err);
     bool wait_batch_mt(std::string& err);
