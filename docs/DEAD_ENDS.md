@@ -212,12 +212,17 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
 
 ## Retired environment switches
 
-Sections 15–17 and 22–23 describe historical experiments. The following default-off
-switches are now ignored. Their internal overrides remain available to kernel tests.
+Sections 1–28 are the permanent historical record: keep them as written, even where the switch a section names no longer exists. Re-read the section before reviving any of these ideas.
+
+Pass 1 of the 4-pass de-bloat (`main@235f241`) purged 95 dead-end and legacy `EXTENSA_*` toggles together with the kernels only they could reach: `180 -> 86` distinct symbols in `src/` and `include/`, about 16K lines of dead production code. That covers the opt-ins for the dead ends in Sections 7 and 9–28 and the superseded V1/V2 opt-outs of levers that had been default-on. Setting a removed switch now has no effect. Where a section's **Rule** says to keep a switch at `0`, the switch is gone and the default behaviour is the only path. Three switches these sections name are still live: `EXTENSA_DECODE_GRAPH` (Section 8), `EXTENSA_MOE_STREAM8` and the shipped `EXTENSA_PREFILL_MOE_OPT` (Section 27).
+
+Earlier retirements, before Pass 1, already made these default-off switches inert (Sections 15–17 and 22–23):
 
 - `EXTENSA_LMHEAD_LO2_INC` (corruption on live 35B)
 - `EXTENSA_STREAM_HINTS` and `EXTENSA_HC_UP_FP8TC` (decode regressions)
 - `EXTENSA_GDN_FUSE_TAIL_NORM` and `EXTENSA_REDUX_F32` (no live gain)
+
+The live `EXTENSA_*` surface and its consolidation are tracked in [`DEBT.md`](DEBT.md) item 4.
 
 ## Logging Future Dead Ends
 

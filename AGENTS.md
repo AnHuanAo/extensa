@@ -9,11 +9,54 @@
 ## Build & Test
 - Configure: `python3 configure.py --models=qwen4_moe` (auto-detects `/opt/cuda` or `/usr/local/cuda`, `sm_120a`).
 - Build: `ninja` (produces `./build/extensa` and `./build/extensa-test`).
-- Unit tests: `./build/extensa-test`
+- Experimental backends are opt-in at configure time and OFF by default: `--enable-npu-vision` (Intel NPU vision via the OpenVINO C API, `vision_npu.cpp`) and `--enable-vk-igpu` (Vulkan iGPU NVFP4 MoE co-processor, `vk_igpu_nvfp4.cpp`). Neither has CI hardware coverage.
+- Unit tests: `./build/extensa-test` (CPU-only subset: `./build/extensa-test --cpu-only`). The tests write fixtures at fixed temp paths (`/tmp/extensa_p14c_*`), so never run `extensa-test` concurrently across worktrees.
 - Real-model Phase 1 verification (requires RTX 5060 + `~/.local/share/models/qwen4-35b-a3b-nvfp4`):
   - `./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4`
   - `./build/extensa tokenize ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "Write a Python function to merge two sorted linked lists. <think>"`
   - `./build/extensa load-test ~/.local/share/models/qwen4-35b-a3b-nvfp4`
+
+## Source Map
+One row per file or directory; open the named file directly. Public headers mirror `src/` under `include/extensa/`. Model code is compiled only for the models passed to `--models=`.
+
+| Path | Owns |
+|---|---|
+| `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve` subcommands |
+| `src/core/` | Model-agnostic runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring` NVMe reads, radix prefix cache, JSON |
+| `src/ops/` | Model-agnostic kernels and CPU compute, grouped below |
+| `src/ops/gemv_q6.cu` | Q6 decode GEMV: single/batch-8 tensor-core GEMVs, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
+| `src/ops/gemv_q6_lmhead.cu` | Q6 `lm_head`: argmax/top-k, bit-plane repack and registry, screened `lm_head` |
+| `src/ops/gemv_moe_nvfp4_decode.cu` | NVFP4 MoE expert GEMVs for decode (small token counts) |
+| `src/ops/gemv_moe_nvfp4_prefill.cu` | NVFP4 grouped MoE prefill kernels (N=32 direct-FP16 path plus tier-2 `n64`/`n128` FP4 tensor-core kernels) |
+| `src/ops/gemm.cu` | `BlasContext`: cuBLAS/`cublasLt` BF16 and FP8 GEMMs, Q6/FP8/MXFP8 dequant, `sm_61`/`sm_75` workspaces |
+| `src/ops/gemm_blackwell.cu` | Blackwell prefill accelerators: L2 discard, `QMMA.SF` FP8 dense GEMM, `nvfp4_experts_batch_grouped_opt` (`prefill_moe_opt_enabled`) |
+| `src/ops/gemv_fp8_bf16.cu`, `gemv_dense_nvfp4.cu` | FP8/BF16 dense GEMVs; fused NVFP4 shared expert |
+| `src/ops/gemv_sm61.cu` | Pascal (`sm_61`) INT8 fallback kernels |
+| `src/ops/cpu_nvfp4.cpp` | `CpuNvfp4Pool`: hybrid CPU expert worker pool, stage dispatch, decode/prefill miss execution |
+| `src/ops/cpu_nvfp4_kernels.cpp` | CPU topology discovery and pinning, spin/low-power wait knobs, SC6 scale packing and expert scale flags |
+| `src/ops/fp8_pack.cu` | On-load FP8 dense packing |
+| `src/ops/vk_igpu_nvfp4.cpp`, `shaders/` | Experimental Vulkan iGPU MoE path (built only with `--enable-vk-igpu`) |
+| `src/models/qwen4_moe/` | Qwen4 MoE model (primary target), grouped below |
+| `src/models/qwen4_moe/engine_init.cpp` | `Qwen4Engine::init`/`reset`/`release`: VRAM layout, PLE cache sizing, KV pages, NVMe spill |
+| `src/models/qwen4_moe/engine_prefill.cpp` | `forward_prefill_gpu`: megabatch plan, prefill VRAM layout, MoE split between GPU and CPU |
+| `src/models/qwen4_moe/engine_prefill_cache.cpp` | `prefill_cached`, prefix lookup, `forward_batch`, multimodal prefill and image encoding |
+| `src/models/qwen4_moe/engine_decode.cpp` | `forward_token`/`forward_chunk`, `resolve_and_run_moe` (incl. async `promo_ring_` polling), hyper-connection reads |
+| `src/models/qwen4_moe/engine_decode_spec.cpp` | `speculative_step` and verify-state rollback |
+| `src/models/qwen4_moe/engine_cache.cpp` | Prefix logit cache, disk prefix cache, round promotions, PLE fetch cache |
+| `src/models/qwen4_moe/decode_graph.cpp` | `DecodeGraphManager`: per-layer CUDA graph capture/replay (`DecodeGraphKey` in `decode_graph.hpp`) |
+| `src/models/qwen4_moe/ops_qsa_indexer.cu` | QSA decode indexer: key append, top-k select (radix/GVR), verify tail snapshot |
+| `src/models/qwen4_moe/ops_qsa_decode.cu` | QSA decode attention: Q/K/V prep with RMSNorm + partial RoPE into INT8 KV, gated GQA decode, branch KV compaction |
+| `src/models/qwen4_moe/ops_qsa_prefill.cu` | QSA prefill: indexer key append/score/radix select, INT4 tensor-core windowed attention |
+| `src/models/qwen4_moe/ops_gdn.cu` | Gated DeltaNet: conv, recurrent window, chunkwise WY prefill, state commit |
+| `src/models/qwen4_moe/ops_hc_ple.cu` | Hyper-connections, MoE router, gated shared expert, PLE dequant/conv, argmax and repetition penalty |
+| `src/models/qwen4_moe/dflash2.cpp`, `dflash2_ops.cu`, `spec_tree.cpp` | DFlash2 drafter and speculation trees |
+| `src/models/qwen4_moe/weights.cpp`, `config.cpp`, `lora*.{cpp,cu}` | Weight loading/packing, config parsing, LoRA |
+| `src/models/qwen4_moe/vision.cpp`, `vision_ops.cu`, `vision_npu.cpp` | Vision encoder; `vision_npu.cpp` is built only with `--enable-npu-vision` |
+| `src/models/inkling2_mini/` | Inkling-2-Mini model: config, weights, engine, ops (portability target) |
+| `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp`), Anthropic protocol, tool calling, JSON grammar |
+| `src/tokenizer/` | tiktoken-style BPE tokenizer (`tiktoken_bpe.cpp`, PCRE2) |
+| `tests/` | `extensa-test` sources: `test_core_server.cpp` (core, server, CPU-only), `test_qwen4_kernels.cpp` and `test_qwen4_phases.cpp` (GPU kernel/parity), `test_prefill_qsa.cu`, `test_inkling2.cpp`; `test_w*.hpp`/`test_prefill_*.hpp` test groups included by `test_main.cpp` |
+| `tools/` | Dev-only Python: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (KLD over `dump-logits` output) |
 
 ## Hardware Target (Primary Workstation)
 - NVIDIA GeForce RTX 5060 Laptop GPU (`sm_120a`, 26 SMs, 8 GiB GDDR7, 32 MiB L2, 384 GB/s, PCIe Gen5 x8)
