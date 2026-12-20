@@ -93,9 +93,9 @@ DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf
         return def_val;
     };
     pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", default_shared_nvfp4);
-    const bool default_hc_nvfp4 = default_shared_nvfp4 && vram_reclaim_enabled();
-    pol.hc_nvfp4 = read_toggle("EXTENSA_HC_NVFP4", default_hc_nvfp4);
-    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", false);
+    const bool default_hc_up_nvfp4 = default_shared_nvfp4 && vram_reclaim_enabled();
+    pol.hc_nvfp4 = read_toggle("EXTENSA_HC_NVFP4", false);
+    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", default_hc_up_nvfp4);
     return pol;
 }
 

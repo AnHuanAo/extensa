@@ -2795,6 +2795,9 @@ gr_post_residual_rmsnorm_inject_cluster_kernel(float* __restrict__ R,
     const float4 y1 = make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
     *reinterpret_cast<float4*>(xn_out + r_base + d0) = y0;
     *reinterpret_cast<float4*>(xn_out + r_base + d1) = y1;
+    // Trigger PDL early so downstream hc_down CTAs launch & preload static Q6 weights
+    // concurrently with the block_inject dot + cluster sync tail!
+    pdl_trigger();
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #pragma unroll
@@ -2835,7 +2838,6 @@ gr_post_residual_rmsnorm_inject_cluster_kernel(float* __restrict__ R,
     (void)next_block_inject_bf16;
     (void)next_inject_out;
 #endif
-    pdl_trigger();
 }
 
 // Fallback BF16 block_inject [4, hc*hidden] dot xn [batch, hc*hidden] (4 CTAs/token, 128t).
@@ -3137,8 +3139,8 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
                          ((has_cpu_mask == 0xFFFFFFFFu) || (((has_cpu_mask >> b) & 1u) != 0u));
 
     pdl_wait();
-    __shared__ float smem[8];
-    __shared__ float s_inv_rms;
+    __shared__ float smem[4][8];
+    __shared__ float s_inv_rms[4];
     __shared__ float s_inj_w[DoInject ? 4 : 1][DoInject ? 8 : 1];
 
     float4 v0 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d0)
@@ -3177,14 +3179,14 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
             float sum_sq = rv0.x * rv0.x + rv0.y * rv0.y + rv0.z * rv0.z + rv0.w * rv0.w +
                            rv1.x * rv1.x + rv1.y * rv1.y + rv1.z * rv1.z + rv1.w * rv1.w;
             sum_sq = warp_sum(sum_sq);
-            if (lane == 0u) smem[wid] = sum_sq;
+            if (lane == 0u) smem[c][wid] = sum_sq;
             __syncthreads();
             if (wid == 0u) {
-                const float tot = warp_sum((lane < 8u) ? smem[lane] : 0.0f);
-                if (lane == 0u) s_inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+                const float tot = warp_sum((lane < 8u) ? smem[c][lane] : 0.0f);
+                if (lane == 0u) s_inv_rms[c] = rsqrtf(tot * (1.0f / 2048.0f) + eps);
             }
             __syncthreads();
-            const float sc = s_inv_rms;
+            const float sc = s_inv_rms[c];
             const size_t gamma_base = static_cast<size_t>(c) * kHidden;
             const float4 g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
             const float4 g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
@@ -3209,10 +3211,10 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
                 accum_inj(2u, inj2);
                 accum_inj(3u, inj3);
             }
-            __syncthreads();
         }
     }
 
+    pdl_trigger();
     if constexpr (DoInject) {
         if (do_norm) {
             inj0 = warp_sum(inj0);
@@ -3236,7 +3238,6 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
         (void) next_inject_out;
         (void) s_inj_w;
     }
-    pdl_trigger();
 }
 
 // Coherent zero-copy mapped FP16 CPU partial combine (used in --profile join mode).
