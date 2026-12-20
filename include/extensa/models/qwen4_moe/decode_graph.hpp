@@ -42,13 +42,12 @@ struct DecodeGraphKey {
     const void* idx_scores_ptr{nullptr};
     const void* stream_ptr{nullptr};
     // Optional extended keying fields (default-initialized for aggregate-init compatibility):
-    // distinguishes KV page table bases, B6 null-vs-nonnull verify_gdn_qkv, Q8 CPU packet mode,
-    // and deferred GDN fold mode so pointer/mode changes trigger clean recapture instead of IMA.
+    // distinguishes KV page table bases, B6 null-vs-nonnull verify_gdn_qkv, and Q8 CPU packet mode
+    // so pointer/mode changes trigger clean recapture instead of IMA.
     const void* kv_page_ptrs{nullptr};
     const void* idx_page_ptrs{nullptr};
     const void* gdn_verify_qkv_ptr{nullptr};
     bool use_gpu_q8_f16{false};
-    bool gdn_deferred_fold{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -57,7 +56,7 @@ struct DecodeGraphKey {
                use_sm61_q8 == o.use_sm61_q8 && idx_scores_ptr == o.idx_scores_ptr &&
                stream_ptr == o.stream_ptr && kv_page_ptrs == o.kv_page_ptrs &&
                idx_page_ptrs == o.idx_page_ptrs && gdn_verify_qkv_ptr == o.gdn_verify_qkv_ptr &&
-               use_gpu_q8_f16 == o.use_gpu_q8_f16 && gdn_deferred_fold == o.gdn_deferred_fold;
+               use_gpu_q8_f16 == o.use_gpu_q8_f16;
     }
 };
 

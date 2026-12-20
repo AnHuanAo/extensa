@@ -334,10 +334,6 @@ void SpecCostModel::reset_all() {
 }
 
 bool SpecCostModel::enabled() {
-    const char* env = std::getenv("EXTENSA_SPEC_COST_MODEL");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
     return true;
 }
 
@@ -610,87 +606,13 @@ void SamSkipController::tick_dflash_round() {
     }
 }
 
-bool df2_fast_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_FAST");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;
-}
-
-bool df2_nvfp4_all_enabled() {
-    if (!df2_fast_enabled()) return false;
-    const char* env = std::getenv("EXTENSA_DF2_NVFP4_ALL");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;
-}
-
-bool df2_hi4_lmhead_enabled() {
-    if (!df2_fast_enabled()) return false;
-    const char* env = std::getenv("EXTENSA_DF2_HI4_LMHEAD");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return false;
-}
-
-bool df2_specvocab_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_SPECVOCAB");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return false;
-}
-
-bool decode_fuse_v2_enabled() {
-    const char* env = std::getenv("EXTENSA_DECODE_FUSE_V2");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;
-}
-
-bool causal_alpha_fix_enabled() {
-    const char* env = std::getenv("EXTENSA_CAUSAL_ALPHA_FIX");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return false;
-}
-
-bool no_det_branch_b_stoch_enabled() {
-    const char* env = std::getenv("EXTENSA_NO_DET_BRANCH_B_STOCH");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;
-}
-
-bool dual_shaping_ema_enabled() {
-    const char* env = std::getenv("EXTENSA_DUAL_SHAPING_EMA");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return false;
-}
-
-bool suffix_stoch_guard_enabled() {
-    const char* env = std::getenv("EXTENSA_SUFFIX_STOCH_GUARD");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return true;
-}
-
-bool ple_early_submit_enabled() {
-    const char* env = std::getenv("EXTENSA_PLE_EARLY_SUBMIT");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return false;
-}
+// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
+bool decode_fuse_v2_enabled() { return true; }
+bool causal_alpha_fix_enabled() { return false; }
+bool no_det_branch_b_stoch_enabled() { return true; }
+bool dual_shaping_ema_enabled() { return false; }
+bool suffix_stoch_guard_enabled() { return true; }
+bool ple_early_submit_enabled() { return false; }
 
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
@@ -733,7 +655,6 @@ void DFlash2Drafter::release() {
     d_out_tree_ = nullptr;
     d_commit_meta_ = nullptr;
     d_online_bias_ = nullptr;
-    host_online_bias_.clear();
     shadow_sam_.reset();
     shadow_tok_.reset();
     shadow_tok_dir_.clear();
@@ -914,7 +835,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     }
 
     // 2. Allocate compact NVFP4 (4/6) + optional Q6_32 weight VRAM arena (~144 MiB with NVFP4-all, saving ~8.15 MiB!)
-    nvfp4_all_active_ = df2_nvfp4_all_enabled() && ((H * NT) % 64u == 0u) && ((H % 64u) == 0u);
+    nvfp4_all_active_ = ((H * NT) % 64u == 0u) && ((H % 64u) == 0u);
     const uint64_t fc_elems = static_cast<uint64_t>(H) * (H * NT);
     const uint64_t sel_elems = static_cast<uint64_t>(cfg_.selector_rank) * H;
     const uint64_t fc_bytes = nvfp4_all_active_ ? ((fc_elems >> 1) + (fc_elems >> 4) + H * 4ull)
@@ -1099,7 +1020,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     ar.close();
 
     // 3. Allocate runtime VRAM (sliding-window INT8 or BF16 KV ring + taps + block activations)
-    //    B6: EXTENSA_DF2_KV_INT8=1 (default ON) shrinks DFlash2 KV ring by ~49% (-5.16 MiB = +3 expert slots)!
+    //    INT8 KV ring is default when vram_reclaim_enabled() is active (~49% smaller ring, -5.16 MiB).
     kv_ring_int8_ = df2_kv_int8_enabled();
     ring_cap_ = cfg_.sliding_window + 64u;
     const uint64_t ring_plane = kv_ring_int8_
@@ -1158,8 +1079,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_tree_cfg_ = static_cast<DraftTreeConfig*>(runtime_vram_.alloc(sizeof(DraftTreeConfig), 256));
     d_out_tree_ = static_cast<TreeSpecDesc*>(runtime_vram_.alloc(sizeof(TreeSpecDesc), 256));
     d_commit_meta_ = static_cast<DFlashCommitMeta*>(runtime_vram_.alloc(sizeof(DFlashCommitMeta), 256));
-    d_online_bias_ = static_cast<OnlineSpecEntry*>(
-        runtime_vram_.alloc(static_cast<uint64_t>(kOnlineSpecTableCap) * sizeof(OnlineSpecEntry), 256));
+    d_online_bias_ = nullptr;
     d_topk_scratch_ = alloc_f32(dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK));
     d_sp_logits_ = alloc_f32(static_cast<uint64_t>(B) * kMaxSuppTokens);
     d_anchor_pos_ = static_cast<int32_t*>(runtime_vram_.alloc(256, 256));
@@ -1191,9 +1111,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     pending_commit_ = {};
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
-    if (!dflash2_kernels::online_spec_reset(d_online_bias_, nullptr, err)) return false;
     if (!cuda_sync(err)) return false;
-    host_online_bias_.assign(kOnlineSpecTableCap, OnlineSpecEntry{});
     shadow_sam_.reset();
 
     supp_bitset_.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
@@ -1203,16 +1121,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     return true;
 }
 
-void DFlash2Drafter::reset_online_bias_host() {
-    if (host_online_bias_.size() != kOnlineSpecTableCap) {
-        host_online_bias_.assign(kOnlineSpecTableCap, OnlineSpecEntry{});
-    } else {
-        for (auto& e : host_online_bias_) {
-            e.key = -1;
-            e.bias = 0.0f;
-        }
-    }
-}
+void DFlash2Drafter::reset_online_bias_host() {}
 
 const tokenizer::TiktokenTokenizer* DFlash2Drafter::ensure_shadow_tokenizer(const std::string& model_dir) {
     if (ext_shadow_tok_ != nullptr) return ext_shadow_tok_;
@@ -1242,11 +1151,7 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     sam_skip_stoch_.reset();
     last_alt_cont_len_ = 0u;
     pending_commit_ = {};
-    reset_online_bias_host();
     shadow_sam_.reset();
-    if (d_online_bias_ != nullptr) {
-        if (!dflash2_kernels::online_spec_reset(d_online_bias_, stream, err)) return false;
-    }
     return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
 }
 
@@ -1353,12 +1258,7 @@ bool DFlash2Drafter::defer_commit(uint32_t count,
     if (pending_commit_.count > 0u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
-    static const bool fused_commit_on = []() {
-        const char* env = std::getenv("EXTENSA_DF2_FUSED_COMMIT");
-        if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-        return true;
-    }();
-    if (fused_commit_on && count <= 8u) {
+    if (count <= 8u) {
         pending_commit_.count = count;
         pending_commit_.pos0 = pos0;
         pending_commit_.branch_b_start = branch_b_start;
@@ -1458,32 +1358,19 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     }
 
     const bool stochastic = (draft_temp > 0.0f && (out_dists != nullptr || out_gpu_stoch_used != nullptr));
-    bool gpu_sel_active = use_gpu_selector_;
-    if (const char* env_cpu = std::getenv("EXTENSA_CPU_SELECTOR")) {
-        if (std::atoi(env_cpu) != 0) gpu_sel_active = false;
-    }
-    const bool kcand32 = stoch_kcand32_enabled();
-    const bool p0_kcand40 = stochastic && df2_p0_kcand40_enabled();
-    const uint32_t k_cand = (stochastic && kcand32)
-                                ? std::min<uint32_t>(std::max<uint32_t>(cfg_.selector_top_k, 32u), DraftPosDist::kMaxK)
-                                : cfg_.selector_top_k;
-    const uint32_t row0_k_cand =
-        p0_kcand40 ? std::min<uint32_t>(std::max<uint32_t>(k_cand, 40u), DraftPosDist::kMaxK) : 0u;
-    const uint32_t cand_stride = (row0_k_cand > k_cand) ? row0_k_cand : k_cand;
+    const bool gpu_sel_active = use_gpu_selector_;
+    const bool kcand32 = false;
+    const bool p0_kcand40 = false;
+    const uint32_t k_cand = cfg_.selector_top_k;
+    const uint32_t row0_k_cand = 0u;
+    const uint32_t cand_stride = k_cand;
     const uint32_t eff_k_clamped = std::min<uint32_t>(
         std::max<uint32_t>(target_top_k > 0u ? target_top_k : k_cand, 1u), k_cand);
-    const uint32_t eff_k_p0_clamped =
-        p0_kcand40
-            ? std::min<uint32_t>(std::max<uint32_t>(target_top_k > 0u ? target_top_k : row0_k_cand, eff_k_clamped),
-                                 row0_k_cand)
-            : eff_k_clamped;
+    const uint32_t eff_k_p0_clamped = eff_k_clamped;
     const char* env_dtm = std::getenv("EXTENSA_DRAFT_T_MULT");
-    const char* env_dsc = std::getenv("EXTENSA_DRAFT_SCALE");
-    const bool explicit_mult_override =
-        (env_dtm != nullptr && env_dtm[0] != '\0') || (env_dsc != nullptr && env_dsc[0] != '\0');
-    const bool slot_shaping_active = stochastic && df2_slot_shaping_enabled() && !explicit_mult_override;
-    const bool online_bias_active = stochastic && online_spec_bias_enabled() && online_spec_alpha() > 0.0f;
-    const float online_alpha = online_bias_active ? online_spec_alpha() : 0.0f;
+    (void) env_dtm;
+    const bool slot_shaping_active = false;
+    const float online_alpha = 0.0f;
     const bool tree_mode = (stochastic && gpu_sel_active);
     if (stochastic && gpu_sel_active) {
         DraftStochParams sp{};
@@ -1500,14 +1387,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         sp.fixed_mult = fixed_mult;
         sp.beta_low_h_p1 = beta_low_h_p1;
         sp.beta_high_h_p1 = beta_high_h_p1;
-        const bool any_tree_en = (tree_cfg != nullptr &&
-                                  (tree_cfg->tree_enabled != 0u || tree_cfg->causal_6p2_enabled != 0u));
-        sp.flags = (kcand32 ? 1u : 0u) |
-                   (any_tree_en ? 2u : 0u) |
-                   ((!causal_alpha_fix_enabled()) ? 4u : 0u) |
-                   (p0_kcand40 ? 8u : 0u) |
-                   (slot_shaping_active ? 16u : 0u) |
-                   (online_bias_active ? 32u : 0u);
+        const bool any_tree_en = (tree_cfg != nullptr && tree_cfg->tree_enabled != 0u);
+        sp.flags = (any_tree_en ? 2u : 0u) | 4u;
         sp.top_p_p0_high_h = top_p_p0_high_h;
         *h_stoch_params_ = sp;
         if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, sizeof(DraftStochParams), stream, err)) return false;
@@ -1537,12 +1418,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
     const bool pdl_active = pdl_enabled();
     const bool reanchor_active = (!stochastic && gpu_sel_active && ReAnchorState::enabled());
-    const bool df2_fast = df2_fast_enabled();
-    const bool df2_hi4 = df2_hi4_lmhead_enabled();
-    const bool use_specvocab =
-        df2_specvocab_enabled() && ops::lmhead_cluster_enabled() && lmhead_cluster_idx_ != nullptr &&
-        lmhead_cluster_idx_->valid() && lmhead_cluster_scratch_dev_ != nullptr &&
-        target_w.lm_head.bf16_ref == nullptr && cand_stride <= 63u;
     last_alt_cont_len_ = 0u;
 
     void* graph_exec = nullptr;
@@ -1555,15 +1430,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
             g.stochastic == stochastic &&
             g.pdl_active == pdl_active &&
             g.reanchor == reanchor_active &&
-            g.df2_fast == df2_fast &&
-            g.df2_hi4 == df2_hi4 &&
             g.pen_ids == g_pen_ids &&
             g.pen_counts == g_pen_cnt &&
             g.k_cand == k_cand &&
             g.row0_k_cand == row0_k_cand &&
             g.fused_commit == fused_commit &&
-            g.tree_mode == tree_mode &&
-            g.specvocab == use_specvocab) {
+            g.tree_mode == tree_mode) {
             graph_exec = g.exec;
             break;
         }
@@ -1678,30 +1550,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 }
             }
 
-            // 3. Score rows 1..7 through SpecVocab (opt-in EXTENSA_DF2_SPECVOCAB=1), or pruned Q6_32
-            //    lm_head + dynamic 1024-token supplement!
+            // 3. Score rows 1..7 through pruned Q6_32 lm_head + dynamic 1024-token supplement (or full lm_head).
             //    Note: d_xn_ ALREADY holds RMSNorm(d_x_[1..B-1]) * norm_ from final layer's fused dyn_conv2_add_rmsnorm!
-            if (use_specvocab) {
-                if (!ops::gemv_q6_draft_specvocab_topk_batch(target_w.lm_head, *lmhead_cluster_idx_, d_xn_, D1,
-                                                             cand_stride, lmhead_cluster_scratch_dev_,
-                                                             d_cand_ids_, d_cand_lp_, stream, err, /*keep_ratio=*/0.15f)) {
-                    return false;
-                }
-                if (!dflash2_kernels::topk_vals_to_logprobs(d_cand_lp_, stochastic ? d_cand_lse_ : nullptr,
-                                                            D1, cand_stride, stream, err)) {
-                    return false;
-                }
-            } else if (use_pruned) {
-                if (df2_hi4) {
-                    if (!dflash2_kernels::draft_lmhead_hi4_batch(target_w.lm_head, d_xn_, d_logits_buf, eff_vocab, D1,
-                                                                 stream, err)) {
-                        return false;
-                    }
-                } else {
-                    ops::Q6Matrix lm_lo = target_w.lm_head;
-                    lm_lo.rows = eff_vocab;
-                    if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
-                }
+            if (use_pruned) {
+                ops::Q6Matrix lm_lo = target_w.lm_head;
+                lm_lo.rows = eff_vocab;
+                if (!ops::gemv_q6_batch(lm_lo, d_xn_, d_logits_buf, D1, stream, err)) return false;
                 if (!ops::gemv_q6_gather_batch(target_w.lm_head, d_supp_ids_, d_supp_count_, kMaxSuppTokens,
                                                d_xn_, d_sp_logits_, D1, stream, err)) {
                     return false;
@@ -1715,14 +1569,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                     return false;
                 }
             } else {
-                if (df2_hi4) {
-                    if (!dflash2_kernels::draft_lmhead_hi4_batch(target_w.lm_head, d_xn_, d_logits_buf, cfg_.vocab_size,
-                                                                 D1, stream, err)) {
-                        return false;
-                    }
-                } else {
-                    if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
-                }
+                if (!ops::gemv_q6_batch(target_w.lm_head, d_xn_, d_logits_buf, D1, stream, err)) return false;
                 if (!dflash2_kernels::topk_logprobs(d_logits_buf, D1, cfg_.vocab_size, k_cand,
                                                     d_topk_scratch_, d_cand_ids_, d_cand_lp_, stream, err,
                                                     nullptr, 0u, 0u, nullptr, nullptr, 0u,
@@ -1806,15 +1653,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         entry.stochastic = stochastic;
         entry.pdl_active = pdl_active;
         entry.reanchor = reanchor_active;
-        entry.df2_fast = df2_fast;
-        entry.df2_hi4 = df2_hi4;
         entry.pen_ids = g_pen_ids;
         entry.pen_counts = g_pen_cnt;
         entry.k_cand = k_cand;
         entry.row0_k_cand = row0_k_cand;
         entry.fused_commit = fused_commit;
         entry.tree_mode = tree_mode;
-        entry.specvocab = use_specvocab;
         draft_graphs_.push_back(entry);
         graph_exec = exec;
     }
@@ -1854,7 +1698,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                                               beta_low_h_p1, beta_high_h_p1, kcand32,
                                               out_draft, out_probs, out_dists, out_conf, out_conf_exp,
                                               top_p_p0_high_h, eff_k_p0_clamped, p0_kcand40, slot_shaping_active,
-                                              online_bias_active ? online_bias_host() : nullptr, online_alpha);
+                                              nullptr, online_alpha);
         } else {
             dflash2_select_candidate_path_cpu(h_cand_ids_, h_cand_lp_, h_sel_h_,
                                               pred_ptr, succ_ptr,

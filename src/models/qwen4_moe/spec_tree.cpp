@@ -10,171 +10,27 @@
 
 namespace extensa::models::qwen4_moe {
 
-bool stoch_calib_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_CALIB");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
-}
-
-bool stoch_kcand32_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_KCAND32");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;
-}
-
-bool stoch_tree_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_TREE");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;
-}
-
-bool stoch_ema_enabled() {
-    const char* env = std::getenv("EXTENSA_STOCH_EMA");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return stoch_calib_enabled();
-}
-
-bool draft_shaping_enabled() {
-    const char* env = std::getenv("EXTENSA_DRAFT_SHAPING");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
-}
-
-float draft_shaping_scale() {
-    const char* env = std::getenv("EXTENSA_DRAFT_SCALE");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const float v = std::strtof(env, &end);
-        if (end != env && std::isfinite(v) && v > 0.0f) {
-            return std::clamp(v, 0.1f, 2.0f);
-        }
-    }
-    return 0.6f;
-}
-
-float draft_shaping_top_p() {
-    const char* env = std::getenv("EXTENSA_DRAFT_TOPP");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const float v = std::strtof(env, &end);
-        if (end != env && std::isfinite(v) && v > 0.0f) {
-            return std::clamp(v, 0.05f, 1.0f);
-        }
-    }
-    return 0.9f;
-}
-
-bool causal_trim_enabled() {
-    const char* env = std::getenv("EXTENSA_CAUSAL_TRIM");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;  // Opt-in: live 8 GB RTX 5060 A/B showed V=8 MOE_STREAM8 outperforms trimmed V
-}
-
-float causal_trim_tau(bool greedy) {
-    if (greedy) {
-        const char* env = std::getenv("EXTENSA_TRIM_TAU_GREEDY");
-        if (env != nullptr && env[0] != '\0') {
-            char* end = nullptr;
-            const float v = std::strtof(env, &end);
-            if (end != env && std::isfinite(v) && v >= 0.0f) return std::clamp(v, 0.0f, 1.0f);
-        }
-        return 0.25f;
-    }
-    const char* env = std::getenv("EXTENSA_TRIM_TAU");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const float v = std::strtof(env, &end);
-        if (end != env && std::isfinite(v) && v >= 0.0f) return std::clamp(v, 0.0f, 1.0f);
-    }
-    return 0.35f;
-}
-
-uint32_t causal_trim_kmin() {
-    const char* env = std::getenv("EXTENSA_TRIM_KMIN");
-    if (env != nullptr && env[0] != '\0') {
-        const int v = std::atoi(env);
-        return static_cast<uint32_t>(std::clamp(v, 1, 7));
-    }
-    return 2u;
-}
-
-bool df2_p0_kcand40_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_P0_KCAND40");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;
-}
-
-bool df2_slot_shaping_enabled() {
-    const char* env = std::getenv("EXTENSA_DF2_SLOT_SHAPING");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;
-}
-
-bool causal_6p2_tree_enabled() {
-    const char* env = std::getenv("EXTENSA_CAUSAL_6P2_TREE");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;
-}
-
-float causal_6p2_entropy_thresh() {
-    const char* env = std::getenv("EXTENSA_6P2_ENTROPY_THRESH");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const float v = std::strtof(env, &end);
-        if (end != env && std::isfinite(v) && v >= 0.0f) {
-            return std::clamp(v, 0.0f, 10.0f);
-        }
-    }
-    return 2.0f;
-}
-
-bool online_spec_bias_enabled() {
-    const char* env = std::getenv("EXTENSA_ONLINE_SPEC_BIAS");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;
-}
-
-float online_spec_alpha() {
-    const char* env = std::getenv("EXTENSA_ONLINE_SPEC_ALPHA");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const float v = std::strtof(env, &end);
-        if (end != env && std::isfinite(v) && v >= 0.0f) {
-            return std::clamp(v, 0.0f, 2.0f);
-        }
-    }
-    return 0.35f;
-}
-
-bool sam_shadow_view_enabled() {
-    const char* env = std::getenv("EXTENSA_SAM_SHADOW_VIEW");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
-}
-
-bool moe_tail_mask_enabled() {
-    const char* env = std::getenv("EXTENSA_MOE_TAIL_MASK");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return false;
-}
-
-float moe_tail_mask_tau() {
-    const char* env = std::getenv("EXTENSA_MOE_TAIL_TAU");
-    if (env != nullptr && env[0] != '\0') {
-        char* end = nullptr;
-        const float v = std::strtof(env, &end);
-        if (end != env && std::isfinite(v) && v >= 0.0f) {
-            return std::clamp(v, 0.0f, 0.50f);
-        }
-    }
-    return 0.10f;
-}
-
-bool overlap_q8_router_enabled() {
-    const char* env = std::getenv("EXTENSA_OVERLAP_Q8_ROUTER");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return true;
-}
+// Retired env toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
+bool stoch_calib_enabled() { return true; }
+bool stoch_kcand32_enabled() { return false; }
+bool stoch_tree_enabled() { return false; }
+bool stoch_ema_enabled() { return true; }
+bool draft_shaping_enabled() { return true; }
+float draft_shaping_scale() { return 0.6f; }
+float draft_shaping_top_p() { return 0.9f; }
+bool causal_trim_enabled() { return false; }
+float causal_trim_tau(bool greedy) { return greedy ? 0.25f : 0.35f; }
+uint32_t causal_trim_kmin() { return 2u; }
+bool df2_p0_kcand40_enabled() { return false; }
+bool df2_slot_shaping_enabled() { return false; }
+bool causal_6p2_tree_enabled() { return false; }
+float causal_6p2_entropy_thresh() { return 2.0f; }
+bool online_spec_bias_enabled() { return false; }
+float online_spec_alpha() { return 0.35f; }
+bool sam_shadow_view_enabled() { return true; }
+bool moe_tail_mask_enabled() { return false; }
+float moe_tail_mask_tau() { return 0.10f; }
+bool overlap_q8_router_enabled() { return true; }
 
 uint32_t compute_moe_tail_mask_window(const float* causal_slot_probs,
                                       uint32_t current_V,

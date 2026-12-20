@@ -350,20 +350,6 @@ bool gdn_preprocess_window(float* qkv_dev,
                            void* stream,
                            std::string& err);
 
-// GDN recurrent state update (FP32 state [h_v, S, S] where S=128).
-// Uses raw safetensors head pairing: qh = head / (h_v / h_k).
-bool gdn_recurrent_step(float* state_dev,
-                        const float* q_dev,
-                        const float* k_dev,
-                        const float* v_dev,
-                        const float* gate_dev,
-                        const float* beta_dev,
-                        float* attn_out_dev,
-                        uint32_t h_k,
-                        uint32_t h_v,
-                        void* stream,
-                        std::string& err);
-
 // Batched coalesced GDN recurrent window: 1 block/head (128x4 threads), keeps FP32 state [h_v, 128, 128]
 // in registers with 100% coalesced 128B GDDR7 loads/stores across all `batch` tokens!
 // qkv_dev: [batch, qkv_stride] (Q at +0, K at +key_dim, V at +2*key_dim), gate/beta: [batch, h_v].
@@ -549,20 +535,15 @@ bool gdn_out_norm_gate_f16in_bf16z_to_fp8(const uint16_t* attn_f16_dev,
                                           std::string& err,
                                           uint32_t batch);
 
-// Returns true when EXTENSA_GDN_WY_LEGACY=1 selects the legacy Chunk-64 BF16 WY prefill path.
-bool gdn_wy_use_legacy();
-
 // Required scratch buffer size (bytes, 256-byte aligned) for 2-pass WY GDN prefill.
 // Phase 8B default (Chunk-32 Split-FP16): ~2.29 MiB @ batch=256, ~4.59 MiB @ batch=512 (h_v=32).
-// Legacy (EXTENSA_GDN_WY_LEGACY=1, Chunk-64 BF16): ~9.00 MiB @ batch=256 (h_v=32).
-// force_legacy: -1 = obey EXTENSA_GDN_WY_LEGACY, 0 = force Phase 8B v2, 1 = force legacy Chunk-64.
+// force_legacy is deprecated/ignored (legacy Chunk-64 BF16 WY path was removed in Pass 1).
 uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v = 32u, int force_legacy = -1);
 
 // 2-Pass WY GDN prefill stage 1 (prep):
 // Phase 8B default (Chunk-32 Split-FP16): Grid (h_k, n_chunks), computes QK/KK ONCE per key head with
 // split-FP16 + 2x-rate GeForce f16 cross-term MMAs, solves 32x32 T=(I+A)^-1 in FP32, writes compact 8.96 KB
 // per-(vh, chunk) WY records without materializing W/U/Q_scaled/K_scaled to DRAM!
-// Legacy (EXTENSA_GDN_WY_LEGACY=1): Chunk-64 32x32 Schur-Complement BF16 prep.
 bool gdn_wy_prep(const float* qkv_dev,
                  const float* alpha_dev,
                  const float* beta_in_dev,
@@ -1112,12 +1093,9 @@ bool qsa_prefill_i4_tc_fp8q_bf16_window(const uint8_t* q_fp8_dev,
                                         QsaKvView kv,
                                         bool compact_blocks = true);
 
-// Wave 2 runtime toggles (both default 1; override <0 = env/default, 0 = off, >0 = on):
+// Wave 2 runtime toggle (default 1; override <0 = env/default, 0 = off, >0 = on):
 bool fuse_router_hc_enabled();
 void fuse_router_hc_set_override(int mode);
-
-bool gdn_fuse_tail_norm_enabled();
-void gdn_fuse_tail_norm_set_override(int mode);
 
 // Wave 2 Deliverable 3: Low-register (REG <= 48) sister-op fusion executed 40x/round at the MLP boundary:
 // Fuses router top-8 (+ optional GPU-hit route planner) + shared_expert_gate BF16 dot product +

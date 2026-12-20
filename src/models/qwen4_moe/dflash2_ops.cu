@@ -1250,179 +1250,6 @@ sliding_window_gqa_tc_split_kernel(const float* __restrict__ q,
 #endif
 }
 
-// Phase 14B: Zero-extra-VRAM 4-bit Plane-0 draft lm_head kernel (reads ONLY Plane 0 hi4+gs = 68% of bytes).
-// Uses 16 rows/CTA + 4-warp Split-K (matching gemv_q6_bp_tc_batch8_small_kernel for 320+ GB/s L1/GDDR7 efficiency!).
-struct Q6Plane0Block1024 {
-    uint2 hi4[64];   // 512 B
-    uint8_t gs[32];  //  32 B
-};
-static_assert(sizeof(Q6Plane0Block1024) == 544);
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ uint32_t df2_hi4_mid_h2_unpack(uint32_t hi4_s, __half2 sc) {
-    // Exact 4-bit bin midpoint: (4 * hi4 - 32) + 1.5 = 4 * hi4 - 30.5 (sub 1056 first so +1.5 is exact in FP16!).
-    const uint32_t raw = ((hi4_s & 0x000F000Fu) << 2) | 0x64006400u;
-    const __half2 h_q = __hadd2(__hsub2(*reinterpret_cast<const __half2*>(&raw),
-                                        __floats2half2_rn(1056.0f, 1056.0f)),
-                                __floats2half2_rn(1.5f, 1.5f));
-    const __half2 h_w = __hmul2(h_q, sc);
-    return *reinterpret_cast<const uint32_t*>(&h_w);
-}
-
-__device__ __forceinline__ void df2_load_x_f16_16_clamped(const float* __restrict__ x_ptr, uint4& xv0, uint4& xv1) {
-    const float4* xp = reinterpret_cast<const float4*>(x_ptr);
-    const float4 f0 = xp[0], f1 = xp[1], f2 = xp[2], f3 = xp[3];
-    auto cl = [](float v) -> float { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
-    const __half2 h0 = __floats2half2_rn(cl(f0.x), cl(f0.y));
-    const __half2 h1 = __floats2half2_rn(cl(f0.z), cl(f0.w));
-    const __half2 h2 = __floats2half2_rn(cl(f1.x), cl(f1.y));
-    const __half2 h3 = __floats2half2_rn(cl(f1.z), cl(f1.w));
-    const __half2 h4 = __floats2half2_rn(cl(f2.x), cl(f2.y));
-    const __half2 h5 = __floats2half2_rn(cl(f2.z), cl(f2.w));
-    const __half2 h6 = __floats2half2_rn(cl(f3.x), cl(f3.y));
-    const __half2 h7 = __floats2half2_rn(cl(f3.z), cl(f3.w));
-    xv0 = make_uint4(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
-                     *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
-    xv1 = make_uint4(*reinterpret_cast<const uint32_t*>(&h4), *reinterpret_cast<const uint32_t*>(&h5),
-                     *reinterpret_cast<const uint32_t*>(&h6), *reinterpret_cast<const uint32_t*>(&h7));
-}
-#endif
-
-__global__ void __launch_bounds__(128)
-draft_lmhead_hi4_tc_batch8_kernel(const Q6Plane0Block1024* __restrict__ p0_base,
-                                  const float* __restrict__ r_scales,
-                                  const float* __restrict__ x,
-                                  float* __restrict__ y,
-                                  uint32_t batch,
-                                  uint32_t rows,
-                                  uint32_t cols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const uint32_t tid = threadIdx.x;
-    const uint32_t warp = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t g = lane >> 2;
-    const uint32_t c = lane & 3u;
-
-    const uint32_t row0 = blockIdx.x * 16u;
-    const uint32_t r0 = row0 + g;
-    const uint32_t r1 = row0 + g + 8u;
-    const bool r0_ok = (r0 < rows);
-    const bool r1_ok = (r1 < rows);
-    const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
-    const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
-
-    const uint32_t nblk = cols >> 10;
-    const Q6Plane0Block1024* p0_r0 = p0_base + static_cast<size_t>(r0_s) * nblk;
-    const Q6Plane0Block1024* p0_r1 = p0_base + static_cast<size_t>(r1_s) * nblk;
-
-    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    ::extensa::pdl_wait();
-
-    for (uint32_t blk = 0u; blk < nblk; ++blk) {
-        const Q6Plane0Block1024* bp0 = p0_r0 + blk;
-        const Q6Plane0Block1024* bp1 = p0_r1 + blk;
-        const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
-        const uint2 gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
-
-        for (uint32_t p = warp; p < 8u; p += 4u) {
-            const uint32_t src_lane = (g << 2) | (p >> 1);
-            const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
-            const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
-            const uint2 hi0_a = bp0->hi4[p * 8u + c];
-            const uint2 hi1_a = bp1->hi4[p * 8u + c];
-            const uint2 hi0_b = bp0->hi4[p * 8u + 4u + c];
-            const uint2 hi1_b = bp1->hi4[p * 8u + 4u + c];
-
-            {
-                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                if (g < batch) {
-                    df2_load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u,
-                                              xv0, xv1);
-                }
-                const uint32_t sh = (c >> 1) * 8u;
-                const __half2 sc0 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                const __half2 sc1 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_a.x, sc0),       df2_hi4_mid_h2_unpack(hi1_a.x, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_a.x >> 4, sc0),  df2_hi4_mid_h2_unpack(hi1_a.x >> 4, sc1),
-                    xv0.x, xv0.y);
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_a.x >> 8, sc0),  df2_hi4_mid_h2_unpack(hi1_a.x >> 8, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_a.x >> 12, sc0), df2_hi4_mid_h2_unpack(hi1_a.x >> 12, sc1),
-                    xv0.z, xv0.w);
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_a.y, sc0),       df2_hi4_mid_h2_unpack(hi1_a.y, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_a.y >> 4, sc0),  df2_hi4_mid_h2_unpack(hi1_a.y >> 4, sc1),
-                    xv1.x, xv1.y);
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_a.y >> 8, sc0),  df2_hi4_mid_h2_unpack(hi1_a.y >> 8, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_a.y >> 12, sc0), df2_hi4_mid_h2_unpack(hi1_a.y >> 12, sc1),
-                    xv1.z, xv1.w);
-            }
-            {
-                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                if (g < batch) {
-                    df2_load_x_f16_16_clamped(x + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u,
-                                              xv0, xv1);
-                }
-                const uint32_t sh = (2u + (c >> 1)) * 8u;
-                const __half2 sc0 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                const __half2 sc1 = __half2half2(__half(::extensa::ops::fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_b.x, sc0),       df2_hi4_mid_h2_unpack(hi1_b.x, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_b.x >> 4, sc0),  df2_hi4_mid_h2_unpack(hi1_b.x >> 4, sc1),
-                    xv0.x, xv0.y);
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_b.x >> 8, sc0),  df2_hi4_mid_h2_unpack(hi1_b.x >> 8, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_b.x >> 12, sc0), df2_hi4_mid_h2_unpack(hi1_b.x >> 12, sc1),
-                    xv0.z, xv0.w);
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_b.y, sc0),       df2_hi4_mid_h2_unpack(hi1_b.y, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_b.y >> 4, sc0),  df2_hi4_mid_h2_unpack(hi1_b.y >> 4, sc1),
-                    xv1.x, xv1.y);
-                df2_mma_m16n8k16_f16(d,
-                    df2_hi4_mid_h2_unpack(hi0_b.y >> 8, sc0),  df2_hi4_mid_h2_unpack(hi1_b.y >> 8, sc1),
-                    df2_hi4_mid_h2_unpack(hi0_b.y >> 12, sc0), df2_hi4_mid_h2_unpack(hi1_b.y >> 12, sc1),
-                    xv1.z, xv1.w);
-            }
-        }
-    }
-
-    __shared__ float s_red[4][16][8];
-    const uint32_t col0 = 2u * c;
-    const uint32_t col1 = 2u * c + 1u;
-    s_red[warp][g][col0] = d[0];
-    s_red[warp][g][col1] = d[1];
-    s_red[warp][g + 8u][col0] = d[2];
-    s_red[warp][g + 8u][col1] = d[3];
-    __syncthreads();
-
-    if (warp == 0u) {
-        if (r0_ok) {
-            const float sc0 = r_scales[r0];
-            if (col0 < batch)
-                y[static_cast<size_t>(col0) * rows + r0] =
-                    (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0;
-            if (col1 < batch)
-                y[static_cast<size_t>(col1) * rows + r0] =
-                    (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0;
-        }
-        if (r1_ok) {
-            const float sc1 = r_scales[r1];
-            if (col0 < batch)
-                y[static_cast<size_t>(col0) * rows + r1] =
-                    (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1;
-            if (col1 < batch)
-                y[static_cast<size_t>(col1) * rows + r1] =
-                    (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
-        }
-    }
-    ::extensa::pdl_trigger();
-#else
-    (void) p0_base; (void) r_scales; (void) x; (void) y; (void) batch; (void) rows; (void) cols;
-#endif
-}
-
 // Phase 14B Decode Fusion #1: Fused GDN 4-tap conv1d + SiLU + Q/K L2-norm + alpha/beta preprocess in ONE launch!
 __device__ __forceinline__ float df2_sigmoidf(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -2272,9 +2099,11 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     const bool legacy_noncausal_probs = ((sp_flags & 4u) != 0u);
     const bool p0_kcand40 = ((sp_flags & 8u) != 0u);
     const bool slot_shaping = ((sp_flags & 16u) != 0u);
-    const bool online_bias_on = ((sp_flags & 32u) != 0u) && (online_bias_table != nullptr) &&
-                                (tree_cfg_dev != nullptr && tree_cfg_dev->online_spec_alpha > 0.0f);
-    const float online_alpha = online_bias_on ? tree_cfg_dev->online_spec_alpha : 0.0f;
+    const bool online_bias_on = false;
+    const float online_alpha = 0.0f;
+    (void) online_bias_table;
+    (void) online_bias_on;
+    (void) online_alpha;
     const uint32_t eff_k_p1 = min(max(params->eff_k, 1u), min(cand_stride, DraftPosDist::kMaxK));
     const uint32_t eff_k_p0 = (p0_kcand40 && params->eff_k_p0 > 0u)
                                   ? min(max(params->eff_k_p0, eff_k_p1), min(cand_stride, DraftPosDist::kMaxK))
@@ -2402,11 +2231,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 for (uint32_t b = 0u; b < n_bi; ++b) sum_d += s_dot[b];
                 dot_val = sum_d / static_cast<float>(n_bi);
             }
-            float bias_add = 0.0f;
-            if (online_bias_on && cid >= 0) {
-                bias_add = online_alpha * online_spec_lookup(online_bias_table, cid);
-            }
-            s_score[tid] = lp + dot_val + bias_add;
+            s_score[tid] = lp + dot_val;
             s_lp[tid] = lp;
             s_cid[tid] = cid;
         }
@@ -2577,8 +2402,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 const int32_t chosen_id = dist_ids[pick];
                 out_tokens[p] = chosen_id;
                 if (out_probs != nullptr) {
-                    // Preserve Wave 1 adaptive V=4..8 calibration (exp(s_lp[pick])) unless EXTENSA_CAUSAL_ALPHA_FIX=1
-                    // or kcand32=1 explicitly requests alpha_hat (DEAD_ENDS.md #12).
+                    // Preserve Wave 1 adaptive V=4..8 calibration (exp(s_lp[pick])) unless kcand32=1 requests alpha_hat (DEAD_ENDS.md #12).
                     out_probs[p] = (!legacy_noncausal_probs || kcand32)
                                        ? alpha_hat
                                        : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));
@@ -2829,151 +2653,6 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     ::extensa::pdl_trigger();
 }
 
-// Wave 2: Reset 32 KB OnlineSPEC open-addressed hash table (4,096 entries -> key=-1, bias=0.0f).
-__global__ void online_spec_reset_kernel(OnlineSpecEntry* __restrict__ table) {
-    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < kOnlineSpecTableCap) {
-        table[idx].key = -1;
-        table[idx].bias = 0.0f;
-    }
-}
-
-// Wave 2: Update 32 KB OnlineSPEC prompt-local logit-residual table from verified target top-K logits
-// and DFlash2 raw draft scores (1 CTA x 64 threads, < 8 us/round, L2-resident, 0% TVD drift!).
-__global__ void online_spec_update_kernel(OnlineSpecEntry* __restrict__ table,
-                                          const int32_t* __restrict__ tk_ids,
-                                          const float* __restrict__ tk_vals,
-                                          uint32_t V,
-                                          uint32_t eff_k,
-                                          const DraftPosDist* __restrict__ draft_dists,
-                                          uint32_t max_rows_to_update,
-                                          float temperature,
-                                          float top_p,
-                                          float alpha,
-                                          float eta,
-                                          TreeSpecDesc tree) {
-    if (table == nullptr || tk_ids == nullptr || tk_vals == nullptr ||
-        draft_dists == nullptr || V == 0u || eff_k == 0u) {
-        return;
-    }
-    constexpr uint32_t kMaxK = DraftPosDist::kMaxK;
-    const uint32_t tid = threadIdx.x;  // 0..63
-    const uint32_t warp = tid >> 5;
-    const uint32_t lane = tid & 31u;
-    const uint32_t K = min(eff_k, kMaxK);
-    const float inv_t = 1.0f / fmaxf(temperature, 1e-4f);
-    const bool is_tree = (tree.n_nodes > 1u && tree.has_branch());
-    const uint32_t n_rows = min(max_rows_to_update, min(V, 2u));
-
-    __shared__ int32_t s_p_ids[kMaxK];
-    __shared__ float s_p_probs[kMaxK];
-    __shared__ float s_q_probs[kMaxK];
-    __shared__ int32_t s_q_ids[kMaxK];
-    __shared__ float s_resid[kMaxK];
-    __shared__ float s_wred[2];
-    __shared__ uint32_t s_p_cut;
-
-    for (uint32_t r = 0u; r < n_rows; ++r) {
-        if (r == 1u) {
-            if (V < 3u) break;
-            if (is_tree && (tree.parent[2] != 1u || tree.is_det(2u))) break;
-        }
-        const DraftPosDist& qd = draft_dists[r];
-        const uint32_t rk = min(qd.raw_count, kMaxK);
-        if (rk == 0u) continue;
-
-        // 1. Parallel target top-K softmax + top-p renormalization
-        const size_t base = static_cast<size_t>(r) * eff_k;
-        const float ml_p = tk_vals[base];
-        float ep = 0.0f;
-        if (tid < K) {
-            s_p_ids[tid] = tk_ids[base + tid];
-            ep = expf((tk_vals[base + tid] - ml_p) * inv_t);
-            s_p_probs[tid] = ep;
-        }
-        const float wp = warp_sum(ep);
-        if (lane == 0u) s_wred[warp] = wp;
-        __syncthreads();
-        const float sum_p = s_wred[0] + s_wred[1];
-        const float inv_sp = (sum_p > 0.0f) ? (1.0f / sum_p) : (1.0f / static_cast<float>(K));
-        if (tid < K) s_p_probs[tid] *= inv_sp;
-        __syncthreads();
-
-        if (tid == 0u) {
-            uint32_t cut = K;
-            if (top_p < 1.0f) {
-                float cum = 0.0f;
-                for (uint32_t i = 0u; i < K; ++i) {
-                    cum += s_p_probs[i];
-                    if (cum >= top_p) {
-                        cut = i + 1u;
-                        break;
-                    }
-                }
-                float nsum = 0.0f;
-                for (uint32_t i = 0u; i < cut; ++i) nsum += s_p_probs[i];
-                if (nsum > 0.0f) {
-                    const float inv_n = 1.0f / nsum;
-                    for (uint32_t i = 0u; i < cut; ++i) s_p_probs[i] *= inv_n;
-                }
-            }
-            s_p_cut = cut;
-        }
-
-        // 2. Parallel unbiased draft raw softmax (subtracting previously applied alpha * b[t])
-        float raw_s = -FLT_MAX;
-        if (tid < rk) {
-            const int32_t id = qd.raw_ids[tid];
-            s_q_ids[tid] = id;
-            const float prev_b = (alpha > 0.0f && id >= 0) ? (alpha * online_spec_lookup(table, id)) : 0.0f;
-            raw_s = qd.raw_scores[tid] - prev_b;
-        }
-        const float wmax = warp_max_f(raw_s);
-        if (lane == 0u) s_wred[warp] = wmax;
-        __syncthreads();
-        const float ml_q = fmaxf(s_wred[0], s_wred[1]);
-        const float eq = (tid < rk) ? expf((raw_s - ml_q) * inv_t) : 0.0f;
-        if (tid < rk) s_q_probs[tid] = eq;
-        const float wq = warp_sum(eq);
-        if (lane == 0u) s_wred[warp] = wq;
-        __syncthreads();
-        const float sum_q = s_wred[0] + s_wred[1];
-        const float inv_sq = (sum_q > 0.0f) ? (1.0f / sum_q) : (1.0f / static_cast<float>(rk));
-        if (tid < rk) s_q_probs[tid] *= inv_sq;
-        __syncthreads();
-
-        // 3. Parallel match & log-residual computation across all K target tokens!
-        const uint32_t p_cut = s_p_cut;
-        if (tid < p_cut) {
-            const int32_t tok = s_p_ids[tid];
-            const float pt = s_p_probs[tid];
-            float qt = 1e-4f;
-            if (tok >= 0 && pt > 1e-6f) {
-                for (uint32_t j = 0u; j < rk; ++j) {
-                    if (s_q_ids[j] == tok) {
-                        qt = fmaxf(s_q_probs[j], 1e-4f);
-                        break;
-                    }
-                }
-                s_resid[tid] = logf(fmaxf(pt, 1e-6f)) - logf(qt);
-            } else {
-                s_resid[tid] = 0.0f;
-            }
-        }
-        __syncthreads();
-
-        // 4. Race-free deterministic hash-table EMA updates on thread 0 (<= 40 L2-hot entries!)
-        if (tid == 0u) {
-            for (uint32_t i = 0u; i < p_cut; ++i) {
-                const int32_t tok = s_p_ids[i];
-                if (tok < 0 || s_p_probs[i] <= 1e-6f) continue;
-                online_spec_update_entry(table, tok, s_resid[i], eta);
-            }
-        }
-        __syncthreads();
-    }
-}
-
 bool check_launch(const char* name, std::string& err) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -3185,7 +2864,7 @@ bool sliding_window_gqa(const float* q_dev,
     }
     const uint32_t gqa_ratio = (n_kv > 0u) ? (n_q / n_kv) : 0u;
     auto cs = static_cast<cudaStream_t>(stream);
-    if (s_swa_cc_major >= 8 && df2_fast_enabled() && gqa_ratio == 8u && n_q == n_kv * 8u && T >= 1u && T <= 8u &&
+    if (s_swa_cc_major >= 8 && gqa_ratio == 8u && n_q == n_kv * 8u && T >= 1u && T <= 8u &&
         split_scratch_dev != nullptr && window >= 512u && split_scratch_floats > 0u) {
         const uint64_t per_sp_floats = static_cast<uint64_t>(T) * n_q * 130ull;
         const uint32_t max_fit = (per_sp_floats > 0ull)
@@ -3383,11 +3062,8 @@ bool lazy_sample_candidate_path(const int32_t* cand_ids_dev,
 }
 
 bool online_spec_reset(OnlineSpecEntry* table_dev, void* stream, std::string& err) {
-    if (table_dev == nullptr) return true;
-    constexpr uint32_t kThreads = 256u;
-    constexpr uint32_t kBlocks = (kOnlineSpecTableCap + kThreads - 1u) / kThreads;
-    online_spec_reset_kernel<<<kBlocks, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(table_dev);
-    return check_launch("online_spec_reset", err);
+    (void) table_dev; (void) stream; (void) err;
+    return true;
 }
 
 bool online_spec_update(OnlineSpecEntry* table_dev,
@@ -3404,53 +3080,10 @@ bool online_spec_update(OnlineSpecEntry* table_dev,
                         void* stream,
                         std::string& err,
                         TreeSpecDesc tree) {
-    if (table_dev == nullptr || tk_ids_dev == nullptr || tk_vals_dev == nullptr ||
-        draft_dists_dev == nullptr || V == 0u || eff_k == 0u || max_rows_to_update == 0u) {
-        return true;
-    }
-    online_spec_update_kernel<<<1u, 64u, 0, static_cast<cudaStream_t>(stream)>>>(
-        table_dev, tk_ids_dev, tk_vals_dev, V, eff_k, draft_dists_dev, max_rows_to_update,
-        temperature, top_p, alpha, eta, tree);
-    return check_launch("online_spec_update", err);
-}
-
-bool draft_lmhead_hi4_batch(const ops::Q6Matrix& w,
-                            const float* x_dev,
-                            float* y_dev,
-                            uint32_t rows,
-                            uint32_t batch,
-                            void* stream,
-                            std::string& err,
-                            bool* out_used_hi4) {
-    if (out_used_hi4) *out_used_hi4 = false;
-    if (batch == 0u || rows == 0u) return true;
-    const uint32_t eff_rows = std::min<uint32_t>(rows, w.rows);
-
-    static int s_cc_major = -1;
-    if (s_cc_major < 0) {
-        int dev = 0, maj = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
-            s_cc_major = maj;
-        } else {
-            s_cc_major = 0;
-        }
-    }
-
-    const bool can_hi4 = (s_cc_major >= 8 && ops::q6_is_bitplane_hi4(w) && w.bf16_ref == nullptr &&
-                          (w.cols & 1023u) == 0u && batch >= 2u && batch <= 8u);
-    if (!can_hi4) {
-        ops::Q6Matrix sub = w;
-        sub.rows = eff_rows;
-        return ops::gemv_q6_batch(sub, x_dev, y_dev, batch, stream, err);
-    }
-
-    if (out_used_hi4) *out_used_hi4 = true;
-    const uint32_t grid = (eff_rows + 15u) / 16u;
-    const auto* p0 = reinterpret_cast<const Q6Plane0Block1024*>(w.blocks);
-    return ::extensa::pdl_launch("draft_lmhead_hi4_batch", err, draft_lmhead_hi4_tc_batch8_kernel,
-                                 dim3(grid), dim3(128u), 0, static_cast<cudaStream_t>(stream),
-                                 p0, w.row_scales, x_dev, y_dev, batch, eff_rows, w.cols);
+    (void) table_dev; (void) tk_ids_dev; (void) tk_vals_dev; (void) V; (void) eff_k;
+    (void) draft_dists_dev; (void) max_rows_to_update; (void) temperature; (void) top_p;
+    (void) alpha; (void) eta; (void) stream; (void) err; (void) tree;
+    return true;
 }
 
 bool gdn_conv_silu_preprocess_window(float* hist_dev,
