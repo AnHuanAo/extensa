@@ -504,17 +504,16 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u) {
         const uint32_t max_total_V = std::min<uint32_t>({kMaxLogitsRows, rem_ctx, max_V});
         if (!is_greedy && has_stochastic_draft && gpu_stoch_used && eff_k_cfg <= 64u &&
+            wait_think_end < 0 &&
             d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr &&
             V >= 4u && V <= TreeSpecDesc::kMaxNodes &&
-            stoch_alt.b0_tok >= 0 && stoch_alt.b0_tok != draft_ids[0] &&
-            stoch_alt.b0_tok != S::kEosTokenId && stoch_alt.b0_tok != S::kEotTokenId) {
+            stoch_alt.b0_tok >= 0 && stoch_alt.b0_tok != draft_ids[0]) {
             static const bool stoch_alt_env = []() {
                 const char* e = std::getenv("EXTENSA_STOCH_ALT_BRANCH");
                 return (e == nullptr || e[0] == '\0') ? true : (std::atoi(e) != 0);
             }();
             if (stoch_alt_env) {
-                const bool has_b1 = (max_new_tokens >= 3u && stoch_alt.b1_tok >= 0 &&
-                                     stoch_alt.b1_tok != S::kEosTokenId && stoch_alt.b1_tok != S::kEotTokenId);
+                const bool has_b1 = (max_new_tokens >= 3u && stoch_alt.b1_tok >= 0);
                 const auto& cm = drafter_->cost_model(true);
                 const uint32_t chosen_vb = choose_stoch_alt_branch_width(
                     V, stoch_alt.h0, stoch_alt.res_mass0, stoch_alt.top1_nom0,

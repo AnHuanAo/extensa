@@ -8174,7 +8174,8 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             }
 
             auto eval_budget_matched_mc = [&](const TreeSpecDesc& tree, bool use_res_qb, double& out_al,
-                                              double& out_tvd0, double& out_chi2_0, double& out_tvd_joint) {
+                                              double& out_tvd0, double& out_chi2_0, double& out_tvd_joint,
+                                              int32_t eos_id = -1, int32_t eot_id = -1) {
                 constexpr uint32_t kDraws = 100000u;
                 std::vector<uint64_t> cnt0(kV8, 0ull);
                 std::vector<uint64_t> cnt_joint(kV8 * kV8, 0ull);
@@ -8254,7 +8255,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                     }
                     const TreeVerifyHostResult res = verify_tree_spectr_gbv_host(
                         tree, node_tok, tids, tprobs, tcnts, kV8, dd,
-                        /*use_block_verify=*/true, 0xBEEFCAFEull + d, static_cast<int32_t>(d & 1023u), -1, -1);
+                        /*use_block_verify=*/true, 0xBEEFCAFEull + d, static_cast<int32_t>(d & 1023u), eos_id, eot_id);
                     total_acc += res.accepted;
                     const int32_t tok0 = (res.matched_drafts >= 1u) ? res.win_tokens[0] : res.bonus_tok;
                     EXTENSA_ASSERT(tok0 >= 0 && tok0 < static_cast<int32_t>(kV8));
@@ -8262,10 +8263,13 @@ void test_track_bc_stoch_tree_tvd_cpu() {
                     int32_t tok1 = -1;
                     if (res.matched_drafts >= 2u) {
                         tok1 = res.win_tokens[1];
-                    } else if (res.matched_drafts == 1u) {
+                    } else if (res.matched_drafts == 1u && !res.stopped_on_eos) {
                         tok1 = res.bonus_tok;
                     } else {
                         tok1 = sample_cat(p1_cond[static_cast<size_t>(tok0)]);
+                    }
+                    if (res.matched_drafts >= 1u && (tok0 == eos_id || tok0 == eot_id)) {
+                        EXTENSA_ASSERT(res.stopped_on_eos == 1u && res.matched_drafts == 1u && res.bonus_tok == -1);
                     }
                     EXTENSA_ASSERT(tok1 >= 0 && tok1 < static_cast<int32_t>(kV8));
                     ++cnt_joint[static_cast<size_t>(tok0) * kV8 + static_cast<size_t>(tok1)];
@@ -8308,6 +8312,12 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             // Budget-matched 4+2 (V=6) with residual q_B strictly beats BOTH linear V=6 AND naive same-q_A 4+2!
             EXTENSA_ASSERT(al_4p2 > al_lin6 + 0.05);
             EXTENSA_ASSERT(al_4p2 > al_4p2_same + 0.08);
+            // Also verify EOS/EOT inside q_B support produces 0 TVD bias (never post-selection dropped)
+            double al_eos = 0.0, tvd0_eos = 0.0, chi2_eos = 0.0, tvdj_eos = 0.0;
+            eval_budget_matched_mc(TreeSpecDesc::make_two_branch(4u, 2u), true, al_eos, tvd0_eos, chi2_eos, tvdj_eos, 1, 2);
+            std::printf("  [w3d 2-branch EOS/EOT 100k MC] TVD0=%.4f chi2=%.2f TVD_joint=%.4f (0 bias)\n",
+                        tvd0_eos, chi2_eos, tvdj_eos);
+            EXTENSA_ASSERT(tvd0_eos < 0.008 && chi2_eos < 25.0 && tvdj_eos < 0.015);
             std::printf("[PASS] w3d_residual_2branch_lossless_mc\n");
         }
     }
