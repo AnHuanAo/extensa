@@ -7,8 +7,7 @@ python3 tools/bench_suite.py --model MODEL --flags='--dflash DRAFT --kv-mode int
 
 Supply actual hardware and version labels. Both binaries run locally on the
 same hardware. Engine-specific EXTENSA_* overrides are cleared. Use --prompts
-with a JSON array (creative x2, technical x2, coding x2) for historical replays.
-The bundled texts reproduce the README mix, not the unpublished v0.7.3 inputs.
+with a JSON array (creative x2, technical x2, coding x2) for custom suites.
 """
 import argparse
 import hashlib

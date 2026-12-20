@@ -103,10 +103,12 @@ std::string compiled_models_list() {
     return s.empty() ? "(none)" : s;
 }
 
+constexpr const char* kExtensaVersion = "0.8.0";
+
 void print_usage() {
     const std::string mods = compiled_models_list();
     std::printf(
-        "Extensa — Blackwell Multi-Model NVFP4 Inference Engine [models=%s]\n"
+        "Extensa v%s — 8 GB+ Consumer GPU Inference Engine [models=%s]\n"
         "Usage:\n"
         "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort xhigh|high|low|off]\n"
@@ -122,19 +124,12 @@ void print_usage() {
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
-        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--url URL] [--model ID] [--provider NAME])\n"
+        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME])\n"
+        "  extensa --help | --version\n"
         "\n"
-        "  qwen4_moe load-test, generate, dump-logits and serve also take [--expert-store ram|mmap] [--expert-store-path PATH]\n"
-        "  (or EXTENSA_EXPERT_STORE / EXTENSA_EXPERT_STORE_PATH; Linux only). mmap is an opt-in fallback for hosts with less\n"
-        "  RAM than the 16.9 GiB expert arena: experts are packed once into <model_dir>/.extensa-expert-store.bin (deletable)\n"
-        "  and paged from disk instead of swap.\n"
-        "  qwen4_moe auto-config (when flags are omitted): serve/generate auto-select --kv-mode int4 on <= 10 GiB VRAM GPUs\n"
-        "  when --ctx >= 32768 (otherwise int8); serve auto-enables --prefix-cache-disk-mib 2048 when >= 16 GiB disk is free\n"
-        "  (pass --prefix-cache-disk-mib 0 or EXTENSA_PREFIX_CACHE_DISK_MIB=0 to disable). Dir defaults to\n"
-        "  $XDG_CACHE_HOME/extensa/prefix-cache (v3 content-addressed page-deduped KV store; EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager,\n"
-        "  default lazy: RAM-only during active turns, flushing leaf checkpoints >= 2,048 tokens on --idle-sleep, clean shutdown,\n"
-        "  or RAM eviction, with LRU eviction, orphan page GC, and a >= 4 GiB free disk space guard).\n",
-        mods.c_str());
+        "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
+        "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n",
+        kExtensaVersion, mods.c_str());
 }
 
 bool parse_u32_cli(std::string_view s, uint32_t& out, uint32_t min_v = 0u, uint32_t max_v = UINT32_MAX) {
@@ -1701,8 +1696,26 @@ int cmd_serve_inkling2(const std::string& model_dir,
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && std::string_view(argv[1]) == "setup") {
-        return extensa::setup::run_setup_cli(argc, argv);
+    if (argc >= 2) {
+        const std::string_view a1(argv[1]);
+        if (a1 == "-h" || a1 == "--help" || a1 == "help") {
+            print_usage();
+            return 0;
+        }
+        if (a1 == "-v" || a1 == "--version" || a1 == "version") {
+            std::printf("extensa %s [models=%s]\n", kExtensaVersion, compiled_models_list().c_str());
+            return 0;
+        }
+        if (a1 == "setup") {
+            return extensa::setup::run_setup_cli(argc, argv);
+        }
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view ai(argv[i]);
+            if (ai == "-h" || ai == "--help") {
+                print_usage();
+                return 0;
+            }
+        }
     }
     if (argc < 3) {
         print_usage();

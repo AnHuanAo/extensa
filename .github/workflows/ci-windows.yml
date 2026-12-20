@@ -41,7 +41,7 @@ jobs:
           vcpkg install pcre2:${{ matrix.triplet }}
 
       - name: Install CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.8.0'
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'

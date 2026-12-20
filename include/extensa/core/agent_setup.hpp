@@ -28,13 +28,14 @@ struct AgentSpec {
 struct SetupOptions {
     std::string agent;
     std::string base_url{"http://127.0.0.1:8087"};
-    std::string model_id{"extensa-qwen4"};
+    std::string model_id{"qwen4-35b-a3b"};
     std::string provider_id{"extensa"};
     std::string api_key{"local-extensa"};
     uint32_t context_window{131072};
     uint32_t max_tokens{16384};
     std::string config_path_override;  // optional explicit target file (used in tests/custom setups)
     Mode mode{Mode::DryRun};
+    bool force{false};                 // allow overwriting/removing conflicting non-Extensa entries
 };
 
 struct SetupResult {

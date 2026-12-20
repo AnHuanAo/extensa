@@ -1,7 +1,7 @@
 #pragma once
 
 // Track D3 / v0.8: Chunk-64 Schur-TC + 5-Barrier Zero-Spill GDN WY V4 Prefill
-// (strict 2-pass prep + scan per docs/DEAD_ENDS.md #3; header-only for zero-conflict merge).
+// (strict 2-pass prep + scan; header-only for zero-conflict merge).
 //
 // Architecture tuned specifically for 26-SM RTX 5060 (sm_120a, 32 MiB L2, 5.00 MiB scratch cap):
 //   1. Single-Launch Compact Lower-Triangular Records (`GdnWyV4ChunkRec`, 9,600 B / 64-tok chunk):

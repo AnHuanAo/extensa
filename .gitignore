@@ -13,3 +13,4 @@ build.ninja
 *.bin
 *.prof
 __pycache__/
+AGENTS.local.md

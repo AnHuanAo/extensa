@@ -1108,7 +1108,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--aa", action="store_true", help="Run A/A noise-floor measurement using --bin-a")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Model directory path")
     ap.add_argument("--dflash", default="", help="Optional DFlash2 drafter directory")
-    ap.add_argument("--prompt-file", default="prompt_8k.txt", help="Prompt file path")
+    ap.add_argument("--prompt-file", default="", help="Prompt file path")
     ap.add_argument("--prompt-ids-file", default="", help="Optional pre-tokenized IDs file")
     ap.add_argument("--prompt", default=None, help="Optional inline prompt text")
     ap.add_argument("--kv-mode", default="int4", choices=("int4", "int8", "auto"))

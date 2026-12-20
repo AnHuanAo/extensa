@@ -30,10 +30,12 @@ jobs:
           sudo apt-get install -y ninja-build liburing-dev libpcre2-dev
 
       - name: Install CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '12.8.0'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart-dev", "cccl"]'
+          non-cuda-sub-packages: '["libcublas-dev"]'
 
       - name: Configure Ninja build (${{ matrix.name }})
         run: |

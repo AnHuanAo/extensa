@@ -2815,7 +2815,7 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                 const int32_t chosen_id = dist_ids[pick];
                 out_tokens[p] = chosen_id;
                 if (out_probs != nullptr) {
-                    // Preserve Wave 1 adaptive V=4..8 calibration (exp(s_lp[pick])) unless kcand32=1 requests alpha_hat (DEAD_ENDS.md #12).
+                    // Preserve Wave 1 adaptive V=4..8 calibration (exp(s_lp[pick])) unless kcand32=1 requests alpha_hat.
                     out_probs[p] = (!legacy_noncausal_probs || kcand32)
                                        ? alpha_hat
                                        : expf(fminf(0.0f, s_lp[min(pick, eff_k - 1u)]));

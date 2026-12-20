@@ -119,9 +119,9 @@ void test_qwen4_vision_and_multimodal() {
         EXTENSA_ASSERT(ppm_im.width == 2 && ppm_im.height == 2 && ppm_im.pixels[0] == 255 && ppm_im.pixels[4] == 255 &&
                        ppm_im.pixels[8] == 255 && ppm_im.pixels[9] == 128);
 
-        if (std::filesystem::exists("assets/benchmark-5060.png")) {
+        if (std::filesystem::exists("assets/benchmark-5060-dark.png")) {
             RgbImage asset_im;
-            EXTENSA_ASSERT(decode_image_file("assets/benchmark-5060.png", asset_im, err));
+            EXTENSA_ASSERT(decode_image_file("assets/benchmark-5060-dark.png", asset_im, err));
             EXTENSA_ASSERT(asset_im.width > 100 && asset_im.height > 100 &&
                            asset_im.pixels.size() == static_cast<size_t>(asset_im.width) * asset_im.height * 3u);
         }

@@ -453,7 +453,7 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
 // Bank-Conflict-Free part[2][kDownWarps][4][32] + Wave-Aligned DownPar={1,2,4} NVFP4 Down Decode Kernel:
 // - Grid: (ceil(hidden_size / 16)), Block: 4 * DownPar * 32 (4 K-groups x DownPar experts in flight).
 // - DownPar=4 (default): 512 thr @ 2 CTAs/SM (4 K-groups x 4 experts in flight).
-//   DownPar=1/2 wave-align modes were rejected (DEAD_ENDS #20).
+//   DownPar=1/2 wave-align modes were rejected on A/B/B/A testing.
 // - ZERO global atomicAdd contention, ZERO cudaMemsetAsync when ZeroOut == true, L2::evict_first, PDL v2, SC6!
 template <bool ZeroOut, uint32_t DownPar = 4u, bool StreamHints = true, bool PdlV2 = true, bool Sc6 = false>
 __global__ void __launch_bounds__(4u * DownPar * 32u, (DownPar == 1u) ? 8 : ((DownPar == 2u) ? 4 : 2))

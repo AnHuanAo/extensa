@@ -11,7 +11,7 @@ Architectural ideas and lessons informed by:
 - RadixArk / Qwen Team (Apache-2.0) — Qwen4-35B-A3B model & NVFP4/DFlash2 checkpoints
 
 Third-party components and algorithms used:
-- HuggingFace Transformers (Apache-2.0) — RoPE inv_freq convention and FP64->FP32 frequency table (src/models/qwen4_moe/ops.cu)
+- HuggingFace Transformers (Apache-2.0) — RoPE inv_freq convention and FP64->FP32 frequency table (src/models/qwen4_moe/ops_common.cuh)
 - Philox4x32-10 counter-based RNG — Salmon, Moraes, Dror & Shawul, "Parallel Random Numbers: As Easy as 1, 2, 3" (SC'11) / Random123 (BSD-3-Clause); clean-room implementation (include/extensa/ops/philox.hpp)
 - tiktoken (MIT) — BPE tokenizer model format (src/tokenizer/tiktoken_bpe.cpp)
 - liburing (MIT / LGPL-2.1) — Linux async I/O (include/extensa/core/io_uring_store.hpp)

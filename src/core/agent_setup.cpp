@@ -17,6 +17,8 @@
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -224,6 +226,7 @@ bool write_file_atomic(const fs::path& p, const std::string& content, std::strin
         }
     }
     const fs::path tmp = p.string() + ".extensa-tmp." + std::to_string(current_pid());
+#ifdef _WIN32
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) {
@@ -237,8 +240,44 @@ bool write_file_atomic(const fs::path& p, const std::string& content, std::strin
             return false;
         }
     }
-#ifndef _WIN32
-    (void) chmod(tmp.c_str(), 0600);
+#else
+    {
+        // Create temp file directly with 0600 permissions before writing any secret material.
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, static_cast<mode_t>(0600));
+        if (fd < 0) {
+            err = "failed to create temp file " + tmp.string() + ": " + std::strerror(errno);
+            return false;
+        }
+        if (::fchmod(fd, static_cast<mode_t>(0600)) != 0) {
+            const int saved = errno;
+            ::close(fd);
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err = "failed to set 0600 permissions on " + tmp.string() + ": " + std::strerror(saved);
+            return false;
+        }
+        size_t written = 0;
+        while (written < content.size()) {
+            const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                const int saved = errno;
+                ::close(fd);
+                std::error_code rm_ec;
+                fs::remove(tmp, rm_ec);
+                err = "failed to write temp file " + tmp.string() + ": " + std::strerror(saved);
+                return false;
+            }
+            written += static_cast<size_t>(n);
+        }
+        if (::close(fd) != 0) {
+            const int saved = errno;
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err = "failed to close temp file " + tmp.string() + ": " + std::strerror(saved);
+            return false;
+        }
+    }
 #endif
     fs::rename(tmp, p, ec);
     if (ec) {
@@ -497,11 +536,36 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
         if (opts.agent == "pi" || opts.agent == "omp") {
             if (auto it = root_obj.find("providers"); it != root_obj.end() && it->second.is_object()) {
                 auto& provs = std::get<json::Object>(it->second.data);
-                removed = (provs.erase(opts.provider_id) > 0);
+                if (auto pit = provs.find(opts.provider_id); pit != provs.end()) {
+                    const std::string existing_url =
+                        (pit->second.is_object() && pit->second.get("baseUrl"))
+                            ? pit->second.get("baseUrl")->as_string_or("")
+                            : "";
+                    if (!opts.force && !existing_url.empty() && existing_url != oai_url) {
+                        res.error = "provider '" + opts.provider_id + "' points to '" + existing_url +
+                                    "' instead of '" + oai_url + "' (pass --force to remove)";
+                        return res;
+                    }
+                    removed = (provs.erase(opts.provider_id) > 0);
+                }
             }
         } else if (opts.agent == "claude-code") {
             if (auto it = root_obj.find("env"); it != root_obj.end() && it->second.is_object()) {
                 auto& env = std::get<json::Object>(it->second.data);
+                const auto url_it = env.find("ANTHROPIC_BASE_URL");
+                const std::string existing_url =
+                    (url_it != env.end()) ? url_it->second.as_string_or("") : "";
+                if (!opts.force && existing_url != anth_url) {
+                    if (existing_url.empty()) {
+                        res.ok = true;
+                        res.message = "No Extensa ANTHROPIC_BASE_URL found in " + res.target_path +
+                                      " (nothing to remove).";
+                        return res;
+                    }
+                    res.error = "existing ANTHROPIC_BASE_URL ('" + existing_url + "') does not match '" +
+                                anth_url + "' (pass --force to remove)";
+                    return res;
+                }
                 removed = (env.erase("ANTHROPIC_BASE_URL") > 0) || removed;
                 removed = (env.erase("ANTHROPIC_AUTH_TOKEN") > 0) || removed;
                 removed = (env.erase("ANTHROPIC_MODEL") > 0) || removed;
@@ -509,7 +573,20 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
         } else if (opts.agent == "opencode") {
             if (auto it = root_obj.find("provider"); it != root_obj.end() && it->second.is_object()) {
                 auto& provs = std::get<json::Object>(it->second.data);
-                removed = (provs.erase(opts.provider_id) > 0);
+                if (auto pit = provs.find(opts.provider_id); pit != provs.end()) {
+                    std::string existing_url;
+                    if (pit->second.is_object()) {
+                        if (const auto* o = pit->second.get("options"); o && o->is_object() && o->get("baseURL")) {
+                            existing_url = o->get("baseURL")->as_string_or("");
+                        }
+                    }
+                    if (!opts.force && !existing_url.empty() && existing_url != oai_url) {
+                        res.error = "provider '" + opts.provider_id + "' points to '" + existing_url +
+                                    "' instead of '" + oai_url + "' (pass --force to remove)";
+                        return res;
+                    }
+                    removed = (provs.erase(opts.provider_id) > 0);
+                }
             }
         }
         if (!removed) {
@@ -521,6 +598,44 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
         res.ok = true;
         res.message = "Removed Extensa entry from " + res.target_path;
         return res;
+    }
+
+    // Conflict protection on Apply: refuse to silently overwrite an unrelated non-Extensa URL unless --force.
+    if (opts.mode == Mode::Apply && !opts.force) {
+        if (opts.agent == "pi" || opts.agent == "omp") {
+            if (const auto* provs = root.get("providers"); provs && provs->is_object()) {
+                if (const auto* p = provs->get(opts.provider_id); p && p->is_object() && p->get("baseUrl")) {
+                    const std::string cur = p->get("baseUrl")->as_string_or("");
+                    if (!cur.empty() && cur != oai_url) {
+                        res.error = "provider '" + opts.provider_id + "' already points to '" + cur +
+                                    "' (pass --force to overwrite or use --provider <name>)";
+                        return res;
+                    }
+                }
+            }
+        } else if (opts.agent == "claude-code") {
+            if (const auto* env = root.get("env"); env && env->is_object() && env->get("ANTHROPIC_BASE_URL")) {
+                const std::string cur = env->get("ANTHROPIC_BASE_URL")->as_string_or("");
+                if (!cur.empty() && cur != anth_url) {
+                    res.error = "ANTHROPIC_BASE_URL is already set to '" + cur +
+                                "' in " + res.target_path + " (pass --force to overwrite)";
+                    return res;
+                }
+            }
+        } else if (opts.agent == "opencode") {
+            if (const auto* provs = root.get("provider"); provs && provs->is_object()) {
+                if (const auto* p = provs->get(opts.provider_id); p && p->is_object()) {
+                    if (const auto* o = p->get("options"); o && o->is_object() && o->get("baseURL")) {
+                        const std::string cur = o->get("baseURL")->as_string_or("");
+                        if (!cur.empty() && cur != oai_url) {
+                            res.error = "provider '" + opts.provider_id + "' already points to '" + cur +
+                                        "' (pass --force to overwrite or use --provider <name>)";
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Build preview snippet (redacted) and mutated full JSON object.
@@ -577,11 +692,12 @@ void print_setup_usage() {
         "Agents: pi, omp, claude-code, codex, opencode\n\n"
         "Options:\n"
         "  --dry-run            Preview changes without writing (default)\n"
-        "  --apply              Write config atomically (preserves existing keys, 0600 on POSIX)\n"
+        "  --apply              Write config atomically (0600 on POSIX; refuses to overwrite conflicting URLs unless --force)\n"
         "  --check              Verify Extensa wiring (exits 0 if configured, 1 otherwise)\n"
-        "  --uninstall          Remove only the Extensa entry\n"
+        "  --uninstall          Remove only the matching Extensa entry\n"
+        "  --force              Allow overwriting or removing an existing non-matching URL\n"
         "  --url <URL>          Extensa server URL (default: http://127.0.0.1:8087)\n"
-        "  --model <ID>         Model ID advertised by extensa serve (default: extensa-qwen4)\n"
+        "  --model <ID>         Model ID advertised by extensa serve (default: qwen4-35b-a3b)\n"
         "  --provider <NAME>    Provider key for pi/omp/codex/opencode (default: extensa)\n"
         "  --api-key <KEY>      API key/token value (default: local-extensa)\n"
         "  --ctx <N>            Advertised context window (default: 131072)\n"
@@ -683,6 +799,8 @@ int run_setup_cli(int argc, char** argv) {
             opts.mode = Mode::Check;
         } else if (arg == "--uninstall") {
             opts.mode = Mode::Uninstall;
+        } else if (arg == "--force") {
+            opts.force = true;
         } else if (arg == "--url" && i + 1 < argc) {
             opts.base_url = argv[++i];
         } else if (arg == "--model" && i + 1 < argc) {

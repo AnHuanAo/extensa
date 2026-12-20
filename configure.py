@@ -264,7 +264,7 @@ def detect_pcre2_windows(pcre2_dir=None, pcre2_static=False, static_crt=False):
 
 
 def detect_cuda_arch():
-    cc_map = {"6.1": "61", "8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
+    cc_map = {"6.1": "61", "7.5": "75", "8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],

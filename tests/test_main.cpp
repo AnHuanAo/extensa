@@ -175,6 +175,36 @@ static void test_agent_setup() {
         EXTENSA_ASSERT(!run_agent_setup(o).configured);
     }
 
+    // 1b. Conflict protection: claude-code apply & uninstall refuse to clobber a non-Extensa URL unless --force.
+    {
+        const fs::path cfg = tmp_dir / "claude-conflict.json";
+        {
+            std::ofstream out(cfg);
+            out << "{\"env\":{\"ANTHROPIC_BASE_URL\":\"https://api.example.com\",\"ANTHROPIC_AUTH_TOKEN\":\"keep\"}}\n";
+        }
+        SetupOptions o;
+        o.agent = "claude-code";
+        o.base_url = "http://127.0.0.1:8087";
+        o.config_path_override = cfg.string();
+
+        o.mode = Mode::Apply;
+        auto r_blk = run_agent_setup(o);
+        EXTENSA_ASSERT(!r_blk.ok && !r_blk.error.empty());
+
+        o.mode = Mode::Uninstall;
+        auto r_unblk = run_agent_setup(o);
+        EXTENSA_ASSERT(!r_unblk.ok && !r_unblk.error.empty());
+
+        auto still = extensa::json::parse_file(cfg.string());
+        EXTENSA_ASSERT(still.ok && still.value.get("env")->get("ANTHROPIC_BASE_URL")->as_string_or("") == "https://api.example.com");
+
+        o.force = true;
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+    }
+
     // 2. Codex TOML managed block: preserves existing TOML, idempotent apply, check, uninstall.
     {
         const fs::path cfg = tmp_dir / "codex.toml";

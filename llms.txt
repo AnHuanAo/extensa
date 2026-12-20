@@ -1,25 +1,27 @@
 # Extensa
 
-> C++20 + CUDA inference engine that runs Qwen4-35B-A3B (~36 GB weights) on an 8 GB NVIDIA laptop GPU at 200+ tok/s chat average (294 tok/s peak, 5,723 tok/s 10.4K prefill, 1M elastic context) directly from raw Hugging Face safetensors with zero Python at runtime.
+> Native C++20 + CUDA inference engine running Qwen4-35B-A3B (~36 GB weights) on an 8 GB NVIDIA laptop GPU at 200+ tok/s, straight from raw Hugging Face safetensors with zero Python at runtime.
 
 ## Supported Hardware & OS
-- GPUs: NVIDIA Blackwell (`sm_120a`, primary), Ada/Ampere (`sm_89`/`sm_86`), Turing (`sm_75`), Pascal (`sm_61` via `__dp4a`, CUDA 12.x); >= 8 GB VRAM (>= 24 GB holds all experts in VRAM).
+- GPUs: NVIDIA Blackwell (`sm_120a`), Ada/Ampere (`sm_89`/`sm_86`), Turing (`sm_75`), Pascal (`sm_61` via `__dp4a`, CUDA 12.x); >= 8 GB VRAM (>= 24 GB holds all experts in VRAM).
 - OS: Linux x86_64 (`io_uring`, `AVX2`+`FMA`+`F16C`, auto `AVX-VNNI`) and Windows x64 (native MSVC + Ninja + IOCP).
 - Host RAM: 32 GB recommended for 8–16 GB GPUs; `--expert-store mmap` fallback on 16 GB Linux hosts.
 
 ## Model Checkpoints (Raw Hugging Face Safetensors)
-- Target (~44 GB): `RadixArk/Qwen4-35B-A3B-NVFP4`
+- Target (~44 GB on disk): `RadixArk/Qwen4-35B-A3B-NVFP4`
 - Drafter (~2 GB, recommended): `RadixArk/Qwen4-35B-A3B-Dflash2`
 
 ## Install & Build
-- Prebuilt Linux binary: https://github.com/dialectmaterial/extensa/releases/latest
-- From source: `python3 configure.py --models=qwen4_moe && ninja` (produces `./build/extensa` and `./build/extensa-test`).
-- Experimental opt-in configure flags (off by default): `--enable-npu-vision`, `--enable-vk-igpu`.
+- Prebuilt Linux binaries: https://github.com/dialectmaterial/extensa/releases/latest
+- From source (Linux needs `ninja`, `liburing`, `pcre2`, CUDA): `python3 configure.py --models=qwen4_moe && ninja`
+- CLI probe: `./build/extensa --help` and `./build/extensa --version` (both exit 0)
 
 ## Serve & Connect Coding Agents
-- Start server: `./build/extensa serve <model_dir> --dflash <dflash_dir> --ctx 131072 --idle-sleep 300 --model-name extensa-qwen4` (binds `http://127.0.0.1:8087`, auto-selects `--kv-mode int4` on <= 10 GiB GPUs).
-- Wire coding agents automatically (dry-run default, atomic `0600` writes):
+- Start server: `./build/extensa serve <model_dir> --dflash <dflash_dir> --ctx 131072 --idle-sleep 300`
+  - Binds `http://127.0.0.1:8087`, advertises model `qwen4-35b-a3b`, auto-selects `--kv-mode int4` on <= 10 GiB GPUs.
+- Wire coding agents automatically (dry-run default, atomic `0600` writes, refuses to overwrite conflicting non-Extensa URLs unless `--force`):
   - `./build/extensa setup --list`
+  - `./build/extensa setup <pi|omp|claude-code|codex|opencode>` (preview)
   - `./build/extensa setup <pi|omp|claude-code|codex|opencode> --apply`
   - `./build/extensa setup <agent> --check` | `--uninstall`
 
@@ -28,15 +30,7 @@
 - Anthropic: `POST /v1/messages`, `POST /v1/messages/count_tokens`
 - Ops: `GET /metrics` (JSON telemetry), `GET /health` (non-blocking liveness & sleep state)
 
-## Verification & Benchmarks (v0.8.0, RTX 5060 Laptop 8 GB, c=1)
-- 200.6 tok/s 6-prompt chat (`chat_6prompt.json`, T=0.7); 191.2 tok/s bundled 6-chat (`tools/bench_suite.py`); 162.4 tok/s decode & 5,723 tok/s cold prefill at 10.4K; 286.1 tok/s greedy (293.8 peak); KLD = 0.0237 <= 0.025 vs BF16+INT8 gold.
-- Harnesses (dev-only Python): `tools/opt_loop.py` (quiet-CPU gated verifier), `tools/bench_suite.py`, `tools/eval_kld.py`, `tools/bench_ab.py` (A/B/B/A judge), `./build/extensa-test` (`--cpu-only` for host tests).
-
-## Key Documentation
-- `README.md`: Quick start, verified v0.8.0 benchmarks, CLI flags, HTTP API
-- `AGENTS.md`: Architecture principles, source map, optimization & verification discipline
-- `docs/HISTORY.md`: Release receipts (v0.8.0 and earlier) and architecture notes
-- `docs/DEAD_ENDS.md`: 34 rejected optimizations with measurements
-- `docs/DEBT.md`: Deferred engineering debt and open items
-- `docs/ROADMAP.md`: Phase targets and merge gates
-- `LICENSE`: Apache-2.0 (`NOTICE` for acknowledgments)
+## Verification & Documentation
+- Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI)
+- Benchmarks & KLD: `tools/bench_suite.py`, `tools/bench_ab.py`, `tools/eval_kld.py`, `tools/suites/chat_6prompt.json`
+- Docs: `README.md`, `AGENTS.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `LICENSE` (Apache-2.0)
