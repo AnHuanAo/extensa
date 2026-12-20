@@ -464,7 +464,32 @@ CpuTopologyPlan build_cpu_topology_plan(uint32_t hw,
     } else {
         plan.hybrid_default_active = plan.default_threads;
     }
+    // Online-probe middle arm P + min(6, E) (6P+6E = 12T on 255H): fills the 10T -> 14T gap where the second
+    // E-core cluster is only partly awake. Never the default; the probe keeps 10T unless 12T measurably wins.
+    plan.hybrid_mid_active = 0u;
+    if (plan.p_core_count > 0u && e_phys >= 4u) {
+        const uint32_t mid = std::min<uint32_t>(plan.default_threads,
+                                                plan.p_core_count + std::min<uint32_t>(6u, e_phys));
+        if (mid > plan.hybrid_default_active && mid < plan.default_threads) {
+            plan.hybrid_mid_active = mid;
+        }
+    }
     return plan;
+}
+
+uint32_t select_hybrid_probe_winner(const HybridProbeArm* arms, uint32_t num_arms) {
+    if (arms == nullptr || num_arms == 0u || !(arms[0].ms > 0.0) || !(arms[0].gb > 0.0)) return 0u;
+    uint32_t best = 0u;
+    double best_ms_per_gb = (arms[0].ms / arms[0].gb) * 0.98;
+    for (uint32_t i = 1; i < num_arms; ++i) {
+        if (!(arms[i].ms > 0.0) || !(arms[i].gb > 0.0)) continue;
+        const double v = arms[i].ms / arms[i].gb;
+        if (v < best_ms_per_gb) {
+            best = i;
+            best_ms_per_gb = v;
+        }
+    }
+    return best;
 }
 
 CpuTopologyPlan discover_cpu_topology() {

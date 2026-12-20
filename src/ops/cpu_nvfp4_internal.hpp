@@ -1209,8 +1209,51 @@ inline void nvfp4_row_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, con
     }
 }
 
+// Wave 3A-4 staged Stage 6 down_proj row prefetch (EXTENSA_CPU_DOWN_PF16=1, default on; 0 restores the legacy
+// 4..8-row L1-only prefetch). Each `step`-row iteration issues an L2 (_MM_HINT_T1) far prefetch for rows
+// [row+12, row+12+step) and an L1 (_MM_HINT_T0) near prefetch for rows [row+4, row+4+step), covering every 64B
+// line of the row data and its scale bytes. Windows are clamped to r1: no row at or past r1 is ever touched.
+inline constexpr uint32_t kDownPfNearRows = 4u;
+inline constexpr uint32_t kDownPfFarRows = 12u;
+
+template <bool Far>
+inline void prefetch_down_span(const uint8_t* begin, const uint8_t* end) {
+    const uintptr_t e = reinterpret_cast<uintptr_t>(end);
+    for (uintptr_t a = reinterpret_cast<uintptr_t>(begin) & ~static_cast<uintptr_t>(63u); a < e; a += 64u) {
+        if constexpr (Far) {
+            _mm_prefetch(reinterpret_cast<const char*>(a), _MM_HINT_T1);
+        } else {
+            _mm_prefetch(reinterpret_cast<const char*>(a), _MM_HINT_T0);
+        }
+    }
+}
+
+template <bool Far>
+inline void prefetch_down_rows(const uint8_t* d_base, const uint8_t* s_base, uint32_t lo, uint32_t hi,
+                               uint32_t r1, uint32_t row_bytes, uint32_t sc_stride) {
+    hi = std::min(hi, r1);
+    if (lo >= hi) return;
+    prefetch_down_span<Far>(d_base + static_cast<size_t>(lo) * row_bytes, d_base + static_cast<size_t>(hi) * row_bytes);
+    prefetch_down_span<Far>(s_base + static_cast<size_t>(lo) * sc_stride, s_base + static_cast<size_t>(hi) * sc_stride);
+}
+
+// Range entry: warm rows [r0+4, r0+12) into L2 so the first far stride (+12) is not the only lookahead.
+inline void prefetch_down_prologue(const uint8_t* d_base, const uint8_t* s_base, uint32_t r0, uint32_t r1,
+                                   uint32_t row_bytes, uint32_t sc_stride) {
+    prefetch_down_rows<true>(d_base, s_base, r0 + kDownPfNearRows, r0 + kDownPfFarRows, r1, row_bytes, sc_stride);
+}
+
+inline void prefetch_down_staged(const uint8_t* d_base, const uint8_t* s_base, uint32_t row, uint32_t step,
+                                 uint32_t r1, uint32_t row_bytes, uint32_t sc_stride) {
+    prefetch_down_rows<true>(d_base, s_base, row + kDownPfFarRows, row + kDownPfFarRows + step, r1, row_bytes,
+                             sc_stride);
+    prefetch_down_rows<false>(d_base, s_base, row + kDownPfNearRows, row + kDownPfNearRows + step, r1, row_bytes,
+                              sc_stride);
+}
+
 // Phase 12C specialized Stage 6 down_proj for inter_size == 512 (ng == 32, 256B/row, 4 rows = 1 KB contiguous):
-// Hoists constants across [r0, r1), fully unrolls g = 0,8,16,24, prefetches 8 rows ahead, uses hsum4 + FMADD!
+// Hoists constants across [r0, r1), fully unrolls g = 0,8,16,24, prefetches 8 rows ahead (16-row staged L2/L1
+// lookahead when pf16), uses hsum4 + FMADD!
 template <bool FastScales = false, bool Sc6 = false>
 inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     const uint8_t* EXTENSA_RESTRICT s_base,
@@ -1223,7 +1266,8 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     uint32_t r1,
                                     float w,
                                     uint32_t out_row_off = 0u,
-                                    uint8_t base_u8 = 0u) {
+                                    uint8_t base_u8 = 0u,
+                                    bool pf16 = false) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -1234,6 +1278,7 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
+    if (pf16) prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
     for (; row + 3u < r1; row += 4u) {
         const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* w1 = w0 + kRowBytes;
@@ -1243,7 +1288,9 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* s1 = s0 + kScStride;
         const uint8_t* s2 = s1 + kScStride;
         const uint8_t* s3 = s2 + kScStride;
-        if (row + 8u < r1) {
+        if (pf16) {
+            prefetch_down_staged(d_base, s_base, row, 4u, r1, kRowBytes, kScStride);
+        } else if (row + 8u < r1) {
             const uint8_t* pf = w0 + 8u * kRowBytes;
             _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
@@ -1317,7 +1364,8 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     float wt0,
                                     float wt1,
                                     uint32_t out_row_off = 0u,
-                                    uint8_t base_u8 = 0u) {
+                                    uint8_t base_u8 = 0u,
+                                    bool pf16 = false) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -1329,6 +1377,7 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
+    if (pf16) prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
     for (; row + 3u < r1; row += 4u) {
         const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* w1 = w0 + kRowBytes;
@@ -1338,7 +1387,9 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* s1 = s0 + kScStride;
         const uint8_t* s2 = s1 + kScStride;
         const uint8_t* s3 = s2 + kScStride;
-        if (row + 8u < r1) {
+        if (pf16) {
+            prefetch_down_staged(d_base, s_base, row, 4u, r1, kRowBytes, kScStride);
+        } else if (row + 8u < r1) {
             const uint8_t* pf = w0 + 8u * kRowBytes;
             _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 256u), _MM_HINT_T0);
@@ -1429,7 +1480,8 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     float wt1,
                                     float wt2,
                                     uint32_t out_row_off = 0u,
-                                    uint8_t base_u8 = 0u) {
+                                    uint8_t base_u8 = 0u,
+                                    bool pf16 = false) {
     const __m256i kLut = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         12, 13, 14, 15, 16, 18, 20, 24,
         12, 11, 10, 9, 8, 6, 4, 0));
@@ -1439,12 +1491,15 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     constexpr uint32_t kScStride = Sc6 ? 24u : 32u;
 
     uint32_t row = r0;
+    if (pf16) prefetch_down_prologue(d_base, s_base, r0, r1, kRowBytes, kScStride);
     for (; row + 1u < r1; row += 2u) {
         const uint8_t* w0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* w1 = w0 + kRowBytes;
         const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
         const uint8_t* s1 = s0 + kScStride;
-        if (row + 8u < r1) {
+        if (pf16) {
+            prefetch_down_staged(d_base, s_base, row, 2u, r1, kRowBytes, kScStride);
+        } else if (row + 8u < r1) {
             const uint8_t* pf = w0 + 8u * kRowBytes;
             _mm_prefetch(reinterpret_cast<const char*>(pf), _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(pf + 128u), _MM_HINT_T0);
