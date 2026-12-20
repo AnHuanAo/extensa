@@ -2947,7 +2947,7 @@ void test_stage6_sam_v16_and_vram_idx_pool() {
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
+#if defined(EXTENSA_MODEL_QWEN4_MOE) && defined(ENABLE_EXPERIMENTAL_VK_IGPU)
 void test_top3_vk_igpu_nvfp4_parity() {
     using namespace extensa;
     using S = models::qwen4_moe::Qwen4A3BShape;
@@ -3049,7 +3049,7 @@ void test_top3_vk_igpu_nvfp4_parity() {
                 igpu.device_name().empty() ? info.c_str() : igpu.device_name().c_str(), r_full, r_hyb);
 }
 
-#endif  // EXTENSA_MODEL_QWEN4_MOE
+#endif  // EXTENSA_MODEL_QWEN4_MOE && ENABLE_EXPERIMENTAL_VK_IGPU
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 static void test_phase14a_dense_nvfp4_kernels();

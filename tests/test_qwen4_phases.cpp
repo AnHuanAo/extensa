@@ -7303,6 +7303,7 @@ void test_prefill_phase7c_dense_floor_kernels() {
                 p8a_idx_score_rel, p8a_dense_rel, p8a_chunk_diff, p8a_sparse2k_rel);
 }
 
+#ifdef ENABLE_EXPERIMENTAL_NPU_VISION
 void test_qwen4_npu_vision() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
@@ -7525,6 +7526,7 @@ void test_qwen4_npu_vision() {
 
     std::printf("[PASS] qwen4_npu_vision (env toggle, buckets, FP16/mask/2D-RoPE math, graceful fallback)\n");
 }
+#endif  // ENABLE_EXPERIMENTAL_NPU_VISION
 
 void test_track_bc_stoch_tree_tvd_cpu() {
     using namespace extensa;

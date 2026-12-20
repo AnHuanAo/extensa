@@ -803,6 +803,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     igpu_enabled_ = false;
     igpu_min_u_ = 8u;
     igpu_frac_ = 0.45f;
+#ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     {
         bool want_igpu = false;
         if (const char* env_ig = std::getenv("EXTENSA_IGPU")) {
@@ -830,6 +831,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             }
         }
     }
+#endif  // ENABLE_EXPERIMENTAL_VK_IGPU
 
     // 6. Initialize direct-mapped in-RAM PLE row cache (64 MiB default on >= 24 GiB RAM, else 8 MiB; 1..256 MiB power-of-2)
     uint32_t req_ple_mb = ple_cache_mb;

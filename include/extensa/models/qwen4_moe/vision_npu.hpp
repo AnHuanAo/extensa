@@ -66,6 +66,7 @@ struct NpuVisionWeightProvider {
     std::function<MergerPtrs()> merger_ptrs;
 };
 
+#ifdef ENABLE_EXPERIMENTAL_NPU_VISION
 // Environment controls:
 //   EXTENSA_NPU_VISION=1/0              (default: 0, opt-in)
 //   EXTENSA_NPU_VISION_PREC=w8a16|fp16  (default: w8a16)
@@ -127,5 +128,44 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+#else
+inline bool npu_vision_env_enabled() { return false; }
+inline NpuVisionPrecision npu_vision_env_precision() { return NpuVisionPrecision::W8A16; }
+inline uint32_t npu_vision_env_max_patches() { return 0u; }
+inline std::string default_npu_vision_cache_dir() { return {}; }
+inline uint32_t select_npu_vision_bucket(uint32_t, uint32_t = 2048u) { return 0u; }
+
+// No-op stub when built without --enable-npu-vision.
+class Qwen4NpuVisionBackend {
+public:
+    Qwen4NpuVisionBackend() = default;
+    ~Qwen4NpuVisionBackend() = default;
+
+    Qwen4NpuVisionBackend(const Qwen4NpuVisionBackend&) = delete;
+    Qwen4NpuVisionBackend& operator=(const Qwen4NpuVisionBackend&) = delete;
+
+    bool init(const std::string&, const VisionConfig&, std::string& err) {
+        err = "NPU vision backend disabled at build time (--enable-npu-vision)";
+        return false;
+    }
+    bool is_ready() const { return false; }
+    uint32_t max_patches() const { return 0u; }
+    NpuVisionPrecision precision() const { return NpuVisionPrecision::W8A16; }
+    const std::string& device_name() const {
+        static const std::string kEmpty;
+        return kEmpty;
+    }
+    bool can_encode(const std::vector<PreprocessedImage>&) const { return false; }
+    bool encode_images(const std::vector<PreprocessedImage>&,
+                       const NpuVisionWeightProvider&,
+                       VisionEmbeddingBatch&,
+                       NpuVisionStats*,
+                       std::string& err) {
+        err = "NPU vision backend disabled at build time (--enable-npu-vision)";
+        return false;
+    }
+    void release() {}
+};
+#endif  // ENABLE_EXPERIMENTAL_NPU_VISION
 
 }  // namespace extensa::models::qwen4_moe

@@ -134,7 +134,7 @@ void test_stage5_cpu_moe_and_device_plan();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_stage6_sam_v16_and_vram_idx_pool();
 #endif
-#ifdef EXTENSA_MODEL_QWEN4_MOE
+#if defined(EXTENSA_MODEL_QWEN4_MOE) && defined(ENABLE_EXPERIMENTAL_VK_IGPU)
 void test_top3_vk_igpu_nvfp4_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
@@ -142,7 +142,9 @@ void test_top3_branching_tree_verify();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_qwen4_vision_and_multimodal();
+#ifdef ENABLE_EXPERIMENTAL_NPU_VISION
 void test_qwen4_npu_vision();
+#endif
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_stream_aux_overlapped_gdn_commit();

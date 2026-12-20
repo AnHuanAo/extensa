@@ -16,7 +16,6 @@ CORE_CXX = [
     "src/core/radix_prefix_cache.cpp",
     "src/ops/cpu_nvfp4.cpp",
     "src/ops/cpu_nvfp4_kernels.cpp",
-    "src/ops/vk_igpu_nvfp4.cpp",
     "src/tokenizer/tiktoken_bpe.cpp",
     "src/server/json_grammar.cpp",
     "src/server/http_server.cpp",
@@ -59,7 +58,6 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/lora.cpp",
             "src/models/qwen4_moe/weights.cpp",
             "src/models/qwen4_moe/vision.cpp",
-            "src/models/qwen4_moe/vision_npu.cpp",
             "src/models/qwen4_moe/spec_tree.cpp",
             "src/models/qwen4_moe/dflash2.cpp",
             "src/models/qwen4_moe/decode_graph.cpp",
@@ -313,7 +311,7 @@ def _win_join(base, *rest):
     return "\\".join(parts)
 
 
-def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
+def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, experimental=()):
     pcre2_dir, pcre2_lib, pcre2_is_static, use_mt = detect_pcre2_windows(
         pcre2_dir=args.pcre2_dir, pcre2_static=args.pcre2_static, static_crt=args.static
     )
@@ -409,12 +407,12 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines):
     summary = (
         f"Configured {args.out}: target=windows, models={models}, cuda='{cuda_root}', "
         f"arch=sm_{args.cuda_arch}, pcre2='{pcre2_dir or 'env'}' ({pcre2_lib}, static={pcre2_is_static}), "
-        f"crt={crt_flag}, cxx='{cxx_opt}'"
+        f"crt={crt_flag}, cxx='{cxx_opt}', experimental={list(experimental)}"
     )
     return lines, summary
 
 
-def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines):
+def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experimental=()):
     sanitizers = []
     if args.asan:
         sanitizers.append("address")
@@ -508,7 +506,8 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines):
 
     summary = (
         f"Configured {args.out}: models={models}, cuda={args.cuda_path}, "
-        f"arch=sm_{args.cuda_arch}, cxx={args.cxx} '{opt_cxx}', sanitizers={sanitizers}, lto={bool(lto_cxx)}"
+        f"arch=sm_{args.cuda_arch}, cxx={args.cxx} '{opt_cxx}', sanitizers={sanitizers}, lto={bool(lto_cxx)}, "
+        f"experimental={list(experimental)}"
     )
     return lines, summary
 
@@ -535,6 +534,8 @@ def main():
     ap.add_argument("--asan", action="store_true", help="Enable AddressSanitizer on Linux C++ targets")
     ap.add_argument("--ubsan", action="store_true", help="Enable UndefinedBehaviorSanitizer on Linux C++ targets")
     ap.add_argument("--tsan", action="store_true", help="Enable ThreadSanitizer on Linux C++ targets (mutually exclusive with --asan)")
+    ap.add_argument("--enable-npu-vision", action="store_true", help="Enable experimental Intel NPU vision backend (OpenVINO C API)")
+    ap.add_argument("--enable-vk-igpu", action="store_true", help="Enable experimental Vulkan iGPU NVFP4 MoE co-processor")
     args = ap.parse_args()
 
     target_os = ("windows" if _is_windows_host() else "linux") if args.target_os == "auto" else args.target_os
@@ -551,14 +552,24 @@ def main():
     cxx_sources = list(CORE_CXX)
     cu_sources = list(CORE_CU)
     defines = [MODEL_SOURCES[m]["define"] for m in models]
+    experimental = []
     for m in models:
         cxx_sources.extend(MODEL_SOURCES[m]["cxx"])
         cu_sources.extend(MODEL_SOURCES[m]["cu"])
+    if args.enable_npu_vision:
+        experimental.append("npu-vision")
+        defines.append("ENABLE_EXPERIMENTAL_NPU_VISION=1")
+        if "qwen4_moe" in models:
+            cxx_sources.append("src/models/qwen4_moe/vision_npu.cpp")
+    if args.enable_vk_igpu:
+        experimental.append("vk-igpu")
+        defines.append("ENABLE_EXPERIMENTAL_VK_IGPU=1")
+        cxx_sources.append("src/ops/vk_igpu_nvfp4.cpp")
 
     if target_os == "windows":
-        lines, summary = generate_windows_ninja(args, models, cxx_sources, cu_sources, defines)
+        lines, summary = generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, experimental=experimental)
     else:
-        lines, summary = generate_linux_ninja(args, models, cxx_sources, cu_sources, defines)
+        lines, summary = generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experimental=experimental)
 
     with open(args.out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))

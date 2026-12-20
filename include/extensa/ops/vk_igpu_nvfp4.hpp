@@ -21,6 +21,7 @@ public:
     static constexpr uint32_t kMaxUnique = 64;
     static constexpr uint32_t kMaxPairs = 128;
 
+#ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     // Initialize integrated GPU co-processor and zero-copy import [host_arena_base, +host_arena_bytes).
     // Returns false cleanly (without failing engine init) if Vulkan or an integrated GPU is unavailable.
     bool init(void* host_arena_base, uint64_t host_arena_bytes, std::string& info);
@@ -43,6 +44,26 @@ public:
 
     // Wait for the in-flight iGPU dispatch and accumulate (or overwrite if `overwrite=true`) into `dst_y [batch, 2048]`.
     bool wait_and_accum(float* dst_y, uint32_t batch, uint32_t hidden, bool overwrite = false);
+#else
+    bool init(void*, uint64_t, std::string& info) {
+        info = "Vulkan iGPU backend disabled at build time (--enable-vk-igpu)";
+        return false;
+    }
+    void release() {}
+    bool is_ready() const { return false; }
+    const std::string& device_name() const { return device_name_; }
+    bool submit_grouped_misses(const uint8_t* const*,
+                               const uint32_t*,
+                               const uint32_t*,
+                               uint32_t,
+                               const uint32_t*,
+                               const float*,
+                               const float*,
+                               uint32_t) {
+        return false;
+    }
+    bool wait_and_accum(float*, uint32_t, uint32_t, bool = false) { return false; }
+#endif  // ENABLE_EXPERIMENTAL_VK_IGPU
 
 private:
     struct Impl;

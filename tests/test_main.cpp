@@ -153,7 +153,9 @@ int main(int argc, char** argv) {
     extensa::tests::run_w2_lmhead_tests_and_microbench();
     extensa::tests::run_w2_prefill_tests_and_microbench();
     test_stage6_sam_v16_and_vram_idx_pool();
+#ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();
+#endif
     test_top3_branching_tree_verify();
     test_stream_aux_overlapped_gdn_commit();
     test_phase2_kernels_parity();
@@ -177,7 +179,9 @@ int main(int argc, char** argv) {
     test_blackwell_graph_d3_d5_parity();
     test_prefill_qsa_gdn_v4();
     test_qwen4_vision_and_multimodal();
+#ifdef ENABLE_EXPERIMENTAL_NPU_VISION
     test_qwen4_npu_vision();
+#endif
     test_qwen4_lora_config_and_synthetic_merge();
     test_real_qwen4_lora_adapter();
     test_real_qwen4_metadata_and_tokenizer();
