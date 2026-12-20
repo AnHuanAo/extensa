@@ -327,9 +327,9 @@ void SpecCostModel::reset_acceptance() {
 
 void SpecCostModel::reset_all() {
     reset_acceptance();
-    draft_overhead_ms = 2.8f;
-    verify_fixed_ms = 14.0f;
-    verify_var_unit_ms = 2.2f;
+    draft_overhead_ms = 1.2f;
+    verify_fixed_ms = 11.5f;
+    verify_var_unit_ms = 0.85f;
     cost_obs = 0u;
 }
 
@@ -1438,6 +1438,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const bool pdl_active = pdl_enabled();
     const bool reanchor_active = (!stochastic && gpu_sel_active && ReAnchorState::enabled());
     last_alt_cont_len_ = 0u;
+    last_stoch_alt_ = {};
 
     void* graph_exec = nullptr;
     for (const auto& g : draft_graphs_) {
@@ -1829,6 +1830,14 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (out_conf_exp) std::memcpy(out_conf_exp, h_out_conf_exp_, static_cast<size_t>(D1) * sizeof(float));
         if (out_pos0_alt_tok) *out_pos0_alt_tok = h_out_draft_[D1];
         if (out_pos0_alt_prob) *out_pos0_alt_prob = h_out_probs_[D1];
+        if (stochastic && D1 + 4u <= 16u) {
+            last_stoch_alt_.b0_tok = h_out_draft_[D1];
+            last_stoch_alt_.b1_tok = h_out_draft_[D1 + 1u];
+            last_stoch_alt_.h0 = h_out_probs_[D1];
+            last_stoch_alt_.res_mass0 = h_out_probs_[D1 + 1u];
+            last_stoch_alt_.top1_nom0 = h_out_probs_[D1 + 2u];
+            last_stoch_alt_.b1_prob = h_out_probs_[D1 + 3u];
+        }
         if (stochastic && out_tree != nullptr) *out_tree = *h_out_tree_;
         if (reanchor_active && D1 >= 3u && h_out_draft_[D1] >= 0 && D1 + 3u <= 16u) {
             last_alt_cont_[0] = h_out_draft_[D1 + 1u];
@@ -1863,6 +1872,20 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         }
     }
     return true;
+}
+
+bool DFlash2Drafter::copy_draft_dist_slot(uint32_t dst_slot,
+                                          uint32_t src_slot,
+                                          uint32_t count,
+                                          void* stream,
+                                          std::string& err) {
+    if (count == 0u) return true;
+    if (d_draft_dists_ == nullptr || dst_slot + count > 16u || src_slot + count > 16u) {
+        err = "dflash2: copy_draft_dist_slot out of bounds";
+        return false;
+    }
+    return cuda_copy_d2d_async(d_draft_dists_ + dst_slot, d_draft_dists_ + src_slot,
+                               static_cast<uint64_t>(count) * sizeof(DraftPosDist), stream, err);
 }
 
 bool DFlash2Drafter::save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void* stream, std::string& err) const {

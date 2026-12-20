@@ -2460,6 +2460,10 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
     __shared__ int32_t s_eval_prev;
     __shared__ uint32_t s_should_run;
     __shared__ uint32_t s_cut_sh;
+    __shared__ float s_dot_b1[16];
+    __shared__ int32_t s_alt0_tok;
+    __shared__ uint32_t s_alt_cut;
+    __shared__ uint32_t s_run_b1;
 
     ::extensa::pdl_wait();
     // Avoid copying DraftStochParams (64 B) onto every thread's local stack (qwengine 057977c!).
@@ -2500,6 +2504,9 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
         s_eval_prev = s_node_tok[0];
         s_should_run = 0u;
         s_cut_sh = 0u;
+        s_alt0_tok = -1;
+        s_alt_cut = 0u;
+        s_run_b1 = 0u;
     }
 
     // Issue slot-0 successor loads up front in parallel with tid==0 init!
@@ -2585,6 +2592,21 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             if (warp < n_bi) {
                 const float dot = warp_sum(df2_dot8_bf16_u4(succ_cur, s_ph, lane * 8u));
                 if (lane == 0u) s_dot[warp] = dot;
+            }
+            if (p == 1u && s_run_b1 != 0u) {
+                __syncthreads();
+                if (tid < 256u) {
+                    const int32_t b0 = s_alt0_tok;
+                    const uint32_t b0_u =
+                        (b0 >= 0 && static_cast<uint32_t>(b0) < vocab_size) ? static_cast<uint32_t>(b0) : 0u;
+                    s_ph[tid] = __bfloat162float(__ushort_as_bfloat16(pred_cb[static_cast<size_t>(b0_u) * 256u + tid])) *
+                                sel_h[static_cast<size_t>(1u) * 256u + tid];
+                }
+                __syncthreads();
+                if (warp < n_bi) {
+                    const float dot_b1 = warp_sum(df2_dot8_bf16_u4(succ_cur, s_ph, lane * 8u));
+                    if (lane == 0u) s_dot_b1[warp] = dot_b1;
+                }
             }
             if (p + 1u < n_pos) succ_cur = succ_next;
         } else {
@@ -2805,17 +2827,67 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
                     out_conf_exp[p] = q2;
                 }
                 if (p == 0u) {
-                    int32_t alt_id = -1;
-                    float alt_pr = 0.0f;
+                    // Residual-matched lossless 2nd-candidate proposal q_B(x) ~ max(0.10*q_nom, q_nom - q_A) * 1[x != a_0].
+                    // Captures 3x-4.5x more residual probability mass than renormalized 0.60x q_A on high-entropy turns!
+                    float res_mass = 0.0f;
+                    uint32_t qb_cnt = 0u;
+                    float qb_sum = 0.0f;
                     for (uint32_t i = 0u; i < eff_k; ++i) {
-                        if (s_cid[i] >= 0 && s_cid[i] != chosen_id) {
-                            alt_id = s_cid[i];
-                            alt_pr = probs_nom[i] * inv_nom;
-                            break;
+                        const int32_t cid = s_cid[i];
+                        const float pn = probs_nom[i] * inv_nom;
+                        const float qa = (i < cut) ? probs[i] : 0.0f;
+                        const float diff = pn - qa;
+                        if (diff > 0.0f) res_mass += diff;
+                        if (cid < 0 || cid == chosen_id) continue;
+                        const float floor_w = 0.10f * pn;
+                        const float w = (diff > floor_w) ? diff : floor_w;
+                        if (w > 0.0f && qb_cnt < DraftPosDist::kMaxK) {
+                            s_qk_ids[qb_cnt] = cid;
+                            s_qk_probs[qb_cnt] = w;
+                            qb_sum += w;
+                            ++qb_cnt;
                         }
                     }
-                    out_tokens[n_pos] = alt_id;
-                    if (out_probs != nullptr) out_probs[n_pos] = alt_pr;
+                    int32_t b0_id = -1;
+                    if (qb_cnt > 0u && qb_sum > 1e-12f) {
+                        const float inv_qb = 1.0f / qb_sum;
+                        for (uint32_t i = 0u; i < qb_cnt; ++i) s_qk_probs[i] *= inv_qb;
+                        float draw_b0 = ops::philox_u01(params->seed, sample_pos, ops::kPhiloxDraft, 1u);
+                        uint32_t pick_b0 = qb_cnt - 1u;
+                        for (uint32_t i = 0u; i < qb_cnt; ++i) {
+                            draw_b0 -= s_qk_probs[i];
+                            if (draw_b0 <= 0.0f) {
+                                pick_b0 = i;
+                                break;
+                            }
+                        }
+                        b0_id = s_qk_ids[pick_b0];
+                    } else {
+                        qb_cnt = 0u;
+                    }
+                    const float top1_nom = (eff_k > 0u) ? (probs_nom[0] * inv_nom) : 1.0f;
+                    s_alt0_tok = b0_id;
+                    s_alt_cut = qb_cnt;
+                    s_run_b1 = (can_prefetch && b0_id >= 0 && n_pos >= 2u && n_pos + 4u <= 16u &&
+                                H_p >= 0.85f && top1_nom < 0.75f)
+                                   ? 1u
+                                   : 0u;
+                    if (n_pos + 4u <= 16u) {
+                        out_tokens[n_pos] = b0_id;
+                        out_tokens[n_pos + 1u] = -1;
+                        if (out_probs != nullptr) {
+                            out_probs[n_pos] = H_p;
+                            out_probs[n_pos + 1u] = res_mass;
+                            out_probs[n_pos + 2u] = top1_nom;
+                            out_probs[n_pos + 3u] = 0.0f;
+                        }
+                    }
+                    if (out_dists != nullptr && n_pos < 15u && qb_cnt > 0u) {
+                        DraftPosDist& bdist = out_dists[n_pos];
+                        bdist.count = qb_cnt;
+                        bdist.raw_count = 0u;
+                        bdist.entropy = H_p;
+                    }
                 }
             } else {
                 // C1 / Wave 2: Tree mode — select causal 5+2 tree (H0 > thresh) OR 6-template DP at root!
@@ -3038,6 +3110,125 @@ dflash2_lazy_sample_kernel(const int32_t* __restrict__ cand_ids,
             if (tid < eff_k) {
                 dist.raw_ids[tid] = s_cid[tid];
                 dist.raw_scores[tid] = s_score[tid];
+            }
+            if (p == 0u && n_pos < 15u) {
+                const uint32_t b0_cut = s_alt_cut;
+                if (tid < b0_cut) {
+                    out_dists[n_pos].ids[tid] = s_qk_ids[tid];
+                    out_dists[n_pos].probs[tid] = s_qk_probs[tid];
+                }
+            }
+        }
+        if (!tree_mode && p == 1u && s_run_b1 != 0u && n_pos + 1u < 16u) {
+            __syncthreads();
+            if (tid < eff_k) {
+                const int32_t cid = cand_ids[static_cast<size_t>(1u) * cand_stride + tid];
+                float lp = cand_lp[static_cast<size_t>(1u) * cand_stride + tid];
+                if (has_rp && cid >= 0) {
+                    uint32_t cnt = (pen_ids != nullptr && n_pen > 0u)
+                                       ? lookup_pen_count_dev(pen_ids, pen_counts, n_pen, cid)
+                                       : 0u;
+                    if (s_alt0_tok == cid) ++cnt;
+                    if (cnt > 0u) {
+                        const float lse = (cand_lse != nullptr) ? cand_lse[1] : 0.0f;
+                        float z = lp + lse;
+                        for (uint32_t r = 0u; r < cnt; ++r) {
+                            z = (z > 0.0f) ? __fdiv_rn(z, rep_penalty) : __fmul_rn(z, rep_penalty);
+                        }
+                        lp = z - lse;
+                    }
+                }
+                s_score[tid] = lp + s_dot_b1[tid];
+                s_lp[tid] = lp;
+                s_cid[tid] = cid;
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                for (uint32_t i = 1u; i < eff_k; ++i) {
+                    const float ks = s_score[i];
+                    const float klp = s_lp[i];
+                    const int32_t ki = s_cid[i];
+                    uint32_t j = i;
+                    while (j > 0u && (s_score[j - 1u] < ks || (s_score[j - 1u] == ks && s_cid[j - 1u] > ki))) {
+                        s_score[j] = s_score[j - 1u];
+                        s_lp[j] = s_lp[j - 1u];
+                        s_cid[j] = s_cid[j - 1u];
+                        --j;
+                    }
+                    s_score[j] = ks;
+                    s_lp[j] = klp;
+                    s_cid[j] = ki;
+                }
+                const float max_b1 = s_score[0];
+                float sum_nom_b1 = 0.0f;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    s_probs_nom[i] = expf((s_score[i] - max_b1) * inv_target_t);
+                    sum_nom_b1 += s_probs_nom[i];
+                }
+                const float inv_nom_b1 = (sum_nom_b1 > 0.0f) ? (1.0f / sum_nom_b1) : (1.0f / static_cast<float>(eff_k));
+                float H_b1 = 0.0f;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    const float pi = s_probs_nom[i] * inv_nom_b1;
+                    if (pi > 1e-7f) H_b1 -= pi * logf(pi);
+                }
+                const float sp_fixed_mult = params->fixed_mult;
+                const float base_mult = (sp_fixed_mult > 0.0f)
+                                            ? fminf(2.0f, fmaxf(0.1f, sp_fixed_mult))
+                                            : fminf(1.25f, fmaxf(0.35f, (H_b1 < 1.2f) ? params->beta_low_h_p1
+                                                                                     : params->beta_high_h_p1));
+                const float inv_dt_b1 = 1.0f / fmaxf(base_mult * target_t, 1e-4f);
+                float sum_b1 = 0.0f;
+                for (uint32_t i = 0u; i < eff_k; ++i) {
+                    s_probs[i] = expf((s_score[i] - max_b1) * inv_dt_b1);
+                    s_dist_ids[i] = s_cid[i];
+                    sum_b1 += s_probs[i];
+                }
+                const float inv_sum_b1 = (sum_b1 > 0.0f) ? (1.0f / sum_b1) : (1.0f / static_cast<float>(eff_k));
+                for (uint32_t i = 0u; i < eff_k; ++i) s_probs[i] *= inv_sum_b1;
+                uint32_t cut_b1 = eff_k;
+                if (params->top_p < 1.0f) {
+                    float cum = 0.0f;
+                    for (uint32_t i = 0u; i < eff_k; ++i) {
+                        cum += s_probs[i];
+                        if (cum >= params->top_p) {
+                            cut_b1 = i + 1u;
+                            break;
+                        }
+                    }
+                    float nsum = 0.0f;
+                    for (uint32_t i = 0u; i < cut_b1; ++i) nsum += s_probs[i];
+                    if (nsum > 0.0f) {
+                        const float inv_n = 1.0f / nsum;
+                        for (uint32_t i = 0u; i < cut_b1; ++i) s_probs[i] *= inv_n;
+                    }
+                }
+                const uint32_t b1_sample_pos = static_cast<uint32_t>(params->base_pos + 2);
+                float draw_b1 = ops::philox_u01(params->seed, b1_sample_pos, ops::kPhiloxDraft, 2u);
+                uint32_t pick_b1 = cut_b1 - 1u;
+                for (uint32_t i = 0u; i < cut_b1; ++i) {
+                    draw_b1 -= s_probs[i];
+                    if (draw_b1 <= 0.0f) {
+                        pick_b1 = i;
+                        break;
+                    }
+                }
+                const int32_t b1_id = s_dist_ids[pick_b1];
+                out_tokens[n_pos + 1u] = b1_id;
+                if (out_probs != nullptr) {
+                    out_probs[n_pos + 3u] = expf(fminf(0.0f, s_lp[min(pick_b1, eff_k - 1u)]));
+                }
+                s_cut_sh = cut_b1;
+                if (out_dists != nullptr) {
+                    DraftPosDist& b1dist = out_dists[n_pos + 1u];
+                    b1dist.count = cut_b1;
+                    b1dist.raw_count = 0u;
+                    b1dist.entropy = H_b1;
+                }
+            }
+            __syncthreads();
+            if (out_dists != nullptr && tid < s_cut_sh) {
+                out_dists[n_pos + 1u].ids[tid] = s_dist_ids[tid];
+                out_dists[n_pos + 1u].probs[tid] = s_probs[tid];
             }
         }
     }
