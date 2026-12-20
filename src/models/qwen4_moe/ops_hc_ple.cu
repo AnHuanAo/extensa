@@ -2866,18 +2866,8 @@ hc_block_inject_bf16_batch_kernel(const uint16_t* __restrict__ block_inject_bf16
 std::atomic<int> g_fuse_router_hc_override{-1};
 
 // =============================================================================
-// Wave 3B q4x-join: Direct Mapped Publication + GPU-Side Device-Join Kernels
+// Wave 3B q4x-join: Direct Mapped Publication + Zero-Copy Mapped Combine Kernels
 // =============================================================================
-__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    uint32_t v;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-    return v;
-#else
-    return *reinterpret_cast<const volatile uint32_t*>(ptr);
-#endif
-}
-
 __device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
@@ -3113,55 +3103,21 @@ moe_router_top8_q8_plan_publish_kernel(const float* __restrict__ router_logits,
     pdl_trigger();
 }
 
-// Single-thread GPU-side Device-Join wait kernel (1 CTA, 1 warp):
-// Polls host_cpu_seq in mapped pinned host RAM with __nanosleep backoff (~16 MB/s PCIe = 0.015% DDR5)
-// and wakes the pre-enqueued combine + next-layer pipeline via PDL in < 100 ns!
-__global__ void __launch_bounds__(32, 1)
-device_join_wait_kernel(const uint32_t* __restrict__ mapped_host_cpu_seq,
-                        const uint32_t* __restrict__ mapped_abort_flag,
-                        uint32_t expected_seq) {
-    pdl_wait();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    if (threadIdx.x == 0u) {
-        uint64_t t_start = 0ull;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_start));
-        uint32_t iter = 0u;
-        while (true) {
-            const uint32_t cur = ld_acquire_sys_u32(mapped_host_cpu_seq);
-            if (static_cast<int32_t>(cur - expected_seq) >= 0) break;
-            if ((iter & 63u) == 63u) {
-                if (ld_acquire_sys_u32(mapped_abort_flag) != 0u) break;
-                uint64_t t_now = 0ull;
-                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t_now));
-                if (t_now - t_start > 4000000000ull) break;
-            }
-            __nanosleep(iter < 16u ? 64u : 256u);
-            ++iter;
-        }
-    }
-#else
-    (void) mapped_host_cpu_seq;
-    (void) mapped_abort_flag;
-    (void) expected_seq;
-#endif
-    __syncwarp();
-    pdl_trigger();
-}
-
 // 1 CTA (256 threads) per token b: reads routed_out, shared_out, and mapped FP16 cpu_out ONCE
 // (4x less PCIe read traffic: 32 KB vs 128 KB!), then updates all 4 HC residual streams R[b, 0..3]
 // and computes bit-exact next per-stream RMSNorm xn_out[b, 0..3] in registers.
 __global__ void __launch_bounds__(256, 4)
-moe_combine_device_join_post_residual_rmsnorm_kernel(float* __restrict__ R,
-                                                     const float* __restrict__ routed_out,
-                                                     const float* __restrict__ shared_out,
-                                                     const float* __restrict__ shared_gate_scalars,
-                                                     const uint16_t* __restrict__ mapped_cpu_out_f16,
-                                                     const uint32_t* __restrict__ mapped_host_cpu_mask,
-                                                     const float* __restrict__ inject,
-                                                     const float* __restrict__ next_gamma,
-                                                     float* __restrict__ xn_out,
-                                                     float eps) {
+moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
+                                                const float* __restrict__ routed_out,
+                                                const float* __restrict__ shared_out,
+                                                const float* __restrict__ shared_gate_scalars,
+                                                const uint16_t* __restrict__ mapped_cpu_out_f16,
+                                                uint32_t has_gpu_mask,
+                                                uint32_t has_cpu_mask,
+                                                const float* __restrict__ inject,
+                                                const float* __restrict__ next_gamma,
+                                                float* __restrict__ xn_out,
+                                                float eps) {
     constexpr uint32_t kHidden = 2048u;
     constexpr uint32_t kHc = 4u;
     const uint32_t b = blockIdx.x;
@@ -3172,19 +3128,18 @@ moe_combine_device_join_post_residual_rmsnorm_kernel(float* __restrict__ R,
     const uint32_t d0 = tid * 4u;
     const uint32_t d1 = d0 + 1024u;
     const bool do_norm = (next_gamma != nullptr && xn_out != nullptr);
+    const bool has_gpu = (has_gpu_mask == 0xFFFFFFFFu) || (((has_gpu_mask >> b) & 1u) != 0u);
+    const bool has_cpu = (mapped_cpu_out_f16 != nullptr) &&
+                         ((has_cpu_mask == 0xFFFFFFFFu) || (((has_cpu_mask >> b) & 1u) != 0u));
 
     pdl_wait();
-    __shared__ uint32_t s_cpu_mask;
     __shared__ float smem[8];
     __shared__ float s_inv_rms;
-    if (tid == 0u) {
-        s_cpu_mask = ld_acquire_sys_u32(mapped_host_cpu_mask);
-    }
-    __syncthreads();
 
-    const bool has_cpu = (mapped_cpu_out_f16 != nullptr) && (((s_cpu_mask >> b) & 1u) != 0u);
-    float4 v0 = *reinterpret_cast<const float4*>(routed_out + bo_base + d0);
-    float4 v1 = *reinterpret_cast<const float4*>(routed_out + bo_base + d1);
+    float4 v0 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d0)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v1 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d1)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (has_cpu) {
         const uint2 u0 = ld_cv_u2(reinterpret_cast<const uint2*>(mapped_cpu_out_f16 + bo_base + d0));
         const uint2 u1 = ld_cv_u2(reinterpret_cast<const uint2*>(mapped_cpu_out_f16 + bo_base + d1));
@@ -4004,42 +3959,32 @@ bool moe_router_top8_q8_plan_publish(const float* router_logits_dev,
                       mapped_gpu_router_seq_dev, mapped_gpu_q8_done_dev, publish_seq);
 }
 
-bool device_join_wait(const uint32_t* mapped_host_cpu_seq_dev,
-                      const uint32_t* mapped_abort_flag_dev,
-                      uint32_t expected_seq,
-                      void* stream,
-                      std::string& err) {
-    return pdl_launch("device_join_wait", err,
-                      device_join_wait_kernel,
-                      dim3(1u), dim3(32u), 0, static_cast<cudaStream_t>(stream),
-                      mapped_host_cpu_seq_dev, mapped_abort_flag_dev, expected_seq);
-}
-
-bool moe_combine_device_join_post_residual_rmsnorm(float* R_dev,
-                                                   const float* routed_out_dev,
-                                                   const float* shared_out_dev,
-                                                   const float* shared_gate_scalars_dev,
-                                                   const uint16_t* mapped_cpu_out_f16_dev,
-                                                   const uint32_t* mapped_host_cpu_mask_dev,
-                                                   const float* inject_dev,
-                                                   const float* next_gamma_dev,
-                                                   float* xn_out_dev,
-                                                   uint32_t hidden,
-                                                   uint32_t hc,
-                                                   float eps,
-                                                   uint32_t batch,
-                                                   void* stream,
-                                                   std::string& err) {
+bool moe_combine_mapped_post_residual_rmsnorm(float* R_dev,
+                                              const float* routed_out_dev,
+                                              const float* shared_out_dev,
+                                              const float* shared_gate_scalars_dev,
+                                              const uint16_t* mapped_cpu_out_f16_dev,
+                                              uint32_t has_gpu_mask,
+                                              uint32_t has_cpu_mask,
+                                              const float* inject_dev,
+                                              const float* next_gamma_dev,
+                                              float* xn_out_dev,
+                                              uint32_t hidden,
+                                              uint32_t hc,
+                                              float eps,
+                                              uint32_t batch,
+                                              void* stream,
+                                              std::string& err) {
     if (batch == 0u) return true;
     if (hidden != 2048u || hc != 4u) {
-        err = "moe_combine_device_join_post_residual_rmsnorm requires hidden == 2048 and hc == 4";
+        err = "moe_combine_mapped_post_residual_rmsnorm requires hidden == 2048 and hc == 4";
         return false;
     }
-    return pdl_launch("moe_combine_device_join_post_residual_rmsnorm", err,
-                      moe_combine_device_join_post_residual_rmsnorm_kernel,
+    return pdl_launch("moe_combine_mapped_post_residual_rmsnorm", err,
+                      moe_combine_mapped_post_residual_rmsnorm_kernel,
                       dim3(batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev,
-                      mapped_cpu_out_f16_dev, mapped_host_cpu_mask_dev, inject_dev,
+                      mapped_cpu_out_f16_dev, has_gpu_mask, has_cpu_mask, inject_dev,
                       next_gamma_dev, xn_out_dev, eps);
 }
 

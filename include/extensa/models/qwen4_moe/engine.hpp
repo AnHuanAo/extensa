@@ -1154,8 +1154,8 @@ private:
     std::vector<float> h_logits_;
 
     // Wave 3B q4x-join: Zero-VRAM GPU-mapped pinned host arena for direct router+Q8 publication
-    // and 1-layer-lookahead GPU-side Device-Join (eliminates 40x ev_router_ syncs, 80x D2H DMAs,
-    // 40x CPU->GPU H2D DMAs, and empty-queue cold-launch bubbles on hybrid decode!).
+    // and zero-copy mapped FP16 CPU partial return (eliminates 40x cross-stream Q8 syncs,
+    // 80x D2H DMAs, 40x ev_router_ syncs, and 40x CPU->GPU H2D DMAs while preserving pcie_split!).
     struct alignas(128) DeviceJoinSlot {
         int32_t router_ids[64];         // [8, 8] (256 B)
         float router_weights[64];       // [8, 8] (256 B)
@@ -1166,12 +1166,9 @@ private:
         uint16_t cpu_out_f16[8 * 2048]; // [8, 2048] FP16 CPU partial return (32768 B)
         alignas(64) uint32_t gpu_router_seq;
         alignas(64) uint32_t gpu_q8_done;
-        alignas(64) uint32_t host_cpu_mask;
-        alignas(64) uint32_t host_cpu_seq;
     };
     struct alignas(128) DeviceJoinArena {
         DeviceJoinSlot slots[2];
-        alignas(64) uint32_t abort_flag;
     };
     struct DeviceJoinState {
         DeviceJoinArena* h_arena{nullptr};
@@ -1192,7 +1189,7 @@ private:
     bool ensure_device_join_arena(std::string& err);
 };
 
-// Wave 3B q4x-join device publication & device-join kernels (implemented in src/models/qwen4_moe/ops_hc_ple.cu).
+// Wave 3B q4x-join device publication & zero-copy mapped combine kernels (implemented in src/models/qwen4_moe/ops_hc_ple.cu).
 namespace kernels {
 
 bool device_join_gpu_supported();
@@ -1223,27 +1220,22 @@ bool moe_router_top8_q8_plan_publish(const float* router_logits_dev,
                                      void* stream,
                                      std::string& err);
 
-bool device_join_wait(const uint32_t* mapped_host_cpu_seq_dev,
-                      const uint32_t* mapped_abort_flag_dev,
-                      uint32_t expected_seq,
-                      void* stream,
-                      std::string& err);
-
-bool moe_combine_device_join_post_residual_rmsnorm(float* R_dev,
-                                                   const float* routed_out_dev,
-                                                   const float* shared_out_dev,
-                                                   const float* shared_gate_scalars_dev,
-                                                   const uint16_t* mapped_cpu_out_f16_dev,
-                                                   const uint32_t* mapped_host_cpu_mask_dev,
-                                                   const float* inject_dev,
-                                                   const float* next_gamma_dev,
-                                                   float* xn_out_dev,
-                                                   uint32_t hidden,
-                                                   uint32_t hc,
-                                                   float eps,
-                                                   uint32_t batch,
-                                                   void* stream,
-                                                   std::string& err);
+bool moe_combine_mapped_post_residual_rmsnorm(float* R_dev,
+                                              const float* routed_out_dev,
+                                              const float* shared_out_dev,
+                                              const float* shared_gate_scalars_dev,
+                                              const uint16_t* mapped_cpu_out_f16_dev,
+                                              uint32_t has_gpu_mask,
+                                              uint32_t has_cpu_mask,
+                                              const float* inject_dev,
+                                              const float* next_gamma_dev,
+                                              float* xn_out_dev,
+                                              uint32_t hidden,
+                                              uint32_t hc,
+                                              float eps,
+                                              uint32_t batch,
+                                              void* stream,
+                                              std::string& err);
 
 bool add_gated_shared_batch_f16_cpu_mapped(float* routed_out_dev,
                                            const float* shared_out_dev,
