@@ -553,6 +553,7 @@ def run_once(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             env=env,
         )
         wall = time.monotonic() - t0
