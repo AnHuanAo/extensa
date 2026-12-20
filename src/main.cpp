@@ -1,3 +1,4 @@
+#include "extensa/core/agent_setup.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/expert_store.hpp"
 #include "extensa/core/json.hpp"
@@ -121,6 +122,7 @@ void print_usage() {
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
+        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--url URL] [--model ID] [--provider NAME])\n"
         "\n"
         "  qwen4_moe load-test, generate, dump-logits and serve also take [--expert-store ram|mmap] [--expert-store-path PATH]\n"
         "  (or EXTENSA_EXPERT_STORE / EXTENSA_EXPERT_STORE_PATH; Linux only). mmap is an opt-in fallback for hosts with less\n"
@@ -1699,6 +1701,9 @@ int cmd_serve_inkling2(const std::string& model_dir,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string_view(argv[1]) == "setup") {
+        return extensa::setup::run_setup_cli(argc, argv);
+    }
     if (argc < 3) {
         print_usage();
         return 2;

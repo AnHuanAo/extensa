@@ -10,6 +10,7 @@ import sys
 
 CORE_CXX = [
     "src/core/json.cpp",
+    "src/core/agent_setup.cpp",
     "src/core/safetensors.cpp",
     "src/core/expert_store.cpp",
     "src/core/io_uring_store.cpp",

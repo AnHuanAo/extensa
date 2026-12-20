@@ -1,4 +1,13 @@
 #include "test_common.hpp"
+#include "extensa/core/agent_setup.hpp"
+#include "extensa/core/json.hpp"
+#include <filesystem>
+#include <fstream>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_w1_cpu.hpp"
 #include "test_w2_sc6.hpp"
@@ -100,6 +109,103 @@ static void test_sleeping_weights() {
 }
 #endif
 
+static void test_agent_setup() {
+    namespace fs = std::filesystem;
+    using namespace extensa::setup;
+
+    const auto agents = list_agents();
+    EXTENSA_ASSERT(agents.size() == 5u);
+
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
+    const fs::path tmp_dir = fs::temp_directory_path() / ("extensa_setup_test_" + std::to_string(pid));
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    // 1. JSON agents (pi, omp, claude-code, opencode): dry-run, apply preserving keys, redaction, check, uninstall.
+    for (const char* ag : {"pi", "omp", "claude-code", "opencode"}) {
+        const fs::path cfg = tmp_dir / (std::string(ag) + ".json");
+        {
+            std::ofstream out(cfg);
+            out << "{\"keep_me\": 123, \"theme\": \"dark\"}\n";
+        }
+        SetupOptions o;
+        o.agent = ag;
+        o.base_url = "http://127.0.0.1:8087";
+        o.model_id = "extensa-qwen4";
+        o.api_key = "super-secret-token";
+        o.config_path_override = cfg.string();
+
+        // Dry run must NOT modify file and MUST redact non-default key.
+        o.mode = Mode::DryRun;
+        auto r_dry = run_agent_setup(o);
+        EXTENSA_ASSERT(r_dry.ok);
+        EXTENSA_ASSERT(r_dry.preview.find("super-secret-token") == std::string::npos);
+        EXTENSA_ASSERT(r_dry.preview.find("<REDACTED>") != std::string::npos);
+
+        // Check before apply -> false.
+        o.mode = Mode::Check;
+        auto r_chk0 = run_agent_setup(o);
+        EXTENSA_ASSERT(!r_chk0.configured);
+
+        // Apply -> writes atomically, preserves existing keys.
+        o.mode = Mode::Apply;
+        auto r_app = run_agent_setup(o);
+        EXTENSA_ASSERT(r_app.ok && r_app.configured);
+        auto parsed = extensa::json::parse_file(cfg.string());
+        EXTENSA_ASSERT(parsed.ok && parsed.value.is_object());
+        EXTENSA_ASSERT(parsed.value.get("keep_me") != nullptr && parsed.value.get("keep_me")->as_i64() == 123);
+
+        // Check after apply -> true.
+        o.mode = Mode::Check;
+        auto r_chk1 = run_agent_setup(o);
+        EXTENSA_ASSERT(r_chk1.ok && r_chk1.configured);
+
+        // Uninstall -> removes Extensa entry while keeping keep_me.
+        o.mode = Mode::Uninstall;
+        auto r_un = run_agent_setup(o);
+        EXTENSA_ASSERT(r_un.ok);
+        auto parsed2 = extensa::json::parse_file(cfg.string());
+        EXTENSA_ASSERT(parsed2.ok && parsed2.value.get("keep_me") != nullptr);
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
+    }
+
+    // 2. Codex TOML managed block: preserves existing TOML, idempotent apply, check, uninstall.
+    {
+        const fs::path cfg = tmp_dir / "codex.toml";
+        {
+            std::ofstream out(cfg);
+            out << "model = \"existing\"\n\n[tui]\nfoo = true\n";
+        }
+        SetupOptions o;
+        o.agent = "codex";
+        o.base_url = "http://127.0.0.1:8087";
+        o.model_id = "extensa-qwen4";
+        o.config_path_override = cfg.string();
+
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        EXTENSA_ASSERT(run_agent_setup(o).ok);  // idempotent
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        std::ifstream in(cfg);
+        std::string remaining((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(remaining.find("model = \"existing\"") != std::string::npos);
+        EXTENSA_ASSERT(remaining.find("extensa-setup") == std::string::npos);
+    }
+
+    fs::remove_all(tmp_dir, ec);
+    std::printf("[PASS] agent_setup (pi, omp, claude-code, codex, opencode: dry-run/redaction/apply/check/uninstall)\n");
+}
+
 int main(int argc, char** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -110,6 +216,7 @@ int main(int argc, char** argv) {
 
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
     test_json();
+    test_agent_setup();
     test_platform_compat_and_async_store();
     test_tool_calling();
     test_streaming_tool_call_parser();
