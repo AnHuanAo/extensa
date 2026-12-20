@@ -2865,6 +2865,419 @@ hc_block_inject_bf16_batch_kernel(const uint16_t* __restrict__ block_inject_bf16
 
 std::atomic<int> g_fuse_router_hc_override{-1};
 
+// =============================================================================
+// Wave 3B q4x-join: Direct Mapped Publication + Zero-Copy Mapped Combine Kernels
+// =============================================================================
+__device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr, uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+#else
+    __threadfence_system();
+    *reinterpret_cast<volatile uint32_t*>(ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ void atom_release_sys_add_u32(uint32_t* ptr, uint32_t inc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm volatile("red.release.sys.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(inc) : "memory");
+#else
+    __threadfence_system();
+    atomicAdd_system(ptr, inc);
+#endif
+}
+
+__device__ __forceinline__ uint2 ld_cv_u2(const uint2* ptr) {
+    uint2 r;
+    asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ptr));
+    return r;
+}
+
+__device__ __forceinline__ uint16_t ld_cv_u16(const uint16_t* ptr) {
+    uint16_t r;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(r) : "l"(ptr));
+    return r;
+}
+
+// Single-launch fused router top-8 + device hit route planner + coalesced 128-bit PCIe publication
+// of router IDs/weights (CTA 0) and interleaved Q8_16 activations (CTAs 1..batch) directly to
+// GPU-mapped pinned host memory with system-scope release doorbells (0 D2H DMAs, 0 ev_router_!).
+__global__ void __launch_bounds__(256, 4)
+moe_router_top8_q8_plan_publish_kernel(const float* __restrict__ router_logits,
+                                       const float* __restrict__ mixed,
+                                       const int32_t* __restrict__ layer_expert_to_slot,
+                                       const uint8_t* cache_base,
+                                       uint64_t slot_bytes,
+                                       uint32_t batch,
+                                       const uint8_t** __restrict__ out_unique_slots,
+                                       uint32_t* __restrict__ out_unique_off,
+                                       uint32_t* __restrict__ out_unique_cnt,
+                                       uint32_t* __restrict__ out_pair_tok,
+                                       float* __restrict__ out_pair_w,
+                                       uint32_t* __restrict__ out_num_unique_hits,
+                                       int32_t* __restrict__ mapped_router_ids,
+                                       float* __restrict__ mapped_router_weights,
+                                       int8_t* __restrict__ mapped_q8_even,
+                                       int8_t* __restrict__ mapped_q8_odd,
+                                       int32_t* __restrict__ mapped_q8_bias12,
+                                       float* __restrict__ mapped_q8_scales,
+                                       uint32_t* __restrict__ mapped_gpu_router_seq,
+                                       uint32_t* __restrict__ mapped_gpu_q8_done,
+                                       uint32_t publish_seq) {
+    const uint32_t tid = threadIdx.x;
+    pdl_wait();
+
+    if (blockIdx.x == 0u) {
+        __shared__ alignas(16) int32_t s_ids[64];
+        __shared__ alignas(16) float s_w[64];
+        __shared__ uint32_t s_num_u;
+        __shared__ uint32_t s_tot_p;
+
+        if (tid == 0u) {
+            s_num_u = 0u;
+            s_tot_p = 0u;
+        }
+        const int32_t slot = layer_expert_to_slot[tid];
+
+        const uint32_t b = tid >> 5;
+        const uint32_t lane = tid & 31u;
+        if (b < batch) {
+            const float* lr = router_logits + static_cast<size_t>(b) * 256u;
+            uint64_t keys[8];
+            uint64_t lane_best = 0ull;
+#pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                float v = lr[lane + i * 32u];
+                if (isnan(v)) v = -FLT_MAX;
+                keys[i] = f32_id_order_key(v, lane + i * 32u);
+                if (keys[i] > lane_best) lane_best = keys[i];
+            }
+            float sel_logit = -FLT_MAX;
+            for (uint32_t rank = 0u; rank < 8u; ++rank) {
+                uint64_t best_k = lane_best;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+                    if (ok > best_k) best_k = ok;
+                }
+                const int32_t best_id = order_key_to_id(best_k);
+                const float best_v = order_key_to_f32(best_k);
+                if ((best_id & 31) == static_cast<int32_t>(lane)) {
+                    const uint32_t win_slot = static_cast<uint32_t>(best_id >> 5);
+                    lane_best = 0ull;
+#pragma unroll
+                    for (uint32_t i = 0u; i < 8u; ++i) {
+                        if (i == win_slot) keys[i] = 0ull;
+                        if (keys[i] > lane_best) lane_best = keys[i];
+                    }
+                    s_ids[b * 8u + rank] = best_id;
+                }
+                if (rank == lane) sel_logit = best_v;
+            }
+            const float max_l = __shfl_sync(0xffffffffu, sel_logit, 0, 32);
+            const float sel_w = (lane < 8u) ? expf(sel_logit - max_l) : 0.0f;
+            float sel_sum = sel_w;
+            sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 4, 32);
+            sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 2, 32);
+            sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 1, 32);
+            sel_sum = fmaxf(sel_sum, 6.103515625e-5f);
+            if (lane < 8u) {
+                s_w[b * 8u + lane] = sel_w / sel_sum;
+            }
+        }
+        __syncthreads();
+
+        // Blast packed router IDs & weights as coalesced 128-bit PCIe stores (overlaps with Phase 2 hit plan!)
+        const uint32_t n_vec = batch * 2u;  // 8 int32/float per token = 2 uint4s
+        if (tid < n_vec) {
+            reinterpret_cast<uint4*>(mapped_router_ids)[tid] = reinterpret_cast<const uint4*>(s_ids)[tid];
+            reinterpret_cast<uint4*>(mapped_router_weights)[tid] = reinterpret_cast<const uint4*>(s_w)[tid];
+        }
+
+        // Phase 2: Exact device route planner directly over s_ids/s_w in SMEM
+        const uint32_t total_pairs = batch * 8u;
+        if (slot >= 0) {
+            uint32_t cnt = 0u;
+            for (uint32_t i = 0u; i < total_pairs; ++i) {
+                if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
+            }
+            if (cnt > 0u) {
+                const uint32_t u = atomicAdd(&s_num_u, 1u);
+                uint32_t base = atomicAdd(&s_tot_p, cnt);
+                out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+                out_unique_off[u] = base;
+                out_unique_cnt[u] = cnt;
+                for (uint32_t i = 0u; i < total_pairs; ++i) {
+                    if (s_ids[i] == static_cast<int32_t>(tid)) {
+                        out_pair_tok[base] = i >> 3;
+                        out_pair_w[base] = s_w[i];
+                        ++base;
+                    }
+                }
+            }
+        }
+        if (tid < n_vec) {
+            __threadfence_system();
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            *out_num_unique_hits = s_num_u;
+            st_release_sys_u32(mapped_gpu_router_seq, publish_seq);
+        }
+        pdl_trigger();
+        return;
+    }
+
+    // CTAs 1..batch: quantize mixed[b, 0..2047] -> 3 KB SMEM -> single coalesced 128-bit PCIe blast (24 cache lines!)
+    const uint32_t b = blockIdx.x - 1u;
+    if (b >= batch) {
+        pdl_trigger();
+        return;
+    }
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kNg = 128u;
+    __shared__ alignas(16) int8_t s_even[1024];
+    __shared__ alignas(16) int8_t s_odd[1024];
+    __shared__ alignas(16) int32_t s_bias[128];
+    __shared__ alignas(16) float s_sc[128];
+
+    const uint32_t lane16 = tid & 15u;
+    const uint32_t g_base = tid >> 4;
+    const float* x_row = mixed + static_cast<size_t>(b) * kHidden;
+
+#pragma unroll
+    for (uint32_t g = g_base; g < kNg; g += 16u) {
+        const float v = x_row[g * 16u + lane16];
+        float amax = fabsf(v);
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off, 16));
+        }
+        const bool nz = (amax > 1e-30f);
+        const float sc = nz ? (amax / 127.0f) : 0.0f;
+        const float inv = nz ? (127.0f / amax) : 0.0f;
+        const float scaled = fminf(127.0f, fmaxf(-127.0f, v * inv));
+        const int32_t q = __float2int_rn(scaled);
+        int32_t sum_q = q;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            sum_q += __shfl_xor_sync(0xffffffffu, sum_q, off, 16);
+        }
+        if ((lane16 & 1u) == 0u) {
+            s_even[g * 8u + (lane16 >> 1)] = static_cast<int8_t>(q);
+        } else {
+            s_odd[g * 8u + (lane16 >> 1)] = static_cast<int8_t>(q);
+        }
+        if (lane16 == 0u) {
+            const uint32_t base = g & ~7u;
+            const uint32_t slot = base | ((g & 3u) << 1) | ((g >> 2) & 1u);
+            s_bias[slot] = sum_q * 12;
+            s_sc[slot] = sc * 0.5f;
+        }
+    }
+    __syncthreads();
+
+    // 192 coalesced 16-byte stores = 3,072 B per token = 24 full 128B PCIe cache lines!
+    if (tid < 64u) {
+        reinterpret_cast<uint4*>(mapped_q8_even + static_cast<size_t>(b) * 1024u)[tid] =
+            reinterpret_cast<const uint4*>(s_even)[tid];
+    } else if (tid < 128u) {
+        const uint32_t idx = tid - 64u;
+        reinterpret_cast<uint4*>(mapped_q8_odd + static_cast<size_t>(b) * 1024u)[idx] =
+            reinterpret_cast<const uint4*>(s_odd)[idx];
+    } else if (tid < 160u) {
+        const uint32_t idx = tid - 128u;
+        reinterpret_cast<uint4*>(mapped_q8_bias12 + static_cast<size_t>(b) * 128u)[idx] =
+            reinterpret_cast<const uint4*>(s_bias)[idx];
+    } else if (tid < 192u) {
+        const uint32_t idx = tid - 160u;
+        reinterpret_cast<uint4*>(mapped_q8_scales + static_cast<size_t>(b) * 128u)[idx] =
+            reinterpret_cast<const uint4*>(s_sc)[idx];
+    }
+    if (tid < 192u) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        atom_release_sys_add_u32(mapped_gpu_q8_done, 1u);
+    }
+    pdl_trigger();
+}
+
+// 1 CTA (256 threads) per token b: reads routed_out, shared_out, and mapped FP16 cpu_out ONCE
+// (4x less PCIe read traffic: 32 KB vs 128 KB!), updates all 4 HC residual streams R[b, 0..3],
+// computes bit-exact next per-stream RMSNorm xn_out[b, 0..3] in registers, and (when DoInject=true)
+// fuses next layer's attn_hc.block_inject [4, 8192] dot product directly from registers with 0 DSMEM!
+template <bool DoInject>
+__global__ void __launch_bounds__(256, 4)
+moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
+                                                const float* __restrict__ routed_out,
+                                                const float* __restrict__ shared_out,
+                                                const float* __restrict__ shared_gate_scalars,
+                                                const uint16_t* __restrict__ mapped_cpu_out_f16,
+                                                uint32_t has_gpu_mask,
+                                                uint32_t has_cpu_mask,
+                                                const float* __restrict__ inject,
+                                                const float* __restrict__ next_gamma,
+                                                float* __restrict__ xn_out,
+                                                const uint16_t* __restrict__ next_block_inject_bf16,
+                                                float* __restrict__ next_inject_out,
+                                                float eps) {
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kHc = 4u;
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const size_t bo_base = static_cast<size_t>(b) * kHidden;
+    const uint32_t d0 = tid * 4u;
+    const uint32_t d1 = d0 + 1024u;
+    const bool do_norm = (next_gamma != nullptr && xn_out != nullptr);
+    const bool has_gpu = (has_gpu_mask == 0xFFFFFFFFu) || (((has_gpu_mask >> b) & 1u) != 0u);
+    const bool has_cpu = (mapped_cpu_out_f16 != nullptr) &&
+                         ((has_cpu_mask == 0xFFFFFFFFu) || (((has_cpu_mask >> b) & 1u) != 0u));
+
+    pdl_wait();
+    __shared__ float smem[8];
+    __shared__ float s_inv_rms;
+    __shared__ float s_inj_w[DoInject ? 4 : 1][DoInject ? 8 : 1];
+
+    float4 v0 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d0)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 v1 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d1)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (has_cpu) {
+        const uint2 u0 = ld_cv_u2(reinterpret_cast<const uint2*>(mapped_cpu_out_f16 + bo_base + d0));
+        const uint2 u1 = ld_cv_u2(reinterpret_cast<const uint2*>(mapped_cpu_out_f16 + bo_base + d1));
+        const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.x));
+        const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&u0.y));
+        const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.x));
+        const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
+        v0.x += a0.x; v0.y += a0.y; v0.z += b0.x; v0.w += b0.y;
+        v1.x += a1.x; v1.y += a1.y; v1.z += b1.x; v1.w += b1.y;
+    }
+    const float sg = sigmoidf(shared_gate_scalars[b]);
+    const float4 s0 = *reinterpret_cast<const float4*>(shared_out + bo_base + d0);
+    const float4 s1 = *reinterpret_cast<const float4*>(shared_out + bo_base + d1);
+    const float4 bo0 = make_float4(fmaf(s0.x, sg, v0.x), fmaf(s0.y, sg, v0.y), fmaf(s0.z, sg, v0.z), fmaf(s0.w, sg, v0.w));
+    const float4 bo1 = make_float4(fmaf(s1.x, sg, v1.x), fmaf(s1.y, sg, v1.y), fmaf(s1.z, sg, v1.z), fmaf(s1.w, sg, v1.w));
+
+    float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
+
+#pragma unroll
+    for (uint32_t c = 0u; c < kHc; ++c) {
+        const float w = 2.0f * sigmoidf(inject[static_cast<size_t>(b) * kHc + c] * 0.25f);
+        const size_t r_base = (static_cast<size_t>(b) * kHc + c) * kHidden;
+        const float4 r0 = *reinterpret_cast<const float4*>(R + r_base + d0);
+        const float4 r1 = *reinterpret_cast<const float4*>(R + r_base + d1);
+        const float4 rv0 = make_float4(fmaf(bo0.x, w, r0.x), fmaf(bo0.y, w, r0.y), fmaf(bo0.z, w, r0.z), fmaf(bo0.w, w, r0.w));
+        const float4 rv1 = make_float4(fmaf(bo1.x, w, r1.x), fmaf(bo1.y, w, r1.y), fmaf(bo1.z, w, r1.z), fmaf(bo1.w, w, r1.w));
+        *reinterpret_cast<float4*>(R + r_base + d0) = rv0;
+        *reinterpret_cast<float4*>(R + r_base + d1) = rv1;
+        if (do_norm) {
+            float sum_sq = rv0.x * rv0.x + rv0.y * rv0.y + rv0.z * rv0.z + rv0.w * rv0.w +
+                           rv1.x * rv1.x + rv1.y * rv1.y + rv1.z * rv1.z + rv1.w * rv1.w;
+            sum_sq = warp_sum(sum_sq);
+            if (lane == 0u) smem[wid] = sum_sq;
+            __syncthreads();
+            if (wid == 0u) {
+                const float tot = warp_sum((lane < 8u) ? smem[lane] : 0.0f);
+                if (lane == 0u) s_inv_rms = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+            }
+            __syncthreads();
+            const float sc = s_inv_rms;
+            const size_t gamma_base = static_cast<size_t>(c) * kHidden;
+            const float4 g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
+            const float4 g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
+            const float4 y0 = make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
+            const float4 y1 = make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
+            *reinterpret_cast<float4*>(xn_out + r_base + d0) = y0;
+            *reinterpret_cast<float4*>(xn_out + r_base + d1) = y1;
+            if constexpr (DoInject) {
+                auto accum_inj = [&](uint32_t j, float& acc) {
+                    const uint16_t* wj = next_block_inject_bf16 + static_cast<size_t>(j) * 8192u + gamma_base;
+                    const uint2 raw0 = *reinterpret_cast<const uint2*>(wj + d0);
+                    const uint2 raw1 = *reinterpret_cast<const uint2*>(wj + d1);
+                    const float2 f00 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.x));
+                    const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.y));
+                    const float2 f10 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.x));
+                    const float2 f11 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.y));
+                    acc = fmaf(y0.x, f00.x, fmaf(y0.y, f00.y, fmaf(y0.z, f01.x, fmaf(y0.w, f01.y, acc))));
+                    acc = fmaf(y1.x, f10.x, fmaf(y1.y, f10.y, fmaf(y1.z, f11.x, fmaf(y1.w, f11.y, acc))));
+                };
+                accum_inj(0u, inj0);
+                accum_inj(1u, inj1);
+                accum_inj(2u, inj2);
+                accum_inj(3u, inj3);
+            }
+            __syncthreads();
+        }
+    }
+
+    if constexpr (DoInject) {
+        if (do_norm) {
+            inj0 = warp_sum(inj0);
+            inj1 = warp_sum(inj1);
+            inj2 = warp_sum(inj2);
+            inj3 = warp_sum(inj3);
+            if (lane == 0u) {
+                s_inj_w[0][wid] = inj0;
+                s_inj_w[1][wid] = inj1;
+                s_inj_w[2][wid] = inj2;
+                s_inj_w[3][wid] = inj3;
+            }
+            __syncthreads();
+            if (wid < 4u) {
+                const float tot = warp_sum((lane < 8u) ? s_inj_w[wid][lane] : 0.0f);
+                if (lane == 0u) next_inject_out[static_cast<size_t>(b) * 4u + wid] = tot;
+            }
+        }
+    } else {
+        (void) next_block_inject_bf16;
+        (void) next_inject_out;
+        (void) s_inj_w;
+    }
+    pdl_trigger();
+}
+
+// Coherent zero-copy mapped FP16 CPU partial combine (used in --profile join mode).
+__global__ void add_gated_shared_batch_f16_cpu_mapped_kernel(float* __restrict__ routed_out,
+                                                             const float* __restrict__ shared_out,
+                                                             const float* __restrict__ shared_gate_scalars,
+                                                             const uint16_t* __restrict__ mapped_cpu_out_f16,
+                                                             uint32_t has_gpu_mask,
+                                                             uint32_t has_cpu_mask,
+                                                             uint32_t hidden) {
+    const uint32_t b = blockIdx.y;
+    const bool has_gpu = (has_gpu_mask == 0xFFFFFFFFu) || (b < 32u && ((has_gpu_mask >> b) & 1u));
+    const bool has_cpu = (mapped_cpu_out_f16 != nullptr) &&
+                         ((has_cpu_mask == 0xFFFFFFFFu) || (b < 32u && ((has_cpu_mask >> b) & 1u)));
+    const float sg = sigmoidf(shared_gate_scalars[b]);
+    if ((hidden & 3u) == 0u) {
+        const uint32_t d4 = (blockIdx.x * blockDim.x + threadIdx.x) * 4u;
+        if (d4 >= hidden) return;
+        const size_t idx = static_cast<size_t>(b) * hidden + d4;
+        float4 v = has_gpu ? *reinterpret_cast<const float4*>(routed_out + idx) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (has_cpu) {
+            const uint2 u = ld_cv_u2(reinterpret_cast<const uint2*>(mapped_cpu_out_f16 + idx));
+            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+            const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+            v.x += f01.x; v.y += f01.y; v.z += f23.x; v.w += f23.y;
+        }
+        const float4 sv = *reinterpret_cast<const float4*>(shared_out + idx);
+        *reinterpret_cast<float4*>(routed_out + idx) =
+            make_float4(fmaf(sv.x, sg, v.x), fmaf(sv.y, sg, v.y), fmaf(sv.z, sg, v.z), fmaf(sv.w, sg, v.w));
+        return;
+    }
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < hidden) {
+        const size_t idx = static_cast<size_t>(b) * hidden + d;
+        float v = has_gpu ? routed_out[idx] : 0.0f;
+        if (has_cpu) v += f16_to_f32(ld_cv_u16(mapped_cpu_out_f16 + idx));
+        v += shared_out[idx] * sg;
+        routed_out[idx] = v;
+    }
+}
+
 bool hc_cluster4_supported() {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
     static int cached = -1;
@@ -3525,6 +3938,133 @@ bool quantize_f32_to_q8_16_interleaved(const float* x_dev,
     quantize_f32_to_q8_16_interleaved_kernel<<<grid, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
         x_dev, q_even_dev, q_odd_dev, bias12_dev, scales_dev, hidden);
     return check_launch("quantize_f32_to_q8_16_interleaved", err);
+}
+
+bool device_join_gpu_supported() {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cached = 0;
+        return false;
+    }
+    int major = 0, can_map = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cached = 0;
+        return false;
+    }
+    cached = (major >= 7 && can_map != 0) ? 1 : 0;
+    return cached != 0;
+}
+
+bool device_join_kick_stream(void* stream, std::string& err) {
+    const cudaError_t st = cudaStreamQuery(static_cast<cudaStream_t>(stream));
+    if (st == cudaSuccess || st == cudaErrorNotReady) return true;
+    err = std::string("device_join_kick_stream: ") + cudaGetErrorString(st);
+    return false;
+}
+
+bool moe_router_top8_q8_plan_publish(const float* router_logits_dev,
+                                     const float* mixed_dev,
+                                     const int32_t* layer_expert_to_slot_dev,
+                                     const uint8_t* cache_base_dev,
+                                     uint64_t slot_bytes,
+                                     uint32_t hidden,
+                                     uint32_t batch,
+                                     const uint8_t** out_unique_slots_dev,
+                                     uint32_t* out_unique_off_dev,
+                                     uint32_t* out_unique_cnt_dev,
+                                     uint32_t* out_pair_tok_dev,
+                                     float* out_pair_w_dev,
+                                     uint32_t* out_num_unique_hits_dev,
+                                     int32_t* mapped_router_ids_dev,
+                                     float* mapped_router_weights_dev,
+                                     int8_t* mapped_q8_even_dev,
+                                     int8_t* mapped_q8_odd_dev,
+                                     int32_t* mapped_q8_bias12_dev,
+                                     float* mapped_q8_scales_dev,
+                                     uint32_t* mapped_gpu_router_seq_dev,
+                                     uint32_t* mapped_gpu_q8_done_dev,
+                                     uint32_t publish_seq,
+                                     void* stream,
+                                     std::string& err) {
+    if (batch == 0u) return true;
+    if (batch > 8u || hidden != 2048u) {
+        err = "moe_router_top8_q8_plan_publish requires 1 <= batch <= 8 and hidden == 2048";
+        return false;
+    }
+    return pdl_launch("moe_router_top8_q8_plan_publish", err,
+                      moe_router_top8_q8_plan_publish_kernel,
+                      dim3(1u + batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      router_logits_dev, mixed_dev, layer_expert_to_slot_dev, cache_base_dev, slot_bytes,
+                      batch, out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
+                      out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
+                      mapped_router_ids_dev, mapped_router_weights_dev,
+                      mapped_q8_even_dev, mapped_q8_odd_dev, mapped_q8_bias12_dev, mapped_q8_scales_dev,
+                      mapped_gpu_router_seq_dev, mapped_gpu_q8_done_dev, publish_seq);
+}
+
+bool moe_combine_mapped_post_residual_rmsnorm(float* R_dev,
+                                              const float* routed_out_dev,
+                                              const float* shared_out_dev,
+                                              const float* shared_gate_scalars_dev,
+                                              const uint16_t* mapped_cpu_out_f16_dev,
+                                              uint32_t has_gpu_mask,
+                                              uint32_t has_cpu_mask,
+                                              const float* inject_dev,
+                                              const float* next_gamma_dev,
+                                              float* xn_out_dev,
+                                              uint32_t hidden,
+                                              uint32_t hc,
+                                              float eps,
+                                              uint32_t batch,
+                                              void* stream,
+                                              std::string& err,
+                                              const uint16_t* next_block_inject_bf16_dev,
+                                              float* next_inject_out_dev) {
+    if (batch == 0u) return true;
+    if (hidden != 2048u || hc != 4u) {
+        err = "moe_combine_mapped_post_residual_rmsnorm requires hidden == 2048 and hc == 4";
+        return false;
+    }
+    const bool do_inject = (next_gamma_dev != nullptr && xn_out_dev != nullptr &&
+                            next_block_inject_bf16_dev != nullptr && next_inject_out_dev != nullptr);
+    if (do_inject) {
+        return pdl_launch("moe_combine_mapped_post_residual_rmsnorm_inject", err,
+                          moe_combine_mapped_post_residual_rmsnorm_kernel<true>,
+                          dim3(batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                          R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev,
+                          mapped_cpu_out_f16_dev, has_gpu_mask, has_cpu_mask, inject_dev,
+                          next_gamma_dev, xn_out_dev, next_block_inject_bf16_dev, next_inject_out_dev, eps);
+    }
+    return pdl_launch("moe_combine_mapped_post_residual_rmsnorm", err,
+                      moe_combine_mapped_post_residual_rmsnorm_kernel<false>,
+                      dim3(batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev,
+                      mapped_cpu_out_f16_dev, has_gpu_mask, has_cpu_mask, inject_dev,
+                      next_gamma_dev, xn_out_dev, nullptr, nullptr, eps);
+}
+
+bool add_gated_shared_batch_f16_cpu_mapped(float* routed_out_dev,
+                                           const float* shared_out_dev,
+                                           const float* shared_gate_scalars_dev,
+                                           const uint16_t* mapped_cpu_out_f16_dev,
+                                           uint32_t has_gpu_mask,
+                                           uint32_t has_cpu_mask,
+                                           uint32_t hidden,
+                                           uint32_t batch,
+                                           void* stream,
+                                           std::string& err) {
+    if (batch == 0u) return true;
+    const uint32_t n = ((hidden & 3u) == 0u) ? (hidden >> 2) : hidden;
+    add_gated_shared_batch_f16_cpu_mapped_kernel<<<dim3((n + 255u) / 256u, batch), 256u, 0,
+                                                   static_cast<cudaStream_t>(stream)>>>(
+        routed_out_dev, shared_out_dev, shared_gate_scalars_dev, mapped_cpu_out_f16_dev,
+        has_gpu_mask, has_cpu_mask, hidden);
+    return check_launch("add_gated_shared_batch_f16_cpu_mapped", err);
 }
 
 }  // namespace extensa::models::qwen4_moe::kernels

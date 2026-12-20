@@ -1152,7 +1152,105 @@ private:
 
     // Reusable host logits buffer (only used when temperature > 0)
     std::vector<float> h_logits_;
+
+    // Wave 3B q4x-join: Zero-VRAM GPU-mapped pinned host arena for direct router+Q8 publication
+    // and zero-copy mapped FP16 CPU partial return (eliminates 40x cross-stream Q8 syncs,
+    // 80x D2H DMAs, 40x ev_router_ syncs, and 40x CPU->GPU H2D DMAs while preserving pcie_split!).
+    struct alignas(128) DeviceJoinSlot {
+        int32_t router_ids[64];         // [8, 8] (256 B)
+        float router_weights[64];       // [8, 8] (256 B)
+        int8_t q8_even[8 * 1024];       // [8, 128, 8] (8192 B)
+        int8_t q8_odd[8 * 1024];        // [8, 128, 8] (8192 B)
+        int32_t q8_bias12[8 * 128];     // [8, 128] (4096 B)
+        float q8_scales[8 * 128];       // [8, 128] (4096 B)
+        uint16_t cpu_out_f16[8 * 2048]; // [8, 2048] FP16 CPU partial return (32768 B)
+        alignas(64) uint32_t gpu_router_seq;
+        alignas(64) uint32_t gpu_q8_done;
+    };
+    struct alignas(128) DeviceJoinArena {
+        DeviceJoinSlot slots[2];
+    };
+    struct DeviceJoinState {
+        DeviceJoinArena* h_arena{nullptr};
+        DeviceJoinArena* d_arena{nullptr};
+        uint32_t slot_seq[2]{0u, 0u};
+        uint32_t slot_q8_target[2]{0u, 0u};
+        bool init_failed{false};
+
+        ~DeviceJoinState() {
+            if (h_arena != nullptr) {
+                cuda_free_pinned_small(h_arena);
+                h_arena = nullptr;
+                d_arena = nullptr;
+            }
+        }
+    };
+    DeviceJoinState device_join_{};
+    bool ensure_device_join_arena(std::string& err);
 };
+
+// Wave 3B q4x-join device publication & zero-copy mapped combine kernels (implemented in src/models/qwen4_moe/ops_hc_ple.cu).
+namespace kernels {
+
+bool device_join_gpu_supported();
+bool device_join_kick_stream(void* stream, std::string& err);
+
+bool moe_router_top8_q8_plan_publish(const float* router_logits_dev,
+                                     const float* mixed_dev,
+                                     const int32_t* layer_expert_to_slot_dev,
+                                     const uint8_t* cache_base_dev,
+                                     uint64_t slot_bytes,
+                                     uint32_t hidden,
+                                     uint32_t batch,
+                                     const uint8_t** out_unique_slots_dev,
+                                     uint32_t* out_unique_off_dev,
+                                     uint32_t* out_unique_cnt_dev,
+                                     uint32_t* out_pair_tok_dev,
+                                     float* out_pair_w_dev,
+                                     uint32_t* out_num_unique_hits_dev,
+                                     int32_t* mapped_router_ids_dev,
+                                     float* mapped_router_weights_dev,
+                                     int8_t* mapped_q8_even_dev,
+                                     int8_t* mapped_q8_odd_dev,
+                                     int32_t* mapped_q8_bias12_dev,
+                                     float* mapped_q8_scales_dev,
+                                     uint32_t* mapped_gpu_router_seq_dev,
+                                     uint32_t* mapped_gpu_q8_done_dev,
+                                     uint32_t publish_seq,
+                                     void* stream,
+                                     std::string& err);
+
+bool moe_combine_mapped_post_residual_rmsnorm(float* R_dev,
+                                              const float* routed_out_dev,
+                                              const float* shared_out_dev,
+                                              const float* shared_gate_scalars_dev,
+                                              const uint16_t* mapped_cpu_out_f16_dev,
+                                              uint32_t has_gpu_mask,
+                                              uint32_t has_cpu_mask,
+                                              const float* inject_dev,
+                                              const float* next_gamma_dev,
+                                              float* xn_out_dev,
+                                              uint32_t hidden,
+                                              uint32_t hc,
+                                              float eps,
+                                              uint32_t batch,
+                                              void* stream,
+                                              std::string& err,
+                                              const uint16_t* next_block_inject_bf16_dev = nullptr,
+                                              float* next_inject_out_dev = nullptr);
+
+bool add_gated_shared_batch_f16_cpu_mapped(float* routed_out_dev,
+                                           const float* shared_out_dev,
+                                           const float* shared_gate_scalars_dev,
+                                           const uint16_t* mapped_cpu_out_f16_dev,
+                                           uint32_t has_gpu_mask,
+                                           uint32_t has_cpu_mask,
+                                           uint32_t hidden,
+                                           uint32_t batch,
+                                           void* stream,
+                                           std::string& err);
+
+}  // namespace kernels
 
 }  // namespace extensa::models::qwen4_moe
 
