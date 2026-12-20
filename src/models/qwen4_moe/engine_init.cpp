@@ -850,6 +850,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     ple_cache_layout_ = compute_ple_cache_layout(req_ple_mb);
     ple_cache_tags_.assign(ple_cache_layout_.entries, UINT64_MAX);
     ple_cache_data_.resize(static_cast<size_t>(ple_cache_layout_.entries) * S::kPleRowDim);
+#ifndef _WIN32
+    decode_ple_.reset();
+    if (const char* early = std::getenv("EXTENSA_PLE_EARLY_SUBMIT"); early && std::atoi(early) != 0) {
+        decode_ple_ = std::make_unique<DecodePleBatch>();
+    }
+#endif
 
     // 7. Initialize Vision config metadata (0 VRAM / 0 weight RAM until first image is processed)
     if (!w_->model_dir.empty()) {

@@ -3359,6 +3359,53 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 
     // A. Happy path with configured env timeout
     compat::set_env("EXTENSA_IOURING_TIMEOUT_MS", "5000");
+    // Compare split reads with both the synchronous API and the original file.
+    for (const bool direct : {false, true}) {
+        std::vector<IoReadReq> reqs;
+        std::vector<std::vector<uint8_t>> bufs;
+        build_requests(reqs, bufs);
+        IoUringStore io;
+        EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, direct, err), err.c_str());
+        EXTENSA_ASSERT_MSG(io.read_batch(reqs.data(), reqs.size(), err), err.c_str());
+        verify_buffers(reqs, bufs);
+        const auto expected = bufs;
+        auto check_split = [&](size_t count) {
+            for (size_t i = 0; i < count; ++i) std::fill(bufs[i].begin(), bufs[i].end(), 0xA5u);
+            EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), count, err), err.c_str());
+            EXTENSA_ASSERT_MSG(io.wait_batch(err), err.c_str());
+            EXTENSA_ASSERT(bufs == expected);
+        };
+        check_split(0);
+        check_split(1);
+        check_split(16);
+        check_split(reqs.size());
+        EXTENSA_ASSERT(!io.used_pread_fallback());
+#ifndef _WIN32
+        // A second submission must not stomp the outstanding batch's slots.
+        EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
+        EXTENSA_ASSERT(!io.submit_batch(reqs.data(), 1, err));
+        EXTENSA_ASSERT_MSG(io.wait_batch(err), err.c_str());
+        EXTENSA_ASSERT(bufs == expected);
+
+        // An EOF failure must still drain all other CQEs before slot reuse.
+        const auto saved = reqs[0].file_offset;
+        reqs[0].file_offset = kFileBytes;
+        EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
+        EXTENSA_ASSERT(!io.wait_batch(err));
+        reqs[0].file_offset = saved;
+        check_split(16);
+        EXTENSA_ASSERT(!io.used_pread_fallback());
+#endif
+        EXTENSA_ASSERT_MSG(io.submit_batch(reqs.data(), 16, err), err.c_str());
+        io.close();  // Simulate abandoning a round before reaching the PLE layer.
+        EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, direct, err), err.c_str());
+        check_split(16);
+        io.set_timeout_ms(0);
+        check_split(16);
+        check_split(1);
+        EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
+    }
+    std::printf("[PASS] iouring_split_batch (buffered, direct, fallback and cleanup)\n");
     {
         IoUringStore io;
         EXTENSA_ASSERT_MSG(io.init({tmp_path}, 16, /*use_direct_io=*/false, err), err.c_str());
@@ -3412,16 +3459,23 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         EXTENSA_ASSERT(::pipe(pfd) == 0);
         const std::string fd_path = "/proc/self/fd/" + std::to_string(pfd[0]);
         IoUringStore io;
-        if (io.init({fd_path}, 16, /*use_direct_io=*/false, err)) {
+        if (io.init({fd_path, tmp_path}, 16, /*use_direct_io=*/false, err)) {
             uint8_t dst[16]{};
-            IoReadReq req{0u, 0u, 16u, dst};
+            uint8_t file_dst[16]{};
+            IoReadReq mixed[] = {{0u, 0u, 16u, dst}, {1u, 13u, 16u, file_dst}};
             const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = io.read_batch(&req, 1, err);
+            EXTENSA_ASSERT_MSG(io.submit_batch(mixed, 2, err), err.c_str());
+            const bool ok = io.wait_batch(err);
             const double elapsed_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             EXTENSA_ASSERT(!ok);  // pipe pread returns ESPIPE after timeout
             EXTENSA_ASSERT(io.used_pread_fallback() && io.pread_fallback_events() == 1u);
             EXTENSA_ASSERT(elapsed_ms >= 30.0 && elapsed_ms < 2000.0);
+            EXTENSA_ASSERT(std::memcmp(file_dst, ref.data() + 13, sizeof(file_dst)) == 0);
+            mixed[1].file_offset = 17;
+            EXTENSA_ASSERT_MSG(io.submit_batch(mixed + 1, 1, err), err.c_str());
+            EXTENSA_ASSERT_MSG(io.wait_batch(err), err.c_str());
+            EXTENSA_ASSERT(std::memcmp(file_dst, ref.data() + 17, sizeof(file_dst)) == 0);
         }
         ::close(pfd[0]);
         ::close(pfd[1]);

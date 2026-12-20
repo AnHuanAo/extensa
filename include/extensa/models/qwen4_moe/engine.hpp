@@ -607,6 +607,8 @@ private:
                                     uint32_t n_tok,
                                     uint8_t* dst_fp8,
                                     std::string& err);
+    bool submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8_t* dst, std::string& err);
+    bool finish_decode_ple(uint8_t* dst, std::string& err);
     bool run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready = false);
     bool run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready = false,
                                    uint16_t* mixed_f16_out = nullptr, bool inject_ready = false);
@@ -1118,6 +1120,18 @@ private:
     PleCacheLayout ple_cache_layout_{};
     std::vector<uint64_t> ple_cache_tags_;
     std::vector<uint8_t> ple_cache_data_;
+    // One decode round. Each coalesced row adds at most a page gap plus its bytes.
+    struct DecodePleBatch {
+        static constexpr size_t kRows = kMaxVerifyWindow * Qwen4A3BShape::kPleNumHeads;
+        uint32_t positions[kRows];
+        uint64_t rows[kRows];
+        size_t offsets[kRows];
+        IoReadReq reads[kRows];
+        uint8_t data[kRows * (4096 + Qwen4A3BShape::kPleRowDim)];
+        size_t misses;
+        size_t count;
+    };
+    std::unique_ptr<DecodePleBatch> decode_ple_;
     std::vector<uint8_t> ple_mega_buf_;
 
     // Reusable host logits buffer (only used when temperature > 0)

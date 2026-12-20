@@ -37,6 +37,12 @@ public:
     // On io_uring CQE timeout (-ETIME), tears down the stalled ring and completes remaining requests via pread().
     bool read_batch(const IoReadReq* reqs, size_t count, std::string& err);
 
+    // One outstanding batch per store. Keep requests and destinations alive and
+    // untouched through wait_batch() (or close()). IOCP, pread and batches larger
+    // than one ring complete synchronously. Waiting on an idle store succeeds.
+    bool submit_batch(const IoReadReq* reqs, size_t count, std::string& err);
+    bool wait_batch(std::string& err);
+
     static constexpr uint32_t kDefaultTimeoutMs = 10000u;
     void set_timeout_ms(uint32_t timeout_ms) { timeout_ms_ = timeout_ms; }
     uint32_t timeout_ms() const { return timeout_ms_; }
@@ -71,8 +77,12 @@ private:
     struct MtPool;
     bool ensure_mt_pool(std::string& err);
     bool read_batch_mt(const IoReadReq* reqs, size_t count, std::string& err);
+    void cancel_and_drain(size_t submitted, size_t done);
+    void fallback_to_sync();
 
     io_uring* ring_{nullptr};
+    const IoReadReq* active_reqs_{nullptr};
+    size_t active_count_{0};
     std::vector<int> fds_;
     std::vector<Pending> pending_;
     std::unique_ptr<MtPool> mt_pool_;
