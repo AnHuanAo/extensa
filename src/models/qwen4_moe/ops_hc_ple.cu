@@ -3104,8 +3104,10 @@ moe_router_top8_q8_plan_publish_kernel(const float* __restrict__ router_logits,
 }
 
 // 1 CTA (256 threads) per token b: reads routed_out, shared_out, and mapped FP16 cpu_out ONCE
-// (4x less PCIe read traffic: 32 KB vs 128 KB!), then updates all 4 HC residual streams R[b, 0..3]
-// and computes bit-exact next per-stream RMSNorm xn_out[b, 0..3] in registers.
+// (4x less PCIe read traffic: 32 KB vs 128 KB!), updates all 4 HC residual streams R[b, 0..3],
+// computes bit-exact next per-stream RMSNorm xn_out[b, 0..3] in registers, and (when DoInject=true)
+// fuses next layer's attn_hc.block_inject [4, 8192] dot product directly from registers with 0 DSMEM!
+template <bool DoInject>
 __global__ void __launch_bounds__(256, 4)
 moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 const float* __restrict__ routed_out,
@@ -3117,6 +3119,8 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 const float* __restrict__ inject,
                                                 const float* __restrict__ next_gamma,
                                                 float* __restrict__ xn_out,
+                                                const uint16_t* __restrict__ next_block_inject_bf16,
+                                                float* __restrict__ next_inject_out,
                                                 float eps) {
     constexpr uint32_t kHidden = 2048u;
     constexpr uint32_t kHc = 4u;
@@ -3135,6 +3139,7 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
     pdl_wait();
     __shared__ float smem[8];
     __shared__ float s_inv_rms;
+    __shared__ float s_inj_w[DoInject ? 4 : 1][DoInject ? 8 : 1];
 
     float4 v0 = has_gpu ? *reinterpret_cast<const float4*>(routed_out + bo_base + d0)
                         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3155,6 +3160,8 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
     const float4 s1 = *reinterpret_cast<const float4*>(shared_out + bo_base + d1);
     const float4 bo0 = make_float4(fmaf(s0.x, sg, v0.x), fmaf(s0.y, sg, v0.y), fmaf(s0.z, sg, v0.z), fmaf(s0.w, sg, v0.w));
     const float4 bo1 = make_float4(fmaf(s1.x, sg, v1.x), fmaf(s1.y, sg, v1.y), fmaf(s1.z, sg, v1.z), fmaf(s1.w, sg, v1.w));
+
+    float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
 
 #pragma unroll
     for (uint32_t c = 0u; c < kHc; ++c) {
@@ -3181,12 +3188,53 @@ moe_combine_mapped_post_residual_rmsnorm_kernel(float* __restrict__ R,
             const size_t gamma_base = static_cast<size_t>(c) * kHidden;
             const float4 g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
             const float4 g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
-            *reinterpret_cast<float4*>(xn_out + r_base + d0) =
-                make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
-            *reinterpret_cast<float4*>(xn_out + r_base + d1) =
-                make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
+            const float4 y0 = make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
+            const float4 y1 = make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
+            *reinterpret_cast<float4*>(xn_out + r_base + d0) = y0;
+            *reinterpret_cast<float4*>(xn_out + r_base + d1) = y1;
+            if constexpr (DoInject) {
+                auto accum_inj = [&](uint32_t j, float& acc) {
+                    const uint16_t* wj = next_block_inject_bf16 + static_cast<size_t>(j) * 8192u + gamma_base;
+                    const uint2 raw0 = *reinterpret_cast<const uint2*>(wj + d0);
+                    const uint2 raw1 = *reinterpret_cast<const uint2*>(wj + d1);
+                    const float2 f00 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.x));
+                    const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.y));
+                    const float2 f10 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.x));
+                    const float2 f11 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.y));
+                    acc = fmaf(y0.x, f00.x, fmaf(y0.y, f00.y, fmaf(y0.z, f01.x, fmaf(y0.w, f01.y, acc))));
+                    acc = fmaf(y1.x, f10.x, fmaf(y1.y, f10.y, fmaf(y1.z, f11.x, fmaf(y1.w, f11.y, acc))));
+                };
+                accum_inj(0u, inj0);
+                accum_inj(1u, inj1);
+                accum_inj(2u, inj2);
+                accum_inj(3u, inj3);
+            }
             __syncthreads();
         }
+    }
+
+    if constexpr (DoInject) {
+        if (do_norm) {
+            inj0 = warp_sum(inj0);
+            inj1 = warp_sum(inj1);
+            inj2 = warp_sum(inj2);
+            inj3 = warp_sum(inj3);
+            if (lane == 0u) {
+                s_inj_w[0][wid] = inj0;
+                s_inj_w[1][wid] = inj1;
+                s_inj_w[2][wid] = inj2;
+                s_inj_w[3][wid] = inj3;
+            }
+            __syncthreads();
+            if (wid < 4u) {
+                const float tot = warp_sum((lane < 8u) ? s_inj_w[wid][lane] : 0.0f);
+                if (lane == 0u) next_inject_out[static_cast<size_t>(b) * 4u + wid] = tot;
+            }
+        }
+    } else {
+        (void) next_block_inject_bf16;
+        (void) next_inject_out;
+        (void) s_inj_w;
     }
     pdl_trigger();
 }
@@ -3974,18 +4022,30 @@ bool moe_combine_mapped_post_residual_rmsnorm(float* R_dev,
                                               float eps,
                                               uint32_t batch,
                                               void* stream,
-                                              std::string& err) {
+                                              std::string& err,
+                                              const uint16_t* next_block_inject_bf16_dev,
+                                              float* next_inject_out_dev) {
     if (batch == 0u) return true;
     if (hidden != 2048u || hc != 4u) {
         err = "moe_combine_mapped_post_residual_rmsnorm requires hidden == 2048 and hc == 4";
         return false;
     }
+    const bool do_inject = (next_gamma_dev != nullptr && xn_out_dev != nullptr &&
+                            next_block_inject_bf16_dev != nullptr && next_inject_out_dev != nullptr);
+    if (do_inject) {
+        return pdl_launch("moe_combine_mapped_post_residual_rmsnorm_inject", err,
+                          moe_combine_mapped_post_residual_rmsnorm_kernel<true>,
+                          dim3(batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                          R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev,
+                          mapped_cpu_out_f16_dev, has_gpu_mask, has_cpu_mask, inject_dev,
+                          next_gamma_dev, xn_out_dev, next_block_inject_bf16_dev, next_inject_out_dev, eps);
+    }
     return pdl_launch("moe_combine_mapped_post_residual_rmsnorm", err,
-                      moe_combine_mapped_post_residual_rmsnorm_kernel,
+                      moe_combine_mapped_post_residual_rmsnorm_kernel<false>,
                       dim3(batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev,
                       mapped_cpu_out_f16_dev, has_gpu_mask, has_cpu_mask, inject_dev,
-                      next_gamma_dev, xn_out_dev, eps);
+                      next_gamma_dev, xn_out_dev, nullptr, nullptr, eps);
 }
 
 bool add_gated_shared_batch_f16_cpu_mapped(float* routed_out_dev,

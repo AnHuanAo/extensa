@@ -1235,7 +1235,9 @@ bool moe_combine_mapped_post_residual_rmsnorm(float* R_dev,
                                               float eps,
                                               uint32_t batch,
                                               void* stream,
-                                              std::string& err);
+                                              std::string& err,
+                                              const uint16_t* next_block_inject_bf16_dev = nullptr,
+                                              float* next_inject_out_dev = nullptr);
 
 bool add_gated_shared_batch_f16_cpu_mapped(float* routed_out_dev,
                                            const float* shared_out_dev,
