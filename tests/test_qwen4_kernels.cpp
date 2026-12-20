@@ -2316,6 +2316,91 @@ void test_stage3_serial_gpu_kernels() {
                     B, R, K, max_vdiff);
     }
 
+    // 2b. Two-stage pipelined persistent top-K (EXTENSA_LMHEAD_TOPK_PIPE): Pipe=1 bit-exact vs Pipe=0 for
+    //     B=1..8 x K={1,16,40,64} on Q6_32 AND bit-plane layouts (R = 3 full 104-CTA steps + ragged 37-row tail).
+    {
+        const uint32_t R = 104u * 16u * 3u + 37u, C = 2048u, MAX_B = 8u, MAX_K = 64u;
+        const uint32_t kKs[4] = {1u, 16u, 40u, 64u};
+        std::vector<uint16_t> h_w(static_cast<size_t>(R) * C);
+        std::vector<float> h_x(static_cast<size_t>(MAX_B) * C);
+        for (auto& v : h_w) v = f32_to_bf16(nd(rng));
+        for (auto& v : h_x) v = nd(rng);
+
+        VramArena arena;
+        EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+        auto* d_w_bf16 = static_cast<uint16_t*>(arena.alloc(static_cast<uint64_t>(R) * C * 2ull, 256));
+        auto* d_x = static_cast<float*>(arena.alloc(static_cast<uint64_t>(MAX_B) * C * 4ull, 256));
+        auto* d_scratch = arena.alloc(1ull << 20, 256);
+        auto* d_ids = static_cast<int32_t*>(arena.alloc(MAX_B * MAX_K * 4ull, 256));
+        auto* d_vals = static_cast<float*>(arena.alloc(MAX_B * MAX_K * 4ull, 256));
+        ops::Q6Matrix q6{};
+        q6.rows = R;
+        q6.cols = C;
+        q6.blocks = static_cast<uint8_t*>(arena.alloc(static_cast<uint64_t>(R) * (C >> 10) * 800ull, 256));
+        q6.row_scales = static_cast<float*>(arena.alloc(R * 4ull, 256));
+        EXTENSA_ASSERT(d_w_bf16 && d_x && d_scratch && d_ids && d_vals && q6.blocks && q6.row_scales);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_w_bf16, h_w.data(), static_cast<uint64_t>(R) * C * 2ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), static_cast<uint64_t>(MAX_B) * C * 4ull, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_w_bf16, q6.blocks, q6.row_scales, R, C, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+        auto run_topk = [&](int pipe, uint32_t B, uint32_t K, std::vector<int32_t>& ids, std::vector<float>& vals) {
+            ops::lmhead_topk_pipe_set_override(pipe);
+            EXTENSA_ASSERT_MSG(ops::gemv_q6_lmhead_topk_batch(q6, d_x, B, K, d_scratch, d_ids, d_vals, nullptr, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            ids.assign(static_cast<size_t>(B) * K, -1);
+            vals.assign(static_cast<size_t>(B) * K, 0.0f);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(ids.data(), d_ids, ids.size() * sizeof(int32_t), err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(vals.data(), d_vals, vals.size() * sizeof(float), err), err.c_str());
+        };
+
+        // Pass 0: Q6_32 layout (gemv_q6_lmhead_topk_persistent_kernel); pass 1: bit-plane layout
+        // (gemv_q6_bp_lmhead_topk_persistent_kernel), checked against the pass-0 results.
+        std::vector<std::vector<int32_t>> ref_ids(MAX_B * 4u);
+        std::vector<std::vector<float>> ref_vals(MAX_B * 4u);
+        uint32_t checks = 0u;
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            if (pass == 1u) {
+                EXTENSA_ASSERT_MSG(ops::q6_repack_bitplane_inplace(q6, nullptr, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+                EXTENSA_ASSERT(ops::q6_is_bitplane(q6));
+            }
+            for (uint32_t B = 1u; B <= MAX_B; ++B) {
+                for (uint32_t ki = 0u; ki < 4u; ++ki) {
+                    const uint32_t K = kKs[ki];
+                    std::vector<int32_t> ids0, ids1;
+                    std::vector<float> vals0, vals1;
+                    run_topk(0, B, K, ids0, vals0);
+                    run_topk(1, B, K, ids1, vals1);
+                    EXTENSA_ASSERT_MSG(ids0 == ids1, "pipelined lm_head top-K IDs mismatch vs Pipe=0");
+                    EXTENSA_ASSERT_MSG(std::memcmp(vals0.data(), vals1.data(), vals0.size() * sizeof(float)) == 0,
+                                       "pipelined lm_head top-K values not bit-exact vs Pipe=0");
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        for (uint32_t k = 1u; k < K; ++k) {
+                            EXTENSA_ASSERT(vals1[b * K + k - 1u] >= vals1[b * K + k]);
+                        }
+                    }
+                    const size_t slot = static_cast<size_t>(B - 1u) * 4u + ki;
+                    if (pass == 0u) {
+                        ref_ids[slot] = ids1;
+                        ref_vals[slot] = vals1;
+                    } else {
+                        EXTENSA_ASSERT_MSG(ids1 == ref_ids[slot], "bit-plane pipelined top-K IDs mismatch vs Q6_32");
+                        EXTENSA_ASSERT_MSG(std::memcmp(vals1.data(), ref_vals[slot].data(),
+                                                       vals1.size() * sizeof(float)) == 0,
+                                           "bit-plane pipelined top-K values not bit-exact vs Q6_32");
+                    }
+                    ++checks;
+                }
+            }
+        }
+        ops::lmhead_topk_pipe_set_override(-1);
+        ops::q6_unregister_bitplane(q6.blocks);
+        std::printf("[PASS] stage3_q6_lmhead_topk_pipe_parity (R=%u, %u B x K cases, Q6_32 + bit-plane, 100%% bit-exact)\n",
+                    R, checks);
+    }
+
     // 3. GDN 4-CTA/head, QSA Split-KV=2 + exp2f, and DFlash2 RoPE LUT + SWA Split-KV=2 parity
     {
         VramArena arena;

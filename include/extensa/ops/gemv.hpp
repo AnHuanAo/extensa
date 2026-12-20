@@ -155,6 +155,10 @@ void q6_fuse_inputs_set_override(int mode);
 bool pdl_v2_enabled();
 void pdl_v2_set_override(int mode);
 
+// Two-stage register-pipelined persistent T>0 lm_head top-K (default ON; EXTENSA_LMHEAD_TOPK_PIPE=0 disables).
+bool lmhead_topk_pipe_enabled();
+void lmhead_topk_pipe_set_override(int mode);
+
 // Scratch bytes required for bit-exact screened Q6_32 lm_head argmax (chunked at min(max_batch, 8)).
 uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows,
                                              uint32_t cols,
