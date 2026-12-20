@@ -208,6 +208,19 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
 - **Root Cause:** Under stochastic `T=0.7` rejection sampling, perturbing draft logits/tail masks changes the random trajectory and slightly degrades mean `AL` across diverse prompts compared to `v0.7.3`'s tuned `0.60 / 0.90` shaping. Also beware evaluating stochastic spec levers on 1–2 single-prompt runs because rejection-history trajectory drift creates `±10 tok/s` variance.
 - **Rule:** Keep `EXTENSA_ONLINE_SPEC_BIAS=0`, `EXTENSA_MOE_TAIL_MASK=0`, and `EXTENSA_DF2_SLOT_SHAPING=0` (opt-in) by default; always gate stochastic spec levers across >= 6 prompts AND verify `ms/round` on deterministic `T=0`.
 
+## 29. Persistent / Split-U2 Rewrites of `stream8` NVFP4 Decode MoE (`gemv_moe_nvfp4_decode.cu`)
+
+- **Idea:** Replace `v1` non-persistent `stream8` decode MoE kernels (`gate_up` + `down`) with persistent 156/208-CTA pipelined `gate_up`, SMEM scale preloading, `SplitU2` 2-way `atomicAdd` `down` (98.5% wave efficiency at 48 regs), and dropping `L1::no_allocate.L2::256B` (`swarm/moe-kernel` rounds 1–3: `1976da2`, `2b6aed7`, `95bbf44`).
+- **Observed Result:** All 3 rounds passed 100% GPU parity and `KLD=0.015805` with 0 spills, but regressed live 35B `T=0.0` `A/B/B/A` `decode_round_ms`: Round 1 `+0.075 ms/r`, Round 2 `+1.207 ms/r`, Round 3 `+0.252 ms/r`.
+- **Root Cause:** `v1` `stream8` `gpu_arm` (`~4.11 ms/r` for ~1,243 MB = ~302 GB/s) is already saturated at **~94%** of RTX 5060 Laptop's ~320.4 GB/s empirical GDDR7 roof. Dropping `LDG.E.NA.LTC256B.128.CONSTANT` thrashes L1-resident activations (`+1.21 ms/r`), dropping occupancy `8 -> 6 CTAs/SM` hurts latency hiding, and `SplitU2` 2-way global `atomicAdd` outweighs wave-3 tail savings.
+- **Rule:** Do not rewrite `v1` `stream8` GPU MoE kernels on RTX 5060; always compute `bytes / stage_ms` against the ~320 GB/s roof before dispatching CUDA kernel work.
+
+## 30. Combined `gemv_q6.cu` Register Pipeline + `cpu_nvfp4` Tail-Expert Partition (`swarm/q6-cpu @ 2c326dd`)
+
+- **Idea:** Eliminate all 18 `gemv_q6.cu` register spills (`8-16 B` stack -> `0 B`), add 2-stage K-loop pipelining + 5-wave GDN `in_a+in_b` pack (`784 -> 776` CTAs) + double-buffered `hc_up`, paired with tail-expert E-core partitioning + 8B `vmovq` SC6 loads in `cpu_nvfp4.cpp`.
+- **Observed Result:** Passed 100% GPU parity and `KLD=0.015805`; `--profile` Q6 stages ticked down slightly (`gdn 2.92 -> 2.86`, `qsa 0.95 -> 0.93`, `hc 2.10 -> 2.09`) and `verify_miss_cpu_ms` improved **`-0.155 ms/r`** on 3/3 clean pairs (`4.270 -> 4.135`), but net `T=0.0` `decode_round_ms` missed the gate (`+0.093 ms/r` med; `chat_6prompt.json` `+0.14 ms/r` mean).
+- **Rule:** Do not merge the combined `q6-cpu` bundle as-is; if revisiting later, isolate only the `cpu_nvfp4.cpp` tail-expert E-core partition and gate it solo via `opt_loop.py --fast-screen`.
+
 ---
 
 ## Retired environment switches
