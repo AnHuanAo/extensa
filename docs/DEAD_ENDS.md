@@ -221,6 +221,34 @@ A permanent graveyard of optimization ideas that look appealing on paper (or wor
 - **Observed Result:** Passed 100% GPU parity and `KLD=0.015805`; `--profile` Q6 stages ticked down slightly (`gdn 2.92 -> 2.86`, `qsa 0.95 -> 0.93`, `hc 2.10 -> 2.09`) and `verify_miss_cpu_ms` improved **`-0.155 ms/r`** on 3/3 clean pairs (`4.270 -> 4.135`), but net `T=0.0` `decode_round_ms` missed the gate (`+0.093 ms/r` med; `chat_6prompt.json` `+0.14 ms/r` mean).
 - **Rule:** Do not merge the combined `q6-cpu` bundle as-is; if revisiting later, isolate only the `cpu_nvfp4.cpp` tail-expert E-core partition and gate it solo via `opt_loop.py --fast-screen`.
 
+## 31. Full `hc.down+hc.up` NVFP4, 64-CTA Cooperative Single-Launch HC, and Non-Cluster Inject (`swarm/w3d-hc-assault @ 028b20e, ba8a27c`)
+
+- **Idea:** (a) Quantize both `hc.down` and `hc.up` to NVFP4 across all 81 HC sites; (b) fuse `hc_down + silu + hc_up + mixed_f16` into a 64-CTA cooperative `cg::this_grid().sync()` single launch (`-79` launches/r); (c) replace 32-CTA cluster `gr_post_residual_rmsnorm_inject` with an 8-CTA non-cluster kernel.
+- **Observed Result:** (a) Full `hc.down+hc.up` NVFP4 failed KLD (**`KLD = 0.027181 > 0.025`**, `top1 = 89.19%`), whereas `hc_up_nvfp4` alone passed cleanly (**`KLD = 0.023661`**, `top1 = 90.54%`, `+43` VRAM slots, `-0.26 ms/r` `hc` when paired with 2-stage pipelined NVFP4 `hc_up` + fused `mixed_f16` + early PDL); (b) cooperative single-launch HC regressed **`+0.16 ms/r`** on `verify_hc_ms` (`2.12 -> 2.28 ms/r`); (c) non-cluster inject regressed **`+0.15 ms/r`** (`2.12 -> 2.27 ms/r`), combined `fast_screen` `+0.652 ms/r`.
+- **Root Cause:** `hc.down` is more quantization-sensitive than `hc.up` across 81 cumulative residual sites; `cg::this_grid().sync()` at 64 CTAs loses predecessor PDL overlap and double-buffering vs multi-launch PDL; cluster DSM/bandwidth in 32-CTA inject beats 8-CTA non-cluster.
+- **Rule:** Keep `hc.down` on `Q6_32` (`hc_up_nvfp4` default only on `sm_80+` with `vram_reclaim`), keep multi-launch PDL HC, and keep cluster `gr_post_residual_rmsnorm_inject`.
+
+## 32. Standalone E-Core Tail Partition (`2471f08`) & Lowering `decode_pcie_min_cnt_` `4 -> 2` (`e824705`)
+
+- **Idea:** (a) Isolate Dead End #30's `cpu_nvfp4.cpp` E-core tail-expert Stage 5 partition + 8B `vmovq` SC6 loads solo; (b) dynamically lower `decode_pcie_min_cnt_` from `4` to `2` on CPU-bubble layers over PCIe Gen5 x8.
+- **Observed Result:** (a) `2471f08` failed 2× 2-pair `bench_ab` (`B-A med = +0.166 ms/r` and `+0.065 ms/r`; clean `miss_cpu` med `4.35 -> 4.52 ms/r`); (b) `e824705` failed `fast_screen` by **`+1.179 ms/r`** (`pcie_split 2.1 -> 11.9/r`, `miss_cpu +0.90 ms/r`, `fwd +1.25 ms/r`).
+- **Root Cause:** Standalone E-core Stage 5 partitioning yields no net live gain on Arrow Lake-H over existing work-stealing; blasting `11–13/r` experts over PCIe Gen5 x8 (`+15 MB/r` H2D DMA) triggers Dead End #2 DDR5 contention directly against active CPU AVX-VNNI miss threads.
+- **Rule:** Keep `decode_pcie_min_cnt_ = 4u`; never lower per-layer PCIe miss-splitting to `cnt = 2..3` while CPU miss threads are active on DDR5.
+
+## 33. `T>0` Stochastic `ReAnchorState` Mixture + `V=3` `2+1` Branch (`swarm/w3d-spec-al @ caafa3f`)
+
+- **Idea:** Enable `0.35 * p_rej` stochastic `ReAnchorState` mixture from the previous round's rejected row, lower `sigma[0]` when Branch B wins, and allow `2+1` tree trades at `V = 3` on top of the verified lossless residual 2-branch winner (`d50f73e`).
+- **Observed Result:** Passed `T=0.0` (`+0.197 ms/r`), but **regressed `chat_6prompt.json` (`T=0.7`) on 6/6 prompts**: MEAN **`200.56 -> 191.34 tok/s` (`-9.21 tok/s`, `-4.59%`)**, `AL` **`2.94 -> 2.80` (`-0.14`)**.
+- **Root Cause:** Stale pre-insertion `p_rej` degrades fresh post-insertion DFlash2 `p=1` alignment, while counting Branch B wins as `sigma[0] = 0` over-trims `V` on coding/tech_qa.
+- **Rule:** Keep `ReAnchorState::enabled() = false` (greedy and stochastic) and require `V_chosen >= 4` for zero-extra-`V` 2-branch trades.
+
+## 34. `ops_gdn.cu`/`ops_qsa_decode.cu` Micro-Preloads (`7f782cf`) & Buffered/SQPOLL/DEFER_TASKRUN PLE I/O
+
+- **Idea:** (a) Work around Blackwell `ptxas` `ACQBULK` hoisting above `ld.global.nc` in `ops_gdn.cu`/`ops_qsa_decode.cu` + tile-hoisted QSA page-table lookup; (b) replace `O_DIRECT + IOSQE_ASYNC` PLE reads with buffered I/O + `POSIX_FADV_RANDOM`, `IORING_SETUP_SQPOLL`, or `IORING_SETUP_DEFER_TASKRUN` on `btrfs + dm-crypt + NVMe`.
+- **Observed Result:** (a) `7f782cf` trimmed CUDA-event `gdn` (`-0.01`) + `qsa` (`-0.02`) = `-0.03 ms/r`, but failed net 2-pair `bench_ab` (`B-A med = +0.345 ms/r`, 1/4 pairs won); (b) cold buffered I/O regressed ~4.5× (`4.27–4.95 ms/r` vs `0.48–0.96 ms/r`), `DEFER_TASKRUN` regressed to `5.08 ms/r` under 10T CPU load, and `SQPOLL` regressed to `0.84–0.93 ms/r`.
+- **Root Cause:** `gemv_q6.cu` owns >90% of GDN/QSA weight bytes (`826/857 MB` GDN, `232 MB` QSA), leaving only ~`0.03 ms/r` in `ops_gdn.cu` + `ops_qsa_decode.cu`; `O_DIRECT + IOSQE_ASYNC + COOP_TASKRUN|TASKRUN_FLAG` with 16 bounded `io-wq` workers is optimal on `btrfs + LUKS`.
+- **Rule:** Keep `O_DIRECT + IOSQE_ASYNC + COOP_TASKRUN|TASKRUN_FLAG` for PLE; do not chase sub-`0.05 ms/r` micro-tweaks in `ops_gdn.cu`/`ops_qsa_decode.cu` without attacking `gemv_q6.cu` weight bytes.
+
 ---
 
 ## Retired environment switches
