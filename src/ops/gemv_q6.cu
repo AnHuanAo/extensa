@@ -709,78 +709,88 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint32_t blk0 = sk * kBlksPerSlice;
 
-    uint2 pre_gs0 = make_uint2(0u, 0u), pre_gs1 = make_uint2(0u, 0u);
-    uint2 pre_hi0 = make_uint2(0u, 0u), pre_hi1 = make_uint2(0u, 0u);
-    uint2 pre_lo0a = make_uint2(0u, 0u), pre_lo1a = make_uint2(0u, 0u);
-    uint2 pre_lo0b = make_uint2(0u, 0u), pre_lo1b = make_uint2(0u, 0u);
-    if constexpr (PdlV2) {
-        const Q6Block1024Pod* bp0 = blk_r0 + blk0;
-        const Q6Block1024Pod* bp1 = blk_r1 + blk0;
-        pre_gs0 = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp0->gs) + c, pol);
-        pre_gs1 = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp1->gs) + c, pol);
-        pre_hi0 = ld_w_u2<StreamHints>(bp0->hi_pair + warp * 4u + c, pol);
-        pre_hi1 = ld_w_u2<StreamHints>(bp1->hi_pair + warp * 4u + c, pol);
-        pre_lo0a = ld_w_u2<StreamHints>(bp0->lo + warp * 8u + c, pol);
-        pre_lo1a = ld_w_u2<StreamHints>(bp1->lo + warp * 8u + c, pol);
-        pre_lo0b = ld_w_u2<StreamHints>(bp0->lo + warp * 8u + 4u + c, pol);
-        pre_lo1b = ld_w_u2<StreamHints>(bp1->lo + warp * 8u + 4u + c, pol);
-        ::extensa::pdl_wait();
-    }
+    // 2-stage register double buffer over the per-warp K steps: step = (bi, pi) walks
+    // Q6Block1024 blk0+bi, 128-col chunk p = warp + 4*pi. Step s+1's weight loads are
+    // issued before step s's MMAs so GDDR7 latency overlaps tensor-core work. Weights
+    // are static, so step 0 (and its group scales) is issued before pdl_wait().
+    constexpr uint32_t kSteps = kBlksPerSlice * 2u;
+    struct HcDownStage { uint2 hi0, hi1, lo0a, lo1a, lo0b, lo1b; };
+    const auto load_stage = [&](uint32_t step, HcDownStage& st) {
+        const uint32_t p = warp + 4u * (step & 1u);
+        const Q6Block1024Pod* bp0 = blk_r0 + blk0 + (step >> 1);
+        const Q6Block1024Pod* bp1 = blk_r1 + blk0 + (step >> 1);
+        st.hi0 = ld_w_u2<StreamHints>(bp0->hi_pair + p * 4u + c, pol);
+        st.hi1 = ld_w_u2<StreamHints>(bp1->hi_pair + p * 4u + c, pol);
+        st.lo0a = ld_w_u2<StreamHints>(bp0->lo + p * 8u + c, pol);
+        st.lo1a = ld_w_u2<StreamHints>(bp1->lo + p * 8u + c, pol);
+        st.lo0b = ld_w_u2<StreamHints>(bp0->lo + p * 8u + 4u + c, pol);
+        st.lo1b = ld_w_u2<StreamHints>(bp1->lo + p * 8u + 4u + c, pol);
+    };
+    const auto load_gs = [&](uint32_t bi, uint2& g0, uint2& g1) {
+        g0 = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(blk_r0[blk0 + bi].gs) + c, pol);
+        g1 = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(blk_r1[blk0 + bi].gs) + c, pol);
+    };
+
+    HcDownStage cur;
+    uint2 gs0_lane, gs1_lane;
+    load_stage(0u, cur);
+    load_gs(0u, gs0_lane, gs1_lane);
+    if constexpr (PdlV2) ::extensa::pdl_wait();
     const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
 
 #pragma unroll
-    for (uint32_t bi = 0; bi < kBlksPerSlice; ++bi) {
-        const uint32_t blk = blk0 + bi;
-        const Q6Block1024Pod* bp0 = blk_r0 + blk;
-        const Q6Block1024Pod* bp1 = blk_r1 + blk;
-        const uint2 gs0_lane = (PdlV2 && bi == 0u) ? pre_gs0 : ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp0->gs) + c, pol);
-        const uint2 gs1_lane = (PdlV2 && bi == 0u) ? pre_gs1 : ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(bp1->gs) + c, pol);
+    for (uint32_t step = 0; step < kSteps; ++step) {
+        const uint32_t blk = blk0 + (step >> 1);
+        const uint32_t p = warp + 4u * (step & 1u);
 
-        for (uint32_t p = warp; p < 8u; p += 4u) {
-            const uint32_t src_lane = (g << 2) | (p >> 1);
-            const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
-            const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
-            const bool use_pre = (PdlV2 && bi == 0u && p == warp);
-            const uint2 hi0_ab = use_pre ? pre_hi0 : ld_w_u2<StreamHints>(bp0->hi_pair + p * 4u + c, pol);
-            const uint2 hi1_ab = use_pre ? pre_hi1 : ld_w_u2<StreamHints>(bp1->hi_pair + p * 4u + c, pol);
-            const uint2 lo0_a = use_pre ? pre_lo0a : ld_w_u2<StreamHints>(bp0->lo + p * 8u + c, pol);
-            const uint2 lo1_a = use_pre ? pre_lo1a : ld_w_u2<StreamHints>(bp1->lo + p * 8u + c, pol);
-            const uint2 lo0_b = use_pre ? pre_lo0b : ld_w_u2<StreamHints>(bp0->lo + p * 8u + 4u + c, pol);
-            const uint2 lo1_b = use_pre ? pre_lo1b : ld_w_u2<StreamHints>(bp1->lo + p * 8u + 4u + c, pol);
-
-            // Even K=64 sub-tile: zero-smem direct L1 float4 -> clamped half2 -> TC MMA
-            {
-                const uint32_t k0 = blk * 1024u + p * 128u;
-                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                if (g < batch) {
-                    if constexpr (PdlV2) {
-                        load_x_f16_16_clamped_coherent(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
-                    } else {
-                        load_x_f16_16_clamped(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
-                    }
-                }
-                const uint32_t sh = (c >> 1) * 8u;
-                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                mma_q6_chunk16(d, lo0_a, hi0_ab.x, sc0, lo1_a, hi1_ab.x, sc1, xv0, xv1);
-            }
-            // Odd K=64 sub-tile
-            {
-                const uint32_t k0 = blk * 1024u + p * 128u + 64u;
-                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                if (g < batch) {
-                    if constexpr (PdlV2) {
-                        load_x_f16_16_clamped_coherent(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
-                    } else {
-                        load_x_f16_16_clamped(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
-                    }
-                }
-                const uint32_t sh = (2u + (c >> 1)) * 8u;
-                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
-                const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
-                mma_q6_chunk16(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
-            }
+        // Stage 2: issue the next step's weight loads before consuming the current ones.
+        HcDownStage nxt = cur;
+        uint2 gs0_nxt = gs0_lane, gs1_nxt = gs1_lane;
+        if (step + 1u < kSteps) {
+            load_stage(step + 1u, nxt);
+            if (((step + 1u) & 1u) == 0u) load_gs((step + 1u) >> 1, gs0_nxt, gs1_nxt);
         }
+
+        const uint32_t src_lane = (g << 2) | (p >> 1);
+        const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+        const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+
+        // Even K=64 sub-tile: zero-smem direct L1 float4 -> clamped half2 -> TC MMA
+        {
+            const uint32_t k0 = blk * 1024u + p * 128u;
+            uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+            if (g < batch) {
+                if constexpr (PdlV2) {
+                    load_x_f16_16_clamped_coherent(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+                } else {
+                    load_x_f16_16_clamped(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+                }
+            }
+            const uint32_t sh = (c >> 1) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_chunk16(d, cur.lo0a, cur.hi0.x, sc0, cur.lo1a, cur.hi1.x, sc1, xv0, xv1);
+        }
+        // Odd K=64 sub-tile
+        {
+            const uint32_t k0 = blk * 1024u + p * 128u + 64u;
+            uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+            if (g < batch) {
+                if constexpr (PdlV2) {
+                    load_x_f16_16_clamped_coherent(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+                } else {
+                    load_x_f16_16_clamped(xn_coh + static_cast<size_t>(g) * kCols + k0 + c * 16u, xv0, xv1);
+                }
+            }
+            const uint32_t sh = (2u + (c >> 1)) * 8u;
+            const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+            const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+            mma_q6_chunk16(d, cur.lo0b, cur.hi0.y, sc0, cur.lo1b, cur.hi1.y, sc1, xv0, xv1);
+        }
+
+        cur = nxt;
+        gs0_lane = gs0_nxt;
+        gs1_lane = gs1_nxt;
     }
 
     if constexpr (PdlV2) ::extensa::pdl_trigger();
@@ -856,6 +866,26 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const uint32_t c = lane & 3u;
     const uint64_t pol = stream_evict_policy<StreamHints>();
 
+    // 2-stage register double buffer over 16-row tiles: a tile's 2 x 256 FP8 weight rows per
+    // lane group (8 x uint4) are issued one stage ahead. Weights are static, so the first
+    // tile is issued before pdl_wait() and the Split-K reduce, and tile t+1 before tile t's MMAs.
+    const uint32_t t_beg = WaveAlign ? blockIdx.x : (blockIdx.x * 2u);
+    const uint32_t t_end = WaveAlign ? 128u : (blockIdx.x * 2u + 2u);
+    const uint32_t t_step = WaveAlign ? gridDim.x : 1u;
+    struct HcUpStage { uint4 w0[4], w1[4]; };
+    const auto load_tile = [&](uint32_t tile_idx, HcUpStage& st) {
+        const uint32_t r0 = warp * kHidden + tile_idx * 16u + g;
+        const uint8_t* w_r0 = up_data + static_cast<size_t>(r0) * kLo + c * 16u;
+        const uint8_t* w_r1 = w_r0 + 8u * kLo;
+#pragma unroll
+        for (uint32_t i = 0; i < 4u; ++i) {
+            st.w0[i] = ld_w_u4<StreamHints>(w_r0 + i * 64u, pol);
+            st.w1[i] = ld_w_u4<StreamHints>(w_r1 + i * 64u, pol);
+        }
+    };
+    HcUpStage cur;
+    if (t_beg < t_end) load_tile(t_beg, cur);
+
     if constexpr (PdlV2) ::extensa::pdl_wait();
     const float* partial_coh = PdlV2 ? pdl_coherent(partial) : partial;
     const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
@@ -887,9 +917,6 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
 
     // 2. WaveAlign=true: persistent stride over 128 tiles across exact 3*SMs (78 CTAs on 26-SM RTX 5060)!
     //    WaveAlign=false: legacy 2 consecutive 16-row tiles per CTA (64 CTAs).
-    const uint32_t t_beg = WaveAlign ? blockIdx.x : (blockIdx.x * 2u);
-    const uint32_t t_end = WaveAlign ? 128u : (blockIdx.x * 2u + 2u);
-    const uint32_t t_step = WaveAlign ? gridDim.x : 1u;
     for (uint32_t tile_idx = t_beg; tile_idx < t_end; tile_idx += t_step) {
         const uint32_t d_tile = tile_idx * 16u;
         const uint32_t d0 = d_tile + g;
@@ -897,14 +924,15 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
         const uint32_t r0 = warp * kHidden + d0;
         const uint32_t r1 = warp * kHidden + d1;
 
-        const uint8_t* w_r0 = up_data + static_cast<size_t>(r0) * kLo;
-        const uint8_t* w_r1 = up_data + static_cast<size_t>(r1) * kLo;
+        // Stage 2: issue the next tile's weight loads before consuming the current tile.
+        HcUpStage nxt = cur;
+        if (tile_idx + t_step < t_end) load_tile(tile_idx + t_step, nxt);
 
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (uint32_t k0 = 0; k0 < kLo; k0 += 64u) {
-            const uint4 w0 = ld_w_u4<StreamHints>(w_r0 + k0 + c * 16u, pol);
-            const uint4 w1 = ld_w_u4<StreamHints>(w_r1 + k0 + c * 16u, pol);
+            const uint4 w0 = cur.w0[k0 >> 6];
+            const uint4 w1 = cur.w1[k0 >> 6];
             const uint4* sx_ptr = reinterpret_cast<const uint4*>(&s_lo[g][k0 + c * 16u]);
             const uint4 xv0 = sx_ptr[0];
             const uint4 xv1 = sx_ptr[1];
@@ -976,6 +1004,7 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
             }
         }
         if (tile_idx + t_step < t_end) __syncthreads();
+        cur = nxt;
     }
     if constexpr (PdlV2) ::extensa::pdl_trigger();
 }
