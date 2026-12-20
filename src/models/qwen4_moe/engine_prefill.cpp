@@ -576,7 +576,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         (env_cpu_share < 0.0f) && !pf_f32 && (batch >= 1024u) &&
         w_->pinned_experts.is_pinned() && ops::prefill_fp4_tc_enabled();
     const bool has_sc6_outliers = (w_->sc6_outlier_count > 0u);
-    const uint32_t hybrid_min_batch = (env_cpu_share > 0.0f) ? 96u : 256u;
+    const uint32_t hybrid_min_batch = prefill_hybrid_min_batch(env_cpu_share);
     bool hybrid_cpu_enabled = (env_cpu_share != 0.0f) && !auto_disable_hybrid_pinned_fp4 &&
                               (cpu_pool_.num_threads() > 0u) &&
                               (w_->pinned_experts.host_base() != nullptr) && (batch >= hybrid_min_batch);

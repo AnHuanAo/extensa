@@ -630,6 +630,53 @@ inline void test_w2_s57_pacing_convergence() {
                 final_ratio_slow, final_ratio_fast, sp_low.cpu_experts, sp_mid.cpu_experts, sp_hi.cpu_experts);
 }
 
+// -----------------------------------------------------------------------------
+// Test 6 (CPU-only): Wave 3C short-prefill hybrid CPU+GPU MoE threshold (96-255 token agent turns)
+// -----------------------------------------------------------------------------
+inline void test_w3c_short_prefill_hybrid_threshold() {
+    using namespace extensa::models::qwen4_moe;
+
+    // Auto (< 0) and explicit (> 0) CPU shares share one threshold, equal to the default gpu_prefill_min (96),
+    // so forward_prefill_gpu enables hybrid overlap whenever the megabatch planner assumed it.
+    EXTENSA_ASSERT(kPrefillHybridMinBatch == 96u);
+    EXTENSA_ASSERT(prefill_hybrid_min_batch(-1.0f) == 96u);
+    EXTENSA_ASSERT(prefill_hybrid_min_batch(0.40f) == 96u);
+    static_assert(prefill_hybrid_min_batch(-1.0f) == kPrefillHybridMinBatch, "constexpr threshold");
+    EXTENSA_ASSERT(95u < prefill_hybrid_min_batch(-1.0f));
+
+    uint32_t cpu_min = 0xFFFFFFFFu, cpu_max = 0u;
+    for (uint32_t batch = 96u; batch <= 255u; ++batch) {
+        EXTENSA_ASSERT(batch >= prefill_hybrid_min_batch(-1.0f));
+        // Short-turn top-8 routing: ~batch*8 pairs over 256 experts; roughly half miss with low multiplicity.
+        const uint32_t n_miss = 64u + (batch - 96u) / 4u;
+        std::vector<uint32_t> cnts(n_miss);
+        uint32_t total = 0u;
+        for (uint32_t i = 0; i < n_miss; ++i) {
+            cnts[i] = 1u + (i * batch) / (n_miss * 24u);  // ascending, 1..~11
+            total += cnts[i];
+        }
+        const uint32_t resident_pairs = batch * 8u - total;
+        for (const bool fp4_tc : {false, true}) {
+            for (const bool pinned : {false, true}) {
+                const auto sp = plan_prefill_moe_split(cnts.data(), n_miss, batch, resident_pairs, -1.0f, fp4_tc, pinned);
+                EXTENSA_ASSERT(sp.cpu_experts + sp.gpu_experts == n_miss);
+                EXTENSA_ASSERT(sp.cpu_pairs + sp.gpu_pairs == total);
+                // Auto mode must actually overlap CPU work at short batches (the >= 1024 pinned FP4 TC opt-out
+                // must not apply), and must stay within the <= 50% low-multiplicity cap.
+                EXTENSA_ASSERT(sp.cpu_experts > 0u);
+                EXTENSA_ASSERT(sp.cpu_experts <= (n_miss + 1u) / 2u);
+                cpu_min = std::min(cpu_min, sp.cpu_experts);
+                cpu_max = std::max(cpu_max, sp.cpu_experts);
+            }
+        }
+        // Disabled share keeps everything on GPU.
+        const auto off = plan_prefill_moe_split(cnts.data(), n_miss, batch, resident_pairs, 0.0f, true, true);
+        EXTENSA_ASSERT(off.cpu_experts == 0u && off.gpu_experts == n_miss && off.gpu_pairs == total);
+    }
+    std::printf("[w3c-test] short-prefill hybrid threshold PASS: min_batch=%u cpu_experts[96..255]=%u..%u\n",
+                prefill_hybrid_min_batch(-1.0f), cpu_min, cpu_max);
+}
+
 inline void run_w2_prefill_tests_and_microbench() {
     test_w2_prefix_logit_cache_bit_exact();
     test_w2_multiturn_boundary_compaction();
