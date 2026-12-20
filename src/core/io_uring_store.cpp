@@ -420,9 +420,6 @@ namespace extensa {
 namespace {
 
 bool io_prefill_v2_enabled() {
-    if (const char* env = std::getenv("EXTENSA_PREFILL_V2"); env && env[0] == '0' && env[1] == '\0') {
-        return false;
-    }
     if (const char* env = std::getenv("EXTENSA_PLE_MT_URING"); env && env[0] == '0' && env[1] == '\0') {
         return false;
     }

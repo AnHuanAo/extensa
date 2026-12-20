@@ -360,21 +360,11 @@ namespace {
 
 int read_dma_batch_mode() {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-    static int s_mode = -1;
-    if (s_mode < 0) {
-        const char* env_v = std::getenv("EXTENSA_DMA_BATCH");
-        if (env_v && env_v[0] != '\0') {
-            const int v = std::atoi(env_v);
-            s_mode = (v <= 0) ? 0 : ((v >= 2) ? 2 : 1);
-        } else {
 #if CUDART_VERSION >= 13040
-            s_mode = 2;  // Batch + PreferOverlapWithCompute hint on CUDA 13.4+
+    return 2;  // Batch + PreferOverlapWithCompute hint on CUDA 13.4+
 #else
-            s_mode = 1;  // Plain batch on CUDA 13.0..13.3
+    return 1;  // Plain batch on CUDA 13.0..13.3
 #endif
-        }
-    }
-    return s_mode;
 #else
     return 0;
 #endif
@@ -1549,7 +1539,6 @@ void pdl_set_override(int mode) {
 
 namespace {
 std::atomic<int> g_cpu_thp_override{-1};  // <0: env/default, 0: off, >0: on
-std::atomic<int> g_l2_pin_override{-1};   // <0: env/default, 0: off, >0: on
 }  // namespace
 
 bool cpu_thp_enabled() {
@@ -1564,141 +1553,6 @@ bool cpu_thp_enabled() {
 
 void cpu_thp_set_override(int mode) {
     g_cpu_thp_override.store(mode, std::memory_order_relaxed);
-}
-
-bool l2_pin_supported() {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    return prop.persistingL2CacheMaxSize > 0;
-#else
-    return false;
-#endif
-}
-
-bool l2_pin_enabled() {
-    if (!l2_pin_supported()) return false;
-    const int ov = g_l2_pin_override.load(std::memory_order_relaxed);
-    if (ov == 0) return false;
-    if (ov > 0) return true;
-    if (const char* env = std::getenv("EXTENSA_L2_PIN"); env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    // Culled to default OFF after live RTX 5060 A/B/B/A (+0.14 ms/r at 4 MiB; DEAD_ENDS.md #25).
-    return false;
-}
-
-void l2_pin_set_override(int mode) {
-    g_l2_pin_override.store(mode, std::memory_order_relaxed);
-}
-
-uint64_t l2_pin_requested_bytes() {
-    if (const char* env = std::getenv("EXTENSA_L2_PIN_MB"); env != nullptr && env[0] != '\0') {
-        const long mb = std::atol(env);
-        if (mb <= 0l) return 0ull;
-        return static_cast<uint64_t>(std::min<long>(mb, 64l)) << 20;
-    }
-    return 10ull << 20;  // Default 10 MiB (fits ~6.5 MiB hot decode workspace + router tables inside 32 MB L2)
-}
-
-bool cuda_set_persisting_l2_size(uint64_t requested_bytes, uint64_t* out_actual_bytes, std::string& err) {
-    if (out_actual_bytes) *out_actual_bytes = 0ull;
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
-    int dev = 0;
-    if (!check_cuda(cudaGetDevice(&dev), "cudaGetDevice(l2_pin)", err)) return false;
-    cudaDeviceProp prop{};
-    if (!check_cuda(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties(l2_pin)", err)) return false;
-    const uint64_t max_persist = static_cast<uint64_t>(std::max(0, prop.persistingL2CacheMaxSize));
-    if (max_persist == 0ull) {
-        err = "device does not support persisting L2 cache";
-        return false;
-    }
-    const uint64_t actual = std::min(requested_bytes, max_persist);
-    if (!check_cuda(cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, static_cast<size_t>(actual)),
-                    "cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize)", err)) {
-        return false;
-    }
-    if (out_actual_bytes) *out_actual_bytes = actual;
-    return true;
-#else
-    (void) requested_bytes;
-    err = "persisting L2 cache requires CUDA >= 11.0";
-    return false;
-#endif
-}
-
-bool set_stream_l2_persist_window(void* stream, const void* base_ptr, uint64_t bytes, float hit_ratio, std::string& err) {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
-    if (stream == nullptr || base_ptr == nullptr || bytes == 0ull) {
-        return reset_stream_l2_persist_window(stream, err);
-    }
-    int dev = 0;
-    if (!check_cuda(cudaGetDevice(&dev), "cudaGetDevice(l2_window)", err)) return false;
-    int max_win = 0;
-    if (!check_cuda(cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev),
-                    "cudaDeviceGetAttribute(MaxAccessPolicyWindowSize)", err)) {
-        return false;
-    }
-    if (max_win <= 0) {
-        err = "device reports MaxAccessPolicyWindowSize == 0";
-        return false;
-    }
-    const uint64_t eff_bytes = std::min<uint64_t>(bytes, static_cast<uint64_t>(max_win));
-    cudaStreamAttrValue attr{};
-    attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
-    attr.accessPolicyWindow.num_bytes = static_cast<size_t>(eff_bytes);
-    attr.accessPolicyWindow.hitRatio = std::clamp(hit_ratio, 0.0f, 1.0f);
-    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
-    return check_cuda(cudaStreamSetAttribute(static_cast<cudaStream_t>(stream),
-                                             cudaStreamAttributeAccessPolicyWindow,
-                                             &attr),
-                      "cudaStreamSetAttribute(AccessPolicyWindow)", err);
-#else
-    (void) stream;
-    (void) base_ptr;
-    (void) bytes;
-    (void) hit_ratio;
-    err = "cudaAccessPolicyWindow requires CUDA >= 11.0";
-    return false;
-#endif
-}
-
-bool reset_stream_l2_persist_window(void* stream, std::string& err) {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
-    if (stream == nullptr) return true;
-    cudaStreamAttrValue attr{};
-    attr.accessPolicyWindow.base_ptr = nullptr;
-    attr.accessPolicyWindow.num_bytes = 0u;
-    attr.accessPolicyWindow.hitRatio = 0.0f;
-    attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
-    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
-    return check_cuda(cudaStreamSetAttribute(static_cast<cudaStream_t>(stream),
-                                             cudaStreamAttributeAccessPolicyWindow,
-                                             &attr),
-                      "cudaStreamSetAttribute(ResetAccessPolicyWindow)", err);
-#else
-    (void) stream;
-    (void) err;
-    return true;
-#endif
-}
-
-bool cuda_reset_persisting_l2_cache(std::string& err) {
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 11000
-    return check_cuda(cudaCtxResetPersistingL2Cache(), "cudaCtxResetPersistingL2Cache", err);
-#else
-    (void) err;
-    return true;
-#endif
 }
 
 }  // namespace extensa

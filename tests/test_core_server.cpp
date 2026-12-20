@@ -3187,20 +3187,12 @@ void test_p1_cpu_topology_physical_cores() {
         pool.shutdown();
     }
 
-    // 9. Phase 12C V2 vs V1 exact parity (Qwen4 H=2048/I=512 ng==32, cnt in {1,2,3,4,7},
+    // 9. Phase 12C thread-count parity (Qwen4 H=2048/I=512 ng==32, cnt in {1,2,3,4,7},
     //    unused batch tokens, subnormal/NaN UE4M3 scales, non-multiple-of-8 tail H=384/I=160, softcap, 1T/4T/default)
     {
         struct MetaPod {
             float gate_in, gate_w2, up_in, up_w2, down_in, down_w2;
         };
-        const char* prev_v2 = std::getenv("EXTENSA_CPU_MOE_V2");
-        const std::string saved_v2 = prev_v2 ? std::string(prev_v2) : std::string();
-        const bool had_v2 = (prev_v2 != nullptr);
-        auto restore_v2 = [&]() {
-            if (had_v2) extensa::compat::set_env("EXTENSA_CPU_MOE_V2", saved_v2.c_str());
-            else extensa::compat::unset_env("EXTENSA_CPU_MOE_V2");
-        };
-
         auto run_parity_case = [&](uint32_t H, uint32_t I, uint32_t B, const std::vector<uint32_t>& cnts,
                                    float g_cap, float u_cap, uint32_t threads) {
             const uint32_t num_u = static_cast<uint32_t>(cnts.size());
@@ -3263,23 +3255,20 @@ void test_p1_cpu_topology_physical_cores() {
             for (size_t i = 0; i < x.size(); ++i) {
                 x[i] = (static_cast<float>(static_cast<int>(next_u32() % 2001u) - 1000)) * 0.002f;
             }
-            std::vector<float> out_v1(static_cast<size_t>(B) * H, 123.0f);
+            std::vector<float> out_serial(static_cast<size_t>(B) * H, 123.0f);
             std::vector<float> out_v2(static_cast<size_t>(B) * H, -456.0f);
 
             auto p1_storage = std::make_unique<CpuNvfp4Pool>();
             auto p2_storage = std::make_unique<CpuNvfp4Pool>();
             auto& p1 = *p1_storage;
             auto& p2 = *p2_storage;
-            extensa::compat::set_env("EXTENSA_CPU_MOE_V2", "0");
-            p1.init(threads);
-            EXTENSA_ASSERT(!p1.moe_v2_enabled());
+            p1.init(1);
             p1.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
-                                  x.data(), out_v1.data(), B, H, I,
+                                  x.data(), out_serial.data(), B, H, I,
                                   g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
                                   nullptr, g_cap, u_cap);
             p1.shutdown();
 
-            extensa::compat::set_env("EXTENSA_CPU_MOE_V2", "1");
             p2.init(threads);
             EXTENSA_ASSERT(p2.moe_v2_enabled());
             p2.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
@@ -3290,13 +3279,13 @@ void test_p1_cpu_topology_physical_cores() {
 
             float max_diff = 0.0f;
             float max_mag = 1.0f;
-            for (size_t i = 0; i < out_v1.size(); ++i) {
-                EXTENSA_ASSERT(std::isfinite(out_v1[i]) && std::isfinite(out_v2[i]));
-                max_mag = std::max(max_mag, std::fabs(out_v1[i]));
-                max_diff = std::max(max_diff, std::fabs(out_v1[i] - out_v2[i]));
+            for (size_t i = 0; i < out_serial.size(); ++i) {
+                EXTENSA_ASSERT(std::isfinite(out_serial[i]) && std::isfinite(out_v2[i]));
+                max_mag = std::max(max_mag, std::fabs(out_serial[i]));
+                max_diff = std::max(max_diff, std::fabs(out_serial[i] - out_v2[i]));
             }
             const float rel_diff = max_diff / max_mag;
-            EXTENSA_ASSERT_MSG(rel_diff < 1e-5f, "Phase 12C V2 diverged from V1");
+            EXTENSA_ASSERT_MSG(rel_diff < 1e-5f, "Phase 12C parallel and serial results diverged");
         };
 
         // Qwen4 exact shape (ng==32 specialized Stage 6) across 1T, 4T, and default hybrid P+E pool!
@@ -3305,7 +3294,6 @@ void test_p1_cpu_topology_physical_cores() {
         run_parity_case(2048u, 512u, 1u, {1u, 1u, 1u, 1u}, 0.0f, 0.0f, 4u);
         // Non-multiple-of-8 tail groups (num_groups_in=24, num_groups_down=10) + Inkling softcap!
         run_parity_case(384u, 160u, 4u, {1u, 2u, 3u}, 7.0f, 7.0f, 0u);
-        restore_v2();
     }
 
     std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, spin modes, waitpkg=%d, moe_v2 parity)\n",
@@ -3442,7 +3430,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 
     restore_env();
 
-    // E. Phase 14C: Large-batch (2,048 reads across 2 files) multi-ring IoUringStore parity (V2=1 vs V2=0, sorted + unsorted, buffered + direct)
+    // E. Phase 14C: Large-batch (2,048 reads across 2 files) multi-ring IoUringStore parity (multi vs single, sorted + unsorted, buffered + direct)
     {
         const auto tmp_path2 =
             (std::filesystem::temp_directory_path() / "extensa_p14c_iouring_mt_file2.bin").string();
@@ -3457,9 +3445,9 @@ void test_p1_iouring_timeout_and_pread_fallback() {
             EXTENSA_ASSERT(ofs2.good());
         }
 
-        const char* prev_v2 = std::getenv("EXTENSA_PREFILL_V2");
-        const std::string saved_v2 = prev_v2 ? std::string(prev_v2) : std::string();
-        const bool had_v2 = (prev_v2 != nullptr);
+        const char* prev_mt = std::getenv("EXTENSA_PLE_MT_URING");
+        const std::string saved_mt = prev_mt ? std::string(prev_mt) : std::string();
+        const bool had_mt = (prev_mt != nullptr);
 
         constexpr size_t kLargeN = 2048u;
         std::vector<std::vector<uint8_t>> large_bufs(kLargeN);
@@ -3495,8 +3483,8 @@ void test_p1_iouring_timeout_and_pread_fallback() {
         };
 
         for (bool try_direct : {false, true}) {
-            for (const char* v2_val : {"1", "0"}) {
-                compat::set_env("EXTENSA_PREFILL_V2", v2_val);
+            for (const char* mt_val : {"1", "0"}) {
+                compat::set_env("EXTENSA_PLE_MT_URING", mt_val);
                 IoUringStore io;
                 EXTENSA_ASSERT_MSG(io.init({tmp_path, tmp_path2}, 64u, try_direct, err), err.c_str());
                 // Exercise two consecutive large batches (verifies persistent MtPool reuse!) + sorted & unsorted
@@ -3509,19 +3497,18 @@ void test_p1_iouring_timeout_and_pread_fallback() {
             }
         }
 
-        if (had_v2) {
-            compat::set_env("EXTENSA_PREFILL_V2", saved_v2.c_str());
+        if (had_mt) {
+            compat::set_env("EXTENSA_PLE_MT_URING", saved_mt.c_str());
         } else {
-            compat::unset_env("EXTENSA_PREFILL_V2");
+            compat::unset_env("EXTENSA_PLE_MT_URING");
         }
         std::error_code ec2;
         std::filesystem::remove(tmp_path2, ec2);
     }
 
     std::filesystem::remove(tmp_path);
-    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring V2 parity)\n");
+    std::printf("[PASS] p1_iouring_timeout_and_pread_fallback (happy path, 0ms fallback buffered+direct, 50ms stalled pipe, 2048-req multi-ring parity)\n");
 }
-
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_p1_ple_cache_layout() {
@@ -5577,5 +5564,4 @@ void test_b0_a2_pcie_link_calibration() {
 
     std::printf("[PASS] b0_a2_pcie_link_calibration (Gen1-idle->Gen5=24, asymmetric Gen4=18, fallback, width cap)\n");
 }
-
 

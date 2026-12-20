@@ -241,10 +241,6 @@ inline void test_w2_multiturn_boundary_compaction() {
     const uint32_t prompt_len = 4500u;
     std::vector<uint32_t> bounds = {120u, 520u, 920u, 1320u, 1720u, 2120u, 2520u, 2920u, 3320u, 3720u, 4120u};
 
-    // Legacy over-split emits all 11 intermediate splits -> 12 forward_batch() chunks (156 GB PCIe!)
-    const auto legacy = compact_prefill_ckpt_bounds(0u, prompt_len, sys_hint, bounds, /*no_oversplit=*/false);
-    EXTENSA_ASSERT(legacy.size() == 11u);
-
     // Wave 2 no-oversplit compacts to AT MOST 1 intermediate split (pre-last-user-message = 4120) -> 2 chunks total!
     const auto compacted = compact_prefill_ckpt_bounds(0u, prompt_len, sys_hint, bounds, /*no_oversplit=*/true);
     EXTENSA_ASSERT(compacted.size() == 1u);
@@ -262,193 +258,7 @@ inline void test_w2_multiturn_boundary_compaction() {
     const auto sys_only = compact_prefill_ckpt_bounds(0u, 1024u, 200u, {200u}, /*no_oversplit=*/true);
     EXTENSA_ASSERT(sys_only.size() == 1u && sys_only[0] == 200u);
 
-    {
-        w2_detail::ScopedEnv g("EXTENSA_PREFIX_NO_OVERSPLIT", "0");
-        EXTENSA_ASSERT(!prefix_no_oversplit_enabled());
-    }
-    {
-        w2_detail::ScopedEnv g("EXTENSA_PREFIX_NO_OVERSPLIT", "1");
-        EXTENSA_ASSERT(prefix_no_oversplit_enabled());
-    }
-
-    std::printf("[w2-test] multiturn-compaction PASS: 10-turn cold chunks %zu -> %zu (split @ %u)\n",
-                legacy.size() + 1u, compacted.size() + 1u, compacted[0]);
-}
-
-// -----------------------------------------------------------------------------
-// Test 3: QMMA.SF Basalt-Style BM=128, BD=32 Fused hc.up Parity & Micro-Bench
-// -----------------------------------------------------------------------------
-inline void test_w2_hc_qmma_sf_parity_and_bench() {
-    using namespace extensa;
-    using namespace extensa::ops;
-    using namespace extensa::models::qwen4_moe;
-
-    std::string err;
-    void* stream = nullptr;
-    EXTENSA_ASSERT(cuda_stream_create(stream, err));
-    BlasContext blas;
-    EXTENSA_ASSERT(blas.init(stream, err));
-    if (!blas.fp8_tc_supported()) {
-        std::printf("[w2-test] hc-qmma-sf SKIP (GPU < sm_89)\n");
-        cuda_stream_destroy(stream);
-        return;
-    }
-
-    constexpr uint32_t kMaxB = 512u;
-    constexpr uint32_t kH = 2048u;
-    constexpr uint32_t kHc = 4u;
-    constexpr uint32_t kStreamDim = kH * kHc;  // 8192
-    constexpr uint32_t kLo = 256u;
-
-    // Allocate modest GPU scratch (<50 MiB total!)
-    VramArena arena;
-    EXTENSA_ASSERT(arena.init(64ull << 20, err));
-    uint64_t off = 0;
-    auto alloc = [&](uint64_t bytes) -> uint8_t* {
-        off = align_up(off, 256ull);
-        uint8_t* p = arena.base() + off;
-        off += bytes;
-        EXTENSA_ASSERT(off <= arena.capacity());
-        return p;
-    };
-
-    uint8_t* d_up_data = alloc(static_cast<uint64_t>(kStreamDim) * kLo);
-    auto* d_up_scales = reinterpret_cast<float*>(alloc(kStreamDim * sizeof(float)));
-    auto* d_hc_lo_f32 = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(kMaxB) * kLo * sizeof(float)));
-    uint8_t* d_hc_lo_fp8 = alloc(static_cast<uint64_t>(kMaxB) * kLo);
-    auto* d_hc_lo_sc = reinterpret_cast<float*>(alloc(kMaxB * sizeof(float)));
-    auto* d_xn_bf16 = reinterpret_cast<uint16_t*>(alloc(static_cast<uint64_t>(kMaxB) * kStreamDim * sizeof(uint16_t)));
-    auto* d_gate_bf16 = reinterpret_cast<uint16_t*>(alloc(static_cast<uint64_t>(kMaxB) * kStreamDim * sizeof(uint16_t)));
-    auto* d_mix_ref_f32 = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(kMaxB) * kH * sizeof(float)));
-    auto* d_mix_ref_bf16 = reinterpret_cast<uint16_t*>(alloc(static_cast<uint64_t>(kMaxB) * kH * sizeof(uint16_t)));
-    uint8_t* d_mix_ref_fp8 = alloc(static_cast<uint64_t>(kMaxB) * kH);
-    auto* d_mix_ref_sc = reinterpret_cast<float*>(alloc(kMaxB * sizeof(float)));
-    auto* d_mix_opt_f32 = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(kMaxB) * kH * sizeof(float)));
-    auto* d_mix_opt_bf16 = reinterpret_cast<uint16_t*>(alloc(static_cast<uint64_t>(kMaxB) * kH * sizeof(uint16_t)));
-    uint8_t* d_mix_opt_fp8 = alloc(static_cast<uint64_t>(kMaxB) * kH);
-    auto* d_mix_opt_sc = reinterpret_cast<float*>(alloc(kMaxB * sizeof(float)));
-    uint8_t* d_blas_ws = alloc(16ull << 20);
-    EXTENSA_ASSERT(blas.set_workspace(d_blas_ws, 16ull << 20, err));
-
-    // Fill realistic random FP8 up weights, hc_lo_f32, xn_bf16
-    std::mt19937 rng(4242);
-    std::normal_distribution<float> nd(0.0f, 0.7f);
-    std::uniform_int_distribution<int> fp8_d(0, 120);
-    std::vector<uint8_t> h_up(static_cast<size_t>(kStreamDim) * kLo);
-    std::vector<float> h_up_sc(kStreamDim);
-    for (size_t i = 0; i < h_up.size(); ++i) {
-        const uint8_t mag = static_cast<uint8_t>(fp8_d(rng));
-        h_up[i] = (i & 1u) ? static_cast<uint8_t>(mag | 0x80u) : mag;
-    }
-    for (uint32_t r = 0; r < kStreamDim; ++r) h_up_sc[r] = 0.004f + 0.001f * static_cast<float>(r & 7u);
-    std::vector<float> h_lo(static_cast<size_t>(kMaxB) * kLo);
-    for (auto& v : h_lo) v = nd(rng) * 2.0f;
-    std::vector<uint16_t> h_xn(static_cast<size_t>(kMaxB) * kStreamDim);
-    for (auto& v : h_xn) v = w2_detail::f32_to_bf16_host(nd(rng));
-
-    EXTENSA_ASSERT(cuda_copy_h2d_async(d_up_data, h_up.data(), h_up.size(), stream, err));
-    EXTENSA_ASSERT(cuda_copy_h2d_async(d_up_scales, h_up_sc.data(), h_up_sc.size() * sizeof(float), stream, err));
-    EXTENSA_ASSERT(cuda_copy_h2d_async(d_hc_lo_f32, h_lo.data(), h_lo.size() * sizeof(float), stream, err));
-    EXTENSA_ASSERT(cuda_copy_h2d_async(d_xn_bf16, h_xn.data(), h_xn.size() * sizeof(uint16_t), stream, err));
-    EXTENSA_ASSERT(cuda_stream_sync(stream, err));
-
-    Fp8Matrix up{};
-    up.data = d_up_data;
-    up.row_scales = d_up_scales;
-    up.rows = kStreamDim;
-    up.cols = kLo;
-
-    // 3a. Strict parity at B=512 and unaligned B=317 vs reference cublasLt + gr_pre_gated_mix
-    for (uint32_t B : {317u, 512u}) {
-        EXTENSA_ASSERT(blas.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc, B, kLo, 0.25f, stream, err));
-        EXTENSA_ASSERT(blas.gemm_fp8_raw_to_bf16(up.data, up.row_scales, d_hc_lo_fp8, d_hc_lo_sc,
-                                                 d_gate_bf16, B, kStreamDim, kLo, 1.0f, stream, err));
-        EXTENSA_ASSERT(kernels::gr_pre_gated_mix_bf16_xn_gate_quant(
-            d_xn_bf16, d_gate_bf16, d_mix_ref_f32, d_mix_ref_bf16, d_mix_ref_fp8, d_mix_ref_sc,
-            kH, kHc, stream, err, B));
-
-        EXTENSA_ASSERT(hc_up_mix_quant_prefill_qmma_sf(
-            up, d_hc_lo_fp8, d_hc_lo_sc, d_xn_bf16,
-            d_mix_opt_f32, d_mix_opt_bf16, d_mix_opt_fp8, d_mix_opt_sc, d_gate_bf16,
-            B, kH, kHc, stream, err, /*discard_xn_l2=*/false));
-        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
-
-        std::vector<float> ref_f(static_cast<size_t>(B) * kH), opt_f(static_cast<size_t>(B) * kH);
-        EXTENSA_ASSERT(cuda_copy_d2h_async(ref_f.data(), d_mix_ref_f32, ref_f.size() * sizeof(float), stream, err));
-        EXTENSA_ASSERT(cuda_copy_d2h_async(opt_f.data(), d_mix_opt_f32, opt_f.size() * sizeof(float), stream, err));
-        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
-
-        double num = 0.0, den = 0.0, max_abs = 0.0;
-        for (size_t i = 0; i < ref_f.size(); ++i) {
-            const double d = static_cast<double>(opt_f[i]) - static_cast<double>(ref_f[i]);
-            num += d * d;
-            den += static_cast<double>(ref_f[i]) * static_cast<double>(ref_f[i]);
-            max_abs = std::max(max_abs, std::fabs(d));
-        }
-        const double rel_l2 = std::sqrt(num / std::max(den, 1e-12));
-        std::printf("[w2-test] hc-qmma-sf parity B=%u: rel_l2=%.3e max_abs=%.3e\n", B, rel_l2, max_abs);
-        EXTENSA_ASSERT(rel_l2 < 1.5e-3);
-    }
-
-    // 3b. Micro-benchmark at simulated T=512..8192 (tiles of 256 for cublasLt baseline vs tiles of 512 for QMMA.SF!)
-    void* ev0 = nullptr;
-    void* ev1 = nullptr;
-    EXTENSA_ASSERT(cuda_event_create(ev0, err));
-    EXTENSA_ASSERT(cuda_event_create(ev1, err));
-
-    for (uint32_t total_T : {512u, 2048u, 8192u}) {
-        constexpr int kWarm = 3;
-        constexpr int kRun = 15;
-        auto run_base = [&]() {
-            for (uint32_t off_t = 0; off_t < total_T; off_t += 256u) {
-                const uint32_t tc = std::min<uint32_t>(256u, total_T - off_t);
-                EXTENSA_ASSERT(blas.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc, tc, kLo, 0.25f, stream, err));
-                EXTENSA_ASSERT(blas.gemm_fp8_raw_to_bf16(up.data, up.row_scales, d_hc_lo_fp8, d_hc_lo_sc,
-                                                         d_gate_bf16, tc, kStreamDim, kLo, 1.0f, stream, err));
-                EXTENSA_ASSERT(kernels::gr_pre_gated_mix_bf16_xn_gate_quant(
-                    d_xn_bf16, d_gate_bf16, d_mix_ref_f32, d_mix_ref_bf16, d_mix_ref_fp8, d_mix_ref_sc,
-                    kH, kHc, stream, err, tc));
-            }
-        };
-        auto run_old_fused = [&]() {
-            for (uint32_t off_t = 0; off_t < total_T; off_t += 512u) {
-                const uint32_t tc = std::min<uint32_t>(512u, total_T - off_t);
-                EXTENSA_ASSERT(hc_up_silu_mix_quant_prefill_fp8_tc(
-                    up, d_hc_lo_f32, d_xn_bf16, d_mix_opt_f32, d_mix_opt_bf16, d_mix_opt_fp8, d_mix_opt_sc,
-                    d_gate_bf16, tc, kH, kHc, stream, err, false));
-            }
-        };
-        auto run_qmma_sf = [&]() {
-            for (uint32_t off_t = 0; off_t < total_T; off_t += 512u) {
-                const uint32_t tc = std::min<uint32_t>(512u, total_T - off_t);
-                EXTENSA_ASSERT(blas.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc, tc, kLo, 0.25f, stream, err));
-                EXTENSA_ASSERT(hc_up_mix_quant_prefill_qmma_sf(
-                    up, d_hc_lo_fp8, d_hc_lo_sc, d_xn_bf16, d_mix_opt_f32, d_mix_opt_bf16, d_mix_opt_fp8, d_mix_opt_sc,
-                    d_gate_bf16, tc, kH, kHc, stream, err, false));
-            }
-        };
-
-        auto time_fn = [&](auto&& fn) -> double {
-            for (int i = 0; i < kWarm; ++i) fn();
-            EXTENSA_ASSERT(cuda_stream_sync(stream, err));
-            EXTENSA_ASSERT(cuda_event_record(ev0, stream, err));
-            for (int i = 0; i < kRun; ++i) fn();
-            EXTENSA_ASSERT(cuda_event_record(ev1, stream, err));
-            EXTENSA_ASSERT(cuda_event_sync(ev1, err));
-            return static_cast<double>(cuda_event_elapsed_ms(ev0, ev1)) / kRun;
-        };
-        const double ms_base = time_fn(run_base);
-        const double ms_old = time_fn(run_old_fused);
-        const double ms_new = time_fn(run_qmma_sf);
-        std::printf("[w2-bench] hc.up+mix T=%4u: cublasLt(T256)=%.3fms  old_BT64=%.3fms  QMMA.SF_BM128=%.3fms (%.2fx vs base, 80-call delta=%.1fms)\n",
-                    total_T, ms_base, ms_old, ms_new, ms_base / std::max(ms_new, 1e-6), (ms_new - ms_base) * 80.0);
-    }
-
-    cuda_event_destroy(ev0);
-    cuda_event_destroy(ev1);
-    EXTENSA_ASSERT(blas.set_workspace(nullptr, 0, err));
-    blas.release();
-    cuda_stream_destroy(stream);
+    std::printf("[PASS] compacted prefill boundary at %u\n", compacted[0]);
 }
 
 // -----------------------------------------------------------------------------
@@ -632,8 +442,8 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         auto* d_inter_f16 = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(total_pairs) * kI * sizeof(uint16_t)));
         auto* d_out_base = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(kBatch) * kH * sizeof(float)));
         auto* d_out_opt = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(kBatch) * kH * sizeof(float)));
-        uint8_t* d_x_sc = alloc(nvfp4_2term_act_scratch_bytes(kBatch, kH));
-        uint8_t* d_i_sc = alloc(nvfp4_2term_inter_scratch_bytes(total_pairs, kI, 128u));
+        uint8_t* d_x_sc = alloc(nvfp4_opt_act_scratch_bytes(kBatch, kH));
+        uint8_t* d_i_sc = alloc(nvfp4_opt_inter_scratch_bytes(total_pairs, kI));
 
         std::vector<uint8_t> h_blob(static_cast<size_t>(kU) * L.slot_bytes);
         std::vector<const uint8_t*> h_ptrs(kU);
@@ -652,18 +462,6 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         EXTENSA_ASSERT(cuda_copy_h2d_async(d_ptok, h_ptok.data(), h_ptok.size() * sizeof(uint32_t), stream, err));
         EXTENSA_ASSERT(cuda_copy_h2d_async(d_pw, h_pw.data(), h_pw.size() * sizeof(float), stream, err));
         EXTENSA_ASSERT(cuda_copy_h2d_async(d_x, h_x.data(), h_x.size() * sizeof(float), stream, err));
-        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
-
-        // Parity check: compare BOTH baseline 1-term fp4_tc AND Wave 2 1-term opt against high-precision 2-term ref!
-        EXTENSA_ASSERT(nvfp4_experts_batch_grouped_2term(
-            d_slot_ptrs, d_uoff, d_ucnt, kU, d_ptok, d_pw,
-            d_x, d_out_base, kBatch, kH, kI,
-            L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
-            L.down_data_off, L.down_scale_off, L.meta_off,
-            stream, err, true, 0.0f, 0.0f,
-            d_x_sc, false, d_i_sc, total_pairs));
-        std::vector<float> href(h_x.size());
-        EXTENSA_ASSERT(cuda_copy_d2h_async(href.data(), d_out_base, href.size() * sizeof(float), stream, err));
         EXTENSA_ASSERT(cuda_stream_sync(stream, err));
 
         EXTENSA_ASSERT(nvfp4_experts_batch_grouped(
@@ -699,13 +497,9 @@ inline void test_w2_moe_and_dense_prefill_bench() {
             return std::pair<double, double>{dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12),
                                              std::sqrt(d2 / std::max(na, 1e-12))};
         };
-        const auto [cos_base, rel_base] = calc_err(href, hb);
-        const auto [cos_opt, rel_opt] = calc_err(href, ho);
         const auto [cos_bo, rel_bo] = calc_err(hb, ho);
-        std::printf("[w2-test] moe-1term-opt parity (32 Zipf experts, %u pairs): base_vs_2term=(cos=%.6f rel=%.3e) opt_vs_2term=(cos=%.6f rel=%.3e) opt_vs_base=(cos=%.6f rel=%.3e)\n",
-                    total_pairs, cos_base, rel_base, cos_opt, rel_opt, cos_bo, rel_bo);
-        EXTENSA_ASSERT(cos_opt > 0.985);
-        EXTENSA_ASSERT(rel_opt <= rel_base + 0.02);
+        std::printf("[w2-test] moe-1term-opt vs fp4_tc: cos=%.6f rel=%.3e\n", cos_bo, rel_bo);
+        EXTENSA_ASSERT(cos_bo > 0.985);
 
         // Micro-benchmark: steady-state wave (x_ready=true, matching 6 of 7 waves/layer!)
         auto time_wave = [&](auto&& fn) -> double {
@@ -751,25 +545,8 @@ inline void test_w2_moe_and_dense_prefill_bench() {
                 stream, err, true, 0.0f, 0.0f,
                 d_x_sc, true, d_i_sc, total_pairs));
         });
-        // Prepare x_2term, then time 2-term
-        EXTENSA_ASSERT(nvfp4_experts_batch_grouped_2term(
-            d_slot_ptrs, d_uoff, d_ucnt, kU, d_ptok, d_pw,
-            d_x, d_out_base, kBatch, kH, kI,
-            L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
-            L.down_data_off, L.down_scale_off, L.meta_off,
-            stream, err, true, 0.0f, 0.0f,
-            d_x_sc, false, d_i_sc, total_pairs));
-        const double ms_2term = time_wave([&]() {
-            EXTENSA_ASSERT(nvfp4_experts_batch_grouped_2term(
-                d_slot_ptrs, d_uoff, d_ucnt, kU, d_ptok, d_pw,
-                d_x, d_out_base, kBatch, kH, kI,
-                L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
-                L.down_data_off, L.down_scale_off, L.meta_off,
-                stream, err, true, 0.0f, 0.0f,
-                d_x_sc, true, d_i_sc, total_pairs));
-        });
-        std::printf("[w2-bench] moe-wave (32 Zipf experts, %u pairs): base_fp4tc=%.3fms  2term=%.3fms  opt_1term=%.3fms (%.2fx vs base)\n",
-                    total_pairs, ms_base, ms_2term, ms_opt, ms_base / std::max(ms_opt, 1e-6));
+        std::printf("[w2-bench] moe-wave (32 Zipf experts, %u pairs): base_fp4tc=%.3fms  opt_1term=%.3fms (%.2fx vs base)\n",
+                    total_pairs, ms_base, ms_opt, ms_base / std::max(ms_opt, 1e-6));
 
         // 4c. Dense NVFP4 prefill TC parity test (gemm_nvfp4_prefill_tc)
         Nvfp4Matrix dw{};
@@ -813,6 +590,7 @@ inline void test_w2_s57_pacing_convergence() {
 
     // 5a. Simulate a slow CPU plant where initial split causes CPU = 1.80x GPU -> pacer must back off to ~0.92!
     PrefillS57Pacer pacer;
+    EXTENSA_ASSERT(pacer.pace_scale == 1.0f);
     double cpu_load_ratio = 1.80;  // CPU time at pace_scale = 1.0 relative to GPU time = 10.0 ms
     for (int layer = 0; layer < 16; ++layer) {
         const double t_gpu = 10.0;
@@ -839,18 +617,11 @@ inline void test_w2_s57_pacing_convergence() {
     const auto sp_low = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false, 0.40f);
     const auto sp_mid = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false, 1.00f);
     const auto sp_hi  = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false, 1.80f);
+    const auto sp_default = plan_prefill_moe_split(miss_cnts.data(), 128u, 2048u, 4096u, -1.0f, false, false);
+    EXTENSA_ASSERT(sp_default.cpu_experts == sp_mid.cpu_experts);
     EXTENSA_ASSERT(sp_low.cpu_experts <= sp_mid.cpu_experts);
     EXTENSA_ASSERT(sp_mid.cpu_experts <= sp_hi.cpu_experts);
     EXTENSA_ASSERT(sp_low.cpu_experts < sp_hi.cpu_experts);
-
-    {
-        w2_detail::ScopedEnv g("EXTENSA_PREFILL_S57_PACE", "0");
-        EXTENSA_ASSERT(!prefill_s57_pace_enabled());
-    }
-    {
-        w2_detail::ScopedEnv g("EXTENSA_PREFILL_S57_PACE", "1");
-        EXTENSA_ASSERT(prefill_s57_pace_enabled());
-    }
 
     std::printf("[w2-test] s57-pacer PASS: slow_cpu->ratio=%.3f fast_cpu->ratio=%.3f split_cpu=%u/%u/%u\n",
                 final_ratio_slow, final_ratio_fast, sp_low.cpu_experts, sp_mid.cpu_experts, sp_hi.cpu_experts);
@@ -859,7 +630,6 @@ inline void test_w2_s57_pacing_convergence() {
 inline void run_w2_prefill_tests_and_microbench() {
     test_w2_prefix_logit_cache_bit_exact();
     test_w2_multiturn_boundary_compaction();
-    test_w2_hc_qmma_sf_parity_and_bench();
     test_w2_moe_and_dense_prefill_bench();
     test_w2_s57_pacing_convergence();
     std::printf("ALL WAVE 2 PREFILL & PREFIX-CACHE TESTS PASSED!\n");

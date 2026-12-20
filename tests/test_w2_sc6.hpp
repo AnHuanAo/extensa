@@ -241,7 +241,7 @@ inline bool test_sc6_pack_unpack_and_slot_gain() {
 }
 
 inline bool test_sc6_cpu_avx2_parity() {
-    std::printf("[w2_sc6] 2. CPU AVX2 SC6 + outlier + K=4+3 bit-exact parity...\n");
+    std::printf("[w2_sc6] 2. CPU AVX2 SC6 + outlier bit-exact parity...\n");
     const uint32_t H = 2048u;
     const uint32_t I = 512u;
     const auto u8l = make_synth_layout(H, I, false);
@@ -282,7 +282,7 @@ inline bool test_sc6_cpu_avx2_parity() {
         return md;
     };
 
-    // Test Stage 58 (V2 decode grouped) across cnt = {1, 2, 3, 4, 5, 6, 7, 8} + Stage 57 (prefill) + Stage 56 (V1) + Stage 1/2!
+    // Test Stage 58 (V2 decode grouped) across cnt = {1, 2, 3, 4, 5, 6, 7, 8} + Stage 57 (prefill) + Stage 1/2!
     auto pool_storage = std::make_unique<ops::CpuNvfp4Pool>();
     auto& pool = *pool_storage;
     pool.init(8u);
@@ -304,7 +304,7 @@ inline bool test_sc6_cpu_avx2_parity() {
         }
     }
 
-    // Stage 58 grouped decode across cnt = 1..8 (covers cnt=1,2,3 specialized, cnt=4, and K=4+3 for cnt=5,6,7,8!)
+    // Stage 58 grouped decode across cnt = 1..8 (covers cnt=1,2,3 specialized, cnt=4, and one-pass for cnt=5,6,7,8!)
     for (uint32_t cnt = 1u; cnt <= 8u; ++cnt) {
         std::vector<uint32_t> u_off(kNumExp), u_cnt(kNumExp, cnt);
         std::vector<uint32_t> pair_tok;
@@ -355,45 +355,7 @@ inline bool test_sc6_cpu_avx2_parity() {
         }
     }
 
-    // Verify K=4+3 (K43=1) vs Wave 1 (K43=0, MICRO_V3=1) vs 2-pass (K43=0, MICRO_V3=0) are 0.00e+00 bit-exact!
-    {
-        EnvRestore e1("EXTENSA_CPU_K43_MICRO"), e2("EXTENSA_CPU_MICRO_V3");
-        for (uint32_t cnt : {5u, 6u, 7u, 8u}) {
-            std::vector<uint32_t> u_off(kNumExp), u_cnt(kNumExp, cnt);
-            std::vector<uint32_t> pair_tok;
-            std::vector<float> pair_w;
-            for (uint32_t u = 0; u < kNumExp; ++u) {
-                u_off[u] = static_cast<uint32_t>(pair_tok.size());
-                for (uint32_t k = 0; k < cnt; ++k) {
-                    pair_tok.push_back((u + k) % B);
-                    pair_w.push_back(0.25f);
-                }
-            }
-            auto run_mode = [&](const char* k43_v, const char* m3_v) {
-                set_env_local("EXTENSA_CPU_K43_MICRO", k43_v);
-                set_env_local("EXTENSA_CPU_MICRO_V3", m3_v);
-                auto p_storage = std::make_unique<ops::CpuNvfp4Pool>();
-                auto& p = *p_storage;
-                p.init(8u);
-                std::vector<float> out(static_cast<size_t>(B) * H, 0.0f);
-                p.run_grouped_misses(sc6_ptrs, u_off.data(), u_cnt.data(), kNumExp,
-                                     pair_tok.data(), pair_w.data(), x_batch.data(), out.data(), B, H, I,
-                                     sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
-                                     sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off);
-                return out;
-            };
-            const auto out_2pass = run_mode("0", "0");
-            const auto out_w1    = run_mode("0", "1");
-            const auto out_k43   = run_mode("1", "1");
-            const float d1 = max_diff(out_2pass, out_k43);
-            const float d2 = max_diff(out_w1, out_k43);
-            if (d1 != 0.0f || d2 != 0.0f) {
-                std::fprintf(stderr, "FAIL: K=4+3 parity cnt=%u vs 2-pass=%.3e vs W1=%.3e\n", cnt, d1, d2);
-                return false;
-            }
-        }
-    }
-    std::printf("  PASS: CPU AVX2 SC6 + outlier + K=4+3 (cnt=1..8, Stages 1/2/57/58) max_abs = 0.00e+00!\n");
+    std::printf("  PASS: CPU AVX2 SC6 + outlier (cnt=1..8, Stages 1/2/57/58) max_abs = 0.00e+00!\n");
     return true;
 }
 
@@ -537,58 +499,30 @@ inline bool test_sc6_gpu_parity_and_bench() {
         return static_cast<uint32_t>(ptok.size());
     };
 
-    // 3b. stream8 (WAVE_ALIGN = 1, 2, 0) + cross-DownPar parity
+    // 3b. stream8 DownPar=4 parity
     {
-        EnvRestore er_wa("EXTENSA_MOE_S8_WAVE_ALIGN");
         ops::set_moe_stream8_override(1);
-        for (const char* wa : {"1", "2", "0"}) {
-            set_env_local("EXTENSA_MOE_S8_WAVE_ALIGN", wa);
-            const uint32_t B = 8u;
-            const uint32_t pairs = upload_routing(B, 14u, 4u);
-            if (!ops::nvfp4_experts_batch_grouped(d_ptrs_u8, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
-                                                  d_x, d_inter, d_out_u8, B, H, I,
-                                                  u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
-                                                  u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
-                                                  true, d_xf16, false, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs) ||
-                !ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
-                                                  d_x, d_inter, d_out_sc6, B, H, I,
-                                                  sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
-                                                  sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                                  true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs)) {
-                std::fprintf(stderr, "FAIL: stream8 launch wa=%s: %s\n", wa, err.c_str());
-                ops::set_moe_stream8_override(-1);
-                cuda_stream_destroy(stream);
-                return false;
-            }
-            char lbl[64];
-            std::snprintf(lbl, sizeof(lbl), "stream8(wa=%s,B=8,U=14)", wa);
-            if (!check_gpu_diff(B, lbl, 0.0f)) {
-                ops::set_moe_stream8_override(-1);
-                cuda_stream_destroy(stream);
-                return false;
-            }
+        const uint32_t B = 8u;
+        const uint32_t pairs = upload_routing(B, 14u, 4u);
+        if (!ops::nvfp4_experts_batch_grouped(d_ptrs_u8, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
+                                              d_x, d_inter, d_out_u8, B, H, I,
+                                              u8l.g_data_off, u8l.g_scale_off, u8l.u_data_off, u8l.u_scale_off,
+                                              u8l.d_data_off, u8l.d_scale_off, u8l.meta_off, stream, err,
+                                              true, d_xf16, false, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs) ||
+            !ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
+                                              d_x, d_inter, d_out_sc6, B, H, I,
+                                              sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
+                                              sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
+                                              true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs)) {
+            std::fprintf(stderr, "FAIL: stream8 launch: %s\n", err.c_str());
+            ops::set_moe_stream8_override(-1);
+            cuda_stream_destroy(stream);
+            return false;
         }
-        // Check DownPar=1 vs DownPar=4 accuracy (same SC6 weights)
-        {
-            const uint32_t B = 8u;
-            const uint32_t pairs = upload_routing(B, 14u, 4u);
-            set_env_local("EXTENSA_MOE_S8_WAVE_ALIGN", "0");
-            (void) ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
-                                                    d_x, d_inter, d_out_u8, B, H, I,
-                                                    sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
-                                                    sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                                    true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs);
-            set_env_local("EXTENSA_MOE_S8_WAVE_ALIGN", "1");
-            (void) ops::nvfp4_experts_batch_grouped(d_ptrs_sc6, d_uoff, d_ucnt, 14u, d_ptok, d_pw,
-                                                    d_x, d_inter, d_out_sc6, B, H, I,
-                                                    sc6l.g_data_off, sc6l.g_scale_off, sc6l.u_data_off, sc6l.u_scale_off,
-                                                    sc6l.d_data_off, sc6l.d_scale_off, sc6l.meta_off, stream, err,
-                                                    true, d_xf16, true, nullptr, 0.0f, 0.0f, nullptr, false, nullptr, pairs);
-            if (!check_gpu_diff(B, "stream8(DownPar1 vs 4)", 1e-4f)) {
-                ops::set_moe_stream8_override(-1);
-                cuda_stream_destroy(stream);
-                return false;
-            }
+        if (!check_gpu_diff(B, "stream8(DownPar=4)", 0.0f)) {
+            ops::set_moe_stream8_override(-1);
+            cuda_stream_destroy(stream);
+            return false;
         }
         ops::set_moe_stream8_override(-1);
     }
@@ -669,9 +603,8 @@ inline bool test_sc6_gpu_parity_and_bench() {
         ops::set_moe_stream8_override(-1);
     }
 
-    // 3d. Live RTX 5060 microbench of stream8 (U=8, 16; B=1, 8) comparing DownPar={4, 2, 1} & Legacy vs SC6!
+    // 3d. Live RTX 5060 microbench of stream8 (U=8, 16; B=1, 8) comparing legacy vs SC6 at DownPar=4!
     {
-        EnvRestore er_wa("EXTENSA_MOE_S8_WAVE_ALIGN");
         ops::set_moe_stream8_override(1);
         void *ev0 = nullptr, *ev1 = nullptr;
         (void) cuda_event_create(ev0, err);
@@ -680,8 +613,7 @@ inline bool test_sc6_gpu_parity_and_bench() {
             const uint32_t B = (U == 8u) ? 1u : 8u;
             const uint32_t cnt_u = (U == 8u) ? 1u : 4u;
             const uint32_t pairs = upload_routing(B, U, cnt_u);
-            auto bench = [&](const char* label, const char* wa, bool sc6) {
-                set_env_local("EXTENSA_MOE_S8_WAVE_ALIGN", wa);
+            auto bench = [&](const char* label, bool sc6) {
                 const auto& l = sc6 ? sc6l : u8l;
                 const uint8_t* const* dp = sc6 ? d_ptrs_sc6 : d_ptrs_u8;
                 for (int w = 0; w < 20; ++w) {
@@ -706,11 +638,8 @@ inline bool test_sc6_gpu_parity_and_bench() {
                 const double bw_gbs = (static_cast<double>(U) * static_cast<double>(l.slot_bytes)) / (ms * 1e6);
                 std::printf("  [gpu-bench U=%2u B=%u] %-24s: %.4f ms/call (%.1f GB/s)\n", U, B, label, ms, bw_gbs);
             };
-            bench("u8  DownPar=4 (wa=0)", "0", false);
-            bench("u8  DownPar=2 (wa=2)", "2", false);
-            bench("u8  DownPar=1 (wa=1)", "1", false);
-            bench("sc6 DownPar=4 (wa=0)", "0", true);
-            bench("sc6 DownPar=1 (wa=1)", "1", true);
+            bench("u8  DownPar=4", false);
+            bench("sc6 DownPar=4", true);
         }
         cuda_event_destroy(ev0);
         cuda_event_destroy(ev1);
@@ -721,108 +650,11 @@ inline bool test_sc6_gpu_parity_and_bench() {
     return true;
 }
 
-inline bool test_cpu_k43_cold_ddr5_bench() {
-    std::printf("[w2_sc6] 4. Cold DDR5 micro-timing: K=4+3 vs Wave 1 K=7 vs 2-pass...\n");
-    const uint32_t H = 2048u;
-    const uint32_t I = 512u;
-    const auto u8l = make_synth_layout(H, I, false);
-    const auto sc6l = make_synth_layout(H, I, true);
-
-    // 64 distinct experts (~108 MiB > 24 MiB L3!) stepped 8 at a time so every call streams cold from DDR5!
-    constexpr uint32_t kTotalExp = 64u;
-    constexpr uint32_t kBatchU = 8u;
-    constexpr uint32_t kK = 7u;
-    constexpr uint32_t kB = 8u;
-
-    PinnedArena arena_u8, arena_sc6;
-    std::string err;
-    if (!arena_u8.reserve_thp_host(kTotalExp * u8l.slot_bytes, err) ||
-        !arena_sc6.reserve_thp_host(kTotalExp * sc6l.slot_bytes, err)) {
-        std::fprintf(stderr, "FAIL: reserve_thp_host: %s\n", err.c_str());
-        return false;
-    }
-
-    std::vector<const uint8_t*> u8_all(kTotalExp), sc6_all(kTotalExp);
-    for (uint32_t e = 0; e < kTotalExp; ++e) {
-        uint8_t* pu = arena_u8.host_base() + static_cast<size_t>(e) * u8l.slot_bytes;
-        uint8_t* ps = arena_sc6.host_base() + static_cast<size_t>(e) * sc6l.slot_bytes;
-        fill_synth_legacy_slot(pu, u8l, 5000u + e, 0x20u, 0x5Au, false);
-        std::unique_ptr<uint8_t[]> dummy;
-        (void) convert_legacy_to_sc6_slot(pu, u8l, ps, sc6l, dummy);
-        u8_all[e] = pu;
-        sc6_all[e] = ps;
-    }
-
-    std::vector<float> x_batch(static_cast<size_t>(kB) * H);
-    std::mt19937 rng(42u);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    for (float& v : x_batch) v = dist(rng);
-
-    std::vector<uint32_t> u_off(kBatchU), u_cnt(kBatchU, kK), pair_tok;
-    std::vector<float> pair_w;
-    for (uint32_t u = 0; u < kBatchU; ++u) {
-        u_off[u] = static_cast<uint32_t>(pair_tok.size());
-        for (uint32_t k = 0; k < kK; ++k) {
-            pair_tok.push_back((u + k) % kB);
-            pair_w.push_back(0.14f);
-        }
-    }
-
-    EnvRestore e1("EXTENSA_CPU_K43_MICRO"), e2("EXTENSA_CPU_MICRO_V3");
-    auto run_bench = [&](const char* label, const char* k43_v, const char* m3_v, bool sc6) -> double {
-        set_env_local("EXTENSA_CPU_K43_MICRO", k43_v);
-        set_env_local("EXTENSA_CPU_MICRO_V3", m3_v);
-        auto pool_storage = std::make_unique<ops::CpuNvfp4Pool>();
-        auto& pool = *pool_storage;
-        pool.init(0u);  // default physical-core active pool (e.g. 6P+4E=10T)
-        const auto& l = sc6 ? sc6l : u8l;
-        const auto& ptrs = sc6 ? sc6_all : u8_all;
-        std::vector<float> out(static_cast<size_t>(kB) * H, 0.0f);
-        // Warmup 1 full pass through all 64 experts
-        for (uint32_t base = 0; base < kTotalExp; base += kBatchU) {
-            pool.run_grouped_misses(ptrs.data() + base, u_off.data(), u_cnt.data(), kBatchU,
-                                    pair_tok.data(), pair_w.data(), x_batch.data(), out.data(), kB, H, I,
-                                    l.g_data_off, l.g_scale_off, l.u_data_off, l.u_scale_off,
-                                    l.d_data_off, l.d_scale_off, l.meta_off);
-        }
-        // Measure 5 sweeps (40 cold 8-expert calls = 320 experts ~540 MB streamed from DDR5!)
-        constexpr int kSweeps = 5;
-        std::vector<double> sweep_ms;
-        sweep_ms.reserve(kSweeps);
-        for (int sw = 0; sw < kSweeps; ++sw) {
-            const auto t0 = std::chrono::steady_clock::now();
-            for (uint32_t base = 0; base < kTotalExp; base += kBatchU) {
-                pool.run_grouped_misses(ptrs.data() + base, u_off.data(), u_cnt.data(), kBatchU,
-                                        pair_tok.data(), pair_w.data(), x_batch.data(), out.data(), kB, H, I,
-                                        l.g_data_off, l.g_scale_off, l.u_data_off, l.u_scale_off,
-                                        l.d_data_off, l.d_scale_off, l.meta_off);
-            }
-            const double dt = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            sweep_ms.push_back(dt / static_cast<double>(kTotalExp / kBatchU));
-        }
-        std::sort(sweep_ms.begin(), sweep_ms.end());
-        const double med_ms = sweep_ms[kSweeps / 2];
-        const double gbs = (static_cast<double>(kBatchU) * static_cast<double>(l.slot_bytes)) / (med_ms * 1e6);
-        std::printf("  [ddr5 K=7 U=8] %-28s: %.3f ms/call (%.1f GB/s)\n", label, med_ms, gbs);
-        return med_ms;
-    };
-
-    const double ms_2pass = run_bench("u8  2-pass (K43=0, V3=0)", "0", "0", false);
-    const double ms_w1    = run_bench("u8  Wave1  (K43=0, V3=1)", "0", "1", false);
-    const double ms_k43   = run_bench("u8  K=4+3  (K43=1, V3=1)", "1", "1", false);
-    const double ms_sc6   = run_bench("sc6 K=4+3  (K43=1, V3=1)", "1", "1", true);
-    std::printf("  K=4+3 speedup vs 2-pass: %.2f%%, vs Wave1: %.2f%%; SC6+K=4+3 vs u8-2pass: %.2f%%\n",
-                (ms_2pass - ms_k43) / ms_2pass * 100.0,
-                (ms_w1 - ms_k43) / ms_w1 * 100.0,
-                (ms_2pass - ms_sc6) / ms_2pass * 100.0);
-    return true;
-}
-
-inline bool test_thp_and_l2_pin() {
-    std::printf("[w2_sc6] 5. THP (MADV_HUGEPAGE) + Blackwell L2 persistence window checks...\n");
+inline bool test_thp() {
+    std::printf("[w2_sc6] 4. THP (MADV_HUGEPAGE) checks...\n");
     std::string err;
 
-    // 5a. THP check
+    // THP check
     {
         cpu_thp_set_override(1);
         PinnedArena thp_arena;
@@ -844,49 +676,6 @@ inline bool test_thp_and_l2_pin() {
         }
     }
 
-    // 5b. L2 persistence pinning live CUDA check
-    {
-        DeviceInfo dev{};
-        if (!query_device_info(0, dev, err)) {
-            std::fprintf(stderr, "FAIL: query_device_info: %s\n", err.c_str());
-            return false;
-        }
-        std::printf("  GPU L2: l2=%llu MiB, persistingL2CacheMaxSize=%llu MiB, l2_pin_supported=%d, l2_pin_enabled=%d\n",
-                    static_cast<unsigned long long>(dev.l2_cache_bytes >> 20),
-                    static_cast<unsigned long long>(dev.max_persisting_l2_bytes >> 20),
-                    l2_pin_supported() ? 1 : 0, l2_pin_enabled() ? 1 : 0);
-        if (dev.max_persisting_l2_bytes > 0ull) {
-            uint64_t actual = 0ull;
-            if (!cuda_set_persisting_l2_size(8ull << 20, &actual, err) || actual == 0ull) {
-                std::fprintf(stderr, "FAIL: cuda_set_persisting_l2_size: %s\n", err.c_str());
-                return false;
-            }
-            VramArena buf;
-            void* st = nullptr;
-            if (!buf.init(4ull << 20, err) || !cuda_stream_create(st, err)) {
-                std::fprintf(stderr, "FAIL: L2 test alloc/stream: %s\n", err.c_str());
-                return false;
-            }
-            if (!set_stream_l2_persist_window(st, buf.base(), 4ull << 20, 1.0f, err)) {
-                std::fprintf(stderr, "FAIL: set_stream_l2_persist_window: %s\n", err.c_str());
-                cuda_stream_destroy(st);
-                return false;
-            }
-            if (!cuda_memset_zero_async(buf.base(), 4ull << 20, st, err) || !cuda_stream_sync(st, err)) {
-                std::fprintf(stderr, "FAIL: L2 pinned stream op: %s\n", err.c_str());
-                cuda_stream_destroy(st);
-                return false;
-            }
-            if (!reset_stream_l2_persist_window(st, err) || !cuda_reset_persisting_l2_cache(err)) {
-                std::fprintf(stderr, "FAIL: reset L2 persist window: %s\n", err.c_str());
-                cuda_stream_destroy(st);
-                return false;
-            }
-            cuda_stream_destroy(st);
-            std::printf("  PASS: L2 persistence pinned %llu MiB + AccessPolicyWindow cudaSuccess!\n",
-                        static_cast<unsigned long long>(actual >> 20));
-        }
-    }
     return true;
 }
 
@@ -894,8 +683,7 @@ inline bool run_all_w2_sc6_tests() {
     if (!test_sc6_pack_unpack_and_slot_gain()) return false;
     if (!test_sc6_cpu_avx2_parity()) return false;
     if (!test_sc6_gpu_parity_and_bench()) return false;
-    if (!test_cpu_k43_cold_ddr5_bench()) return false;
-    if (!test_thp_and_l2_pin()) return false;
+    if (!test_thp()) return false;
     std::printf("[w2_sc6] ALL TESTS PASSED!\n");
     return true;
 }

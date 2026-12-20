@@ -317,11 +317,10 @@ public:
     uint32_t active_threads() const { return active_threads_; }
     uint32_t pcore_spin_us() const { return pcore_spin_us_; }
     CpuSpinMode spin_mode() const { return spin_mode_; }
-    bool moe_v2_enabled() const { return moe_v2_; }
+    bool moe_v2_enabled() const { return true; }
     bool fast_scales_enabled() const { return fast_scales_; }
     bool hybrid_auto_enabled() const { return hybrid_auto_eligible_; }
-    bool micro_v3_enabled() const { return micro_v3_; }
-    bool k43_micro_enabled() const { return k43_micro_; }
+    bool micro_v3_enabled() const { return true; }
 
 private:
     struct Job {
@@ -355,7 +354,7 @@ private:
         uint64_t meta_off{0};
         float gate_softcap{0.0f};
         float up_softcap{0.0f};
-        int stage{0};  // 1=decode g+u, 2=decode down, 3=single g+u, 4=single down, 56=grouped v1, 57=prefill, 58=grouped v2
+        int stage{0};  // 1=decode g+u, 2=decode down, 3=single g+u, 4=single down, 57=prefill, 58=grouped v2
     };
 
     void worker_loop(uint32_t tid);
@@ -373,10 +372,7 @@ private:
     CpuSpinMode spin_mode_{CpuSpinMode::Auto};
     bool use_waitpkg_{false};
     bool use_hybrid_spin_{false};
-    bool moe_v2_{true};
-    bool fast_scales_{true};
-    bool micro_v3_{true};
-    bool k43_micro_{true};
+    static constexpr bool fast_scales_ = true;
     bool explicit_threads_{false};
     bool hybrid_auto_eligible_{false};
     uint32_t hybrid_low_threads_{0};

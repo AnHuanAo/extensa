@@ -295,13 +295,6 @@ inline void run_w1_cpu_tests_and_microbench() {
         for (uint32_t e = 0; e < kNumExp; ++e) {
             fill_synth_expert(arena.data() + static_cast<size_t>(e) * L.slot_bytes, L, rng, /*outlier=*/(e == 5u));
         }
-        uint32_t fast_tensors = 0u;
-        stamp_all_expert_scale_flags(arena.data(), L.slot_bytes, kNumExp,
-                                     L.gate_scale_off, L.gate_scale_bytes,
-                                     L.up_scale_off, L.up_scale_bytes,
-                                     L.down_scale_off, L.down_scale_bytes,
-                                     L.meta_off, 4u, &fast_tensors);
-        EXTENSA_ASSERT(fast_tensors == (kNumExp - 1u) * 3u);  // expert 5 has outliers in all 3 tensors!
 
         constexpr uint32_t kBatch = 10u;
         std::vector<float> x_f32(static_cast<size_t>(kBatch) * L.H);
@@ -323,26 +316,9 @@ inline void run_w1_cpu_tests_and_microbench() {
             }
         }
 
-        // Reference V1 (EXTENSA_CPU_MOE_V2=0)
-        std::vector<float> out_v1(static_cast<size_t>(kBatch) * L.H, 0.0f);
-        {
-            ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "0");
-            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
-            auto& pool = *pool_storage;
-            pool.init(0);
-            pool.run_grouped_misses(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
-                                    x_f32.data(), out_v1.data(), kBatch, L.H, L.I,
-                                    L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
-                                    L.down_data_off, L.down_scale_off, L.meta_off);
-            pool.shutdown();
-        }
-
-        // V2 + FastScales=0 + MicroV3=0
+        // Unstamped weights exercise the general scale decoder.
         std::vector<float> out_v2_base(static_cast<size_t>(kBatch) * L.H, 0.0f);
         {
-            ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
-            ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "0");
-            ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "0");
             auto pool_storage = std::make_unique<CpuNvfp4Pool>();
             auto& pool = *pool_storage;
             pool.init(0);
@@ -353,28 +329,15 @@ inline void run_w1_cpu_tests_and_microbench() {
             pool.shutdown();
         }
 
-        // V2 + FastScales=1 + MicroV3=0 (proves 0.00e+00 bit-exact fast scale decode!)
-        std::vector<float> out_v2_fs(static_cast<size_t>(kBatch) * L.H, 0.0f);
-        {
-            ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
-            ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
-            ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "0");
-            auto pool_storage = std::make_unique<CpuNvfp4Pool>();
-            auto& pool = *pool_storage;
-            pool.init(0);
-            pool.run_grouped_misses(slots_ptr, u_off, u_cnt, kNumExp, p_tok.data(), p_w.data(),
-                                    x_f32.data(), out_v2_fs.data(), kBatch, L.H, L.I,
-                                    L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
-                                    L.down_data_off, L.down_scale_off, L.meta_off);
-            pool.shutdown();
-        }
-
-        // V2 + FastScales=1 + MicroV3=1 (FULL Wave 1 stack!)
+        uint32_t fast_tensors = 0u;
+        stamp_all_expert_scale_flags(arena.data(), L.slot_bytes, kNumExp,
+                                     L.gate_scale_off, L.gate_scale_bytes,
+                                     L.up_scale_off, L.up_scale_bytes,
+                                     L.down_scale_off, L.down_scale_bytes,
+                                     L.meta_off, 4u, &fast_tensors);
+        EXTENSA_ASSERT(fast_tensors == (kNumExp - 1u) * 3u);  // expert 5 has outliers in all 3 tensors!
         std::vector<float> out_w1(static_cast<size_t>(kBatch) * L.H, 0.0f);
         {
-            ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
-            ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
-            ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "1");
             auto pool_storage = std::make_unique<CpuNvfp4Pool>();
             auto& pool = *pool_storage;
             pool.init(0);
@@ -385,14 +348,10 @@ inline void run_w1_cpu_tests_and_microbench() {
             pool.shutdown();
         }
 
-        const float diff_fs_exact = max_abs_diff(out_v2_fs, out_v2_base);
-        const float diff_w1_v1 = max_abs_diff(out_w1, out_v1);
-        const float diff_w1_v2 = max_abs_diff(out_w1, out_v2_base);
+        const float diff_fs_exact = max_abs_diff(out_w1, out_v2_base);
         const float rel_w1_v2 = max_rel_diff(out_w1, out_v2_base);
-        std::printf("[CHECK] Decode grouped parity (cnt=1..8 + outlier): fast_scales_diff=%.2e, max_abs(W1,V1)=%.2e, max_abs(W1,V2)=%.2e, max_rel=%.2e\n",
-                    diff_fs_exact, diff_w1_v1, diff_w1_v2, rel_w1_v2);
+        std::printf("[CHECK] Fast scale parity (cnt=1..8 + outlier): max_abs=%.2e\n", diff_fs_exact);
         EXTENSA_ASSERT(diff_fs_exact == 0.0f);
-        EXTENSA_ASSERT(diff_w1_v1 <= 1e-5f);
         EXTENSA_ASSERT(rel_w1_v2 <= 1e-6f);
 
         // 4b. Small-num_unique (1 and 2) guided fine steal + prefetch_until_ready parity
@@ -400,10 +359,9 @@ inline void run_w1_cpu_tests_and_microbench() {
             std::vector<float> o_ref(static_cast<size_t>(kBatch) * L.H, 0.0f);
             std::vector<float> o_new(static_cast<size_t>(kBatch) * L.H, 0.0f);
             {
-                ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "0");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
-                pool.init(0);
+                pool.init(1);
                 pool.run_grouped_misses(slots_ptr, u_off, u_cnt, nu, p_tok.data(), p_w.data(),
                                         x_f32.data(), o_ref.data(), kBatch, L.H, L.I,
                                         L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
@@ -411,7 +369,6 @@ inline void run_w1_cpu_tests_and_microbench() {
                 pool.shutdown();
             }
             {
-                ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "1");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
                 pool.init(0);
@@ -458,7 +415,7 @@ inline void run_w1_cpu_tests_and_microbench() {
             }
         }
 
-        // 4d. Prefill Stage 57 V2 vs V1 parity (FP32 and BF16->FP16, covering cnt=1,2,3,4,6,12 + preunpack!)
+        // 4d. Prefill Stage 57 thread-count parity (FP32 and BF16->FP16, covering cnt=1,2,3,4,6,12 + preunpack!)
         {
             constexpr uint32_t kPfBatch = 24u;
             std::vector<float> pf_x(static_cast<size_t>(kPfBatch) * L.H);
@@ -481,29 +438,26 @@ inline void run_w1_cpu_tests_and_microbench() {
             }
             const uint32_t total_pairs = static_cast<uint32_t>(pf_tok.size());
 
-            std::vector<float> pf_v1(static_cast<size_t>(kPfBatch) * L.H, 0.0f);
+            std::vector<float> pf_serial(static_cast<size_t>(kPfBatch) * L.H, 0.0f);
             std::vector<float> pf_v2(static_cast<size_t>(kPfBatch) * L.H, 0.0f);
-            std::vector<uint16_t> pf_f16_v1(static_cast<size_t>(kPfBatch) * L.H, 0u);
+            std::vector<uint16_t> pf_f16_serial(static_cast<size_t>(kPfBatch) * L.H, 0u);
             std::vector<uint16_t> pf_f16_v2(static_cast<size_t>(kPfBatch) * L.H, 0u);
 
             {
-                ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "0");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
-                pool.init(0);
+                pool.init(1);
                 pool.run_prefill_misses(slots_ptr, pf_off, pf_cnt, kNumExp, pf_tok.data(), pf_w.data(), total_pairs,
-                                        pf_x.data(), pf_v1.data(), kPfBatch, L.H, L.I,
+                                        pf_x.data(), pf_serial.data(), kPfBatch, L.H, L.I,
                                         L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
                                         L.down_data_off, L.down_scale_off, L.meta_off);
                 pool.run_prefill_misses_bf16_f16(slots_ptr, pf_off, pf_cnt, kNumExp, pf_tok.data(), pf_w.data(), total_pairs,
-                                                 pf_x_bf16.data(), pf_f16_v1.data(), kPfBatch, L.H, L.I,
+                                                 pf_x_bf16.data(), pf_f16_serial.data(), kPfBatch, L.H, L.I,
                                                  L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
                                                  L.down_data_off, L.down_scale_off, L.meta_off);
                 pool.shutdown();
             }
             {
-                ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
-                ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
                 pool.init(0);
@@ -517,12 +471,12 @@ inline void run_w1_cpu_tests_and_microbench() {
                                                  L.down_data_off, L.down_scale_off, L.meta_off);
                 pool.shutdown();
             }
-            const float pf_diff = max_abs_diff(pf_v2, pf_v1);
+            const float pf_diff = max_abs_diff(pf_v2, pf_serial);
             float pf_f16_diff = 0.0f;
-            for (size_t i = 0; i < pf_f16_v1.size(); ++i) {
-                pf_f16_diff = std::max(pf_f16_diff, std::fabs(fp16_to_f32_ref(pf_f16_v2[i]) - fp16_to_f32_ref(pf_f16_v1[i])));
+            for (size_t i = 0; i < pf_f16_serial.size(); ++i) {
+                pf_f16_diff = std::max(pf_f16_diff, std::fabs(fp16_to_f32_ref(pf_f16_v2[i]) - fp16_to_f32_ref(pf_f16_serial[i])));
             }
-            std::printf("[CHECK] Prefill Stage 57 V2 vs V1 parity: fp32_max_diff=%.2e, bf16_f16_max_diff=%.2e\n",
+            std::printf("[CHECK] Prefill Stage 57 thread-count parity: fp32_max_diff=%.2e, bf16_f16_max_diff=%.2e\n",
                         pf_diff, pf_f16_diff);
             EXTENSA_ASSERT(pf_diff <= 1e-5f);
             EXTENSA_ASSERT(pf_f16_diff <= 1e-2f);
@@ -548,19 +502,15 @@ inline void run_w1_cpu_tests_and_microbench() {
             for (float& v : sx) v = fdist(rng);
             std::vector<float> o_ref(6u * Ls.H, 0.0f), o_new(6u * Ls.H, 0.0f);
             {
-                ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "0");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
-                pool.init(4);
+                pool.init(1);
                 pool.run_grouped_misses(sp, so, sc, 2u, st, sw, sx.data(), o_ref.data(), 6u, Ls.H, Ls.I,
                                         Ls.gate_data_off, Ls.gate_scale_off, Ls.up_data_off, Ls.up_scale_off,
                                         Ls.down_data_off, Ls.down_scale_off, Ls.meta_off, nullptr, 15.0f, 15.0f);
                 pool.shutdown();
             }
             {
-                ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
-                ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", "1");
-                ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", "1");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
                 pool.init(4);
@@ -602,23 +552,21 @@ inline void run_w1_cpu_tests_and_microbench() {
             d5060.vram_total_bytes = 8ull << 30;
             d5060.vram_free_bytes = 7800ull << 20;
             Qwen4Config cfg{};
-            MemoryPlan p_v1{}, p_v2{};
+            MemoryPlan p_no_reclaim{}, p_v2{};
             {
-                ScopedEnvGuard g1("EXTENSA_VRAM_RECLAIM", "1");
-                ScopedEnvGuard g2("EXTENSA_VRAM_RECLAIM_V2", "0");
-                p_v1 = compute_memory_plan(cfg, d5060, 131072u, true, true);
+                ScopedEnvGuard g1("EXTENSA_VRAM_RECLAIM", "0");
+                p_no_reclaim = compute_memory_plan(cfg, d5060, 131072u, true, true);
             }
             {
                 ScopedEnvGuard g1("EXTENSA_VRAM_RECLAIM", "1");
-                ScopedEnvGuard g2("EXTENSA_VRAM_RECLAIM_V2", "1");
                 p_v2 = compute_memory_plan(cfg, d5060, 131072u, true, true);
             }
-            EXTENSA_ASSERT(p_v2.expert_cache_slots >= p_v1.expert_cache_slots + 3u);
-            std::printf("[PASS] w1_vram_reclaim_v2_plan (reclaim_v1=%u -> reclaim_v2=%u slots, +%u slots, dense -%.2f MiB, ws -%.2f MiB)\n",
-                        p_v1.expert_cache_slots, p_v2.expert_cache_slots,
-                        p_v2.expert_cache_slots - p_v1.expert_cache_slots,
-                        static_cast<double>(p_v1.dense_vram_bytes - p_v2.dense_vram_bytes) / (1024.0 * 1024.0),
-                        static_cast<double>(p_v1.workspace_vram_bytes - p_v2.workspace_vram_bytes) / (1024.0 * 1024.0));
+            EXTENSA_ASSERT(p_v2.expert_cache_slots >= p_no_reclaim.expert_cache_slots + 3u);
+            std::printf("[PASS] w1_vram_reclaim_v2_plan (no_reclaim=%u -> reclaim_v2=%u slots, +%u slots, dense -%.2f MiB, ws -%.2f MiB)\n",
+                        p_no_reclaim.expert_cache_slots, p_v2.expert_cache_slots,
+                        p_v2.expert_cache_slots - p_no_reclaim.expert_cache_slots,
+                        static_cast<double>(p_no_reclaim.dense_vram_bytes - p_v2.dense_vram_bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(p_no_reclaim.workspace_vram_bytes - p_v2.workspace_vram_bytes) / (1024.0 * 1024.0));
         }
 
         // 6. Microbenchmarks (cold DDR5 streaming across 64 distinct Qwen4-sized experts = ~113 MB > 24 MB L3!)
@@ -636,11 +584,8 @@ inline void run_w1_cpu_tests_and_microbench() {
 
             std::vector<float> out_b(static_cast<size_t>(kBatch) * L.H, 0.0f);
 
-            auto bench_grouped = [&](uint32_t n_threads, const char* fast_sc, const char* micro_v3,
+            auto bench_grouped = [&](uint32_t n_threads,
                                      uint32_t nu, uint32_t cnt_per_exp, int iters) -> double {
-                ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", "1");
-                ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", fast_sc);
-                ScopedEnvGuard g_m3("EXTENSA_CPU_MICRO_V3", micro_v3);
                 ScopedEnvGuard g_ha("EXTENSA_CPU_HYBRID_AUTO", "0");
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
@@ -675,20 +620,14 @@ inline void run_w1_cpu_tests_and_microbench() {
                 return ms / static_cast<double>(iters);
             };
 
-            const double ms_cnt3_base = bench_grouped(10u, "0", "0", 6u, 3u, 60);
-            const double ms_cnt3_fs   = bench_grouped(10u, "1", "0", 6u, 3u, 60);
-            const double ms_cnt3_full = bench_grouped(10u, "1", "1", 6u, 3u, 60);
-            const double ms_cnt3_14t  = bench_grouped(14u, "1", "1", 6u, 3u, 60);
+            const double ms_cnt3_full = bench_grouped(10u, 6u, 3u, 60);
+            const double ms_cnt3_14t  = bench_grouped(14u, 6u, 3u, 60);
 
-            const double ms_k7_2pass = bench_grouped(10u, "1", "0", 4u, 7u, 50);
-            const double ms_k7_1pass = bench_grouped(10u, "1", "1", 4u, 7u, 50);
+            const double ms_k7_1pass = bench_grouped(10u, 4u, 7u, 50);
 
-            const double ms_nu1_base = bench_grouped(10u, "1", "0", 1u, 2u, 120);
-            const double ms_nu1_new  = bench_grouped(10u, "1", "1", 1u, 2u, 120);
+            const double ms_nu1_new  = bench_grouped(10u, 1u, 2u, 120);
 
-            auto bench_prefill = [&](const char* v2, const char* fs, int iters) -> double {
-                ScopedEnvGuard g_v2("EXTENSA_CPU_MOE_V2", v2);
-                ScopedEnvGuard g_fs("EXTENSA_CPU_FAST_SCALES", fs);
+            auto bench_prefill = [&](int iters) -> double {
                 auto pool_storage = std::make_unique<CpuNvfp4Pool>();
                 auto& pool = *pool_storage;
                 pool.init(10u);
@@ -724,21 +663,12 @@ inline void run_w1_cpu_tests_and_microbench() {
                 pool.shutdown();
                 return ms / static_cast<double>(iters);
             };
-            const double ms_pf_v1 = bench_prefill("0", "0", 30);
-            const double ms_pf_v2 = bench_prefill("1", "1", 30);
+            const double ms_pf_v2 = bench_prefill(30);
 
             std::printf("\n--- Wave 1 CPU Microbenchmark Summary (cold DDR5 streaming, H=2048, I=512) ---\n");
-            std::printf("  [6 exp x cnt=3 @ 10T] base=%.3f ms | +fast_scales=%.3f ms (%+.1f%%) | +cnt3_ng32=%.3f ms (%+.1f%%) | 14T=%.3f ms\n",
-                        ms_cnt3_base,
-                        ms_cnt3_fs, 100.0 * (ms_cnt3_fs - ms_cnt3_base) / ms_cnt3_base,
-                        ms_cnt3_full, 100.0 * (ms_cnt3_full - ms_cnt3_base) / ms_cnt3_base,
-                        ms_cnt3_14t);
-            std::printf("  [4 exp x cnt=7 @ 10T] 2-pass=%.3f ms -> 1-pass K=7=%.3f ms (%+.1f%%)\n",
-                        ms_k7_2pass, ms_k7_1pass, 100.0 * (ms_k7_1pass - ms_k7_2pass) / ms_k7_2pass);
-            std::printf("  [1 exp x cnt=2 @ 10T] static78=%.3f ms -> guided_steal+pf=%.3f ms (%+.1f%%)\n",
-                        ms_nu1_base, ms_nu1_new, 100.0 * (ms_nu1_new - ms_nu1_base) / ms_nu1_base);
-            std::printf("  [Prefill S57 16 exp x cnt=3 @ 10T] V1=%.3f ms -> V2+fast_scales=%.3f ms (%+.1f%%)\n",
-                        ms_pf_v1, ms_pf_v2, 100.0 * (ms_pf_v2 - ms_pf_v1) / ms_pf_v1);
+            std::printf("  [6 exp x cnt=3] 10T=%.3f ms | 14T=%.3f ms\n", ms_cnt3_full, ms_cnt3_14t);
+            std::printf("  [10T] K=7 %.3f ms | single expert %.3f ms | prefill S57 %.3f ms\n",
+                        ms_k7_1pass, ms_nu1_new, ms_pf_v2);
         }
     }
 
