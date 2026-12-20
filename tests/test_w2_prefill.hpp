@@ -202,7 +202,10 @@ inline void test_w2_prefix_logit_cache_bit_exact() {
     EXTENSA_ASSERT(h2d_ms < 2.0);  // Well under 1 ms on PCIe Gen4/5!
 
     // 1c. Disk sidecar save/load + fingerprint mismatch rejection
-    const std::string tmp_dir = (std::filesystem::temp_directory_path() / "extensa_w2_logit_cache_test").string();
+    const std::string tmp_dir =
+        (std::filesystem::temp_directory_path() /
+         ("extensa-w2-logit-cache-test-" + std::to_string(extensa::compat::current_pid())))
+            .string();
     std::filesystem::create_directories(tmp_dir);
     constexpr uint64_t kFp = 0xDEADBEEFCAFE1234ull;
     EXTENSA_ASSERT(cache.save_to_disk(tmp_dir, kFp, prompt_a, ref_logits.data(), kVocab, err));

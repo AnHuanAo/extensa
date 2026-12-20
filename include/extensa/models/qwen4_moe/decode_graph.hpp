@@ -37,7 +37,6 @@ struct DecodeGraphKey {
     bool has_drafter{false};
     bool all_vram{false};
     bool pdl_active{false};
-    bool hc_1launch{true};
     bool use_sm61_q8{false};
     const void* idx_scores_ptr{nullptr};
     const void* stream_ptr{nullptr};
@@ -52,7 +51,7 @@ struct DecodeGraphKey {
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
                fuse_v2 == o.fuse_v2 && has_drafter == o.has_drafter && all_vram == o.all_vram &&
-               pdl_active == o.pdl_active && hc_1launch == o.hc_1launch &&
+               pdl_active == o.pdl_active &&
                use_sm61_q8 == o.use_sm61_q8 && idx_scores_ptr == o.idx_scores_ptr &&
                stream_ptr == o.stream_ptr && kv_page_ptrs == o.kv_page_ptrs &&
                idx_page_ptrs == o.idx_page_ptrs && gdn_verify_qkv_ptr == o.gdn_verify_qkv_ptr &&
