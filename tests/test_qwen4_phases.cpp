@@ -1378,13 +1378,10 @@ void test_gdn_wy_prefill_parity_and_bench() {
     constexpr uint32_t kHd = S::kGdnHeadDim;      // 128
     constexpr float kEps = 1e-6f;
 
-    const uint64_t wy_scratch_v2 = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv, 0);
-    const uint64_t wy_scratch_leg = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv, 1);
-    const uint64_t wy_scratch_max = std::max(wy_scratch_v2, wy_scratch_leg);
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 0) <= (2ull << 20));
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(512u, kHv, 0) <= (3ull << 20));
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(1024u, kHv, 0) <= (5ull << 20));  // fits inside 5 MiB d_m_moe_inter!
-    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv, 1) <= (16ull << 20));  // legacy fits in 16 MiB!
+    const uint64_t wy_scratch_max = kernels::gdn_wy_prefill_scratch_bytes(kMaxT, kHv);
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(256u, kHv) <= (2ull << 20));
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(512u, kHv) <= (3ull << 20));
+    EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(1024u, kHv) <= (5ull << 20));  // fits inside 5 MiB d_m_moe_inter!
 
     VramArena arena;
     EXTENSA_ASSERT_MSG(arena.init(160ull << 20, err), err.c_str());
@@ -1464,7 +1461,6 @@ void test_gdn_wy_prefill_parity_and_bench() {
         rel_l2 = std::sqrt(num / (den + 1e-30));
     };
 
-    const bool legacy_env = kernels::gdn_wy_use_legacy();
     const uint32_t test_Ts[] = {1u, 7u, 31u, 32u, 33u, 63u, 64u, 65u, 128u, 256u, 512u};
     for (uint32_t T : test_Ts) {
         // Reset non-zero initial conv halo & recurrent state for both ref and WY paths!
@@ -1528,17 +1524,11 @@ void test_gdn_wy_prefill_parity_and_bench() {
         compute_err(h_st_r, h_st_p, st_rel, st_max);
 
         std::printf("  [gdn_wy%s T=%3u] conv_max=0.00e+00 hist_max=%.2e  y_rel_l2=%.2e y_max_abs=%.2e  st_rel_l2=%.2e st_max_abs=%.2e\n",
-                    legacy_env ? "_leg" : "_v3 ", T, hist_max, y_rel, y_max, st_rel, st_max);
+                    "_v3 ", T, hist_max, y_rel, y_max, st_rel, st_max);
         EXTENSA_ASSERT(hist_max == 0.0);
-        if (legacy_env) {
-            // Legacy BF16 Tensor Core (7-bit mantissa) parity bounds:
-            EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
-            EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
-        } else {
-            // Phase 8B V3 Single-FP16 MMA (10-bit mantissa = 8x tighter than legacy BF16, ~3e-4 RMS):
-            EXTENSA_ASSERT(y_rel < 1.5e-3 && y_max < 1e-2);
-            EXTENSA_ASSERT(st_rel < 1.5e-3 && st_max < 2e-3);
-        }
+        // Phase 8B V3 Single-FP16 MMA (10-bit mantissa = 8x tighter than legacy BF16, ~3e-4 RMS):
+        EXTENSA_ASSERT(y_rel < 1.5e-3 && y_max < 1e-2);
+        EXTENSA_ASSERT(st_rel < 1.5e-3 && st_max < 2e-3);
     }
 
     // Verify read-only state (write_state=false) and state-only (out=nullptr) modes on T=65!
@@ -1635,41 +1625,8 @@ void test_gdn_wy_prefill_parity_and_bench() {
         std::printf("  [gdn_wy 2x256] conv_hist_max=%.2e  y_rel_l2=%.2e y_max_abs=%.2e  st_rel_l2=%.2e st_max_abs=%.2e\n",
                     hist_max, y_rel, y_max, st_rel, st_max);
         EXTENSA_ASSERT(hist_max == 0.0);
-        if (legacy_env) {
-            EXTENSA_ASSERT(y_rel < 5e-3 && y_max < 3e-2);
-            EXTENSA_ASSERT(st_rel < 5e-3 && st_max < 1e-3);
-        } else {
-            EXTENSA_ASSERT(y_rel < 1.5e-3 && y_max < 1e-2);
-            EXTENSA_ASSERT(st_rel < 1.5e-3 && st_max < 2e-3);
-        }
-    }
-
-    // Explicit legacy Chunk-64 fallback sanity check (force_legacy=1) so EXTENSA_GDN_WY_LEGACY=1 stays verified!
-    {
-        constexpr uint32_t kLegT = 65u;
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_par, h_hist_init.data(), h_hist_init.size() * 4u, err), err.c_str());
-        EXTENSA_ASSERT_MSG(kernels::gdn_conv_silu_prefill_par(d_hist_par, d_qkv_in, d_conv_w, d_qkv_par,
-                                                              kLegT, kQkvDim, nullptr, err, true),
-                           err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_ref, h_st_init.data(), h_st_init.size() * 4u, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_wy, h_st_init.data(), h_st_init.size() * 4u, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_ref, h_z.data(), static_cast<size_t>(kLegT) * kValDim * 4u, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out_wy, h_z.data(), static_cast<size_t>(kLegT) * kValDim * 4u, err), err.c_str());
-        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill(d_st_ref, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
-                                                   d_out_ref, d_wy_scratch, kLegT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
-                                                   d_out_ref, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/0),
-                           err.c_str());
-        EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill(d_st_wy, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
-                                                   d_out_wy, d_wy_scratch, kLegT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
-                                                   d_out_wy, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/1),
-                           err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
-        std::vector<float> h_or(static_cast<size_t>(kLegT) * kValDim), h_ol(static_cast<size_t>(kLegT) * kValDim);
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_or.data(), d_out_ref, h_or.size() * 4u, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_ol.data(), d_out_wy, h_ol.size() * 4u, err), err.c_str());
-        double lrel = 0.0, lmax = 0.0;
-        compute_err(h_or, h_ol, lrel, lmax);
-        EXTENSA_ASSERT(lrel < 5e-3 && lmax < 3e-2);
+        EXTENSA_ASSERT(y_rel < 1.5e-3 && y_max < 1e-2);
+        EXTENSA_ASSERT(st_rel < 1.5e-3 && st_max < 2e-3);
     }
 
     // ========================================================================
@@ -1759,11 +1716,11 @@ void test_gdn_wy_prefill_parity_and_bench() {
 
         EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill(d_st_ref, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
                                                    d_out_ref, d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
-                                                   d_out_ref, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/0),
+                                                   d_out_ref, d_gamma, kEps, true, d_raw_scratch),
                            err.c_str());
         EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill_f16(d_st_f16, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
                                                        d_out_wy, d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
-                                                       d_out_wy, d_gamma, kEps, true, d_raw_scratch, /*force_legacy=*/0),
+                                                       d_out_wy, d_gamma, kEps, true, d_raw_scratch),
                            err.c_str());
         EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
 
@@ -1787,7 +1744,7 @@ void test_gdn_wy_prefill_parity_and_bench() {
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_st_f16_ref, h_st_init_f16.data(), h_st_init_f16.size() * 2u, err), err.c_str());
         EXTENSA_ASSERT_MSG(kernels::gdn_wy_prefill_f16(d_st_f16_ref, d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
                                                        nullptr, d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, nullptr, err,
-                                                       nullptr, nullptr, kEps, true, nullptr, /*force_legacy=*/0),
+                                                       nullptr, nullptr, kEps, true, nullptr),
                            err.c_str());
         EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
         std::vector<uint16_t> h_sf_only(h_st_init_f16.size());
@@ -3152,7 +3109,7 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
         EXTENSA_ASSERT(std::memcmp(got_y4.data(), ref_y4.data(), got_y4.size() * sizeof(float)) == 0);
 
         // Verify 100% bit-exact screened argmax AND screened top-K (k=40) across ALL B = 1..9!
-        uint32_t last_surv_arg = 0u, last_surv_tk = 0u;
+        uint32_t last_surv_arg = 0u;
         for (uint32_t B = 1u; B <= kMaxB; ++B) {
             std::vector<int32_t> got_arg(B);
             EXTENSA_ASSERT_MSG(
@@ -3168,12 +3125,11 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
             std::vector<int32_t> got_ids(static_cast<size_t>(B) * kTopK);
             std::vector<float> got_vals(static_cast<size_t>(B) * kTopK);
             EXTENSA_ASSERT_MSG(
-                gemv_q6_lmhead_screened_topk_batch(q6, d_x, B, kTopK, d_ws, d_ids, d_vals, stream, err, d_surv),
+                gemv_q6_lmhead_topk_batch(q6, d_x, B, kTopK, d_ws, d_ids, d_vals, stream, err),
                 err.c_str());
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_ids.data(), d_ids, got_ids.size() * sizeof(int32_t), err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_vals.data(), d_vals, got_vals.size() * sizeof(float), err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_copy_d2h(&last_surv_tk, d_surv, sizeof(uint32_t), err), err.c_str());
             EXTENSA_ASSERT(got_ids == ref_tk_ids[B]);
             EXTENSA_ASSERT(std::memcmp(got_vals.data(), ref_tk_vals[B].data(), got_vals.size() * sizeof(float)) == 0);
         }
@@ -3183,7 +3139,7 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
             std::vector<int32_t> gids(static_cast<size_t>(8u) * K);
             std::vector<float> gvals(static_cast<size_t>(8u) * K);
             EXTENSA_ASSERT_MSG(
-                gemv_q6_lmhead_screened_topk_batch(q6, d_x, 8u, K, d_ws, d_ids, d_vals, stream, err),
+                gemv_q6_lmhead_topk_batch(q6, d_x, 8u, K, d_ws, d_ids, d_vals, stream, err),
                 err.c_str());
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(gids.data(), d_ids, gids.size() * sizeof(int32_t), err), err.c_str());
@@ -3206,7 +3162,7 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
         EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(sub_got_arg.data(), d_ids, 4u * sizeof(int32_t), err), err.c_str());
         EXTENSA_ASSERT(sub_got_arg == sub_ref_arg);
-        EXTENSA_ASSERT_MSG(gemv_q6_lmhead_screened_topk_batch(q6_sub, d_x, 4u, 16u, d_ws, d_ids, d_vals, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(gemv_q6_lmhead_topk_batch(q6_sub, d_x, 4u, 16u, d_ws, d_ids, d_vals, stream, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(sub_got_ids.data(), d_ids, sub_got_ids.size() * sizeof(int32_t), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(sub_got_vals.data(), d_vals, sub_got_vals.size() * sizeof(float), err), err.c_str());
@@ -3215,8 +3171,8 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
 
         const bool bp = q6_is_bitplane(q6);
         q6_unregister_bitplane(q6.blocks);
-        std::printf("[PASS] phase9a_screened_lmhead_bit_exact (R=%u C=%u B=1..9 argmax+topk40/1/16/64+slice bitplane=%d surv_arg=%u surv_tk40=%u)\n",
-                    R, C, bp ? 1 : 0, last_surv_arg, last_surv_tk);
+        std::printf("[PASS] phase9a_screened_lmhead_bit_exact (R=%u C=%u B=1..9 argmax+topk40/1/16/64+slice bitplane=%d surv_arg=%u)\n",
+                    R, C, bp ? 1 : 0, last_surv_arg);
     }
 
     // 2. Adversarial 100%-survivor stress test (all-zero weights -> every row ties at 0.0f!)
@@ -3254,7 +3210,7 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(g_arg.data(), d_ids, B * sizeof(int32_t), err), err.c_str());
         for (uint32_t b = 0u; b < B; ++b) EXTENSA_ASSERT(g_arg[b] == 0);
 
-        EXTENSA_ASSERT_MSG(gemv_q6_lmhead_screened_topk_batch(q6, d_x, B, K, d_ws, d_ids, d_vals, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(gemv_q6_lmhead_topk_batch(q6, d_x, B, K, d_ws, d_ids, d_vals, stream, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
         std::vector<int32_t> g_ids(static_cast<size_t>(B) * K);
         std::vector<float> g_vals(static_cast<size_t>(B) * K);
@@ -3390,10 +3346,10 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
         EXTENSA_ASSERT_MSG(cuda_event_sync(ev1, err), err.c_str());
         const float repack_ms = cuda_event_elapsed_ms(ev0, ev1);
 
-        // Measure SCREENED argmax & top-k40 and verify 100% bit-exactness on full vocab!
+        // Measure screened argmax and persistent top-k40 and verify 100% bit-exactness on full vocab!
         std::vector<int32_t> got_a1(1u), got_a8(kB), got_t1_ids(kTopK), got_t8_ids(kB * kTopK);
         std::vector<float> got_t1_vals(kTopK), got_t8_vals(kB * kTopK);
-        uint32_t surv_a1 = 0u, surv_a8 = 0u, surv_t1 = 0u, surv_t8 = 0u;
+        uint32_t surv_a1 = 0u, surv_a8 = 0u;
 
         const float scr_a1_ms = bench_ms([&]() {
             EXTENSA_ASSERT_MSG(gemv_q6_lmhead_screened_argmax_batch(q6, d_x, 1u, d_ws, d_ids, stream, err, d_surv), err.c_str());
@@ -3409,21 +3365,19 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(&surv_a8, d_surv, sizeof(uint32_t), err), err.c_str());
         EXTENSA_ASSERT(got_a8 == ref_a8);
 
-        const float scr_t1_ms = bench_ms([&]() {
-            EXTENSA_ASSERT_MSG(gemv_q6_lmhead_screened_topk_batch(q6, d_x, 1u, kTopK, d_ws, d_ids, d_vals, stream, err, d_surv), err.c_str());
+        const float bp_t1_ms = bench_ms([&]() {
+            EXTENSA_ASSERT_MSG(gemv_q6_lmhead_topk_batch(q6, d_x, 1u, kTopK, d_ws, d_ids, d_vals, stream, err), err.c_str());
         });
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_t1_ids.data(), d_ids, kTopK * sizeof(int32_t), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_t1_vals.data(), d_vals, kTopK * sizeof(float), err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&surv_t1, d_surv, sizeof(uint32_t), err), err.c_str());
         EXTENSA_ASSERT(got_t1_ids == ref_t1_ids);
         EXTENSA_ASSERT(std::memcmp(got_t1_vals.data(), ref_t1_vals.data(), kTopK * sizeof(float)) == 0);
 
-        const float scr_t8_ms = bench_ms([&]() {
-            EXTENSA_ASSERT_MSG(gemv_q6_lmhead_screened_topk_batch(q6, d_x, kB, kTopK, d_ws, d_ids, d_vals, stream, err, d_surv), err.c_str());
+        const float bp_t8_ms = bench_ms([&]() {
+            EXTENSA_ASSERT_MSG(gemv_q6_lmhead_topk_batch(q6, d_x, kB, kTopK, d_ws, d_ids, d_vals, stream, err), err.c_str());
         });
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_t8_ids.data(), d_ids, kB * kTopK * sizeof(int32_t), err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(got_t8_vals.data(), d_vals, kB * kTopK * sizeof(float), err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&surv_t8, d_surv, sizeof(uint32_t), err), err.c_str());
         EXTENSA_ASSERT(got_t8_ids == ref_t8_ids);
         EXTENSA_ASSERT(std::memcmp(got_t8_vals.data(), ref_t8_vals.data(), kB * kTopK * sizeof(float)) == 0);
 
@@ -3433,12 +3387,11 @@ static void test_phase9a_screened_lmhead_exact_and_bench() {
 
         std::printf("[BENCH] phase9a_lmhead (R=%u C=%u repack=%.2fms): "
                     "argmax B=1 %.3f->%.3fms (%.2fx, surv=%u) | B=8 %.3f->%.3fms (%.2fx, surv=%u) | "
-                    "topk40 B=1 %.3f->%.3fms (%.2fx, surv=%u) | B=8 %.3f->%.3fms (%.2fx, surv=%u)\n",
+                    "persistent topk40 B=1 %.3f->%.3fms | B=8 %.3f->%.3fms\n",
                     R, C, repack_ms,
                     full_a1_ms, scr_a1_ms, full_a1_ms / std::max(scr_a1_ms, 1e-4f), surv_a1,
                     full_a8_ms, scr_a8_ms, full_a8_ms / std::max(scr_a8_ms, 1e-4f), surv_a8,
-                    full_t1_ms, scr_t1_ms, full_t1_ms / std::max(scr_t1_ms, 1e-4f), surv_t1,
-                    full_t8_ms, scr_t8_ms, full_t8_ms / std::max(scr_t8_ms, 1e-4f), surv_t8);
+                    full_t1_ms, bp_t1_ms, full_t8_ms, bp_t8_ms);
     }
 
     cuda_stream_destroy(stream);
@@ -3799,39 +3752,17 @@ static void test_phase14b_spec_decode_fuse() {
     {
         ScopedEnv14B g_en("EXTENSA_SAM_SKIP_DRAFT");
         ScopedEnv14B g_mm("EXTENSA_SAM_SKIP_MIN_MATCH");
-        ScopedEnv14B g_df("EXTENSA_DF2_FAST");
-        ScopedEnv14B g_n4("EXTENSA_DF2_NVFP4_ALL");
-        ScopedEnv14B g_h4("EXTENSA_DF2_HI4_LMHEAD");
-        ScopedEnv14B g_f2("EXTENSA_DECODE_FUSE_V2");
 
         compat::unset_env("EXTENSA_SAM_SKIP_DRAFT");
         compat::unset_env("EXTENSA_SAM_SKIP_MIN_MATCH");
-        compat::unset_env("EXTENSA_DF2_FAST");
-        compat::unset_env("EXTENSA_DF2_NVFP4_ALL");
-        compat::unset_env("EXTENSA_DF2_HI4_LMHEAD");
-        compat::unset_env("EXTENSA_DECODE_FUSE_V2");
         EXTENSA_ASSERT(SamSkipController::env_enabled());
         EXTENSA_ASSERT(SamSkipController::env_min_match() == 5u);
         EXTENSA_ASSERT(!SamSkipController::env_min_match_explicit());
-        EXTENSA_ASSERT(df2_fast_enabled());
-        EXTENSA_ASSERT(df2_nvfp4_all_enabled());
-        EXTENSA_ASSERT(!df2_hi4_lmhead_enabled());
-        EXTENSA_ASSERT(decode_fuse_v2_enabled());
-
-        compat::set_env("EXTENSA_DF2_HI4_LMHEAD", "1");
-        EXTENSA_ASSERT(df2_hi4_lmhead_enabled());
         compat::set_env("EXTENSA_SAM_SKIP_DRAFT", "0");
         compat::set_env("EXTENSA_SAM_SKIP_MIN_MATCH", "7");
-        compat::set_env("EXTENSA_DF2_FAST", "0");
-        compat::set_env("EXTENSA_DECODE_FUSE_V2", "0");
         EXTENSA_ASSERT(!SamSkipController::env_enabled());
         EXTENSA_ASSERT(SamSkipController::env_min_match() == 7u);
         EXTENSA_ASSERT(SamSkipController::env_min_match_explicit());
-        EXTENSA_ASSERT(!df2_fast_enabled());
-        EXTENSA_ASSERT(!df2_nvfp4_all_enabled());
-        EXTENSA_ASSERT(!df2_hi4_lmhead_enabled());
-        EXTENSA_ASSERT(!decode_fuse_v2_enabled());
-        compat::unset_env("EXTENSA_DF2_HI4_LMHEAD");
 
         compat::set_env("EXTENSA_SAM_SKIP_MIN_MATCH", "1");
         EXTENSA_ASSERT(SamSkipController::env_min_match() == 3u);
@@ -3907,7 +3838,6 @@ static void test_phase14b_spec_decode_fuse() {
 
     // 2. DFlash2 2-Term FP16-TC Shared-KV Multi-Split SWA parity (< 1e-4) + dynamic CUDA Graph pos0_dev update
     {
-        ScopedEnv14B g_df("EXTENSA_DF2_FAST");
         constexpr uint32_t kNQ = 16u, kNKV = 2u, kHD = 128u, kWin = 2048u, kCap = 2112u;
         constexpr uint32_t kScratchFloats = 7u * 248320u;
         VramArena arena;
@@ -3946,11 +3876,9 @@ static void test_phase14b_spec_decode_fuse() {
         };
         float worst_diff = 0.0f;
         for (const auto& c : cases) {
-            compat::set_env("EXTENSA_DF2_FAST", "0");
             EXTENSA_ASSERT_MSG(dflash2_kernels::sliding_window_gqa(d_q, d_rk, d_rv, d_o_ref, c.T, c.pos0, kWin, kCap,
                                                                    c.causal, kNQ, kNKV, kHD, stream, err,
                                                                    nullptr, nullptr, 0u), err.c_str());
-            compat::set_env("EXTENSA_DF2_FAST", "1");
             EXTENSA_ASSERT_MSG(dflash2_kernels::sliding_window_gqa(d_q, d_rk, d_rv, d_o_fast, c.T, c.pos0, kWin, kCap,
                                                                    c.causal, kNQ, kNKV, kHD, stream, err,
                                                                    nullptr, d_sc, kScratchFloats), err.c_str());
@@ -3966,7 +3894,6 @@ static void test_phase14b_spec_decode_fuse() {
         EXTENSA_ASSERT(worst_diff < 1e-4f);
 
         // CUDA Graph capture with dynamic pos0_dev transitioning from short (32) -> full 2K (2048) without recapture!
-        compat::set_env("EXTENSA_DF2_FAST", "1");
         int32_t pos_val = 32;
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pos, &pos_val, 4ull, err), err.c_str());
         EXTENSA_ASSERT_MSG(cuda_stream_begin_capture(stream, err), err.c_str());
@@ -3979,11 +3906,9 @@ static void test_phase14b_spec_decode_fuse() {
         for (int32_t pv : {32, 2048}) {
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_pos, &pv, 4ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_graph_launch(gexec, stream, err), err.c_str());
-            compat::set_env("EXTENSA_DF2_FAST", "0");
             EXTENSA_ASSERT_MSG(dflash2_kernels::sliding_window_gqa(d_q, d_rk, d_rv, d_o_ref, 8u, pv, kWin, kCap, true,
                                                                    kNQ, kNKV, kHD, stream, err, nullptr, nullptr, 0u),
                                err.c_str());
-            compat::set_env("EXTENSA_DF2_FAST", "1");
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
             std::vector<float> o_ref(8u * kNQ * kHD), o_fast(8u * kNQ * kHD);
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(o_ref.data(), d_o_ref, o_ref.size() * 4ull, err), err.c_str());
@@ -3994,60 +3919,6 @@ static void test_phase14b_spec_decode_fuse() {
         EXTENSA_ASSERT(graph_diff < 1e-4f);
         std::printf("[PASS] phase14b_dflash2_swa_tc_multisplit_parity (8 cases max_abs=%.2e, graph_32_2K=%.2e < 1e-4)\n",
                     worst_diff, graph_diff);
-    }
-
-    // 3. Zero-extra-VRAM 4-bit Plane-0 draft lm_head parity vs Q6_32 (cosine >= 0.99)
-    {
-        constexpr uint32_t R = 4096u, C = 2048u, B = 7u;
-        VramArena arena;
-        EXTENSA_ASSERT_MSG(arena.init(32ull << 20, err), err.c_str());
-        std::vector<uint16_t> h_w(static_cast<size_t>(R) * C);
-        for (size_t i = 0; i < h_w.size(); ++i) {
-            uint32_t z = static_cast<uint32_t>(i) + 0x9E3779B9u;
-            z = (z ^ (z >> 16)) * 0x85EBCA6Bu;
-            z = (z ^ (z >> 13)) * 0xC2B2AE35u;
-            z ^= (z >> 16);
-            const float v = (static_cast<float>(z & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
-            h_w[i] = f32_to_bf16(v);
-        }
-        std::vector<float> h_x(static_cast<size_t>(B) * C);
-        for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.019f);
-
-        auto* d_wbf16 = arena.alloc(h_w.size() * 2ull, 256);
-        auto* d_x = static_cast<float*>(arena.alloc(h_x.size() * 4ull, 256));
-        auto* d_y_q6 = static_cast<float*>(arena.alloc(static_cast<uint64_t>(B) * R * 4ull, 256));
-        auto* d_y_hi4 = static_cast<float*>(arena.alloc(static_cast<uint64_t>(B) * R * 4ull, 256));
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_wbf16, h_w.data(), h_w.size() * 2ull, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * 4ull, err), err.c_str());
-
-        Q6Matrix w{};
-        w.rows = R; w.cols = C;
-        w.blocks = static_cast<uint8_t*>(arena.alloc(w.data_bytes(), 256));
-        w.row_scales = static_cast<float*>(arena.alloc(w.row_scale_bytes(), 256));
-        EXTENSA_ASSERT_MSG(quantize_bf16_to_q6_32(d_wbf16, w.blocks, w.row_scales, R, C, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_stream_sync(nullptr, err), err.c_str());
-        EXTENSA_ASSERT_MSG(q6_repack_bitplane_inplace(w, stream, err), err.c_str());
-        EXTENSA_ASSERT_MSG(gemv_q6_batch(w, d_x, d_y_q6, B, stream, err), err.c_str());
-        bool used_hi4 = false;
-        EXTENSA_ASSERT_MSG(dflash2_kernels::draft_lmhead_hi4_batch(w, d_x, d_y_hi4, R, B, stream, err, &used_hi4),
-                           err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
-        q6_unregister_bitplane(w.blocks);
-
-        std::vector<float> y_q6(static_cast<size_t>(B) * R), y_hi4(static_cast<size_t>(B) * R);
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(y_q6.data(), d_y_q6, y_q6.size() * 4ull, err), err.c_str());
-        EXTENSA_ASSERT_MSG(cuda_copy_d2h(y_hi4.data(), d_y_hi4, y_hi4.size() * 4ull, err), err.c_str());
-        double dot = 0.0, n0 = 0.0, n1 = 0.0;
-        for (size_t i = 0; i < y_q6.size(); ++i) {
-            EXTENSA_ASSERT(std::isfinite(y_hi4[i]));
-            dot += static_cast<double>(y_q6[i]) * y_hi4[i];
-            n0 += static_cast<double>(y_q6[i]) * y_q6[i];
-            n1 += static_cast<double>(y_hi4[i]) * y_hi4[i];
-        }
-        const double cos_sim = dot / std::sqrt(n0 * n1);
-        EXTENSA_ASSERT(cos_sim > 0.995);
-        std::printf("[PASS] phase14b_draft_lmhead_hi4_parity (used_hi4=%d, B=7 R=4096 cos_sim=%.6f)\n",
-                    used_hi4 ? 1 : 0, cos_sim);
     }
 
     // 4. Decode Fuse V2 bit-exact FP32 parity (GDN conv+prep, MoE router+plan, MoE combine+post_residual+rmsnorm)
@@ -4439,40 +4310,6 @@ static void test_phase10_cost_model_and_reanchor() {
 void test_phase3_decode_spec_promo_and_partial_pin() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
-
-    // 1. Confidence-gated dynamic verify window V in {3..8}
-    {
-        const float hi[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
-        EXTENSA_ASSERT(compute_dynamic_verify_window(hi, 8u, 0.18f, 3u) == 8u);
-
-        const float med[7] = {0.80f, 0.65f, 0.55f, 0.45f, 0.40f, 0.35f, 0.30f};
-        // cum: 0.80, 0.52, 0.286 (>=0.18 -> V=4), 0.1287 (<0.18 -> stop!)
-        EXTENSA_ASSERT(compute_dynamic_verify_window(med, 8u, 0.18f, 3u) == 4u);
-        // Tighter threshold trims to V=3
-        EXTENSA_ASSERT(compute_dynamic_verify_window(med, 8u, 0.30f, 3u) == 3u);
-        // Disabled threshold (0.0) keeps full max_V
-        EXTENSA_ASSERT(compute_dynamic_verify_window(med, 8u, 0.0f, 3u) == 8u);
-
-        const float lo[7] = {0.40f, 0.35f, 0.30f, 0.25f, 0.20f, 0.20f, 0.20f};
-        EXTENSA_ASSERT(compute_dynamic_verify_window(lo, 8u, 0.18f, 3u) == 3u);
-
-        const float zeros[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        EXTENSA_ASSERT(compute_dynamic_verify_window(zeros, 8u, 0.18f, 3u) == 3u);
-        EXTENSA_ASSERT(compute_dynamic_verify_window(zeros, 2u, 0.18f, 3u) == 2u);
-        EXTENSA_ASSERT(compute_dynamic_verify_window(zeros, 8u, 0.0f, 3u) == 8u);
-
-        // Baseline inclusive stochastic verify window for T > 0 Block Verification:
-        // preserves crossing token at cum < 0.015 || pr < 0.14 with min_V = (p0 >= 0.35 ? 4 : 3)
-        const float stoch_chat[7] = {0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f, 0.65f};
-        EXTENSA_ASSERT(compute_stochastic_verify_window(stoch_chat, 8u) == 8u);
-        const float stoch_med[7] = {0.50f, 0.40f, 0.30f, 0.20f, 0.20f, 0.20f, 0.20f};
-        // cum: 0.50 (V=2), 0.20 (V=3), 0.06 (V=4), 0.012 (<0.015 -> inclusive V=5!)
-        EXTENSA_ASSERT(compute_stochastic_verify_window(stoch_med, 8u) == 5u);
-        const float stoch_lo[7] = {0.20f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
-        // p0 < 0.35 -> min_V=3; p=1 has pr=0.10 < 0.14 -> inclusive V=3!
-        EXTENSA_ASSERT(compute_stochastic_verify_window(stoch_lo, 8u) == 3u);
-        std::printf("[PASS] phase3_dynamic_verify_window (greedy V in {3..8} & inclusive stochastic Block Verify gate)\n");
-    }
 
     // 2. Burst-adaptive expert cache promotion budget (transient spike bursts, zero steady-state spillover!)
     {
@@ -5528,7 +5365,7 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
         }
 
         // 1c. Production-scale MoE micro-benchmark & parity: 32 experts x cnt=256 (B=8192, H=2048, I=512),
-        //     comparing legacy N=32 FP4 TC vs new wide-tile pipelined fused N=64 FP4 TC!
+        //     timing wide-tile FP4 TC with prequantized activations.
         {
             constexpr uint32_t kBM_E = 32u;
             constexpr uint32_t kBM_Cnt = 256u;
@@ -5594,7 +5431,6 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             auto* d_x = static_cast<float*>(arena.alloc(h_bm_x.size() * 4ull, 256));
             auto* d_xf16 = static_cast<uint16_t*>(arena.alloc(h_bm_x.size() * 2ull, 256));
             auto* d_inter = static_cast<float*>(arena.alloc(static_cast<uint64_t>(kBM_Pairs) * kBM_I * 2ull, 256));
-            auto* d_out_old = static_cast<float*>(arena.alloc(h_bm_x.size() * 4ull, 256));
             auto* d_out_new = static_cast<float*>(arena.alloc(h_bm_x.size() * 4ull, 256));
             auto* d_x_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(kBM_B, kBM_H), 256));
             auto* d_i_fp4 = static_cast<uint8_t*>(arena.alloc(ops::nvfp4_act_scratch_bytes(kBM_Pairs, kBM_I), 256));
@@ -5628,19 +5464,8 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             };
 
             constexpr int kIters = 10;
-            ops::set_prefill_fp4_tc_legacy_mode(true);
-            EXTENSA_ASSERT(ops::prefill_fp4_tc_min_cnt() == 32u);
-            run_one(d_out_old, false);  // warmup + quantize x_fp4
-            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
-            const auto t_old0 = std::chrono::steady_clock::now();
-            for (int it = 0; it < kIters; ++it) run_one(d_out_old, true);
-            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
-            const double old_ms =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_old0).count() / kIters;
-
-            ops::set_prefill_fp4_tc_legacy_mode(false);
             EXTENSA_ASSERT(ops::prefill_fp4_tc_min_cnt() == 8u);
-            run_one(d_out_new, true);   // warmup
+            run_one(d_out_new, false);  // warmup and quantize activations
             EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
             const auto t_new0 = std::chrono::steady_clock::now();
             for (int it = 0; it < kIters; ++it) run_one(d_out_new, true);
@@ -5648,21 +5473,13 @@ void test_prefill_phase2_fp4_tc_hc_and_qsa() {
             const double new_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_new0).count() / kIters;
 
-            // Check numerical parity between new_n128 and old_n32 on full-scale 32x256 output (0 NaN/Inf!)
-            std::vector<float> h_old(static_cast<size_t>(kBM_B) * kBM_H);
             std::vector<float> h_new(static_cast<size_t>(kBM_B) * kBM_H);
-            EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_old.data(), d_out_old, h_old.size() * 4ull, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_new.data(), d_out_new, h_new.size() * 4ull, err), err.c_str());
-            float mx = 0.0f;
-            const double rel_vs_old = compute_rel_l2(h_old, h_new, mx);
             const double flops = 3.0 * 2.0 * static_cast<double>(kBM_Pairs) * kBM_H * kBM_I;
-            const double old_tflops = flops / (old_ms * 1e9);
             const double new_tflops = flops / (new_ms * 1e9);
             std::printf("  [bench] fp4_tc MoE (32 exp x cnt=256, B=8192, H=2048, I=512): "
-                        "old_n32=%.3f ms (%.1f TFLOPS) -> new_n128=%.3f ms (%.1f TFLOPS) "
-                        "(speedup=%.2fx, rel_l2_vs_old=%.4f)\n",
-                        old_ms, old_tflops, new_ms, new_tflops, old_ms / std::max(new_ms, 1e-6), rel_vs_old);
-            EXTENSA_ASSERT_MSG(rel_vs_old < 0.12, "Ultra-wide N=128 FP4 TC diverged from legacy N=32 FP4 TC");
+                        "%.3f ms (%.1f TFLOPS)\n", new_ms, new_tflops);
+            for (float v : h_new) EXTENSA_ASSERT(std::isfinite(v));
         }
     }
 
@@ -8076,11 +7893,6 @@ void test_track_bc_stoch_tree_tvd_cpu() {
 
     // 4. Per-Slot Draft Shaping (0.6/0.9 on k_cand=16) 60,000-draw Monte-Carlo 0% TVD test
     {
-        if (!std::getenv("EXTENSA_DRAFT_SHAPING")) EXTENSA_ASSERT(draft_shaping_enabled());
-        if (!std::getenv("EXTENSA_DRAFT_SCALE")) EXTENSA_ASSERT(std::fabs(draft_shaping_scale() - 0.6f) < 1e-6f);
-        if (!std::getenv("EXTENSA_DRAFT_TOPP")) EXTENSA_ASSERT(std::fabs(draft_shaping_top_p() - 0.9f) < 1e-6f);
-        if (!std::getenv("EXTENSA_STOCH_KCAND32")) EXTENSA_ASSERT(!stoch_kcand32_enabled());
-        if (!std::getenv("EXTENSA_STOCH_TREE")) EXTENSA_ASSERT(!stoch_tree_enabled());
 
         constexpr uint32_t kC = 16u;
         constexpr uint32_t kNShape = 60000u;
@@ -8162,107 +7974,6 @@ void test_track_bc_stoch_tree_tvd_cpu() {
         EXTENSA_ASSERT(tvd < 0.010 && max_z < 4.0);
     }
 
-    // 5. Causal Confidence Verify Trimming (0% lookahead bias 60k-draw TVD + greedy trim checks)
-    {
-        if (!std::getenv("EXTENSA_CAUSAL_TRIM")) EXTENSA_ASSERT(!causal_trim_enabled());
-        // Greedy trimming checks
-        const float g_conf_hi[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
-        EXTENSA_ASSERT(compute_causal_trim_window(g_conf_hi, g_conf_hi, 8u, true, 0.25f, 2u) == 8u);
-        const float g_conf_lo[7] = {0.20f, 0.15f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f};
-        EXTENSA_ASSERT(compute_causal_trim_window(g_conf_lo, g_conf_lo, 8u, true, 0.25f, 2u) == 3u);
-        EXTENSA_ASSERT(compute_causal_trim_window(g_conf_lo, g_conf_lo, 8u, true, 0.25f, 1u) == 2u);
-        // Causal independence check: changing conf[j] (slot j's drawn probability) must NOT change whether slot j is kept!
-        const float c_a[7] = {0.80f, 0.80f, 0.10f, 0.90f, 0.90f, 0.90f, 0.90f};
-        const float c_b[7] = {0.80f, 0.80f, 0.95f, 0.90f, 0.90f, 0.90f, 0.90f};
-        const float ce_same[7] = {0.70f, 0.70f, 0.70f, 0.10f, 0.10f, 0.10f, 0.10f};
-        // Slot 2 sees prefix 0.8*0.8*0.7=0.448>=0.35 (kept regardless of c[2]); slot 3 sees ce[3]=0.10 (<0.35, cut for both!)
-        EXTENSA_ASSERT(compute_causal_trim_window(c_a, ce_same, 8u, false, 0.35f, 2u) == 4u);
-        EXTENSA_ASSERT(compute_causal_trim_window(c_b, ce_same, 8u, false, 0.35f, 2u) == 4u);
-
-        // 60,000-draw Monte-Carlo joint-2 TVD test with dynamic causal trimming V in [3..8]
-        constexpr uint32_t kNTrim = 60000u;
-        uint32_t counts_trim[kVocab * kVocab]{};
-        uint32_t v_hist[9]{};
-        for (uint32_t d = 0u; d < kNTrim; ++d) {
-            int32_t draft_tok[7]{};
-            DraftPosDist dd[8]{};
-            float conf[7]{}, conf_exp[7]{};
-            for (uint32_t j = 0u; j < 7u; ++j) {
-                double qv[kVocab]{};
-                if (j == 0u) {
-                    for (uint32_t k = 0u; k < kVocab; ++k) qv[k] = Q0[k];
-                } else if (j == 1u) {
-                    for (uint32_t k = 0u; k < kVocab; ++k) qv[k] = Q1[draft_tok[0]][k];
-                } else {
-                    get_Q2(static_cast<uint32_t>(draft_tok[j - 2u]), static_cast<uint32_t>(draft_tok[j - 1u]), qv);
-                }
-                double c2 = 0.0;
-                dd[j].count = kVocab;
-                for (uint32_t k = 0u; k < kVocab; ++k) {
-                    dd[j].ids[k] = static_cast<int32_t>(k);
-                    dd[j].probs[k] = static_cast<float>(qv[k]);
-                    c2 += qv[k] * qv[k];
-                }
-                const double ud = static_cast<double>(ops::philox_u01(737373ull + d, 200u + j, ops::kPhiloxDraft, 0u));
-                const uint32_t pick = sample_cat(qv, kVocab, ud);
-                draft_tok[j] = static_cast<int32_t>(pick);
-                conf[j] = static_cast<float>(qv[pick]);
-                conf_exp[j] = static_cast<float>(c2);
-            }
-            const uint32_t dyn_V = compute_causal_trim_window(conf, conf_exp, 8u, false, 0.012f, 1u);
-            EXTENSA_ASSERT(dyn_V >= 2u && dyn_V <= 8u);
-            ++v_hist[dyn_V];
-
-            const TreeSpecDesc tr = TreeSpecDesc::make_linear(dyn_V);
-            int32_t node_tok[8]{};
-            for (uint32_t j = 1u; j < dyn_V; ++j) node_tok[j] = draft_tok[j - 1u];
-            int32_t tids[8 * kVocab]{};
-            float tprobs[8 * kVocab]{};
-            uint32_t tcnts[8]{};
-            for (uint32_t v = 0u; v < dyn_V; ++v) {
-                double pv[kVocab]{};
-                if (v == 0u) {
-                    for (uint32_t k = 0u; k < kVocab; ++k) pv[k] = P0[k];
-                } else if (v == 1u) {
-                    for (uint32_t k = 0u; k < kVocab; ++k) pv[k] = P1[node_tok[1]][k];
-                } else {
-                    get_P2(static_cast<uint32_t>(node_tok[v - 1u]), static_cast<uint32_t>(node_tok[v]), pv);
-                }
-                tcnts[v] = kVocab;
-                for (uint32_t k = 0u; k < kVocab; ++k) {
-                    tids[v * kVocab + k] = static_cast<int32_t>(k);
-                    tprobs[v * kVocab + k] = static_cast<float>(pv[k]);
-                }
-            }
-            const auto res = verify_tree_spectr_gbv_host(tr, node_tok, tids, tprobs, tcnts, kVocab, dd,
-                                                         true, 818181ull + d, 10, 99, 98);
-            uint32_t x1 = 0u, x2 = 0u;
-            if (res.matched_drafts == 0u) {
-                x1 = static_cast<uint32_t>(res.bonus_tok);
-                x2 = sample_cat(P1[x1], kVocab, static_cast<double>(ops::philox_u01(919191ull + d, 1u, 11u, 0u)));
-            } else if (res.matched_drafts == 1u) {
-                x1 = static_cast<uint32_t>(res.win_tokens[0]);
-                x2 = static_cast<uint32_t>(res.bonus_tok);
-            } else {
-                x1 = static_cast<uint32_t>(res.win_tokens[0]);
-                x2 = static_cast<uint32_t>(res.win_tokens[1]);
-            }
-            ++counts_trim[x1 * kVocab + x2];
-        }
-        double tvd_t = 0.0, max_zt = 0.0;
-        for (uint32_t i = 0u; i < kVocab * kVocab; ++i) {
-            const double emp = static_cast<double>(counts_trim[i]) / static_cast<double>(kNTrim);
-            const double ref = exact_joint2[i];
-            tvd_t += 0.5 * std::fabs(emp - ref);
-            const double se = std::sqrt(std::max(ref * (1.0 - ref), 1e-9) / static_cast<double>(kNTrim));
-            max_zt = std::max(max_zt, std::fabs(emp - ref) / se);
-        }
-        std::printf("  [TVD CausalTrim dyn V=2..8] N=%u joint36_TVD=%.5f max_z=%.2f (V2=%u V3=%u V4+=%u)\n",
-                    kNTrim, tvd_t, max_zt, v_hist[2], v_hist[3], v_hist[4] + v_hist[5] + v_hist[6] + v_hist[7] + v_hist[8]);
-        EXTENSA_ASSERT(v_hist[2] > 0u && v_hist[3] > 0u && (v_hist[4] + v_hist[5] + v_hist[6] + v_hist[7] + v_hist[8]) > 0u);
-        EXTENSA_ASSERT(tvd_t < 0.010 && max_zt < 4.0);
-    }
-
     // 6. Cross-Request Suffix Cache: windows 8/4, sentinel isolation, ring wrap, thread-safety, lossless T>0 TVD
     {
         CrossRequestSuffixCache sc;
@@ -8340,7 +8051,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
         }
         for (uint32_t d = 0u; d < kNSuf; ++d) {
             const auto res = verify_tree_spectr_gbv_host(det_lin, det_tok, tids, tprobs, tcnts, kVocab, det_d,
-                                                         false, 626262ull + d, 10, 99, 98);
+                                                         true, 626262ull + d, 10, 99, 98);
             uint32_t x1 = 0u, x2 = 0u;
             if (res.matched_drafts == 0u) {
                 x1 = static_cast<uint32_t>(res.bonus_tok);
@@ -8391,208 +8102,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
         EXTENSA_ASSERT(TreeSpecDesc::pack_path_nibbles(pp4, 3u) == 0x410ull);
     }
 
-    // 8. Operation Shatterhorizon Wave 1:
-    //    (a) 60k-draw Monte-Carlo TVD 0% bias with causal alpha_hat + dual-stratum shaping (p=0 H>=1.2 beta=0.85/0.95 vs p>=1 0.60/0.90)
-    //    (b) Dual-stratum 7-warp EMA convergence on widened {0.45..1.05} grid
-    //    (c) Suffix-cache T>0 hijack guard + SpecCostModel isolation from wide V=16 lookup rounds
-    //    (d) Early async PLE submit worker (AsyncPleWorker) bit-exact parity + error + RAII lifecycle safety
-    //    (e) All 5 Wave 1 env toggles default ON and cleanly toggleable
     {
-        struct ScopedEnvW1 {
-            const char* name;
-            bool had{false};
-            std::string old_val;
-            explicit ScopedEnvW1(const char* k) : name(k) {
-                if (const char* v = std::getenv(k)) {
-                    had = true;
-                    old_val = v;
-                }
-            }
-            ~ScopedEnvW1() {
-                if (had) compat::set_env(name, old_val.c_str());
-                else compat::unset_env(name);
-            }
-        };
-
-        // (e) Env toggles default ON and flip cleanly
-        {
-            ScopedEnvW1 g1("EXTENSA_CAUSAL_ALPHA_FIX");
-            ScopedEnvW1 g2("EXTENSA_NO_DET_BRANCH_B_STOCH");
-            ScopedEnvW1 g3("EXTENSA_DUAL_SHAPING_EMA");
-            ScopedEnvW1 g4("EXTENSA_SUFFIX_STOCH_GUARD");
-            ScopedEnvW1 g5("EXTENSA_PLE_EARLY_SUBMIT");
-            compat::unset_env("EXTENSA_CAUSAL_ALPHA_FIX");
-            compat::unset_env("EXTENSA_NO_DET_BRANCH_B_STOCH");
-            compat::unset_env("EXTENSA_DUAL_SHAPING_EMA");
-            compat::unset_env("EXTENSA_SUFFIX_STOCH_GUARD");
-            compat::unset_env("EXTENSA_PLE_EARLY_SUBMIT");
-            EXTENSA_ASSERT(!causal_alpha_fix_enabled());
-            EXTENSA_ASSERT(no_det_branch_b_stoch_enabled());
-            EXTENSA_ASSERT(!dual_shaping_ema_enabled());
-            EXTENSA_ASSERT(suffix_stoch_guard_enabled());
-            EXTENSA_ASSERT(!ple_early_submit_enabled());
-
-            compat::set_env("EXTENSA_CAUSAL_ALPHA_FIX", "1");
-            compat::set_env("EXTENSA_NO_DET_BRANCH_B_STOCH", "0");
-            compat::set_env("EXTENSA_DUAL_SHAPING_EMA", "1");
-            compat::set_env("EXTENSA_SUFFIX_STOCH_GUARD", "0");
-            compat::set_env("EXTENSA_PLE_EARLY_SUBMIT", "1");
-            EXTENSA_ASSERT(causal_alpha_fix_enabled());
-            EXTENSA_ASSERT(!no_det_branch_b_stoch_enabled());
-            EXTENSA_ASSERT(dual_shaping_ema_enabled());
-            EXTENSA_ASSERT(!suffix_stoch_guard_enabled());
-            EXTENSA_ASSERT(ple_early_submit_enabled());
-        }
-
-        // (a) 60k-draw Monte-Carlo TVD 0% bias for causal alpha_hat + dual-stratum shaping
-        {
-            // High-entropy creative target P0 (H ~ 1.72 >= 1.2) vs draft scores aligned at T=0.7
-            constexpr double kT = 0.7;
-            const double raw_s0[kVocab] = {1.35, 1.20, 1.05, 0.90, 0.75, 0.55};
-            const double raw_s1[kVocab] = {1.80, 1.15, 0.85, 0.55, 0.30, 0.10};
-
-            auto build_shaped = [&](const double* scores, float beta, float top_p_lim, double* out_q, uint32_t& out_cut) {
-                double max_s = scores[0];
-                for (uint32_t k = 1u; k < kVocab; ++k) max_s = std::max(max_s, scores[k]);
-                double sum = 0.0;
-                const double inv_dt = 1.0 / std::max(static_cast<double>(beta) * kT, 1e-4);
-                for (uint32_t k = 0u; k < kVocab; ++k) {
-                    out_q[k] = std::exp((scores[k] - max_s) * inv_dt);
-                    sum += out_q[k];
-                }
-                for (uint32_t k = 0u; k < kVocab; ++k) out_q[k] /= sum;
-                out_cut = kVocab;
-                if (top_p_lim < 1.0f) {
-                    double cum = 0.0;
-                    for (uint32_t k = 0u; k < kVocab; ++k) {
-                        cum += out_q[k];
-                        if (cum >= static_cast<double>(top_p_lim)) {
-                            out_cut = k + 1u;
-                            break;
-                        }
-                    }
-                    double nsum = 0.0;
-                    for (uint32_t k = 0u; k < out_cut; ++k) nsum += out_q[k];
-                    for (uint32_t k = 0u; k < out_cut; ++k) out_q[k] /= nsum;
-                    for (uint32_t k = out_cut; k < kVocab; ++k) out_q[k] = 0.0;
-                }
-            };
-
-            // Check that high-H p=0 dual shaping (beta=0.85, top_p=0.95) beats over-sharpened (0.60, 0.90) in overlap!
-            double p0_hi[kVocab]{}, q0_dual[kVocab]{}, q0_sharp[kVocab]{};
-            uint32_t cut_p0 = 0u, cut_dual = 0u, cut_sharp = 0u;
-            build_shaped(raw_s0, 1.0f, 0.95f, p0_hi, cut_p0);
-            build_shaped(raw_s0, 0.85f, 0.95f, q0_dual, cut_dual);
-            build_shaped(raw_s0, 0.60f, 0.90f, q0_sharp, cut_sharp);
-            double ov_dual = 0.0, ov_sharp = 0.0, H0 = 0.0;
-            for (uint32_t k = 0u; k < kVocab; ++k) {
-                ov_dual += std::min(p0_hi[k], q0_dual[k]);
-                ov_sharp += std::min(p0_hi[k], q0_sharp[k]);
-                if (p0_hi[k] > 1e-9) H0 -= p0_hi[k] * std::log(p0_hi[k]);
-            }
-            EXTENSA_ASSERT(H0 >= 1.2);
-            EXTENSA_ASSERT(ov_dual > ov_sharp + 0.04);
-
-            // Causal alpha_hat(H_0) depends ONLY on q_0 before sampling d_0!
-            const float alpha_hat_0 = std::clamp(1.0f - 0.14f * static_cast<float>(H0), 0.25f, 0.99f);
-            EXTENSA_ASSERT(alpha_hat_0 >= 0.65f && alpha_hat_0 <= 0.85f);
-
-            // 60k-draw Block Verification TVD test using dual-stratum shaped drafts (p=0: 0.85/0.95, p=1: 0.60/0.90)
-            double q1_dual[kVocab]{};
-            uint32_t cut_q1 = 0u;
-            build_shaped(raw_s1, 0.60f, 0.90f, q1_dual, cut_q1);
-
-            double exact_hi_joint[kVocab * kVocab]{};
-            for (uint32_t i = 0u; i < kVocab; ++i) {
-                for (uint32_t j = 0u; j < kVocab; ++j) exact_hi_joint[i * kVocab + j] = p0_hi[i] * P1[i][j];
-            }
-
-            constexpr uint32_t kNW1 = 60000u;
-            uint32_t counts_w1[kVocab * kVocab]{};
-            const TreeSpecDesc lin3 = TreeSpecDesc::make_linear(3u);
-            for (uint32_t d = 0u; d < kNW1; ++d) {
-                const uint64_t seed = 818181ull + d;
-                const uint32_t d0 = sample_cat(q0_dual, cut_dual, static_cast<double>(ops::philox_u01(seed, 1u, ops::kPhiloxDraft, 0u)));
-                const uint32_t d1 = sample_cat(q1_dual, cut_q1, static_cast<double>(ops::philox_u01(seed, 2u, ops::kPhiloxDraft, 0u)));
-                int32_t node_toks[8] = {0, static_cast<int32_t>(d0), static_cast<int32_t>(d1)};
-                DraftPosDist dds[2]{};
-                dds[0].count = cut_dual;
-                dds[0].entropy = static_cast<float>(H0);
-                for (uint32_t k = 0u; k < cut_dual; ++k) { dds[0].ids[k] = static_cast<int32_t>(k); dds[0].probs[k] = static_cast<float>(q0_dual[k]); }
-                dds[1].count = cut_q1;
-                dds[1].entropy = 1.05f;
-                for (uint32_t k = 0u; k < cut_q1; ++k) { dds[1].ids[k] = static_cast<int32_t>(k); dds[1].probs[k] = static_cast<float>(q1_dual[k]); }
-
-                int32_t tids[3 * kVocab]{};
-                float tprobs[3 * kVocab]{};
-                uint32_t tcnts[3] = {cut_p0, kVocab, kVocab};
-                double p2_ref[kVocab]{};
-                get_P2(d0, d1, p2_ref);
-                for (uint32_t k = 0u; k < kVocab; ++k) {
-                    tids[0 * kVocab + k] = static_cast<int32_t>(k); tprobs[0 * kVocab + k] = static_cast<float>(p0_hi[k]);
-                    tids[1 * kVocab + k] = static_cast<int32_t>(k); tprobs[1 * kVocab + k] = static_cast<float>(P1[d0][k]);
-                    tids[2 * kVocab + k] = static_cast<int32_t>(k); tprobs[2 * kVocab + k] = static_cast<float>(p2_ref[k]);
-                }
-                const auto res = verify_tree_spectr_gbv_host(lin3, node_toks, tids, tprobs, tcnts, kVocab, dds,
-                                                             /*use_block_verify=*/true, seed, 10, 99, 98);
-                uint32_t x1 = 0u, x2 = 0u;
-                if (res.matched_drafts == 0u) {
-                    x1 = static_cast<uint32_t>(res.bonus_tok);
-                    x2 = sample_cat(P1[x1], kVocab, static_cast<double>(ops::philox_u01(seed + 900000ull, 1u, 11u, 0u)));
-                } else if (res.matched_drafts == 1u) {
-                    x1 = static_cast<uint32_t>(res.win_tokens[0]);
-                    x2 = static_cast<uint32_t>(res.bonus_tok);
-                } else {
-                    x1 = static_cast<uint32_t>(res.win_tokens[0]);
-                    x2 = static_cast<uint32_t>(res.win_tokens[1]);
-                }
-                ++counts_w1[x1 * kVocab + x2];
-            }
-            double tvd_w1 = 0.0, max_zw1 = 0.0;
-            for (uint32_t i = 0u; i < kVocab * kVocab; ++i) {
-                const double emp = static_cast<double>(counts_w1[i]) / static_cast<double>(kNW1);
-                const double ref = exact_hi_joint[i];
-                tvd_w1 += 0.5 * std::fabs(emp - ref);
-                if (ref > 1e-6) {
-                    const double se = std::sqrt(std::max(ref * (1.0 - ref), 1e-9) / static_cast<double>(kNW1));
-                    max_zw1 = std::max(max_zw1, std::fabs(emp - ref) / se);
-                }
-            }
-            std::printf("  [TVD DualShaping+CausalAlpha] N=%u joint36_TVD=%.5f max_z=%.2f (ov %.3f > sharp %.3f)\n",
-                        kNW1, tvd_w1, max_zw1, ov_dual, ov_sharp);
-            EXTENSA_ASSERT(tvd_w1 < 0.010 && max_zw1 < 4.0);
-
-            // (b) Online 7-warp counterfactual EMA convergence on widened {0.45..1.05} grid
-            std::array<float, kStochBetaGridSize> ema_hi_p0{}, ema_p1{};
-            double p1_sharp[kVocab]{};
-            uint32_t cut_p1s = 0u;
-            build_shaped(raw_s1, 0.48f, 0.95f, p1_sharp, cut_p1s);
-            float chosen_p0 = 0.85f, chosen_p1 = 0.60f;
-            for (uint32_t r = 0u; r < 30u; ++r) {
-                float best0 = -1.0f, best1 = -1.0f;
-                uint32_t bm0 = 4u, bm1 = 2u;
-                for (uint32_t m = 0u; m < kStochBetaGridSize; ++m) {
-                    double q0m[kVocab]{}, q1m[kVocab]{};
-                    uint32_t c0 = 0u, c1 = 0u;
-                    build_shaped(raw_s0, kDualShapingBetaGrid[m], 0.95f, q0m, c0);
-                    build_shaped(raw_s1, kDualShapingBetaGrid[m], 0.90f, q1m, c1);
-                    float ov0 = 0.0f, ov1 = 0.0f;
-                    for (uint32_t k = 0u; k < kVocab; ++k) {
-                        ov0 += static_cast<float>(std::min(p0_hi[k], q0m[k]));
-                        ov1 += static_cast<float>(std::min(p1_sharp[k], q1m[k]));
-                    }
-                    ema_hi_p0[m] = (ema_hi_p0[m] <= 0.0f) ? ov0 : (0.92f * ema_hi_p0[m] + 0.08f * ov0);
-                    ema_p1[m] = (ema_p1[m] <= 0.0f) ? ov1 : (0.92f * ema_p1[m] + 0.08f * ov1);
-                    if (ema_hi_p0[m] > best0) { best0 = ema_hi_p0[m]; bm0 = m; }
-                    if (ema_p1[m] > best1) { best1 = ema_p1[m]; bm1 = m; }
-                }
-                chosen_p0 = kDualShapingBetaGrid[bm0];
-                chosen_p1 = kDualShapingBetaGrid[bm1];
-            }
-            EXTENSA_ASSERT(chosen_p0 >= 0.85f);  // high-H p=0 stays relaxed (>= 0.85)
-            EXTENSA_ASSERT(chosen_p1 <= 0.55f);  // sharper p>=1 converges down to 0.45..0.55!
-        }
-
         // (c) Suffix-cache T>0 hijack guard & SpecCostModel isolation
         {
             SpecCostModel cm_stoch;
@@ -8615,7 +8125,7 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             const float var_before = cm_stoch.verify_var_unit_ms;
             const uint32_t obs_before = cm_stoch.cost_obs;
             const bool ngram_hit = true;
-            if (!(ngram_hit && suffix_stoch_guard_enabled())) {
+            if (!ngram_hit) {
                 cm_stoch.observe_round(16u, 15u, 15u, nullptr, 0.0f, 45.0f, 12.0f, false);
             }
             EXTENSA_ASSERT(cm_stoch.verify_fixed_ms == fixed_before);
@@ -8626,69 +8136,9 @@ void test_track_bc_stoch_tree_tvd_cpu() {
             EXTENSA_ASSERT(cm_stoch.dflash2_acc_obs == 0u && cm_stoch.dflash2_acc_ema == 0.0f);
         }
 
-        // (d) Early async PLE worker parity + error propagation + RAII early-exit safety
-        {
-            AsyncPleWorker worker;
-            constexpr uint32_t kBytes = 8u * 2048u;
-            std::vector<uint8_t> async_buf(kBytes, 0u);
-            std::vector<uint8_t> ref_buf(kBytes, 0u);
-
-            struct PleTestCtx {
-                uint8_t* dst;
-                uint32_t len;
-                uint32_t round;
-                bool fail;
-            };
-            auto fill_fn = [](void* raw, std::string& jerr) -> bool {
-                auto* c = static_cast<PleTestCtx*>(raw);
-                if (c->fail) {
-                    jerr = "simulated NVMe PLE error";
-                    return false;
-                }
-                for (uint32_t i = 0u; i < c->len; ++i) {
-                    c->dst[i] = static_cast<uint8_t>((i * 31u + c->round * 17u + 5u) & 0xFFu);
-                }
-                return true;
-            };
-
-            // 50 back-to-back async rounds must match synchronous output bit-for-bit!
-            for (uint32_t r = 0u; r < 50u; ++r) {
-                PleTestCtx ctx{async_buf.data(), kBytes, r, false};
-                worker.submit(fill_fn, &ctx);
-                PleTestCtx ref_ctx{ref_buf.data(), kBytes, r, false};
-                std::string rerr;
-                EXTENSA_ASSERT(fill_fn(&ref_ctx, rerr));
-                std::string aerr;
-                EXTENSA_ASSERT(worker.wait(aerr));
-                EXTENSA_ASSERT(aerr.empty());
-                EXTENSA_ASSERT(std::memcmp(async_buf.data(), ref_buf.data(), kBytes) == 0);
-            }
-
-            // Error propagation check
-            {
-                PleTestCtx fail_ctx{async_buf.data(), kBytes, 99u, true};
-                worker.submit(fill_fn, &fail_ctx);
-                std::string aerr;
-                EXTENSA_ASSERT(!worker.wait(aerr));
-                EXTENSA_ASSERT(aerr.find("simulated NVMe PLE error") != std::string::npos);
-            }
-
-            // Early-exit wait_ignore() safety followed by clean reuse
-            {
-                PleTestCtx ig_ctx{async_buf.data(), kBytes, 123u, false};
-                worker.submit(fill_fn, &ig_ctx);
-                worker.wait_ignore();
-                PleTestCtx post_ctx{async_buf.data(), kBytes, 124u, false};
-                worker.submit(fill_fn, &post_ctx);
-                std::string aerr;
-                EXTENSA_ASSERT(worker.wait(aerr));
-                EXTENSA_ASSERT(async_buf[0] == static_cast<uint8_t>((124u * 17u + 5u) & 0xFFu));
-            }
-        }
     }
 
     std::printf("[PASS] track_bc_stoch_tree_tvd_cpu (6 templates, MoE DP, 60k x 10 regimes 0%% TVD bias incl. "
-                "causal alpha_hat + dual-stratum shaping EMA + suffix guard + async PLE worker, "
                 "T3 GBV %.3f > Seq %.3f, High-H %.3f -> %.3f)\n",
                 al_gbv, al_seq, al_hi_lin, al_hi_t3);
 }
@@ -8825,9 +8275,9 @@ void test_track_bc_stoch_tree_gpu_parity() {
         }
     }
 
-    // 2. GPU lazy_sample_candidate_path (B2 k_cand=32 exact bilinear + out_probs fix + C1 tree + SAM + C2 ReAnchor mixture)
+    // 2. GPU lazy sampling with the base candidate set and SAM tree branch.
     {
-        constexpr uint32_t kNPos = 7u, kCand = 32u, kRank = 256u, kVoc = 64u;
+        constexpr uint32_t kNPos = 7u, kCand = 16u, kRank = 256u, kVoc = 64u;
         std::vector<int32_t> h_cids(kNPos * kCand);
         std::vector<float> h_clp(kNPos * kCand), h_clse(kNPos, 1.5f), h_sel_h(kNPos * kRank);
         std::vector<uint16_t> h_pred_cb(kVoc * kRank), h_succ_cb(kVoc * kRank);
@@ -8840,11 +8290,11 @@ void test_track_bc_stoch_tree_gpu_parity() {
         for (float& v : h_sel_h) v = nd(rng) * 0.2f;
         for (uint16_t& b : h_pred_cb) b = f32_to_bf16(nd(rng) * 0.25f);
         for (uint16_t& b : h_succ_cb) b = f32_to_bf16(nd(rng) * 0.25f);
-        // Make candidate index 25 have a strong bilinear boost so k_cand=32 exact bilinear promotes it!
+        // Promote the final candidate using a strong bilinear boost.
         for (uint32_t r = 0u; r < kRank; ++r) {
             h_pred_cb[3u * kRank + r] = f32_to_bf16(0.25f);
             h_sel_h[0u * kRank + r] = 0.25f;
-            h_succ_cb[25u * kRank + r] = f32_to_bf16(0.50f);
+            h_succ_cb[15u * kRank + r] = f32_to_bf16(0.50f);
         }
 
         auto* d_cids = static_cast<int32_t*>(arena.alloc(h_cids.size() * 4u, 256));
@@ -8872,13 +8322,13 @@ void test_track_bc_stoch_tree_gpu_parity() {
         sp.beta_high_h = 0.85f;
         sp.beta_low_h_p1 = 0.75f;
         sp.beta_high_h_p1 = 0.85f;
-        sp.flags = 3u;  // kcand32 + tree_mode
+        // The SAM splice still requires bit 0 internally, even with only 16 candidates.
+        sp.flags = 3u;
 
         DraftTreeConfig tcfg{};
         tcfg.max_nodes = 8u;
         tcfg.min_nodes = 3u;
         tcfg.tree_enabled = 1u;
-        tcfg.kcand32_enabled = 1u;
         tcfg.sam_alt_len = 2u;
         tcfg.sam_alt_ids[0] = 55;
         tcfg.sam_alt_ids[1] = 56;
@@ -8909,8 +8359,8 @@ void test_track_bc_stoch_tree_gpu_parity() {
         EXTENSA_ASSERT(cuda_copy_d2h(&h_otree, d_otree, sizeof(h_otree), err));
 
         EXTENSA_ASSERT(h_otree.n_nodes >= 3u && h_otree.n_nodes <= 8u);
-        // Candidate 25 (index > 15!) must rank #1 in raw_ids[0] thanks to exact rank-256 bilinear on k_cand=32!
-        EXTENSA_ASSERT(h_odists[0].raw_count == kCand && h_odists[0].raw_ids[0] == 25);
+        // Verify the bilinear score changes the candidate order.
+        EXTENSA_ASSERT(h_odists[0].raw_count == kCand && h_odists[0].raw_ids[0] == 15);
         // SAM deterministic branch (token 55) must be spliced with det_mask bit set and delta_55 distribution!
         bool found_sam = false;
         for (uint32_t c = 1u; c < h_otree.n_nodes; ++c) {
@@ -9476,10 +8926,7 @@ void test_track_bc_stoch_tree_gpu_parity() {
         EXTENSA_ASSERT(acc_relax > acc_exact + 15u);
     }
 
-    // 9. Operation Shatterhorizon Wave 1 GPU Parity:
-    //    (a) dflash2_lazy_sample_kernel kcand32=0 causal out_probs[0] == alpha_hat(H_0) independent of realized draw d_0
-    //    (b) Dual-stratum top_p_p0_high_h preserves full top-p support on high-H p=0 while truncating p>=1
-    //    (c) 7-warp counterfactual ov_grid/ov_grid_p1 exact parity on widened {0.45..1.05} + stratum-aware top_p
+    // 9. Draw-dependent sample confidence and counterfactual overlap parity.
     {
         constexpr uint32_t kNPos = 4u, kCand = 16u, kRank = 256u, kVoc = 64u;
         std::vector<int32_t> h_cids(kNPos * kCand);
@@ -9513,46 +8960,9 @@ void test_track_bc_stoch_tree_gpu_parity() {
         EXTENSA_ASSERT(cuda_copy_h2d(d_succ, h_succ_cb.data(), h_succ_cb.size() * 2u, err));
         EXTENSA_ASSERT(cuda_copy_h2d(d_anchor, &anchor, 4u, err));
 
-        // (a) Causal out_probs[0] invariant across 20 seeds with different realized draws (kcand32=0!)
+        // The internal causal mode must remain independent of the realized draw.
         float ref_p0 = -1.0f;
         int32_t min_tok0 = 999999, max_tok0 = -1;
-        for (uint32_t s = 1u; s <= 20u; ++s) {
-            DraftStochParams sp{};
-            sp.seed = 5000ull + s;
-            sp.base_pos = 12;
-            sp.target_temp = 0.7f;
-            sp.top_p = 0.65f;
-            sp.top_p_p0_high_h = 0.98f;
-            sp.eff_k = kCand;
-            sp.beta_low_h = 0.60f;
-            sp.beta_high_h = 0.85f;
-            sp.beta_low_h_p1 = 0.60f;
-            sp.beta_high_h_p1 = 0.60f;
-            sp.flags = 0u;  // kcand32=0, tree_mode=0, causal alpha_hat fix ON!
-            EXTENSA_ASSERT(cuda_copy_h2d(d_sp, &sp, sizeof(sp), err));
-            EXTENSA_ASSERT_MSG(D::lazy_sample_candidate_path(
-                                   d_cids, d_clp, d_clse, d_sel, d_pred, d_succ, d_anchor, d_sp, nullptr, nullptr,
-                                   kNPos, kCand, kRank, kVoc, d_otoks, d_oprobs, d_odists, nullptr, err),
-                               err.c_str());
-            int32_t h_ot[16]{};
-            float h_op[16]{};
-            DraftPosDist h_od[4]{};
-            EXTENSA_ASSERT(cuda_copy_d2h(h_ot, d_otoks, sizeof(h_ot), err));
-            EXTENSA_ASSERT(cuda_copy_d2h(h_op, d_oprobs, sizeof(h_op), err));
-            EXTENSA_ASSERT(cuda_copy_d2h(h_od, d_odists, sizeof(h_od), err));
-            min_tok0 = std::min(min_tok0, h_ot[0]);
-            max_tok0 = std::max(max_tok0, h_ot[0]);
-            const float expected_alpha = std::clamp(1.0f - 0.14f * h_od[0].entropy, 0.25f, 0.99f);
-            EXTENSA_ASSERT(h_od[0].entropy >= 1.2f);
-            EXTENSA_ASSERT(std::fabs(h_op[0] - expected_alpha) < 1e-5f);
-            if (ref_p0 < 0.0f) ref_p0 = h_op[0];
-            else EXTENSA_ASSERT(h_op[0] == ref_p0);
-            // (b) p=0 high-H keeps top_p_p0_high_h=0.98 while p=1 truncates to top_p=0.65
-            EXTENSA_ASSERT(h_od[0].count > h_od[1].count);
-        }
-        EXTENSA_ASSERT(max_tok0 > min_tok0);  // realized draws actually varied while out_probs[0] stayed bit-identical!
-
-        // Legacy flag bit 2 (EXTENSA_CAUSAL_ALPHA_FIX=0) restores draw-dependent exp(s_lp[pick]) for A/B gating
         float min_leg = 10.0f, max_leg = -1.0f;
         for (uint32_t s = 1u; s <= 20u; ++s) {
             DraftStochParams sp{};
@@ -9561,7 +8971,26 @@ void test_track_bc_stoch_tree_gpu_parity() {
             sp.target_temp = 0.7f;
             sp.top_p = 0.95f;
             sp.eff_k = kCand;
-            sp.flags = 4u;  // legacy non-causal out_probs
+            sp.flags = 0u;
+            EXTENSA_ASSERT(cuda_copy_h2d(d_sp, &sp, sizeof(sp), err));
+            EXTENSA_ASSERT_MSG(D::lazy_sample_candidate_path(
+                                   d_cids, d_clp, d_clse, d_sel, d_pred, d_succ, d_anchor, d_sp, nullptr, nullptr,
+                                   kNPos, kCand, kRank, kVoc, d_otoks, d_oprobs, d_odists, nullptr, err),
+                               err.c_str());
+            int32_t tok0{};
+            float prob0{};
+            DraftPosDist dist{};
+            EXTENSA_ASSERT(cuda_copy_d2h(&tok0, d_otoks, sizeof(tok0), err));
+            EXTENSA_ASSERT(cuda_copy_d2h(&prob0, d_oprobs, sizeof(prob0), err));
+            EXTENSA_ASSERT(cuda_copy_d2h(&dist, d_odists, sizeof(dist), err));
+            min_tok0 = std::min(min_tok0, tok0);
+            max_tok0 = std::max(max_tok0, tok0);
+            const float expected_alpha = std::clamp(1.0f - 0.14f * dist.entropy, 0.25f, 0.99f);
+            EXTENSA_ASSERT(std::fabs(prob0 - expected_alpha) < 1e-5f);
+            if (ref_p0 < 0.0f) ref_p0 = prob0;
+            else EXTENSA_ASSERT(prob0 == ref_p0);
+
+            sp.flags = 4u;  // shipped draw-dependent confidence
             EXTENSA_ASSERT(cuda_copy_h2d(d_sp, &sp, sizeof(sp), err));
             EXTENSA_ASSERT_MSG(D::lazy_sample_candidate_path(
                                    d_cids, d_clp, d_clse, d_sel, d_pred, d_succ, d_anchor, d_sp, nullptr, nullptr,
@@ -9572,16 +9001,11 @@ void test_track_bc_stoch_tree_gpu_parity() {
             min_leg = std::min(min_leg, h_op[0]);
             max_leg = std::max(max_leg, h_op[0]);
         }
+        EXTENSA_ASSERT(max_tok0 > min_tok0);
         EXTENSA_ASSERT(max_leg > min_leg + 0.02f);
 
-        // (c) Verify 7-warp counterfactual ov_grid / ov_grid_p1 exact parity on kDualShapingBetaGrid {0.45..1.05}
+        // Compare both overlap grids against an independent CPU calculation.
         {
-            const char* old_dual = std::getenv("EXTENSA_DUAL_SHAPING_EMA");
-            const std::string saved_dual = old_dual ? old_dual : "";
-            const char* old_sh = std::getenv("EXTENSA_DRAFT_SHAPING");
-            const std::string saved_sh = old_sh ? old_sh : "";
-            compat::set_env("EXTENSA_DUAL_SHAPING_EMA", "1");
-            compat::set_env("EXTENSA_DRAFT_SHAPING", "1");
 
             constexpr uint32_t kV = 3u, kK = 16u;
             std::vector<int32_t> h_ti(kV * kK);
@@ -9628,7 +9052,7 @@ void test_track_bc_stoch_tree_gpu_parity() {
             EXTENSA_ASSERT(cuda_copy_d2h(&res, d_res, sizeof(res), err));
             EXTENSA_ASSERT(res.has_ov_grid == 1u && res.has_ov_grid_p1 == 1u);
 
-            // Compute exact CPU reference over kDualShapingBetaGrid with top_p=0.95 (p=0 H>=1.2) and 0.90 (p=1)
+            constexpr float beta_grid[] = {0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f, 1.15f};
             auto ref_ov = [&](uint32_t row, uint32_t didx, float beta, float q_top_p) -> float {
                 float pp[kK]{};
                 float psum = 0.0f;
@@ -9667,20 +9091,16 @@ void test_track_bc_stoch_tree_gpu_parity() {
                 return ov;
             };
             for (uint32_t m = 0u; m < kStochBetaGridSize; ++m) {
-                const float r0 = ref_ov(0u, 0u, kDualShapingBetaGrid[m], 0.95f);
-                const float r1 = ref_ov(1u, 1u, kDualShapingBetaGrid[m], 0.90f);
+                const float r0 = ref_ov(0u, 0u, beta_grid[m], 0.95f);
+                const float r1 = ref_ov(1u, 1u, beta_grid[m], 0.95f);
                 EXTENSA_ASSERT(std::fabs(res.ov_grid[m] - r0) < 1e-4f);
                 EXTENSA_ASSERT(std::fabs(res.ov_grid_p1[m] - r1) < 1e-4f);
             }
-            if (old_dual) compat::set_env("EXTENSA_DUAL_SHAPING_EMA", saved_dual.c_str());
-            else compat::unset_env("EXTENSA_DUAL_SHAPING_EMA");
-            if (old_sh) compat::set_env("EXTENSA_DRAFT_SHAPING", saved_sh.c_str());
-            else compat::unset_env("EXTENSA_DRAFT_SHAPING");
         }
     }
 
-    std::printf("[PASS] track_bc_stoch_tree_gpu_parity (SpecTr-GBV bit-exact, 7-warp ov_grid + dual {0.45..1.05}, "
-                "causal alpha_hat, k_cand=32+SAM tree, PLE/GDN-FP16+inline/QSA T3 <1e-4, C2 fused commit, "
+    std::printf("[PASS] track_bc_stoch_tree_gpu_parity (SpecTr-GBV bit-exact, 7-warp ov_grid, "
+                "draw confidence, k_cand=16+SAM tree, PLE/GDN-FP16+inline/QSA T3 <1e-4, C2 fused commit, "
                 "top-20 shfl_up, FLy spec-relaxed)\n");
 }
 

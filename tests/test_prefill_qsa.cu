@@ -110,7 +110,6 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
     K::QsaKvView kv{};
     kv.q4_kv = true;
 
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "1");
     set_env_val("EXTENSA_QSA_QMMA_SF", "0");
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(d_q_fp8, d_q_sc, d_k, d_ksc, d_v, d_vsc,
                                                              d_qfull, d_out_plain, kBasePos, kBatch,
@@ -150,7 +149,6 @@ static void test_w1_qmma_sf(cudaStream_t stream) {
                            err.c_str());
     });
     set_env_val("EXTENSA_QSA_QMMA_SF", nullptr);
-    set_env_val("EXTENSA_QSA_PREFILL_V2", nullptr);
 
     std::printf("[PASS] w1_qmma_sf_prefill_4q_bn64 (max_abs=%.2e rel_l2=%.2e | plain=%.3f ms -> QMMA.SF=%.3f ms [%.2fx])\n",
                 st.max_abs, st.rel_l2, ms_plain, ms_sf, ms_plain / std::max(1e-4f, ms_sf));
@@ -328,12 +326,14 @@ static void test_w1_dense_2tok_and_orescale(cudaStream_t stream) {
 
     for (const auto& c : cases) {
         const size_t n_out = static_cast<size_t>(c.batch) * kHq * kD;
-        set_env_val("EXTENSA_QSA_DENSE_2TOK", "0");
-        EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(d_q, d_k, d_ksc, d_v, d_vsc, d_qfull, d_out_ref,
-                                                             c.base_pos, c.batch, kHq, kHkv, kD, stream, err,
-                                                             nullptr, 2048, kv, d_split, 0u, c.split_floats),
-                           err.c_str());
-        set_env_val("EXTENSA_QSA_DENSE_2TOK", "1");
+        // A single query cannot enter the packed two-token kernel.
+        for (uint32_t t = 0; t < c.batch; ++t) {
+            const size_t off = static_cast<size_t>(t) * kHq * kD;
+            EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(
+                d_q + off, d_k, d_ksc, d_v, d_vsc, d_qfull + 2u * off, d_out_ref + off,
+                c.base_pos + static_cast<int32_t>(t), 1u, kHq, kHkv, kD, stream, err,
+                nullptr, 2048, kv, d_split, 0u, c.split_floats / c.batch), err.c_str());
+        }
         EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(d_q, d_k, d_ksc, d_v, d_vsc, d_qfull, d_out_2tok,
                                                              c.base_pos, c.batch, kHq, kHkv, kD, stream, err,
                                                              nullptr, 2048, kv, d_split, 0u, c.split_floats),
@@ -354,24 +354,14 @@ static void test_w1_dense_2tok_and_orescale(cudaStream_t stream) {
 
     // Micro-timing at pos=24 (single-split reduce skip), pos=48, pos=1024, pos=2040 (10 QSA layers/round)
     for (int32_t pos : {24, 48, 1024, 2040}) {
-        set_env_val("EXTENSA_QSA_DENSE_2TOK", "0");
-        const float ms_old_10L = time_cuda_ms(stream, 10, 50, [&]() {
-            EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(d_q, d_k, d_ksc, d_v, d_vsc, d_qfull, d_out_ref,
-                                                                 pos, 8u, kHq, kHkv, kD, stream, err,
-                                                                 nullptr, 2048, kv, d_split, 0u, kSplitFloats),
-                               err.c_str());
-        }) * 10.0f;
-        set_env_val("EXTENSA_QSA_DENSE_2TOK", "1");
         const float ms_new_10L = time_cuda_ms(stream, 10, 50, [&]() {
             EXTENSA_ASSERT_MSG(K::qsa_gqa_decode_i8_gated_window(d_q, d_k, d_ksc, d_v, d_vsc, d_qfull, d_out_2tok,
                                                                  pos, 8u, kHq, kHkv, kD, stream, err,
                                                                  nullptr, 2048, kv, d_split, 0u, kSplitFloats),
                                err.c_str());
         }) * 10.0f;
-        std::printf("[PASS] w1_dense_2tok_bench (pos=%d B=8 10L: 1tok=%.3f ms -> 2tok=%.3f ms [%.2fx, delta=%+.3f ms/r])\n",
-                    pos, ms_old_10L, ms_new_10L, ms_old_10L / std::max(1e-4f, ms_new_10L), ms_new_10L - ms_old_10L);
+        std::printf("[PASS] w1_dense_2tok_bench (pos=%d B=8 10L: %.3f ms)\n", pos, ms_new_10L);
     }
-    set_env_val("EXTENSA_QSA_DENSE_2TOK", nullptr);
 
     (void) cudaFree(d_q);
     (void) cudaFree(d_qfull);
@@ -385,7 +375,7 @@ static void test_w1_dense_2tok_and_orescale(cudaStream_t stream) {
 }
 
 // -----------------------------------------------------------------------------------------------
-// W1-4. Vectorized Zero-Barrier gdn_out_norm_gate (EXTENSA_GDN_NORM_V2=1 vs 0)
+// W1-4. Vectorized Zero-Barrier gdn_out_norm_gate
 // -----------------------------------------------------------------------------------------------
 static void test_w1_gdn_norm_v2(cudaStream_t stream) {
     std::string err;
@@ -403,11 +393,10 @@ static void test_w1_gdn_norm_v2(cudaStream_t stream) {
     }
     for (uint32_t i = 0; i < kHd; ++i) h_gamma[i] = rng.uniform(0.5f, 1.5f);
 
-    float *d_attn = nullptr, *d_z = nullptr, *d_gamma = nullptr, *d_out_v1 = nullptr, *d_out_v2 = nullptr;
+    float *d_attn = nullptr, *d_z = nullptr, *d_gamma = nullptr, *d_out_v2 = nullptr;
     EXTENSA_ASSERT(cudaMalloc(&d_attn, n_elems * sizeof(float)) == cudaSuccess);
     EXTENSA_ASSERT(cudaMalloc(&d_z, n_elems * sizeof(float)) == cudaSuccess);
     EXTENSA_ASSERT(cudaMalloc(&d_gamma, kHd * sizeof(float)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_v1, n_elems * sizeof(float)) == cudaSuccess);
     EXTENSA_ASSERT(cudaMalloc(&d_out_v2, n_elems * sizeof(float)) == cudaSuccess);
 
     EXTENSA_ASSERT(cudaMemcpy(d_attn, h_attn.data(), n_elems * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
@@ -416,40 +405,36 @@ static void test_w1_gdn_norm_v2(cudaStream_t stream) {
 
     for (uint32_t b : {1u, 8u}) {
         const size_t cnt = static_cast<size_t>(b) * kHv * kHd;
-        set_env_val("EXTENSA_GDN_NORM_V2", "0");
-        EXTENSA_ASSERT_MSG(K::gdn_out_norm_gate(d_attn, d_z, d_gamma, d_out_v1, kHv, kHd, kEps, stream, err, b), err.c_str());
-        set_env_val("EXTENSA_GDN_NORM_V2", "1");
         EXTENSA_ASSERT_MSG(K::gdn_out_norm_gate(d_attn, d_z, d_gamma, d_out_v2, kHv, kHd, kEps, stream, err, b), err.c_str());
         EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
 
         std::vector<float> h1(cnt), h2(cnt);
-        EXTENSA_ASSERT(cudaMemcpy(h1.data(), d_out_v1, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        for (size_t off = 0; off < cnt; off += kHd) {
+            double sum_sq = 0.0;
+            for (size_t i = off; i < off + kHd; ++i) sum_sq += static_cast<double>(h_attn[i]) * h_attn[i];
+            const double rms = std::sqrt(sum_sq / kHd + kEps);
+            for (size_t i = off; i < off + kHd; ++i) {
+                h1[i] = static_cast<float>(h_attn[i] * h_gamma[i - off] / (rms * (1.0 + std::exp(-h_z[i]))));
+            }
+        }
         EXTENSA_ASSERT(cudaMemcpy(h2.data(), d_out_v2, cnt * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
         const ErrStats st = compare_f32(h1, h2);
         EXTENSA_ASSERT_MSG(st.max_abs <= 1e-5 && st.rel_l2 <= 1e-6, "gdn_out_norm_gate V2 parity failed!");
 
-        set_env_val("EXTENSA_GDN_NORM_V2", "0");
-        const float ms_v1_30L = time_cuda_ms(stream, 10, 100, [&]() {
-            EXTENSA_ASSERT_MSG(K::gdn_out_norm_gate(d_attn, d_z, d_gamma, d_out_v1, kHv, kHd, kEps, stream, err, b), err.c_str());
-        }) * 30.0f;
-        set_env_val("EXTENSA_GDN_NORM_V2", "1");
         const float ms_v2_30L = time_cuda_ms(stream, 10, 100, [&]() {
             EXTENSA_ASSERT_MSG(K::gdn_out_norm_gate(d_attn, d_z, d_gamma, d_out_v2, kHv, kHd, kEps, stream, err, b), err.c_str());
         }) * 30.0f;
-        std::printf("[PASS] w1_gdn_norm_v2 (B=%u 30L: max_abs=%.2e | V1=%.3f ms -> V2=%.3f ms [%.2fx, delta=%+.3f ms/r])\n",
-                    b, st.max_abs, ms_v1_30L, ms_v2_30L, ms_v1_30L / std::max(1e-4f, ms_v2_30L), ms_v2_30L - ms_v1_30L);
+        std::printf("[PASS] w1_gdn_norm_v2 (B=%u 30L: max_abs=%.2e | %.3f ms)\n", b, st.max_abs, ms_v2_30L);
     }
-    set_env_val("EXTENSA_GDN_NORM_V2", nullptr);
 
     (void) cudaFree(d_attn);
     (void) cudaFree(d_z);
     (void) cudaFree(d_gamma);
-    (void) cudaFree(d_out_v1);
     (void) cudaFree(d_out_v2);
 }
 
 // -----------------------------------------------------------------------------------------------
-// W1-5. NVIDIA GVR Exact Top-K + 52-CTA cp.async Indexer (EXTENSA_QSA_GVR_TOPK=1 vs 0)
+// W1-5. NVIDIA GVR Exact Top-K + 52-CTA cp.async Indexer
 // -----------------------------------------------------------------------------------------------
 static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
     std::string err;
@@ -519,7 +504,6 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
                                                                 /*force_parallel=*/false, nullptr, stream, err),
                                err.c_str());
             // GVR exact Top-K (run twice to verify BOTH cold-start and warm-start!)
-            set_env_val("EXTENSA_QSA_GVR_TOPK", "1");
             for (int rep = 0; rep < 2; ++rep) {
                 EXTENSA_ASSERT_MSG(K::qsa_indexer_radix_topk_window(d_scores, kStride, d_out_gvr, base_pos, 0u,
                                                                     kBatch, kBudget, 0u, is_compact,
@@ -549,7 +533,7 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
         }
     }
 
-    // 5b. Isolated Top-K micro-timing at 64K (vs 1-CTA radix) and 140K (vs 6-launch qsa_radix_par) on realistic rows!
+    // 5b. Isolated Top-K micro-timing at 64K (vs 1-CTA radix) and 140K (vs single-CTA radix) on realistic rows!
     // Overwrite rows 1..3 with realistic scores for fair benchmark timing (not all-NaN adversarial rows).
     for (uint32_t r = 1u; r <= 3u; ++r) {
         float* row = h_scores.data() + static_cast<size_t>(r) * kStride;
@@ -567,21 +551,18 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
                                                                 kBatch, kBudget, 0u, false, false, nullptr, stream, err),
                                err.c_str());
         }) * 10.0f;
-        set_env_val("EXTENSA_QSA_GVR_TOPK", "1");
         const float ms_gvr_64k_10L = time_cuda_ms(stream, 5, 30, [&]() {
             EXTENSA_ASSERT_MSG(K::qsa_indexer_radix_topk_window(d_scores, kStride, d_out_gvr, 65528, 0u,
                                                                 kBatch, kBudget, 0u, false, true, d_scratch, stream, err),
                                err.c_str());
         }) * 10.0f;
 
-        // 140K (>128K): GVR (2 launches) vs 6-launch qsa_radix_par (10 layers/round)
-        set_env_val("EXTENSA_QSA_GVR_TOPK", "0");
-        const float ms_rpar_140k_10L = time_cuda_ms(stream, 5, 30, [&]() {
+        // 140K (>128K): GVR (2 launches) vs single-CTA radix (10 layers/round)
+        const float ms_radix_140k_10L = time_cuda_ms(stream, 5, 30, [&]() {
             EXTENSA_ASSERT_MSG(K::qsa_indexer_radix_topk_window(d_scores, kStride, d_out_ref, 139990, 0u,
-                                                                kBatch, kBudget, 0u, false, true, d_scratch, stream, err),
+                                                                kBatch, kBudget, 0u, false, false, nullptr, stream, err),
                                err.c_str());
         }) * 10.0f;
-        set_env_val("EXTENSA_QSA_GVR_TOPK", "1");
         const float ms_gvr_140k_10L = time_cuda_ms(stream, 5, 30, [&]() {
             EXTENSA_ASSERT_MSG(K::qsa_indexer_radix_topk_window(d_scores, kStride, d_out_gvr, 139990, 0u,
                                                                 kBatch, kBudget, 0u, false, true, d_scratch, stream, err),
@@ -589,9 +570,9 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
         }) * 10.0f;
 
         std::printf("[PASS] w1_gvr_topk_exact (0/N diffs @ 32K/64K/140K | 64K 10L: radix=%.3f ms -> GVR=%.3f ms [%.2fx]; "
-                    "140K 10L: radix_par=%.3f ms -> GVR=%.3f ms [%.2fx])\n",
+                    "140K 10L: radix=%.3f ms -> GVR=%.3f ms [%.2fx])\n",
                     ms_radix_64k_10L, ms_gvr_64k_10L, ms_radix_64k_10L / std::max(1e-4f, ms_gvr_64k_10L),
-                    ms_rpar_140k_10L, ms_gvr_140k_10L, ms_rpar_140k_10L / std::max(1e-4f, ms_gvr_140k_10L));
+                    ms_radix_140k_10L, ms_gvr_140k_10L, ms_radix_140k_10L / std::max(1e-4f, ms_gvr_140k_10L));
     }
 
     // 5c. Full end-to-end 52-CTA cp.async FP8-TC Indexer + GVR Top-K at 64K & 131K (0/N diffs + speedup!)
@@ -647,18 +628,15 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
 
         for (int32_t ctx_pos : {65528, 134000}) {
             const uint32_t sc_stride = (static_cast<uint32_t>(ctx_pos) + kBatch) / 4u + 16u;
-            set_env_val("EXTENSA_QSA_GVR_TOPK", "0");
-            EXTENSA_ASSERT_MSG(K::qsa_indexer_select_window(d_idx_qk, kIdxStride, d_q_ln, nullptr,
-                                                            d_scores, sc_stride, d_out_ref, ctx_pos, kBatch, kBudget,
-                                                            kIdxHeads, kIdxDim, 64u, 1e-6f, 1e7, stream, err, kv,
-                                                            0u, 0, nullptr, false, false, d_scratch),
-                               err.c_str());
-            set_env_val("EXTENSA_QSA_GVR_TOPK", "1");
             EXTENSA_ASSERT_MSG(K::qsa_indexer_select_window(d_idx_qk, kIdxStride, d_q_ln, nullptr,
                                                             d_scores, sc_stride, d_out_gvr, ctx_pos, kBatch, kBudget,
                                                             kIdxHeads, kIdxDim, 64u, 1e-6f, 1e7, stream, err, kv,
                                                             0u, 0, nullptr, false, false, d_scratch),
                                err.c_str());
+            // Run single-CTA radix over the same scores to check the selected cells independently.
+            EXTENSA_ASSERT_MSG(K::qsa_indexer_radix_topk_window(
+                d_scores, sc_stride, d_out_ref, ctx_pos, 0u, kBatch, kBudget, 0u, false, false, nullptr, stream, err),
+                err.c_str());
             EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
 
             const size_t elems = static_cast<size_t>(kBatch) * static_cast<uint32_t>(kBudget);
@@ -680,15 +658,6 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
             }
             EXTENSA_ASSERT_MSG(diffs == 0, "52-CTA cp.async Indexer + GVR produced cell-ID diff vs baseline!");
 
-            set_env_val("EXTENSA_QSA_GVR_TOPK", "0");
-            const float ms_old_10L = time_cuda_ms(stream, 5, 25, [&]() {
-                EXTENSA_ASSERT_MSG(K::qsa_indexer_select_window(d_idx_qk, kIdxStride, d_q_ln, nullptr,
-                                                                d_scores, sc_stride, d_out_ref, ctx_pos, kBatch, kBudget,
-                                                                kIdxHeads, kIdxDim, 64u, 1e-6f, 1e7, stream, err, kv,
-                                                                0u, 0, nullptr, false, false, d_scratch),
-                                   err.c_str());
-            }) * 10.0f;
-            set_env_val("EXTENSA_QSA_GVR_TOPK", "1");
             const float ms_new_10L = time_cuda_ms(stream, 5, 25, [&]() {
                 EXTENSA_ASSERT_MSG(K::qsa_indexer_select_window(d_idx_qk, kIdxStride, d_q_ln, nullptr,
                                                                 d_scores, sc_stride, d_out_gvr, ctx_pos, kBatch, kBudget,
@@ -696,9 +665,8 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
                                                                 0u, 0, nullptr, false, false, d_scratch),
                                    err.c_str());
             }) * 10.0f;
-            std::printf("[PASS] w1_52cta_idx_gvr_e2e (ctx=%d B=8 10L: 0/N diffs | old=%.3f ms -> new=%.3f ms [%.2fx, delta=%+.3f ms/r])\n",
-                        ctx_pos + static_cast<int32_t>(kBatch), ms_old_10L, ms_new_10L,
-                        ms_old_10L / std::max(1e-4f, ms_new_10L), ms_new_10L - ms_old_10L);
+            std::printf("[PASS] w1_52cta_idx_gvr_e2e (ctx=%d B=8 10L: 0/N diffs | %.3f ms)\n",
+                        ctx_pos + static_cast<int32_t>(kBatch), ms_new_10L);
         }
 
         (void) cudaFree(d_idx_pool);
@@ -707,7 +675,6 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
         (void) cudaFree(d_q_ln);
     }
 
-    set_env_val("EXTENSA_QSA_GVR_TOPK", nullptr);
     (void) cudaFree(d_scores);
     (void) cudaFree(d_out_ref);
     (void) cudaFree(d_out_gvr);

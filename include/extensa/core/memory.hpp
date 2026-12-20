@@ -231,7 +231,7 @@ public:
     // Batched slab-boundary-safe H2D helper: submits a group of independent pinned host-to-device
     // copies in a single cudaMemcpyBatchAsync call on CUDA 13.0+ (with PreferOverlapWithCompute hint
     // on CUDA 13.4+), safely falling back to individual copy_h2d_async calls on CUDA 12.x, Windows,
-    // unpinned ranges, single-item batches, or when EXTENSA_DMA_BATCH=0.
+    // unpinned ranges or single-item batches.
     struct H2DBatchCopy {
         void* dst_dev{nullptr};
         uint64_t offset{0};
@@ -327,16 +327,5 @@ void pdl_set_override(int mode);
 // Controlled by EXTENSA_CPU_THP=1/0 (default 1) or cpu_thp_set_override(<0=env/default, 0=off, >0=on).
 bool cpu_thp_enabled();
 void cpu_thp_set_override(int mode);
-
-// L2 cache persistence pinning (cudaAccessPolicyWindow) for Blackwell 32 MB L2 (and Ampere/Ada/Hopper).
-// Controlled by EXTENSA_L2_PIN=1/0 (default 1 on cc >= 10 / sm_120a) and EXTENSA_L2_PIN_MB (default 10 MiB).
-bool l2_pin_supported();
-bool l2_pin_enabled();
-void l2_pin_set_override(int mode);
-uint64_t l2_pin_requested_bytes();
-bool cuda_set_persisting_l2_size(uint64_t requested_bytes, uint64_t* out_actual_bytes, std::string& err);
-bool set_stream_l2_persist_window(void* stream, const void* base_ptr, uint64_t bytes, float hit_ratio, std::string& err);
-bool reset_stream_l2_persist_window(void* stream, std::string& err);
-bool cuda_reset_persisting_l2_cache(std::string& err);
 
 }  // namespace extensa

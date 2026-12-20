@@ -1,9 +1,6 @@
 #pragma once
 
 // Standalone GPU accuracy + micro-timing verification suite for v0.8 Part B Prefill upgrades:
-//   1. 16-lane parallel QSA sparse block union merge (EXTENSA_QSA_MERGE16=1 vs 0)
-//   2. Fused 12-bit + 10-bit + 10-bit radix indexer (EXTENSA_QSA_PREFILL_V2=1 vs 0)
-//   3. Track D2: 4Q/CTA BN=64 sparse QSA prefill + native FP8 QK^T (EXTENSA_QSA_PREFILL_V2=1 vs 0)
 //   4. Track D3: Chunk-64 GDN WY V4 prefill (gdn_prefill_v4.cuh vs existing Chunk-32 V3)
 //
 // Header-only (zero edits to configure.py or tests/test_*.cpp). Include from a CUDA (.cu)
@@ -183,11 +180,9 @@ inline void test_fused_radix12_indexer(cudaStream_t stream) {
         EXTENSA_ASSERT(cudaMemset(d_out_v1, 0xCC, out_elems * sizeof(int32_t)) == cudaSuccess);
         EXTENSA_ASSERT(cudaMemset(d_out_v2, 0xDD, out_elems * sizeof(int32_t)) == cudaSuccess);
 
-        set_env_val("EXTENSA_QSA_PREFILL_V2", "0");
-        EXTENSA_ASSERT_MSG(K::qsa_indexer_topk_prefill(d_scores, kStride, d_out_v1, kBasePos, kBatch,
-                                                       kBudget, is_compact, stream, err),
+        EXTENSA_ASSERT_MSG(K::qsa_indexer_radix_topk_window(d_scores, kStride, d_out_v1, kBasePos, 0u, kBatch,
+                                                           kBudget, 0u, is_compact, false, nullptr, stream, err),
                            err.c_str());
-        set_env_val("EXTENSA_QSA_PREFILL_V2", "1");
         EXTENSA_ASSERT_MSG(K::qsa_indexer_topk_prefill(d_scores, kStride, d_out_v2, kBasePos, kBatch,
                                                        kBudget, is_compact, stream, err),
                            err.c_str());
@@ -220,18 +215,16 @@ inline void test_fused_radix12_indexer(cudaStream_t stream) {
 
     // 1b. Micro-timing across L=8400 (13 sparse super-tiles of 512 x 10 QSA layers, aligned stride=2112)
     const uint32_t kAlignedStride = 2112u;
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "0");
     const float t_old_ms = time_cuda_ms(stream, 5, 20, [&]() {
         for (int s = 0; s < 13; ++s) {
             const int32_t bp = 2048 + s * 512;
             const uint32_t b = (bp + 512 <= 8400) ? 512u : static_cast<uint32_t>(8400 - bp);
-            EXTENSA_ASSERT_MSG(K::qsa_indexer_topk_prefill(d_scores, kAlignedStride, d_out_v1, bp, b,
-                                                           kBudget, true, stream, err),
+            EXTENSA_ASSERT_MSG(K::qsa_indexer_radix_topk_window(d_scores, kAlignedStride, d_out_v1, bp, 0u, b,
+                                                               kBudget, 0u, true, false, nullptr, stream, err),
                                err.c_str());
         }
     }) * 10.0f;  // 10 QSA layers
 
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "1");
     const float t_new_ms = time_cuda_ms(stream, 5, 20, [&]() {
         for (int s = 0; s < 13; ++s) {
             const int32_t bp = 2048 + s * 512;
@@ -252,7 +245,7 @@ inline void test_fused_radix12_indexer(cudaStream_t stream) {
 }
 
 // -----------------------------------------------------------------------------------------------
-// 2 & 3. Test 16-Lane Merge (bit-exact) + Track D2 4Q/CTA BN=64 Sparse QSA Prefill @ L=8400
+// Test compact vs expanded Sparse QSA Prefill @ L=8400
 // -----------------------------------------------------------------------------------------------
 inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     namespace K = extensa::models::qwen4_moe::kernels;
@@ -401,50 +394,37 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     }
 
     int32_t* d_blks = nullptr;
-    uint16_t* d_out_m0 = nullptr;
     uint16_t* d_out_m1 = nullptr;
     uint16_t* d_out_v2 = nullptr;
     const size_t out_elems = static_cast<size_t>(kBatch) * kHq * kDim;
     EXTENSA_ASSERT(cudaMalloc(&d_blks, h_blks.size() * sizeof(int32_t)) == cudaSuccess);
-    EXTENSA_ASSERT(cudaMalloc(&d_out_m0, out_elems * sizeof(uint16_t)) == cudaSuccess);
     EXTENSA_ASSERT(cudaMalloc(&d_out_m1, out_elems * sizeof(uint16_t)) == cudaSuccess);
     EXTENSA_ASSERT(cudaMalloc(&d_out_v2, out_elems * sizeof(uint16_t)) == cudaSuccess);
     EXTENSA_ASSERT(cudaMemcpy(d_blks, h_blks.data(), h_blks.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
 
-    // 2a. Verify 16-lane merge bit-exact parity (EXTENSA_QSA_PREFILL_V2=0, MERGE16=0 vs 1)!
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "0");
-    set_env_val("EXTENSA_QSA_MERGE16", "0");
-    EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
-                           d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qf_bf16, d_out_m0,
-                           kBasePos, kBatch, kHq, kHkv, kDim, stream, err, d_blks, kBudget, kv, true),
-                       err.c_str());
-    set_env_val("EXTENSA_QSA_MERGE16", "1");
+    // Compare the architecture-selected sparse kernel against its expanded cell-list path.
+    std::vector<int32_t> cells(h_blks.size() * 4u);
+    for (size_t i = 0; i < h_blks.size(); ++i) {
+        for (int32_t j = 0; j < 4; ++j) cells[4u * i + j] = h_blks[i] + j;
+    }
+    int32_t* d_cells = nullptr;
+    EXTENSA_ASSERT(cudaMalloc(&d_cells, cells.size() * sizeof(int32_t)) == cudaSuccess);
+    EXTENSA_ASSERT(cudaMemcpy(d_cells, cells.data(), cells.size() * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess);
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
                            d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qf_bf16, d_out_m1,
-                           kBasePos, kBatch, kHq, kHkv, kDim, stream, err, d_blks, kBudget, kv, true),
+                           kBasePos, kBatch, kHq, kHkv, kDim, stream, err, d_cells, kBudget, kv, false),
                        err.c_str());
 
-    // 3a. Verify Track D2 4Q/CTA BN=64 accuracy vs 2Q v2 reference!
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "1");
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
                            d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qf_bf16, d_out_v2,
                            kBasePos, kBatch, kHq, kHkv, kDim, stream, err, d_blks, kBudget, kv, true),
                        err.c_str());
     EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
 
-    std::vector<uint16_t> hm0(out_elems), hm1(out_elems), hv2(out_elems);
-    EXTENSA_ASSERT(cudaMemcpy(hm0.data(), d_out_m0, out_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+    std::vector<uint16_t> hm1(out_elems), hv2(out_elems);
     EXTENSA_ASSERT(cudaMemcpy(hm1.data(), d_out_m1, out_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
     EXTENSA_ASSERT(cudaMemcpy(hv2.data(), d_out_v2, out_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
 
-    // Check BIT-EXACT parity for 16-lane merge!
-    size_t merge16_diff = 0;
-    for (size_t i = 0; i < out_elems; ++i) {
-        if (hm0[i] != hm1[i]) ++merge16_diff;
-    }
-    EXTENSA_ASSERT(merge16_diff == 0);
-
-    // Check accuracy of 4Q/CTA BN=64 vs 2Q v2!
     std::vector<float> fm1(out_elems), fv2(out_elems);
     for (size_t i = 0; i < out_elems; ++i) {
         fm1[i] = bf16_to_f32_host(hm1[i]);
@@ -453,13 +433,11 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
     const ErrStats st_v2 = compare_f32(fm1, fv2);
 
     // Also test odd tail batch=509 (non-multiple-of-4) using properly offset d_blks + kBlkStride!
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "0");
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
                            d_q_fp8 + kHq * kDim, d_q_sc + kHq, nullptr, nullptr, nullptr, nullptr,
                            d_qf_bf16 + kHq * 2u * kDim, d_out_m1,
-                           kBasePos + 1, 509u, kHq, kHkv, kDim, stream, err, d_blks + kBlkStride, kBudget, kv, true),
+                           kBasePos + 1, 509u, kHq, kHkv, kDim, stream, err, d_cells + kBudget, kBudget, kv, false),
                        err.c_str());
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "1");
     EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
                            d_q_fp8 + kHq * kDim, d_q_sc + kHq, nullptr, nullptr, nullptr, nullptr,
                            d_qf_bf16 + kHq * 2u * kDim, d_out_v2,
@@ -478,44 +456,23 @@ inline void test_qsa_merge16_and_4q_bn64(cudaStream_t stream) {
 
     // Micro-timing at L=8400 (extrapolated to 10 QSA layers x 12.4 sparse 512-tok tiles = 6,352 sparse toks!).
     constexpr float kLayersTiles = 10.0f * (6352.0f / 512.0f);
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "0");
-    set_env_val("EXTENSA_QSA_MERGE16", "0");
-    const float ms_2q_serial = time_cuda_ms(stream, 4, 15, [&]() {
-        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
-                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qf_bf16, d_out_m0,
-                               kBasePos, kBatch, kHq, kHkv, kDim, stream, err, d_blks, kBudget, kv, true),
-                           err.c_str());
-    });
-    set_env_val("EXTENSA_QSA_MERGE16", "1");
-    const float ms_2q_m16 = time_cuda_ms(stream, 4, 15, [&]() {
-        EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
-                               d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qf_bf16, d_out_m1,
-                               kBasePos, kBatch, kHq, kHkv, kDim, stream, err, d_blks, kBudget, kv, true),
-                           err.c_str());
-    });
-    set_env_val("EXTENSA_QSA_PREFILL_V2", "1");
-    const float ms_4q_bn64 = time_cuda_ms(stream, 4, 15, [&]() {
+    const float ms_sparse = time_cuda_ms(stream, 4, 15, [&]() {
         EXTENSA_ASSERT_MSG(K::qsa_prefill_i4_tc_fp8q_bf16_window(
                                d_q_fp8, d_q_sc, nullptr, nullptr, nullptr, nullptr, d_qf_bf16, d_out_v2,
                                kBasePos, kBatch, kHq, kHkv, kDim, stream, err, d_blks, kBudget, kv, true),
                            err.c_str());
     });
 
-    std::printf("[PASS] qsa_merge16_bitexact (L=8400, B=512: 0/%zu diffs = BIT-EXACT; "
-                "tile: %.3f ms -> %.3f ms [%.2fx]; 10L 8.4K est: %.1f ms -> %.1f ms)\n",
-                out_elems, ms_2q_serial, ms_2q_m16, ms_2q_serial / std::max(1e-4f, ms_2q_m16),
-                ms_2q_serial * kLayersTiles, ms_2q_m16 * kLayersTiles);
-    std::printf("[PASS] qsa_4q_bn64_prefill (L=8400, B=512: max_abs=%.4e rel_l2=%.4e cos=%.6f; "
-                "odd509: max_abs=%.4e cos=%.6f; tile: %.3f ms -> %.3f ms [%.2fx]; 10L 8.4K est: %.1f ms -> %.1f ms)\n",
+    std::printf("[PASS] qsa_sparse_prefill (L=8400, B=512: max_abs=%.4e rel_l2=%.4e cos=%.6f; "
+                "odd509: max_abs=%.4e cos=%.6f; tile: %.3f ms; 10L 8.4K est: %.1f ms)\n",
                 st_v2.max_abs, st_v2.rel_l2, st_v2.cosine, st_odd.max_abs, st_odd.cosine,
-                ms_2q_serial, ms_4q_bn64, ms_2q_serial / std::max(1e-4f, ms_4q_bn64),
-                ms_2q_serial * kLayersTiles, ms_4q_bn64 * kLayersTiles);
+                ms_sparse, ms_sparse * kLayersTiles);
     EXTENSA_ASSERT(st_v2.cosine >= 0.9999);
     EXTENSA_ASSERT(st_odd.cosine >= 0.9999);
     EXTENSA_ASSERT(st_v2.max_abs < 2e-3 || st_v2.rel_l2 < 1.5e-2);
 
     (void) cudaFree(d_blks);
-    (void) cudaFree(d_out_m0);
+    (void) cudaFree(d_cells);
     (void) cudaFree(d_out_m1);
     (void) cudaFree(d_out_v2);
     (void) cudaFree(d_qf_bf16);
