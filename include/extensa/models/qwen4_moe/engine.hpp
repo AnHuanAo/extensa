@@ -303,6 +303,13 @@ PrefillMoeSplit plan_prefill_moe_split(const uint32_t* sorted_miss_cnts,
                                        bool experts_pinned = true,
                                        float s57_cpu_pace = 1.0f);
 
+// Minimum forward_prefill_gpu batch that enables hybrid CPU+GPU MoE overlap. Matches the default
+// gpu_prefill_min (96) in engine_prefill_cache.cpp, so the megabatch planner (which assumes hybrid whenever
+// the CPU share is non-zero) and forward_prefill_gpu agree for 96-255 token agent turns.
+// Wave 3C: the auto (env_cpu_share < 0) threshold was 256; it now matches the explicit-share value.
+constexpr uint32_t kPrefillHybridMinBatch = 96u;
+constexpr uint32_t prefill_hybrid_min_batch(float /*env_cpu_share*/) { return kPrefillHybridMinBatch; }
+
 bool prefix_logit_cache_enabled();
 
 // Compact intermediate checkpoint boundaries to prevent cold multi-turn over-splitting:
@@ -974,7 +981,16 @@ private:
 
     // Batched chunk/verify scratch (allocated inside runtime_vram_, up to kMaxPrefillBatch=16 tokens)
     static constexpr uint32_t kMaxPrefillBatch = 16;
-    static constexpr uint32_t kMaxDecodeChunk = 8;
+    // Non-verify chunked prefill/decode width (forward_chunk callers in engine_prefill*.cpp only).
+    // Wave 3C audit (8 -> 16): every forward_chunk buffer is sized by kMaxPrefillBatch (d_b_*, d_b_moe_inter_,
+    // h_b_* pinned slices, resolve_and_run_moe_batch hit/miss tables) or kMaxVerifyWindow (d_idx_cells_), both 16.
+    // Kernels with a hard B <= 8 limit (Q6 TC GEMV tiles, hc_read_fused_q6_fp8_batch, QSA radix/GVR selects,
+    // moe_router_top8_gate_q8_plan_batch, decode graphs) are either tiled in 8-row slices by forward_chunk or
+    // gated on batch <= 8 with a generic fallback; this is the same path the 16-token verify window already runs.
+    // Non-verify forward_chunk only computes last-row logits, so kMaxLogitsRows (8) and the B <= 8
+    // gemv_q6_lmhead_topk_batch cap (verify-only) are untouched. kMaxVerifyWindow stays independent.
+    static constexpr uint32_t kMaxDecodeChunk = 16;
+    static_assert(kMaxDecodeChunk <= kMaxPrefillBatch, "forward_chunk scratch is sized by kMaxPrefillBatch");
     uint16_t* d_x_bf16_scratch_{nullptr};  // 16 x 8192 BF16 (also reused for NVFP4 x_f16)
     uint16_t* d_b_emb_bf16_{nullptr};      // 32 x 2048 BF16
     uint8_t* d_b_ple_fp8_{nullptr};        // 32 x 2048 FP8
