@@ -93,6 +93,9 @@ DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf
         return def_val;
     };
     pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", default_shared_nvfp4);
+    const bool default_hc_up_nvfp4 = default_shared_nvfp4 && vram_reclaim_enabled();
+    pol.hc_nvfp4 = read_toggle("EXTENSA_HC_NVFP4", false);
+    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", default_hc_up_nvfp4);
     return pol;
 }
 
@@ -137,8 +140,13 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     const uint64_t qsa_mat = qsa_qo_mat + qsa_rest_mat;
     const uint64_t hc_sites = static_cast<uint64_t>(S::kNumLayers * 2 + 1);
     const uint64_t hc_one = static_cast<uint64_t>(S::kHcLowRank) * S::kHcStreamDim;
-    const uint64_t hc_down_mat = hc_sites * hc_one * q6_num / q6_den;
-    const uint64_t hc_up_mat = reclaim_weights ? hc_down_mat : hc_sites * hc_one * q_mult;
+    const uint64_t hc_down_mat = nvfp4.hc_nvfp4
+                                     ? ((hc_sites * hc_one * nvfp4_num) / nvfp4_den)
+                                     : ((hc_sites * hc_one * q6_num) / q6_den);
+    const uint64_t hc_up_mat = (nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4)
+                                   ? ((hc_sites * hc_one * nvfp4_num) / nvfp4_den)
+                                   : (reclaim_weights ? ((hc_sites * hc_one * q6_num) / q6_den)
+                                                      : (hc_sites * hc_one * q_mult));
     const uint64_t hc_mat = hc_down_mat + hc_up_mat;
     const uint64_t shared_weights = static_cast<uint64_t>(S::kNumLayers) *
                                     (3ull * S::kSharedInter * S::kHiddenSize);
@@ -211,7 +219,21 @@ void print_memory_plan(const MemoryPlan& p, const DeviceInfo& dev) {
                 mib(dev.l2_cache_bytes), mib(dev.max_persisting_l2_bytes));
     std::string dense_tag = "BF16";
     if (p.fp8_dense) {
-        dense_tag = p.nvfp4_policy.shared_nvfp4 ? "Q6/NVFP4(sh)" : "Q6/MXFP8";
+        if (p.nvfp4_policy.any()) {
+            dense_tag = "Q6/NVFP4(";
+            bool first = true;
+            auto append = [&](const char* s) {
+                if (!first) dense_tag += "+";
+                dense_tag += s;
+                first = false;
+            };
+            if (p.nvfp4_policy.shared_nvfp4) append("sh");
+            if (p.nvfp4_policy.hc_nvfp4) append("hc");
+            else if (p.nvfp4_policy.hc_up_nvfp4) append("hcup");
+            dense_tag += ")";
+        } else {
+            dense_tag = "Q6/MXFP8";
+        }
     }
     std::printf("  [VRAM] Dense weights (%s): %6.2f GiB\n", dense_tag.c_str(), gib(p.dense_vram_bytes));
     std::printf("  [VRAM] GDN state (%s, L2-fit):  %6.1f MiB (constant at any ctx)\n",

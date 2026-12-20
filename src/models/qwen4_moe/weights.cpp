@@ -578,6 +578,80 @@ struct StagingUploader {
                                                expected_rows, expected_cols, err);
     }
 
+    bool load_q6_as_nvfp4(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
+                          ops::Q6Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
+        if (dense_bf16) {
+            return load_q6_quant(name, expected_rows, expected_cols, out, err, ptr_override);
+        }
+        const TensorInfo* t = ar.find(name);
+        if (!t) { err = "missing tensor: " + name; return false; }
+        if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
+            static_cast<uint32_t>(t->shape[0]) != expected_rows ||
+            static_cast<uint32_t>(t->shape[1]) != expected_cols) {
+            err = "shape/dtype mismatch for " + name;
+            return false;
+        }
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
+        if (!ptr) return false;
+
+        staging.reset();
+        auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
+        if (!h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
+
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        out.bf16_ref = nullptr;
+        const uint64_t data_b = static_cast<uint64_t>(expected_rows) * (expected_cols >> 1);
+        const uint64_t gs_b = static_cast<uint64_t>(expected_rows) * (expected_cols >> 4);
+        const uint64_t rs_b = static_cast<uint64_t>(expected_rows) * sizeof(float);
+        out.blocks = static_cast<uint8_t*>(vram.alloc(data_b, 256));
+        out.nvfp4_gscales = static_cast<uint8_t*>(vram.alloc(gs_b, 256));
+        out.row_scales = static_cast<float*>(vram.alloc(rs_b, 256));
+        ops::q6_unregister_bitplane(out.blocks);
+        return ops::quantize_bf16_to_nvfp4_mse(tmp_dev, out.blocks, out.nvfp4_gscales, out.row_scales,
+                                               expected_rows, expected_cols, err);
+    }
+
+    bool load_fp8_as_nvfp4(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
+                           ops::Fp8Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
+        if (dense_bf16) {
+            return load_fp8_quant(name, expected_rows, expected_cols, out, err, ptr_override);
+        }
+        const TensorInfo* t = ar.find(name);
+        if (!t) { err = "missing tensor: " + name; return false; }
+        if (t->dtype != DType::BF16 || t->shape.size() != 2 ||
+            static_cast<uint32_t>(t->shape[0]) != expected_rows ||
+            static_cast<uint32_t>(t->shape[1]) != expected_cols) {
+            err = "shape/dtype mismatch for " + name;
+            return false;
+        }
+        const uint8_t* ptr = ptr_override ? ptr_override : ar.tensor_ptr(*t, err);
+        if (!ptr) return false;
+
+        staging.reset();
+        auto* tmp_dev = static_cast<uint16_t*>(staging.alloc(t->nbytes, 256));
+        if (!h2d(tmp_dev, ptr, t->nbytes, err)) return false;
+        if (!maybe_merge_lora(tmp_dev, name, expected_rows, expected_cols, err)) return false;
+
+        out.rows = expected_rows;
+        out.cols = expected_cols;
+        out.bf16_ref = nullptr;
+        out.q6_256 = false;
+        const uint64_t data_b = static_cast<uint64_t>(expected_rows) * (expected_cols >> 1);
+        const uint64_t gs_b = static_cast<uint64_t>(expected_rows) * (expected_cols >> 4);
+        const uint64_t rs_b = static_cast<uint64_t>(expected_rows) * sizeof(float);
+        out.data = static_cast<uint8_t*>(vram.alloc(data_b, 256));
+        out.nvfp4_gscales = static_cast<uint8_t*>(vram.alloc(gs_b, 256));
+        out.row_scales = static_cast<float*>(vram.alloc(rs_b, 256));
+        if (!ops::quantize_bf16_to_nvfp4_mse(tmp_dev, out.data, out.nvfp4_gscales, out.row_scales,
+                                             expected_rows, expected_cols, err)) {
+            return false;
+        }
+        ops::fp8_nvfp4_register(out);
+        return true;
+    }
+
     bool load_fp8_as_q6_256(const std::string& name, uint32_t expected_rows, uint32_t expected_cols,
                             ops::Fp8Matrix& out, std::string& err, const uint8_t* ptr_override = nullptr) {
         if (dense_bf16) {
@@ -615,7 +689,7 @@ struct StagingUploader {
     }
 };
 
-enum class DenseKind : uint8_t { Q6, FP8, Fp8Q6256, MXFP8, MxFp8Nvfp4, BF16Raw, F32Vec };
+enum class DenseKind : uint8_t { Q6, Q6Nvfp4, FP8, Fp8Nvfp4, Fp8Q6256, MXFP8, MxFp8Nvfp4, BF16Raw, F32Vec };
 
 struct DenseLoadTask {
     DenseKind kind{DenseKind::Q6};
@@ -1388,9 +1462,17 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
             const bool reclaim = !dense_bf16 && vram_reclaim_enabled() && vram_reclaim_weights_enabled();
             auto load_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
-                if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
-                    return false;
-                if (reclaim) {
+                if (nvfp4.hc_nvfp4) {
+                    if (!up.load_q6_as_nvfp4(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
+                        return false;
+                } else {
+                    if (!up.load_q6_quant(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, err))
+                        return false;
+                }
+                if (nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4) {
+                    if (!up.load_fp8_as_nvfp4(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
+                        return false;
+                } else if (reclaim) {
                     if (!up.load_fp8_as_q6_256(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, err))
                         return false;
                 } else {
@@ -1530,9 +1612,10 @@ bool Qwen4Weights::load(const std::string& model_dir,
             dense_by_shard[t->shard_index].push_back(std::move(task));
             return true;
         };
-        auto add_q6 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Q6Matrix& dst) -> bool {
+        auto add_q6 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Q6Matrix& dst,
+                          bool as_nvfp4 = false) -> bool {
             DenseLoadTask t;
-            t.kind = DenseKind::Q6;
+            t.kind = as_nvfp4 ? DenseKind::Q6Nvfp4 : DenseKind::Q6;
             t.name = name;
             t.rows = rows;
             t.cols = cols;
@@ -1541,9 +1624,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
         };
         const bool reclaim = !dense_bf16 && vram_reclaim_enabled() && vram_reclaim_weights_enabled();
         auto add_fp8 = [&](const std::string& name, uint32_t rows, uint32_t cols, ops::Fp8Matrix& dst,
-                           bool as_q6_256 = false) -> bool {
+                           bool as_nvfp4 = false, bool as_q6_256 = false) -> bool {
             DenseLoadTask t;
-            t.kind = as_q6_256 ? DenseKind::Fp8Q6256 : DenseKind::FP8;
+            t.kind = as_nvfp4 ? DenseKind::Fp8Nvfp4 : (as_q6_256 ? DenseKind::Fp8Q6256 : DenseKind::FP8);
             t.name = name;
             t.rows = rows;
             t.cols = cols;
@@ -1575,8 +1658,9 @@ bool Qwen4Weights::load(const std::string& model_dir,
             return add_dense(std::move(t));
         };
         auto add_hc = [&](const std::string& prefix, bool has_inject, HyperConnWeights& hc) -> bool {
-            if (!add_q6(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down)) return false;
-            if (!add_fp8(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, reclaim)) return false;
+            if (!add_q6(prefix + ".input_mix_weight_down.weight", S::kHcLowRank, S::kHcStreamDim, hc.down, nvfp4.hc_nvfp4)) return false;
+            const bool up_fp4 = nvfp4.hc_nvfp4 || nvfp4.hc_up_nvfp4;
+            if (!add_fp8(prefix + ".input_mix_weight_up.weight", S::kHcStreamDim, S::kHcLowRank, hc.up, up_fp4, !up_fp4 && reclaim)) return false;
             if (!add_f32(prefix + ".hc_norm.weight", F32Transform::AddOne, hc.hc_norm)) return false;
             if (has_inject) {
                 if (!add_bf16(prefix + ".block_inject_weight.weight", hc.block_inject)) return false;
@@ -1805,8 +1889,14 @@ bool Qwen4Weights::load(const std::string& model_dir,
                         case DenseKind::Q6:
                             dense_ok = up.load_q6_quant(dt.name, dt.rows, dt.cols, *dt.dst_q6, err, ptr_ov);
                             break;
+                        case DenseKind::Q6Nvfp4:
+                            dense_ok = up.load_q6_as_nvfp4(dt.name, dt.rows, dt.cols, *dt.dst_q6, err, ptr_ov);
+                            break;
                         case DenseKind::FP8:
                             dense_ok = up.load_fp8_quant(dt.name, dt.rows, dt.cols, *dt.dst_fp8, err, ptr_ov);
+                            break;
+                        case DenseKind::Fp8Nvfp4:
+                            dense_ok = up.load_fp8_as_nvfp4(dt.name, dt.rows, dt.cols, *dt.dst_fp8, err, ptr_ov);
                             break;
                         case DenseKind::Fp8Q6256:
                             dense_ok = up.load_fp8_as_q6_256(dt.name, dt.rows, dt.cols, *dt.dst_fp8, err, ptr_ov);

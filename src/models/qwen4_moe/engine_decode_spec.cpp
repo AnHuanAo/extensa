@@ -498,9 +498,35 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint32_t V_A = V;
     int32_t branch_b_ids[kMaxVerifyWindow]{};
     uint32_t V_B = 0u;
+    bool stoch_alt_branch_used = false;
+    const DFlash2Drafter::StochAltBranch stoch_alt =
+        (drafter_ != nullptr && has_stochastic_draft) ? drafter_->last_stoch_alt() : DFlash2Drafter::StochAltBranch{};
     if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u) {
         const uint32_t max_total_V = std::min<uint32_t>({kMaxLogitsRows, rem_ctx, max_V});
-        if (is_greedy && sam_alt_len >= 2u && sam_alt_ids[0] != draft_ids[0] && max_total_V >= 5u) {
+        if (!is_greedy && has_stochastic_draft && gpu_stoch_used && eff_k_cfg <= 64u &&
+            wait_think_end < 0 &&
+            d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr &&
+            V >= 4u && V <= TreeSpecDesc::kMaxNodes &&
+            stoch_alt.b0_tok >= 0 && stoch_alt.b0_tok != draft_ids[0]) {
+            static const bool stoch_alt_env = []() {
+                const char* e = std::getenv("EXTENSA_STOCH_ALT_BRANCH");
+                return (e == nullptr || e[0] == '\0') ? true : (std::atoi(e) != 0);
+            }();
+            if (stoch_alt_env) {
+                const bool has_b1 = (max_new_tokens >= 3u && stoch_alt.b1_tok >= 0);
+                const auto& cm = drafter_->cost_model(true);
+                const uint32_t chosen_vb = choose_stoch_alt_branch_width(
+                    V, stoch_alt.h0, stoch_alt.res_mass0, stoch_alt.top1_nom0,
+                    cm.sigma, cm.slot_obs, SpecCostModel::kMaxSlots, has_b1);
+                if (chosen_vb > 0u && chosen_vb <= 2u && V > chosen_vb + 1u) {
+                    V_A = V - chosen_vb;
+                    V_B = chosen_vb;
+                    branch_b_ids[0] = stoch_alt.b0_tok;
+                    if (V_B == 2u) branch_b_ids[1] = stoch_alt.b1_tok;
+                    stoch_alt_branch_used = true;
+                }
+            }
+        } else if (is_greedy && sam_alt_len >= 2u && sam_alt_ids[0] != draft_ids[0] && max_total_V >= 5u) {
             // Hybrid SAM + DFlash2: trim Branch A tail by 1..2 if needed so V_A + V_B <= max_total_V!
             const uint32_t cap_b = std::min<uint32_t>({sam_alt_len, 3u, max_new_tokens - 1u});
             if (V_A + cap_b > max_total_V && V_A > 3u) {
@@ -606,6 +632,18 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         active_tree = TreeSpecDesc::make_two_branch(V_A, V_B);
         for (uint32_t j = 0u; j < V_B; ++j) {
             active_tree.det_mask |= static_cast<uint8_t>(1u << (V_A + j));
+        }
+    } else if (stoch_alt_branch_used) {
+        const uint32_t d1 = drafter_->num_draft_tokens();
+        if (V_B > 0u && V_A >= 2u && V_A + V_B <= TreeSpecDesc::kMaxNodes &&
+            V_A - 1u + V_B <= d1 && d1 + V_B <= 16u) {
+            active_tree = TreeSpecDesc::make_two_branch(V_A, V_B);
+            if (!drafter_->copy_draft_dist_slot(V_A - 1u, d1, V_B, stream_, err)) {
+                return false;
+            }
+        } else {
+            V_B = 0u;
+            stoch_alt_branch_used = false;
         }
     }
     const uint32_t branch_split = (!active_tree.has_branch() && V_B > 0u) ? V_A : 0u;
@@ -1442,14 +1480,23 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             const uint8_t cm = active_tree.child_mask[win_leaf] &
                                static_cast<uint8_t>((1u << active_tree.n_nodes) - 1u);
             obs_drafts = (cm != 0u) ? std::min<uint32_t>(max_d + 1u, n_draft_verify) : max_d;
+            auto node_prob = [&](uint32_t node) -> float {
+                if (stoch_alt_branch_used && node == V_A) {
+                    return draft_probs[0];
+                }
+                if (stoch_alt_branch_used && node == V_A + 1u) {
+                    return (stoch_alt.b1_prob > 0.0f) ? stoch_alt.b1_prob : draft_probs[1];
+                }
+                return (node > 0u && node - 1u < kMaxVerifyWindow) ? draft_probs[node - 1u] : 0.0f;
+            };
             for (uint32_t k = 0u; k < max_d && k < kMaxVerifyWindow; ++k) {
                 const uint32_t node = active_tree.anc(win_leaf, k + 1u);
-                path_probs[k] = (node > 0u && node - 1u < kMaxVerifyWindow) ? draft_probs[node - 1u] : 0.0f;
+                path_probs[k] = node_prob(node);
             }
             if (cm != 0u && max_d < kMaxVerifyWindow) {
                 uint32_t rc = 0u;
                 while (rc < TreeSpecDesc::kMaxNodes && ((cm >> rc) & 1u) == 0u) ++rc;
-                if (rc > 0u && rc - 1u < kMaxVerifyWindow) path_probs[max_d] = draft_probs[rc - 1u];
+                path_probs[max_d] = node_prob(rc);
             }
             obs_probs = path_probs;
         }

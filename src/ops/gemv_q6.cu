@@ -890,30 +890,42 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const float* partial_coh = PdlV2 ? pdl_coherent(partial) : partial;
     const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
 
-    // 1. Reduce 4 Split-K slices + silu(x/4) -> FP16 in shared memory ONCE per CTA.
-    __shared__ uint16_t s_lo[8][264];
-    for (uint32_t idx = tid; idx < 8u * kLo; idx += 128u) {
-        const uint32_t b = idx >> 8;
-        const uint32_t k = idx & 255u;
-        if (b < batch) {
-            float sum = 0.0f;
+    // 1. Vectorized float4 (LDG.128) + STS.64 Split-K reduce + silu(x/4) -> FP16 ONCE per CTA.
+    alignas(16) __shared__ uint16_t s_lo[8][264];
+    auto silu_clamped = [](float sum) -> float {
+        const float v = sum * 0.25f;
+        const float y = v / (1.0f + __expf(-v));
+        return fminf(fmaxf(y, -65504.0f), 65504.0f);
+    };
 #pragma unroll
-            for (uint32_t s = 0u; s < 4u; ++s) {
-                const float* sp = &partial_coh[(static_cast<size_t>(s) * batch + b) * kLo + k];
-                sum += PdlV2 ? ld_coherent_f32(sp) : *sp;
-            }
-            const float v = sum * 0.25f;
-            s_lo[b][k] = f32_to_f16_clamped(v / (1.0f + expf(-v)));
+    for (uint32_t idx = tid; idx < 8u * (kLo >> 2); idx += 128u) {
+        const uint32_t b = idx >> 6;
+        const uint32_t k4 = (idx & 63u) << 2;
+        if (b < batch) {
+            const float* p0p = &partial_coh[(static_cast<size_t>(0) * batch + b) * kLo + k4];
+            const float* p1p = &partial_coh[(static_cast<size_t>(1) * batch + b) * kLo + k4];
+            const float* p2p = &partial_coh[(static_cast<size_t>(2) * batch + b) * kLo + k4];
+            const float* p3p = &partial_coh[(static_cast<size_t>(3) * batch + b) * kLo + k4];
+            const float4 p0 = PdlV2 ? ld_coherent_f4(p0p) : *reinterpret_cast<const float4*>(p0p);
+            const float4 p1 = PdlV2 ? ld_coherent_f4(p1p) : *reinterpret_cast<const float4*>(p1p);
+            const float4 p2 = PdlV2 ? ld_coherent_f4(p2p) : *reinterpret_cast<const float4*>(p2p);
+            const float4 p3 = PdlV2 ? ld_coherent_f4(p3p) : *reinterpret_cast<const float4*>(p3p);
+            const __half2 h01 = __floats2half2_rn(silu_clamped(p0.x + p1.x + p2.x + p3.x),
+                                                  silu_clamped(p0.y + p1.y + p2.y + p3.y));
+            const __half2 h23 = __floats2half2_rn(silu_clamped(p0.z + p1.z + p2.z + p3.z),
+                                                  silu_clamped(p0.w + p1.w + p2.w + p3.w));
+            *reinterpret_cast<uint2*>(&s_lo[b][k4]) = make_uint2(
+                *reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
         } else {
-            s_lo[b][k] = 0u;
+            *reinterpret_cast<uint2*>(&s_lo[b][k4]) = make_uint2(0u, 0u);
         }
     }
     __syncthreads();
 
-    __shared__ float s_mix[4][16][8];
+    __shared__ float s_mix[4][16][9];
     const uint32_t col0 = 2u * c;
     const uint32_t col1 = 2u * c + 1u;
-    auto sig = [](float x) -> float { return 1.0f / (1.0f + expf(-x)); };
+    auto sig = [](float x) -> float { return 1.0f / (1.0f + __expf(-x)); };
 
     // 2. WaveAlign=true: persistent stride over 128 tiles across exact 3*SMs (78 CTAs on 26-SM RTX 5060)!
     //    WaveAlign=false: legacy 2 consecutive 16-row tiles per CTA (64 CTAs).
@@ -1375,39 +1387,50 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     const bool use_pdl_v2 = pdl_v2_enabled();
     if (down.is_nvfp4()) {
         if (!detail::launch_hc_down_splitk_nvfp4(
-                down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev)) {
+                down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev, use_pdl_v2)) {
             return false;
         }
     } else {
         const uint32_t grid_down = (block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 68u : 64u;
-        const bool ok = use_pdl_v2
-            ? ::extensa::pdl_launch("hc_down_splitk_q6", err, hc_down_splitk_q6_tc_kernel<false, true>,
-                                    dim3(grid_down), dim3(128u), 0, cs,
-                                    down.blocks, down.row_scales, xn_dev, partial_dev, batch,
-                                    block_inject_bf16, inject_out_dev)
-            : ::extensa::pdl_launch("hc_down_splitk_q6", err, hc_down_splitk_q6_tc_kernel<false, false>,
-                                    dim3(grid_down), dim3(128u), 0, cs,
-                                    down.blocks, down.row_scales, xn_dev, partial_dev, batch,
-                                    block_inject_bf16, inject_out_dev);
-        if (!ok) return false;
+        if (use_pdl_v2) {
+            if (!::extensa::pdl_launch("hc_down_splitk_q6", err, hc_down_splitk_q6_tc_kernel<false, true>,
+                                       dim3(grid_down), dim3(128u), 0, cs,
+                                       down.blocks, down.row_scales, xn_dev, partial_dev, batch,
+                                       block_inject_bf16, inject_out_dev)) {
+                return false;
+            }
+        } else {
+            hc_down_splitk_q6_tc_kernel<false, false><<<grid_down, 128u, 0, cs>>>(
+                down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                err = std::string("hc_down_splitk_q6 launch: ") + cudaGetErrorString(e);
+                return false;
+            }
+        }
     }
     if (up.is_nvfp4()) {
-        if (!detail::launch_hc_up_silu_mix_4sk_nvfp4(up.as_nvfp4(), partial_dev, xn_dev, mixed_dev, batch, cs, err)) return false;
-        if (mixed_f16_dev != nullptr) launch_f32_to_f16_vec(mixed_dev, mixed_f16_dev, batch * 2048u, cs);
-        return true;
+        return detail::launch_hc_up_silu_mix_4sk_nvfp4(
+            up.as_nvfp4(), partial_dev, xn_dev, mixed_dev, batch, cs, err, mixed_f16_dev, use_pdl_v2);
     }
     if (up.is_q6_256()) {
         if (!detail::launch_hc_up_silu_mix_4sk_q6_256(up, partial_dev, xn_dev, mixed_dev, batch, cs, err)) return false;
         if (mixed_f16_dev != nullptr) launch_f32_to_f16_vec(mixed_dev, mixed_f16_dev, batch * 2048u, cs);
         return true;
     }
-    return use_pdl_v2
-        ? ::extensa::pdl_launch("hc_up_silu_mix_4sk", err, hc_up_silu_mix_4sk_fp8_tc_kernel<false, true, false>,
-                                dim3(64u), dim3(128u), 0, cs,
-                                up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch)
-        : ::extensa::pdl_launch("hc_up_silu_mix_4sk", err, hc_up_silu_mix_4sk_fp8_tc_kernel<false, false, false>,
-                                dim3(64u), dim3(128u), 0, cs,
-                                up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
+    if (use_pdl_v2) {
+        return ::extensa::pdl_launch("hc_up_silu_mix_4sk", err, hc_up_silu_mix_4sk_fp8_tc_kernel<false, true, false>,
+                                     dim3(64u), dim3(128u), 0, cs,
+                                     up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
+    }
+    hc_up_silu_mix_4sk_fp8_tc_kernel<false, false, false><<<64u, 128u, 0, cs>>>(
+        up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("hc_up_silu_mix_4sk launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
 }
 
 
