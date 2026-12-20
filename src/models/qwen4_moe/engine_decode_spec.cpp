@@ -390,6 +390,26 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                 }
             }
         }
+        // Pre-submit anchor_tok's 16 PLE rows right before DFlash2 draft (~1.35-1.45 ms GPU window):
+        // hides 100% of anchor_tok's NVMe latency behind drafting, wakes NVMe/io-wq early, and
+        // populates ple_cache_ so token 0 of verify_ids hits 100% in RAM inside forward_chunk().
+        struct ScopedAnchorPleWait {
+            IoUringStore* io{nullptr};
+            ~ScopedAnchorPleWait() {
+                if (io) {
+                    std::string ignored;
+                    (void) io->wait_batch(ignored);
+                }
+            }
+        } anchor_ple_wait;
+        bool anchor_ple_submitted = false;
+        if (decode_ple_ && anchor_tok >= 0 && static_cast<uint32_t>(anchor_tok) < S::kVocabSize) {
+            uint64_t anchor_ple_rows[S::kPleNumHeads];
+            compute_ple_row_ids(anchor_tok, prev_tok1_, prev_tok2_, w_->ple, anchor_ple_rows);
+            if (!submit_decode_ple(anchor_ple_rows, 1u, h_ple_fp8_, err)) return false;
+            anchor_ple_wait.io = &w_->ple.io;
+            anchor_ple_submitted = true;
+        }
         const auto t_d0 = Clock::now();
         if (!drafter_->draft(anchor_tok, pos_, *w_, d_logits_, stream_, draft_ids, err, draft_probs,
                              use_stoch ? draft_dists : nullptr,
@@ -415,6 +435,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         has_stochastic_draft = use_stoch;
         round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
         stats_.prof_dflash_draft_ms += round_draft_ms;
+        if (anchor_ple_submitted) {
+            if (!finish_decode_ple(h_ple_fp8_, err)) return false;
+            anchor_ple_wait.io = nullptr;
+        }
 
         const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
         V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
