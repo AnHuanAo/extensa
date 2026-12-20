@@ -19,7 +19,20 @@ struct CpuTopologyPlan {
     uint32_t p_core_count{0};             // Number of leading physical_cpus that are P-cores (0 on non-hybrid CPUs)
     uint32_t default_threads{1};
     uint32_t hybrid_default_active{1};    // Active worker default on hybrid Intel CPUs: P + min(4, E/2) (e.g. 6P+4E=10 on 255H)
+    uint32_t hybrid_mid_active{0};        // Online-probe middle arm: P + min(6, E) (e.g. 6P+6E=12 on 255H); 0 when it
+                                          // would not sit strictly between hybrid_default_active and default_threads
 };
+
+// Hybrid online-probe arm: active thread count plus accumulated Stage 5/6 wall time and weight bytes.
+struct HybridProbeArm {
+    uint32_t threads{0};
+    double ms{0.0};
+    double gb{0.0};
+};
+
+// Pick the probe winner: arm 0 (the low default) is kept unless another arm's ms/GB beats it by more than
+// 2%; among those, the lowest ms/GB wins (ties keep the smaller thread count). Returns an index into arms.
+uint32_t select_hybrid_probe_winner(const HybridProbeArm* arms, uint32_t num_arms);
 
 // Worker wait policy configured via EXTENSA_CPU_SPIN_MODE=auto|hybrid|legacy|tpause|waitpkg|short.
 // Default (unset / auto) uses Hybrid mode on WaitPkg-capable CPUs (P-core short-spin before UMWAIT/TPAUSE).
@@ -320,6 +333,9 @@ public:
     bool moe_v2_enabled() const { return true; }
     bool fast_scales_enabled() const { return fast_scales_; }
     bool hybrid_auto_enabled() const { return hybrid_auto_eligible_; }
+    uint32_t hybrid_probe_arm_count() const { return hybrid_num_arms_; }
+    uint32_t hybrid_probe_arm_threads(uint32_t i) const { return (i < hybrid_num_arms_) ? hybrid_arms_[i].threads : 0u; }
+    bool down_pf16_enabled() const { return down_pf16_; }
     bool micro_v3_enabled() const { return true; }
 
 private:
@@ -375,15 +391,12 @@ private:
     static constexpr bool fast_scales_ = true;
     bool explicit_threads_{false};
     bool hybrid_auto_eligible_{false};
-    uint32_t hybrid_low_threads_{0};
-    uint32_t hybrid_high_threads_{0};
+    static constexpr uint32_t kMaxHybridArms = 3u;  // low (6P+4E), mid (6P+6E), high (all P+E)
+    HybridProbeArm hybrid_arms_[kMaxHybridArms]{};
+    uint32_t hybrid_num_arms_{1};
     uint32_t hybrid_chosen_threads_{0};
     uint32_t hybrid_probe_phase_{0};  // 0=warmup, 1=probing, 2=steady
     uint32_t hybrid_probe_step_{0};
-    double hybrid_low_ms_{0.0};
-    double hybrid_low_gb_{0.0};
-    double hybrid_high_ms_{0.0};
-    double hybrid_high_gb_{0.0};
     uint64_t tsc_per_us_{3000};
     std::vector<uint32_t> worker_cpus_;
     std::vector<uint32_t> s5_start_;
@@ -395,6 +408,7 @@ private:
     uint32_t active_toks_[64]{};
     uint32_t n_active_toks_{0};
     bool use_pipelined_s56_{false};
+    bool down_pf16_{true};  // EXTENSA_CPU_DOWN_PF16: staged 16-row L2/L1 Stage 6 down_proj prefetch
     static constexpr uint32_t kMaxPipelinedExperts = 32u;
     struct alignas(64) PaddedAtomicU32 {
         std::atomic<uint32_t> val{0};

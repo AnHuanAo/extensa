@@ -3100,6 +3100,10 @@ void test_p1_cpu_topology_physical_cores() {
         EXTENSA_ASSERT(plan.physical_cpus.size() == 14u);
         EXTENSA_ASSERT(plan.default_threads == 14u);
         EXTENSA_ASSERT(plan.all_cpus.size() == 16u);
+        // Wave 3A-4: 6P+4E = 10T stays the active default; 6P+6E = 12T is the online-probe middle arm.
+        EXTENSA_ASSERT(plan.p_core_count == 6u);
+        EXTENSA_ASSERT(plan.hybrid_default_active == 10u);
+        EXTENSA_ASSERT(plan.hybrid_mid_active == 12u);
         // LP-E cores 14, 15 must appear last (outside physical_cpus)
         EXTENSA_ASSERT(plan.all_cpus[14] == 14u && plan.all_cpus[15] == 15u);
     }
@@ -3120,6 +3124,53 @@ void test_p1_cpu_topology_physical_cores() {
         EXTENSA_ASSERT(plan.physical_cpus[8] == 16u);
         EXTENSA_ASSERT(plan.default_threads == 16u);  // capped sanely at 16
         EXTENSA_ASSERT(plan.all_cpus.size() == 32u);
+        EXTENSA_ASSERT(plan.p_core_count == 8u);
+        EXTENSA_ASSERT(plan.hybrid_default_active == 12u);  // 8P + min(4, 16/2)
+        EXTENSA_ASSERT(plan.hybrid_mid_active == 14u);      // 8P + min(6, 16), below the 16T cap
+    }
+
+    // 6b. Small hybrid 6P+4E+2LP-E: low = 6 + min(4, 4/2) = 8T; mid (6 + 4 = 10T) equals the full pool, so no
+    //     mid arm. Non-hybrid plans never get a mid arm.
+    {
+        const auto p = parse_cpu_list_string("0-5");
+        const auto e = parse_cpu_list_string("6-9");
+        std::vector<std::vector<uint32_t>> sibs(12);
+        for (uint32_t c = 0; c < 12; ++c) sibs[c] = {c};
+        const auto plan = build_cpu_topology_plan(12, p, e, sibs);
+        EXTENSA_ASSERT(plan.default_threads == 10u);
+        EXTENSA_ASSERT(plan.hybrid_default_active == 8u);
+        EXTENSA_ASSERT(plan.hybrid_mid_active == 0u);
+
+        std::vector<std::vector<uint32_t>> sibs8(8);
+        for (uint32_t c = 0; c < 8; ++c) sibs8[c] = {c};
+        EXTENSA_ASSERT(build_cpu_topology_plan(8, {}, {}, sibs8).hybrid_mid_active == 0u);
+    }
+
+    // 6c. Hybrid online-probe winner: keep the low arm unless another arm beats its ms/GB by > 2%.
+    {
+        // 10T: 1.00 ms/GB, 12T: 0.97 ms/GB, 14T: 0.99 ms/GB -> 12T wins.
+        HybridProbeArm arms[3] = {{10u, 10.0, 10.0}, {12u, 9.7, 10.0}, {14u, 9.9, 10.0}};
+        EXTENSA_ASSERT(select_hybrid_probe_winner(arms, 3u) == 1u);
+        // 12T only 1% faster, 14T 1.5% faster -> both inside the 2% margin -> keep 10T.
+        arms[1].ms = 9.9;
+        arms[2].ms = 9.85;
+        EXTENSA_ASSERT(select_hybrid_probe_winner(arms, 3u) == 0u);
+        // 14T clearly best -> 14T wins over a 12T that also beats the margin.
+        arms[1].ms = 9.7;
+        arms[2].ms = 9.0;
+        EXTENSA_ASSERT(select_hybrid_probe_winner(arms, 3u) == 2u);
+        // Equal ms/GB on 12T and 14T -> the smaller thread count wins.
+        arms[2].ms = 9.7;
+        EXTENSA_ASSERT(select_hybrid_probe_winner(arms, 3u) == 1u);
+        // Missing samples never win; two-arm (no mid) probe keeps the legacy low/high behaviour.
+        arms[1].gb = 0.0;
+        arms[2].ms = 9.9;
+        EXTENSA_ASSERT(select_hybrid_probe_winner(arms, 3u) == 0u);
+        HybridProbeArm two[2] = {{10u, 10.0, 10.0}, {14u, 9.7, 10.0}};
+        EXTENSA_ASSERT(select_hybrid_probe_winner(two, 2u) == 1u);
+        HybridProbeArm empty_low[2] = {{10u, 0.0, 0.0}, {14u, 1.0, 10.0}};
+        EXTENSA_ASSERT(select_hybrid_probe_winner(empty_low, 2u) == 0u);
+        EXTENSA_ASSERT(select_hybrid_probe_winner(nullptr, 0u) == 0u);
     }
 
     // 7. Non-SMT non-hybrid 8C/8T leaves 1 core OS/CUDA headroom
@@ -3159,9 +3210,24 @@ void test_p1_cpu_topology_physical_cores() {
         auto& pool = *pool_storage;
         pool.init(0);
         EXTENSA_ASSERT(pool.num_threads() == live.default_threads);
+        if (pool.hybrid_auto_enabled()) {
+            // Arms ascend low -> (mid) -> high and start at the hybrid default.
+            const uint32_t n_arms = pool.hybrid_probe_arm_count();
+            EXTENSA_ASSERT(n_arms == (live.hybrid_mid_active != 0u ? 3u : 2u));
+            EXTENSA_ASSERT(pool.hybrid_probe_arm_threads(0u) == live.hybrid_default_active);
+            EXTENSA_ASSERT(pool.hybrid_probe_arm_threads(n_arms - 1u) == live.default_threads);
+            if (n_arms == 3u) EXTENSA_ASSERT(pool.hybrid_probe_arm_threads(1u) == live.hybrid_mid_active);
+            EXTENSA_ASSERT(pool.active_threads() == live.hybrid_default_active);
+        } else {
+            EXTENSA_ASSERT(pool.hybrid_probe_arm_count() == 1u);
+        }
         const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
         pool.init(hw);
         EXTENSA_ASSERT(pool.num_threads() == hw);
+        // Explicit thread counts (EXTENSA_CPU_THREADS) bypass the hybrid probe entirely.
+        EXTENSA_ASSERT(!pool.hybrid_auto_enabled());
+        EXTENSA_ASSERT(pool.hybrid_probe_arm_count() == 1u);
+        EXTENSA_ASSERT(pool.active_threads() == hw);
 
         // Verify all 4 EXTENSA_CPU_SPIN_MODE settings init, wake cleanly across idle gaps, and shutdown.
         for (const auto& kv : {std::pair{"auto", CpuSpinMode::Auto},
@@ -3192,6 +3258,18 @@ void test_p1_cpu_topology_physical_cores() {
     {
         struct MetaPod {
             float gate_in, gate_w2, up_in, up_w2, down_in, down_w2;
+        };
+        const char* prev_pf16 = std::getenv("EXTENSA_CPU_DOWN_PF16");
+        const std::string saved_pf16 = prev_pf16 ? std::string(prev_pf16) : std::string();
+        const bool had_pf16 = (prev_pf16 != nullptr);
+        const bool pf16_default = !(had_pf16 && !saved_pf16.empty() && std::atoi(saved_pf16.c_str()) == 0);
+        auto set_pf16 = [&](const char* v) { extensa::compat::set_env("EXTENSA_CPU_DOWN_PF16", v); };
+        auto restore_pf16 = [&]() {
+            if (had_pf16) {
+                extensa::compat::set_env("EXTENSA_CPU_DOWN_PF16", saved_pf16.c_str());
+            } else {
+                extensa::compat::unset_env("EXTENSA_CPU_DOWN_PF16");
+            }
         };
         auto run_parity_case = [&](uint32_t H, uint32_t I, uint32_t B, const std::vector<uint32_t>& cnts,
                                    float g_cap, float u_cap, uint32_t threads) {
@@ -3271,11 +3349,44 @@ void test_p1_cpu_topology_physical_cores() {
 
             p2.init(threads);
             EXTENSA_ASSERT(p2.moe_v2_enabled());
+            EXTENSA_ASSERT(p2.down_pf16_enabled() == pf16_default);
             p2.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
                                   x.data(), out_v2.data(), B, H, I,
                                   g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
                                   nullptr, g_cap, u_cap);
             p2.shutdown();
+
+            // Wave 3A-4: Stage 6 staged 16-row prefetch only moves cache lines, so toggling
+            // EXTENSA_CPU_DOWN_PF16 must be bit-exact on both the decode (grouped) and prefill Stage 6 paths.
+            std::vector<float> out_pf_on(static_cast<size_t>(B) * H, 7.0f);
+            std::vector<float> out_pf_off(static_cast<size_t>(B) * H, -7.0f);
+            std::vector<float> out_nopf(static_cast<size_t>(B) * H, 9.0f);
+            for (const char* pf_env : {"1", "0"}) {
+                set_pf16(pf_env);
+                auto p3_storage = std::make_unique<CpuNvfp4Pool>();
+                auto& p3 = *p3_storage;
+                p3.init(threads);
+                EXTENSA_ASSERT(p3.down_pf16_enabled() == (pf_env[0] == '1'));
+                std::vector<float>& dst = (pf_env[0] == '1') ? out_pf_on : out_pf_off;
+                p3.run_prefill_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
+                                      static_cast<uint32_t>(ptok.size()), x.data(), dst.data(), B, H, I,
+                                      g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off, meta_off,
+                                      nullptr, g_cap, u_cap);
+                if (pf_env[0] == '0') {
+                    p3.run_grouped_misses(slots.data(), uoff.data(), cnts.data(), num_u, ptok.data(), pw.data(),
+                                          x.data(), out_nopf.data(), B, H, I,
+                                          g_data_off, g_sc_off, u_data_off, u_sc_off, d_data_off, d_sc_off,
+                                          meta_off, nullptr, g_cap, u_cap);
+                }
+                p3.shutdown();
+            }
+            restore_pf16();
+            EXTENSA_ASSERT_MSG(std::memcmp(out_pf_on.data(), out_pf_off.data(), out_pf_on.size() * sizeof(float)) == 0,
+                               "EXTENSA_CPU_DOWN_PF16 changed run_prefill_misses output");
+            if (pf16_default) {
+                EXTENSA_ASSERT_MSG(std::memcmp(out_v2.data(), out_nopf.data(), out_v2.size() * sizeof(float)) == 0,
+                                   "EXTENSA_CPU_DOWN_PF16 changed run_grouped_misses output");
+            }
 
             float max_diff = 0.0f;
             float max_mag = 1.0f;
