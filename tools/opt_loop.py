@@ -2,17 +2,18 @@
 """Zero-token headless verification + optimization runner for Extensa (stdlib-only, dev-only).
 
 Runs the cheapest-first verification funnel on a candidate worktree and prints one
-compact JSON scorecard (<= 25 lines) so agents never have to read raw build, test or
+compact JSON scorecard (<= 26 lines) so agents never have to read raw build, test or
 benchmark logs. Full logs stay on disk under `<worktree>/build/opt_loop/` (`log_dir`).
 
 Funnel (stops at the first failing stage):
   1. protected_check  git diff vs merge-base(<base_ref>) must not touch `protected_paths`
-  2. build            configure.py (only if build.ninja missing or configure.py/models changed) + ninja
+  2. build            configure.py (only if build.ninja missing or configure.py/models changed) + ninja (at nice -n 19)
   3. cpu_test         ./build/extensa-test --cpu-only            (no GPU lock, parallel-safe)
   4. [flock gpu_lock_path]
+       fast_screen    (optional --fast-screen) quiet-CPU gate + 1-pair T=0.0 --warmup pre-screen before GPU tests/KLD
        gpu_test       ./build/extensa-test
        kld_check      dump-logits vs gold logits -> tools/eval_kld.py (fail if kld > kld_limit)
-       bench_ab       tools/bench_ab.py A/B/B/A (baseline vs candidate, or --aa noise floor)
+       bench_ab       quiet-CPU gate + tools/bench_ab.py A/B/B/A (baseline vs candidate, or --aa noise floor)
 
 Model/hardware specifics live in a target spec (`tools/targets/*.json`), so porting to a new
 model or GPU only swaps the spec file.
@@ -45,12 +46,14 @@ TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 MAX_ERROR_LINES = 10
 MAX_LINE_CHARS = 200
-MAX_SCORECARD_LINES = 25
-DEAD_END_STAGES = ("kld_check", "bench_ab")  # parity / kill-line failures are dead ends; bugs are not
+MAX_SCORECARD_LINES = 26
+DEAD_END_STAGES = ("kld_check", "fast_screen", "bench_ab")  # parity / kill-line failures are dead ends; bugs are not
+BUILD_NICE_LEVEL = 19
+BUILD_PROC_NAMES = ("ninja", "nvcc", "g++", "cc1plus", "cicc", "ptxas", "cudafe++", "nvlink")
 
 DEFAULT_TIMEOUTS = {
     "configure": 300, "build": 3600, "cpu_test": 900, "gpu_test": 1800,
-    "dump_logits": 900, "eval_kld": 600, "bench_ab": 5400,
+    "dump_logits": 900, "eval_kld": 600, "fast_screen": 900, "bench_ab": 5400,
 }
 REQUIRED_KEYS = ("name", "models_flag", "model_dir", "vocab", "kld_limit", "gold_logits_path",
                  "gpu_lock_path", "bench_ab_args", "protected_paths")
@@ -71,6 +74,10 @@ class StageFail(Exception):
 
 
 class LockTimeout(Exception):
+    pass
+
+
+class QuietCpuTimeout(Exception):
     pass
 
 
@@ -113,14 +120,23 @@ def fold_lines(text: str, pattern: "re.Pattern[str]", limit: int = MAX_ERROR_LIN
 
 
 def run_cmd(cmd: List[str], cwd: str, log_path: str, timeout: float,
-            env: Optional[Dict[str, str]] = None) -> Tuple[int, str]:
+            env: Optional[Dict[str, str]] = None, nice: Optional[int] = None) -> Tuple[int, str]:
     """Run cmd with stdout+stderr to log_path; kill the whole process group on timeout."""
+    preexec = None
+    if nice is not None and os.name == "posix" and hasattr(os, "nice"):
+        def _apply_nice(target: int = nice) -> None:
+            with contextlib.suppress(OSError):
+                cur = os.nice(0)
+                if target > cur:
+                    os.nice(target - cur)
+        preexec = _apply_nice
     with open(log_path, "w", encoding="utf-8", errors="replace") as log:
-        log.write("$ " + shlex.join(cmd) + "\n")
+        prefix = f"nice -n {nice} " if preexec is not None else ""
+        log.write("$ " + prefix + shlex.join(cmd) + "\n")
         log.flush()
         try:
             proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, start_new_session=True)
+                                    stdin=subprocess.DEVNULL, start_new_session=True, preexec_fn=preexec)
         except OSError as exc:
             log.write(f"[opt_loop] exec failed: {exc}\n")
             rc = 127
@@ -141,6 +157,119 @@ def run_cmd(cmd: List[str], cwd: str, log_path: str, timeout: float,
     with open(log_path, encoding="utf-8", errors="replace") as f:
         f.readline()  # skip the "$ cmd" header
         return rc, f.read()
+
+
+def find_busy_build_procs(names: Tuple[str, ...] = BUILD_PROC_NAMES) -> List[str]:
+    """Return active build processes matching `names` (skips self and zombie processes)."""
+    if os.name != "posix":
+        return []
+    me = os.getpid()
+    watch = set(names)
+    found: List[str] = []
+    if os.path.isdir("/proc"):
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == me:
+                continue
+            try:
+                comm = Path("/proc", entry, "comm").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if comm not in watch:
+                continue
+            try:
+                stat_txt = Path("/proc", entry, "stat").read_text(encoding="utf-8", errors="replace")
+                rparen = stat_txt.rfind(")")
+                if rparen != -1:
+                    rest = stat_txt[rparen + 1:].lstrip()
+                    if rest.startswith("Z"):
+                        continue
+            except OSError:
+                continue
+            found.append(f"{comm}({pid})")
+        return sorted(found)
+    for name in names:
+        try:
+            p = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            break
+        if p.returncode == 0:
+            for tok in p.stdout.split():
+                if tok.isdigit() and int(tok) != me:
+                    found.append(f"{name}({tok})")
+    return sorted(found)
+
+
+def _read_proc_stat_cpu() -> Optional[Tuple[int, int]]:
+    try:
+        with open("/proc/stat", encoding="utf-8") as f:
+            line = f.readline()
+    except OSError:
+        return None
+    parts = line.split()
+    if len(parts) < 5 or parts[0] != "cpu":
+        return None
+    vals = [int(x) for x in parts[1:]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return sum(vals), idle
+
+
+def sample_cpu_util_pct(sample_s: float = 0.15) -> Optional[float]:
+    """Sample instantaneous whole-host CPU busy percentage via /proc/stat."""
+    s0 = _read_proc_stat_cpu()
+    if s0 is None:
+        return None
+    time.sleep(sample_s)
+    s1 = _read_proc_stat_cpu()
+    if s1 is None:
+        return None
+    dt = s1[0] - s0[0]
+    di = s1[1] - s0[1]
+    if dt <= 0:
+        return None
+    return max(0.0, min(100.0, 100.0 * (dt - di) / dt))
+
+
+def default_quiet_cpu_probe(max_load1: Optional[float] = None,
+                            max_cpu_pct: Optional[float] = None,
+                            sample_s: float = 0.15) -> Optional[str]:
+    """Return a busy reason string if build processes or host CPU exceed thresholds, else None."""
+    procs = find_busy_build_procs()
+    if procs:
+        return "active build process(es): " + ", ".join(procs[:6])
+    if max_cpu_pct is not None:
+        pct = sample_cpu_util_pct(sample_s)
+        if pct is not None and pct > max_cpu_pct:
+            return f"host CPU {pct:.1f}% > {max_cpu_pct:.1f}%"
+    if max_load1 is not None and hasattr(os, "getloadavg"):
+        with contextlib.suppress(OSError):
+            load1 = os.getloadavg()[0]
+            if load1 > max_load1:
+                return f"1-min load {load1:.2f} > {max_load1:.2f}"
+    return None
+
+
+def wait_for_quiet_cpu(timeout_s: float, poll_s: float = 0.5,
+                       max_load1: Optional[float] = None,
+                       max_cpu_pct: Optional[float] = None,
+                       probe_fn=None) -> float:
+    """Wait until host CPU has no active build processes (and optional load/util <= limits)."""
+    t0 = time.monotonic()
+    while True:
+        reason = (probe_fn() if probe_fn is not None
+                  else default_quiet_cpu_probe(max_load1=max_load1, max_cpu_pct=max_cpu_pct))
+        if reason is None:
+            return time.monotonic() - t0
+        elapsed = time.monotonic() - t0
+        if elapsed >= timeout_s:
+            raise QuietCpuTimeout(f"host CPU busy for > {timeout_s:.1f}s ({reason})")
+        time.sleep(min(poll_s, max(0.01, timeout_s - elapsed)))
 
 
 def git(worktree: str, *args: str) -> Tuple[int, str]:
@@ -246,7 +375,8 @@ def stage_build(ctx: Dict[str, Any]) -> None:
         if args.reconfigure or not os.path.isfile(os.path.join(wt, "build.ninja")) or old != stamp:
             ctx["configured"] = True
             cmd = [sys.executable, "configure.py", f"--models={spec['models_flag']}", *extra]
-            rc, out = run_cmd(cmd, wt, os.path.join(logs, "configure.log"), timeouts["configure"])
+            rc, out = run_cmd(cmd, wt, os.path.join(logs, "configure.log"), timeouts["configure"],
+                              nice=BUILD_NICE_LEVEL)
             if rc != 0:
                 raise StageFail("build", ["configure.py failed:"] + fold_lines(out, COMPILER_ERROR_RE,
                                                                                MAX_ERROR_LINES - 1))
@@ -255,7 +385,8 @@ def stage_build(ctx: Dict[str, Any]) -> None:
         ninja = shlex.split(spec.get("ninja_cmd", "ninja"))
         if args.jobs:
             ninja += ["-j", str(args.jobs)]
-        rc, out = run_cmd(ninja, wt, os.path.join(logs, "build.log"), timeouts["build"])
+        rc, out = run_cmd(ninja, wt, os.path.join(logs, "build.log"), timeouts["build"],
+                          nice=BUILD_NICE_LEVEL)
         if rc != 0:
             raise StageFail("build", fold_lines(out, COMPILER_ERROR_RE))
         for exe in ("extensa", "extensa-test"):
@@ -359,49 +490,125 @@ def summarize_bench(payload: Dict[str, Any], stage_metric: Optional[str]) -> Dic
     return out
 
 
-def stage_bench(ctx: Dict[str, Any]) -> None:
+def _override_bench_flags(base_args: List[str], kv_overrides: Dict[str, str],
+                          ensure_flags: Tuple[str, ...]) -> List[str]:
+    """Strip any existing occurrences of keys in `kv_overrides` and apply overrides + boolean flags."""
+    out: List[str] = []
+    i = 0
+    while i < len(base_args):
+        tok = str(base_args[i])
+        if tok in kv_overrides:
+            i += 2
+            continue
+        if any(tok.startswith(k + "=") for k in kv_overrides):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    for flag in ensure_flags:
+        if flag not in out:
+            out.append(flag)
+    for k, v in kv_overrides.items():
+        out += [k, str(v)]
+    return out
+
+
+def ensure_quiet_cpu(ctx: Dict[str, Any]) -> None:
+    spec, args = ctx["spec"], ctx["args"]
+    if args.no_quiet_cpu_wait:
+        return
+    timeout_s = (args.quiet_cpu_timeout if args.quiet_cpu_timeout is not None
+                 else float(spec.get("quiet_cpu_timeout_s", 300.0)))
+    max_load1 = (args.quiet_cpu_max_load1 if args.quiet_cpu_max_load1 is not None
+                 else spec.get("quiet_cpu_max_load1"))
+    max_cpu_pct = (args.quiet_cpu_max_cpu_pct if args.quiet_cpu_max_cpu_pct is not None
+                   else spec.get("quiet_cpu_max_cpu_pct"))
+    poll_s = float(ctx.get("_quiet_cpu_poll_s", 0.5))
+    try:
+        waited = wait_for_quiet_cpu(timeout_s, poll_s=poll_s, max_load1=max_load1,
+                                    max_cpu_pct=max_cpu_pct, probe_fn=ctx.get("_quiet_cpu_probe"))
+    except QuietCpuTimeout as exc:
+        raise StageFail("quiet_cpu", [str(exc)])
+    ctx["_quiet_cpu_waited"] = float(ctx.get("_quiet_cpu_waited", 0.0)) + waited
+    ctx["card"]["quiet_cpu_wait_s"] = round(ctx["_quiet_cpu_waited"], 2)
+
+
+def _run_bench_stage(ctx: Dict[str, Any], *, fast_screen: bool) -> None:
     spec, args, wt, logs = ctx["spec"], ctx["args"], ctx["worktree"], ctx["log_dir"]
+    stage_name = "fast_screen" if fast_screen else "bench_ab"
     cand_bin = os.path.join(wt, "build", "extensa")
     script = resolve_tool(spec.get("bench_ab_script"), TOOLS_DIR / "bench_ab.py")
     if args.baseline_bin:
         bins = ["--bin-a", expand(args.baseline_bin), "--bin-b", cand_bin]
     elif args.aa:
+        if fast_screen:
+            ctx["skips"][stage_name] = "--aa mode"
+            return
         bins = ["--bin-a", cand_bin, "--aa"]
     else:
-        ctx["skips"]["bench_ab"] = "no --baseline-bin (pass --aa for noise floor)"
+        ctx["skips"][stage_name] = "no --baseline-bin (pass --aa for noise floor)"
         return
-    json_out = os.path.join(logs, "bench_ab.json")
+    ensure_quiet_cpu(ctx)
+    json_out = os.path.join(logs, stage_name + ".json")
     with contextlib.suppress(OSError):
         os.unlink(json_out)
     cmd = [sys.executable, script, *bins, "--model", expand(spec["model_dir"])]
     dflash = spec.get("dflash_dir")
     if dflash and not args.no_dflash and os.path.isdir(expand(dflash)):
         cmd += ["--dflash", expand(dflash)]
-    cmd += [str(a) for a in spec["bench_ab_args"]]
-    prompt_file = args.bench_prompt_file or spec.get("bench_prompt_file")
-    if prompt_file:
-        cmd += ["--prompt-file", expand(prompt_file)]
-    for flag, val in (("--stage-metric", args.stage_metric), ("--min-gain-ms", args.min_gain_ms),
-                      ("--min-decode-gain-pct", args.min_decode_gain_pct),
-                      ("--max-decode-regress-pct", args.max_decode_regress_pct)):
-        if val is not None:
-            cmd += [flag, str(val)]
-    for extra in args.bench_arg:
-        cmd += shlex.split(extra)
+    if fast_screen:
+        raw_args = [str(a) for a in (spec.get("fast_screen_args") or spec["bench_ab_args"])]
+        for extra in args.bench_arg:
+            raw_args += shlex.split(extra)
+        cmd += _override_bench_flags(raw_args, {"--pairs": "1", "--temp": "0.0"}, ("--warmup", "--no-profile"))
+        stage_metric = args.stage_metric if args.stage_metric is not None else (spec.get("stage_metric") or "decode_round_ms")
+        if args.fast_screen_min_gain_ms is not None:
+            fs_min_gain = args.fast_screen_min_gain_ms
+        elif spec.get("fast_screen_min_gain_ms") is not None:
+            fs_min_gain = float(spec["fast_screen_min_gain_ms"])
+        elif args.min_gain_ms is not None:
+            fs_min_gain = round(args.min_gain_ms * 0.5, 4)
+        else:
+            fs_min_gain = 0.0
+        prompt_file = args.bench_prompt_file or spec.get("bench_prompt_file")
+        if prompt_file:
+            cmd += ["--prompt-file", expand(prompt_file)]
+        cmd += ["--stage-metric", str(stage_metric), "--min-gain-ms", str(fs_min_gain)]
+    else:
+        cmd += [str(a) for a in spec["bench_ab_args"]]
+        prompt_file = args.bench_prompt_file or spec.get("bench_prompt_file")
+        if prompt_file:
+            cmd += ["--prompt-file", expand(prompt_file)]
+        stage_metric = args.stage_metric if args.stage_metric is not None else spec.get("stage_metric")
+        for flag, val in (("--stage-metric", stage_metric), ("--min-gain-ms", args.min_gain_ms),
+                          ("--min-decode-gain-pct", args.min_decode_gain_pct),
+                          ("--max-decode-regress-pct", args.max_decode_regress_pct)):
+            if val is not None:
+                cmd += [flag, str(val)]
+        for extra in args.bench_arg:
+            cmd += shlex.split(extra)
     cmd += ["--json-out", json_out]
-    rc, out = run_cmd(cmd, wt, os.path.join(logs, "bench_ab.log"), spec["timeouts_s"]["bench_ab"])
+    rc, out = run_cmd(cmd, wt, os.path.join(logs, stage_name + ".log"), spec["timeouts_s"][stage_name])
     payload = None
     if os.path.isfile(json_out):
         with contextlib.suppress(ValueError, OSError):
             with open(json_out, encoding="utf-8") as f:
                 payload = json.load(f)
     if payload is None:
-        raise StageFail("bench_ab", [f"bench_ab exit {rc}, no JSON written"] + fold_lines(out, TEST_FAIL_RE, 9))
-    summary = summarize_bench(payload, args.stage_metric)
-    ctx["card"]["bench_summary"] = summary
+        raise StageFail(stage_name, [f"{stage_name} exit {rc}, no JSON written"] + fold_lines(out, TEST_FAIL_RE, 9))
+    summary = summarize_bench(payload, stage_metric)
+    ctx["card"]["fast_screen" if fast_screen else "bench_summary"] = summary
     if rc != 0 or not summary["pass"]:
         kills = [r for r in summary["reasons"] if r.startswith("KILL")] or summary["reasons"]
-        raise StageFail("bench_ab", [f"bench_ab exit {rc}"] + kills)
+        raise StageFail(stage_name, [f"{stage_name} exit {rc}"] + kills)
+
+
+def stage_fast_screen(ctx: Dict[str, Any]) -> None:
+    _run_bench_stage(ctx, fast_screen=True)
+
+
+def stage_bench(ctx: Dict[str, Any]) -> None:
+    _run_bench_stage(ctx, fast_screen=False)
 
 
 # --------------------------------------------------------------------------- dead ends
@@ -480,14 +687,15 @@ def dead_end_from_card(card: Dict[str, Any], args: argparse.Namespace) -> Tuple[
         result = (f"Parity failure: KLD `{card.get('kld')}` vs limit `{card.get('kld_limit')}` "
                   f"(top-1 `{card.get('top1_pct')}%`, top-5 `{card.get('top5_pct')}%`).")
     else:
-        b = card.get("bench_summary") or {}
+        b = (card.get("fast_screen") if card["failed_stage"] == "fast_screen" else card.get("bench_summary")) or {}
         parts = [r for r in b.get("reasons", []) if r.startswith("KILL")] or card["errors"][:3]
         nums = []
         if "decode_tok_s_a" in b:
             nums.append(f"decode `{b['decode_tok_s_a']} -> {b['decode_tok_s_b']} tok/s` ({b['decode_pct']:+}%)")
         if "prefill_ms_a" in b:
             nums.append(f"prefill `{b['prefill_ms_a']} -> {b['prefill_ms_b']} ms`")
-        result = "Missed `A/B/B/A` kill line: " + "; ".join(parts + nums) + "."
+        label = "fast-screen `A/B/B/A`" if card["failed_stage"] == "fast_screen" else "`A/B/B/A`"
+        result = f"Missed {label} kill line: " + "; ".join(parts + nums) + "."
     root = args.root_cause or ("TBD: auto-recorded by `tools/opt_loop.py`; replace with the "
                                "hardware/memory/occupancy explanation.")
     rule = args.rule or "Do not re-attempt this lever without a new hypothesis that addresses the root cause above."
@@ -503,7 +711,8 @@ def format_scorecard(card: Dict[str, Any], one_line: bool) -> str:
     return "{\n" + body + "\n}"
 
 
-def cmd_verify(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
+def cmd_verify(args: argparse.Namespace, *, _quiet_cpu_probe=None,
+               _quiet_cpu_poll_s: float = 0.5) -> Tuple[Dict[str, Any], int]:
     t_start = time.monotonic()
     spec = load_target(args.target)
     wt = expand(args.worktree)
@@ -514,13 +723,14 @@ def cmd_verify(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     card: Dict[str, Any] = {
         "verdict": "FAIL", "failed_stage": None, "target": spec["name"], "branch": branch, "head": head,
         "hypothesis": args.hypothesis, "duration_s": 0.0, "build_s": None, "configured": False,
-        "cpu_test_ok": None, "gpu_test_ok": None, "gpu_lock_wait_s": None,
+        "cpu_test_ok": None, "gpu_test_ok": None, "gpu_lock_wait_s": None, "quiet_cpu_wait_s": None,
         "kld": None, "top1_pct": None, "top5_pct": None, "kld_limit": spec["kld_limit"],
-        "bench_summary": None, "stages": {}, "errors": [], "notes": [], "dead_end": None,
+        "fast_screen": None, "bench_summary": None, "stages": {}, "errors": [], "notes": [], "dead_end": None,
         "log_dir": log_dir,
     }
     ctx = {"spec": spec, "args": args, "worktree": wt, "log_dir": log_dir, "card": card,
-           "notes": card["notes"], "skips": {}}
+           "notes": card["notes"], "skips": {}, "_quiet_cpu_probe": _quiet_cpu_probe,
+           "_quiet_cpu_poll_s": _quiet_cpu_poll_s}
 
     def run_stage(name: str, fn, *fargs) -> None:
         fn(ctx, *fargs)
@@ -534,9 +744,12 @@ def cmd_verify(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         run_stage("build", stage_build)
         card["configured"] = bool(ctx.get("configured"))
         run_stage("cpu_test", stage_test, False)
-        gpu_stages = [("gpu_test", args.skip_gpu or args.no_gpu, lambda c: stage_test(c, True)),
-                      ("kld_check", args.skip_kld or args.no_gpu, stage_kld),
-                      ("bench_ab", args.skip_bench or args.no_gpu, stage_bench)]
+        gpu_stages: List[Tuple[str, bool, Any]] = []
+        if args.fast_screen:
+            gpu_stages.append(("fast_screen", args.skip_bench or args.no_gpu, stage_fast_screen))
+        gpu_stages += [("gpu_test", args.skip_gpu or args.no_gpu, lambda c: stage_test(c, True)),
+                       ("kld_check", args.skip_kld or args.no_gpu, stage_kld),
+                       ("bench_ab", args.skip_bench or args.no_gpu, stage_bench)]
         if all(skipped for _, skipped, _ in gpu_stages):
             for name, _, _ in gpu_stages:
                 skip(name, "flag")
@@ -568,7 +781,9 @@ def cmd_verify(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         num, created = append_dead_end(path, args.hypothesis, *dead_end_from_card(card, args))
         card["dead_end"] = {"number": num, "created": created}
     elif args.record_dead_end and card["verdict"] == "FAIL":
-        card["notes"].append("dead end not recorded (needs --hypothesis and a kld_check/bench_ab failure)")
+        card["notes"].append("dead end not recorded (needs --hypothesis and a kld_check/fast_screen/bench_ab failure)")
+    if not args.fast_screen and card["fast_screen"] is None:
+        del card["fast_screen"]
     if not card["notes"]:
         del card["notes"]
     return card, 0 if card["verdict"] == "PASS" else 1
@@ -593,7 +808,19 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--max-decode-regress-pct", type=float, default=None)
     v.add_argument("--bench-prompt-file", default=None)
     v.add_argument("--bench-arg", action="append", default=[], help="Extra bench_ab.py args (repeatable)")
+    v.add_argument("--fast-screen", action="store_true",
+                   help="Run a 1-pair T=0.0 --warmup pre-screen before gpu_test, kld_check, and full bench_ab")
+    v.add_argument("--fast-screen-min-gain-ms", type=float, default=None,
+                   help="Kill line for --fast-screen (default: spec fast_screen_min_gain_ms, else half --min-gain-ms, else 0.0)")
     v.add_argument("--no-dflash", action="store_true", help="Do not pass the spec's dflash_dir to bench_ab")
+    v.add_argument("--quiet-cpu-timeout", type=float, default=None,
+                   help="Max seconds to wait for build processes / host CPU to settle before bench_ab (default: spec)")
+    v.add_argument("--quiet-cpu-max-load1", type=float, default=None,
+                   help="Optional 1-min load average ceiling for quiet-CPU gate")
+    v.add_argument("--quiet-cpu-max-cpu-pct", type=float, default=None,
+                   help="Optional instantaneous host CPU%% ceiling for quiet-CPU gate (default: spec)")
+    v.add_argument("--no-quiet-cpu-wait", action="store_true",
+                   help="Skip waiting for quiet host CPU before fast_screen/bench_ab")
     v.add_argument("--skip-gpu", action="store_true", help="Skip the full GPU extensa-test")
     v.add_argument("--skip-kld", action="store_true")
     v.add_argument("--skip-bench", action="store_true")
@@ -672,6 +899,8 @@ MOCK_NINJA = r'''
 import os, shutil, sys
 log = os.environ["MOCK_LOG"]
 open(log, "a").write("ninja\n")
+if os.environ.get("MOCK_NICE_LOG") and hasattr(os, "nice"):
+    open(os.environ["MOCK_NICE_LOG"], "a").write(f"ninja nice={os.nice(0)}\n")
 mode = os.environ.get("MOCK_BUILD_FAIL", "")
 if mode == "errors":
     for i in range(40):
@@ -750,6 +979,8 @@ sys.exit(0 if ok else 1)
 MOCK_CONFIGURE = r'''
 import os, sys
 open(os.environ["MOCK_LOG"], "a").write("configure " + " ".join(sys.argv[1:]) + "\n")
+if os.environ.get("MOCK_NICE_LOG") and hasattr(os, "nice"):
+    open(os.environ["MOCK_NICE_LOG"], "a").write(f"configure nice={os.nice(0)}\n")
 open("build.ninja", "w").write("# mock\n")
 '''
 
@@ -860,9 +1091,10 @@ def run_self_test() -> int:
         Path(spec_path).write_text(json.dumps(spec))
         os.makedirs(os.path.join(tmp, "dflash"))
 
-        def verify(*extra: str, spec_file: str = spec_path) -> Tuple[Dict[str, Any], int, str]:
+        def verify(*extra: str, spec_file: str = spec_path,
+                   quiet_cpu_probe=lambda: None, quiet_cpu_poll_s: float = 0.02) -> Tuple[Dict[str, Any], int, str]:
             args = build_parser().parse_args(["verify", "--target", spec_file, "--worktree", repo, *extra])
-            card, rc = cmd_verify(args)
+            card, rc = cmd_verify(args, _quiet_cpu_probe=quiet_cpu_probe, _quiet_cpu_poll_s=quiet_cpu_poll_s)
             text = format_scorecard(card, False)
             assert len(text.splitlines()) <= MAX_SCORECARD_LINES, f"scorecard {len(text.splitlines())} lines"
             assert json.loads(text) == card
@@ -1131,6 +1363,128 @@ def run_self_test() -> int:
                 return f"#3/#4 via verify, dedup, 4 concurrent -> 5..8; real file next = #{n}"
             return "#3/#4 via verify, dedup, 4 concurrent -> 5..8"
 
+        # ---------------------------------------------------------------- 8. nice -n 19 build execution
+        def t_nice_build() -> str:
+            set_env()
+            nice_log = os.path.join(tmp, "nice.log")
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(nice_log)
+            os.environ["MOCK_NICE_LOG"] = nice_log
+            try:
+                card, rc, _ = verify("--no-gpu", "--reconfigure")
+                assert rc == 0 and card["configured"] is True, card
+            finally:
+                os.environ.pop("MOCK_NICE_LOG", None)
+            if os.name == "posix" and hasattr(os, "nice"):
+                lines = open(nice_log).read().splitlines()
+                assert len(lines) == 2, lines
+                cfg_n = int(lines[0].split("nice=")[1])
+                nin_n = int(lines[1].split("nice=")[1])
+                assert cfg_n >= BUILD_NICE_LEVEL and nin_n >= BUILD_NICE_LEVEL, lines
+                return f"configure nice={cfg_n}, ninja nice={nin_n} (>= {BUILD_NICE_LEVEL})"
+            return "non-POSIX guard passed"
+
+        # ---------------------------------------------------------------- 9. quiet-CPU gate
+        def t_quiet_cpu() -> str:
+            set_env(MOCK_BENCH="pass")
+            # clean pass
+            reset_log()
+            card, rc, _ = verify("--skip-kld", "--baseline-bin", base_bin,
+                                 quiet_cpu_probe=lambda: None)
+            assert rc == 0 and card["quiet_cpu_wait_s"] == 0.0, card
+            # busy-then-quiet wait
+            calls = {"n": 0}
+            def busy_twice():
+                calls["n"] += 1
+                return "active build process(es): ninja(4242)" if calls["n"] <= 2 else None
+            card, rc, _ = verify("--skip-kld", "--baseline-bin", base_bin,
+                                 "--quiet-cpu-timeout", "5.0",
+                                 quiet_cpu_probe=busy_twice, quiet_cpu_poll_s=0.05)
+            assert rc == 0 and calls["n"] == 3 and card["quiet_cpu_wait_s"] >= 0.05, (calls, card)
+            # timeout fails at quiet_cpu BEFORE bench_ab runs
+            reset_log()
+            card, rc, _ = verify("--skip-kld", "--baseline-bin", base_bin,
+                                 "--quiet-cpu-timeout", "0.08",
+                                 quiet_cpu_probe=lambda: "active build process(es): nvcc(9999)",
+                                 quiet_cpu_poll_s=0.02)
+            assert rc == 1 and card["failed_stage"] == "quiet_cpu", card
+            assert "nvcc(9999)" in card["errors"][0], card["errors"]
+            assert not any(l.startswith("bench_ab") for l in log_lines()), log_lines()
+            # --no-quiet-cpu-wait bypasses busy probe
+            reset_log()
+            card, rc, _ = verify("--skip-kld", "--baseline-bin", base_bin, "--no-quiet-cpu-wait",
+                                 quiet_cpu_probe=lambda: "active build process(es): ptxas(7777)")
+            assert rc == 0 and card["quiet_cpu_wait_s"] is None, card
+            assert any(l.startswith("bench_ab") for l in log_lines()), log_lines()
+            # smoke test real /proc scanner
+            assert isinstance(find_busy_build_procs(), list)
+            return "clean pass, busy->quiet wait, timeout blocks bench_ab, --no-quiet-cpu-wait escape hatch"
+
+        # ---------------------------------------------------------------- 10. --fast-screen pre-screen
+        def t_fast_screen() -> str:
+            Path(dead_ends).write_text(SAMPLE_DEAD_ENDS)
+            # FAIL short-circuits BEFORE gpu_test, kld_check, and full bench_ab (and records dead end)
+            set_env(MOCK_BENCH="kill")
+            reset_log()
+            card, rc, _ = verify("--fast-screen", "--baseline-bin", base_bin, "--min-gain-ms", "0.5",
+                                 "--hypothesis", "Fast-Screened Trap", "--record-dead-end")
+            assert rc == 1 and card["failed_stage"] == "fast_screen", card
+            assert card["gpu_test_ok"] is None and card["kld"] is None and card["bench_summary"] is None, card
+            assert card["fast_screen"] is not None and card["fast_screen"]["pass"] is False, card
+            assert card["dead_end"] == {"number": 3, "created": True}, card
+            assert "Missed fast-screen `A/B/B/A` kill line" in open(dead_ends).read()
+            calls = log_lines()
+            assert [l for l in calls if l.startswith("extensa-test")] == ["extensa-test --cpu-only"], calls
+            assert not any(l.startswith("eval_kld") for l in calls), calls
+            bench_calls = [l for l in calls if l.startswith("bench_ab")]
+            assert len(bench_calls) == 1, bench_calls
+            for frag in ("--pairs 1", "--temp 0.0", "--warmup", "--no-profile",
+                         "--stage-metric decode_round_ms", "--min-gain-ms 0.25"):
+                assert frag in bench_calls[0], (frag, bench_calls[0])
+            # PASS proceeds through gpu_test -> kld_check -> full bench_ab
+            set_env(MOCK_BENCH="pass")
+            reset_log()
+            card, rc, text = verify("--fast-screen", "--fast-screen-min-gain-ms", "0.1",
+                                    "--baseline-bin", base_bin, "--min-gain-ms", "0.5")
+            assert rc == 0 and card["verdict"] == "PASS", card
+            assert card["stages"]["fast_screen"] == "pass" and card["stages"]["gpu_test"] == "pass"
+            assert card["stages"]["kld_check"] == "pass" and card["stages"]["bench_ab"] == "pass"
+            assert card["fast_screen"]["pass"] is True and card["bench_summary"]["pass"] is True
+            assert len(text.splitlines()) <= MAX_SCORECARD_LINES
+            calls = log_lines()
+            bench_calls = [l for l in calls if l.startswith("bench_ab")]
+            assert len(bench_calls) == 2, bench_calls
+            assert "--min-gain-ms 0.1" in bench_calls[0] and "--min-gain-ms 0.5" in bench_calls[1], bench_calls
+            assert calls.index(bench_calls[0]) < calls.index("extensa-test ") < calls.index("eval_kld") < calls.index(bench_calls[1]), calls
+            return "FAIL short-circuits before gpu_test/kld + logs dead end; PASS runs fast_screen->gpu_test->kld->bench_ab"
+
+        # ---------------------------------------------------------------- 11. default target spec validation
+        def t_default_spec() -> str:
+            real_spec_path = str(TOOLS_DIR / "targets" / "qwen4_rtx5060.json")
+            real_spec = load_target(real_spec_path)
+            bargs = [str(a) for a in real_spec["bench_ab_args"]]
+            fargs = [str(a) for a in real_spec.get("fast_screen_args", [])]
+            assert "--temp" in bargs and bargs[bargs.index("--temp") + 1] == "0.0", bargs
+            assert "--warmup" in bargs and "--no-profile" in bargs, bargs
+            assert real_spec.get("stage_metric") == "decode_round_ms", real_spec
+            assert float(real_spec.get("quiet_cpu_timeout_s", 0)) > 0, real_spec
+            assert "--pairs" in fargs and fargs[fargs.index("--pairs") + 1] == "1", fargs
+            assert "--temp" in fargs and fargs[fargs.index("--temp") + 1] == "0.0", fargs
+            assert "--warmup" in fargs and "--no-profile" in fargs, fargs
+            # spec default stage_metric is passed to bench_ab when --stage-metric is omitted
+            spec_with_metric = dict(spec, stage_metric="decode_round_ms",
+                                    bench_ab_args=["--no-profile", "--temp", "0.0", "--warmup", "--pairs", "2"])
+            sm_path = os.path.join(tmp, "spec_metric.json")
+            Path(sm_path).write_text(json.dumps(spec_with_metric))
+            set_env(MOCK_BENCH="pass")
+            reset_log()
+            card, rc, _ = verify("--skip-kld", "--baseline-bin", base_bin, spec_file=sm_path)
+            assert rc == 0 and card["bench_summary"]["stage_metric"] == "decode_round_ms", card
+            bcall = [l for l in log_lines() if l.startswith("bench_ab")][-1]
+            for frag in ("--temp 0.0", "--warmup", "--stage-metric decode_round_ms"):
+                assert frag in bcall, (frag, bcall)
+            return "qwen4_rtx5060.json defaults to T=0.0 + --warmup + decode_round_ms + quiet_cpu + fast_screen"
+
         def shutil_rm(p: str) -> None:
             import shutil
             shutil.rmtree(p, ignore_errors=True)
@@ -1142,6 +1496,10 @@ def run_self_test() -> int:
         check("KLD pass/fail gating", t_kld)
         check("bench_ab pass/fail scorecard JSON", t_bench)
         check("DEAD_ENDS.md formatting & auto-numbering", t_dead_ends)
+        check("nice -n 19 build execution", t_nice_build)
+        check("quiet-CPU wait gate & escape hatch", t_quiet_cpu)
+        check("--fast-screen pre-screen short-circuit & pass", t_fast_screen)
+        check("default target spec (T=0.0 + --warmup + decode_round_ms)", t_default_spec)
     finally:
         os.environ.clear()
         os.environ.update(saved_env)
