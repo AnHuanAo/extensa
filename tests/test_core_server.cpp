@@ -3433,7 +3433,9 @@ void test_p1_iouring_timeout_and_pread_fallback() {
     // E. Phase 14C: Large-batch (2,048 reads across 2 files) multi-ring IoUringStore parity (multi vs single, sorted + unsorted, buffered + direct)
     {
         const auto tmp_path2 =
-            (std::filesystem::temp_directory_path() / "extensa_p14c_iouring_mt_file2.bin").string();
+            (std::filesystem::temp_directory_path() /
+             ("extensa-p14c-iouring-mt-file2-" + std::to_string(compat::current_pid()) + ".bin"))
+                .string();
         std::vector<uint8_t> ref2(kFileBytes);
         for (size_t i = 0; i < kFileBytes; ++i) {
             ref2[i] = static_cast<uint8_t>((i * 53u + 19u) & 0xFFu);
@@ -3591,7 +3593,8 @@ void test_platform_compat_and_async_store() {
     EXTENSA_ASSERT(free_disk > 0);
 
     // 3. IoUringStore (io_uring on Linux, IOCP on Windows): unaligned multi-read batch + EOF tail read
-    const auto tmp_file = tmp_dir / "extensa_async_store_test.bin";
+    const auto tmp_file =
+        tmp_dir / ("extensa-async-store-test-" + std::to_string(compat::current_pid()) + ".bin");
     constexpr size_t kFileBytes = 65536u + 333u;  // Deliberately non-sector-aligned EOF!
     std::vector<uint8_t> golden(kFileBytes);
     for (size_t i = 0; i < kFileBytes; ++i) {
