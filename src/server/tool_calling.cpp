@@ -317,6 +317,82 @@ ParamType infer_schema_type(const extensa::json::Value& schema, int depth = 0) {
     return ParamType::Any;
 }
 
+// Repair lone invalid backslash escapes inside JSON string literals (e.g. `\d`, `\s`, `\ `,
+// `\'` emitted by local models inside code/regex arguments) while leaving valid JSON escapes
+// (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`) untouched.
+std::string repair_invalid_json_escapes(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() + 16);
+    bool in_str = false;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        const char c = raw[i];
+        if (!in_str) {
+            if (c == '"') in_str = true;
+            out += c;
+            continue;
+        }
+        if (c == '"') {
+            in_str = false;
+            out += c;
+            continue;
+        }
+        if (c == '\\') {
+            if (i + 1 >= raw.size()) {
+                out += "\\\\";
+                break;
+            }
+            const char nxt = raw[i + 1];
+            const bool valid_simple =
+                nxt == '"' || nxt == '\\' || nxt == '/' || nxt == 'b' ||
+                nxt == 'f' || nxt == 'n' || nxt == 'r' || nxt == 't';
+            bool valid_unicode = false;
+            if (nxt == 'u' && i + 5 < raw.size()) {
+                valid_unicode = true;
+                for (size_t k = 2; k <= 5; ++k) {
+                    if (!std::isxdigit(static_cast<unsigned char>(raw[i + k]))) {
+                        valid_unicode = false;
+                        break;
+                    }
+                }
+            }
+            if (valid_simple || valid_unicode) {
+                out += '\\';
+                out += nxt;
+                ++i;
+            } else {
+                out += "\\\\";
+            }
+            continue;
+        }
+        out += c;
+    }
+    return out;
+}
+
+bool try_parse_structured_json(std::string_view raw, ParamType expected, std::string& out_compact) {
+    const std::string_view trimmed = trim(raw);
+    const bool want_arr = (expected == ParamType::Array);
+    const bool want_obj = (expected == ParamType::Object);
+    if (!want_arr && !want_obj) return false;
+    if (trimmed.size() < 2) return false;
+    if (want_arr && (trimmed.front() != '[' || trimmed.back() != ']')) return false;
+    if (want_obj && (trimmed.front() != '{' || trimmed.back() != '}')) return false;
+
+    auto accept = [&](std::string_view candidate) -> bool {
+        const auto p = extensa::json::parse(candidate);
+        if (!p.ok || !is_strict_rfc8259_tokens(candidate)) return false;
+        if (want_arr && !p.value.is_array()) return false;
+        if (want_obj && !p.value.is_object()) return false;
+        out_compact = compact_json(candidate);
+        return true;
+    };
+
+    if (accept(trimmed)) return true;
+    const std::string repaired = repair_invalid_json_escapes(trimmed);
+    if (repaired != trimmed && accept(repaired)) return true;
+    return false;
+}
+
 // Mirrors qwen4_detector.py's _decode_value(raw, schema), returning guaranteed-valid RFC 8259 JSON.
 std::string decode_param_value(std::string_view raw, ParamType expected) {
     if (expected == ParamType::String) {
@@ -324,6 +400,11 @@ std::string decode_param_value(std::string_view raw, ParamType expected) {
     }
     const auto parsed = extensa::json::parse(raw);
     if (!parsed.ok || !is_strict_rfc8259_tokens(raw)) {
+        std::string recovered;
+        if ((expected == ParamType::Array || expected == ParamType::Object) &&
+            try_parse_structured_json(raw, expected, recovered)) {
+            return recovered;
+        }
         return json_quote(raw);
     }
     const auto& v = parsed.value;
@@ -342,10 +423,22 @@ std::string decode_param_value(std::string_view raw, ParamType expected) {
             return v.is_number() ? std::string(trim(raw)) : json_quote(raw);
         case ParamType::Boolean:
             return v.is_bool() ? (v.as_bool() ? "true" : "false") : json_quote(raw);
-        case ParamType::Object:
-            return v.is_object() ? compact_json(trim(raw)) : json_quote(raw);
-        case ParamType::Array:
-            return v.is_array() ? compact_json(trim(raw)) : json_quote(raw);
+        case ParamType::Object: {
+            if (v.is_object()) return compact_json(trim(raw));
+            std::string unwrapped;
+            if (v.is_string() && try_parse_structured_json(v.as_string(), ParamType::Object, unwrapped)) {
+                return unwrapped;
+            }
+            return json_quote(raw);
+        }
+        case ParamType::Array: {
+            if (v.is_array()) return compact_json(trim(raw));
+            std::string unwrapped;
+            if (v.is_string() && try_parse_structured_json(v.as_string(), ParamType::Array, unwrapped)) {
+                return unwrapped;
+            }
+            return json_quote(raw);
+        }
         case ParamType::Null:
             return v.is_null() ? "null" : json_quote(raw);
         case ParamType::Any:

@@ -2140,6 +2140,44 @@ void test_tool_calling() {
         EXTENSA_ASSERT(lit_obj.ok && lit_obj.value.get("content")->is_string() &&
                        lit_obj.value.get("content")->as_string() == "const char* k = \"</tool_call>\";");
     }
+    // Structured array/object recovery: unwrap double-encoded JSON strings and repair lone invalid escapes (e.g. `\d`, `\ `)
+    {
+        const auto edit_tools = extensa::json::parse(R"([
+            {"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{
+                "path":{"type":"string"},
+                "edits":{"type":"array"},
+                "opts":{"type":"object"}
+            }}}}
+        ])");
+        EXTENSA_ASSERT(edit_tools.ok);
+        const ToolParamSchemas edit_schemas = extract_tool_param_schemas(edit_tools.value);
+        // Double-encoded JSON string for array & object params
+        EXTENSA_ASSERT(parse_tool_calls(
+            "<tool_call>\n<function=edit>\n"
+            "<parameter=path>\na.py\n</parameter>\n"
+            "<parameter=edits>\n\"[{\\\"oldText\\\":\\\"x\\\",\\\"newText\\\":\\\"y\\\"}]\"\n</parameter>\n"
+            "<parameter=opts>\n\"{\\\"dry\\\":true}\"\n</parameter>\n"
+            "</function>\n</tool_call>", calls, &edit_schemas));
+        EXTENSA_ASSERT(calls.size() == 1);
+        const auto unwrapped = extensa::json::parse(calls[0].arguments_json);
+        EXTENSA_ASSERT_MSG(unwrapped.ok && unwrapped.value.is_object(), calls[0].arguments_json.c_str());
+        EXTENSA_ASSERT(unwrapped.value.get("edits")->is_array() && unwrapped.value.get("edits")->as_array().size() == 1);
+        EXTENSA_ASSERT(unwrapped.value.get("opts")->is_object() && unwrapped.value.get("opts")->get("dry")->as_bool());
+
+        // Lone invalid backslash escape inside JSON string in an array param (e.g. Python regex `\d+` or `\ `)
+        EXTENSA_ASSERT(parse_tool_calls(
+            "<tool_call>\n<function=edit>\n"
+            "<parameter=path>\na.py\n</parameter>\n"
+            "<parameter=edits>\n[{\"oldText\":\"re.match('\\d+', s)\",\"newText\":\"re.match('\\w+', s)\\n\"}]\n</parameter>\n"
+            "</function>\n</tool_call>", calls, &edit_schemas));
+        EXTENSA_ASSERT(calls.size() == 1);
+        const auto repaired = extensa::json::parse(calls[0].arguments_json);
+        EXTENSA_ASSERT_MSG(repaired.ok && repaired.value.is_object(), calls[0].arguments_json.c_str());
+        EXTENSA_ASSERT(repaired.value.get("edits")->is_array() && repaired.value.get("edits")->as_array().size() == 1);
+        const auto& first_edit = repaired.value.get("edits")->as_array()[0];
+        EXTENSA_ASSERT(first_edit.get("oldText")->as_string() == "re.match('\\d+', s)");
+        EXTENSA_ASSERT(first_edit.get("newText")->as_string() == "re.match('\\w+', s)\n");
+    }
     std::vector<ParsedToolCall> broken;
     EXTENSA_ASSERT(!parse_tool_calls("<tool_call>\n<function=f>\n<parameter=a>\n1\n", broken));
     EXTENSA_ASSERT(!parse_tool_calls("no calls here", broken));
