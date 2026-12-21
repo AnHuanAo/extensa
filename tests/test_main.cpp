@@ -8,6 +8,7 @@
 #else
 #include <unistd.h>
 #endif
+#include "test_fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_w1_cpu.hpp"
 #include "test_w2_sc6.hpp"
@@ -268,6 +269,7 @@ int main(int argc, char** argv) {
     test_phase6_disk_prefix_cache();
     test_top3_json_schema_grammar();
     test_track_a_security_and_protocols();
+    EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
 
     if (cpu_only) {
         std::printf("ALL EXTENSA CPU-ONLY UNIT TESTS PASSED!\n");
