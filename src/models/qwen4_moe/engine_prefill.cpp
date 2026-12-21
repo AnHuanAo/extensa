@@ -600,13 +600,20 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             void* pm = nullptr;
             void* po = nullptr;
             std::string perr;
-            if (cuda_alloc_pinned_small(pm, each_bytes, perr) && cuda_alloc_pinned_small(po, each_bytes, perr)) {
+            bool oom = false;
+            if (cuda_alloc_pinned_small(pm, each_bytes, perr, &oom) &&
+                cuda_alloc_pinned_small(po, each_bytes, perr, &oom)) {
                 h_prefill_cpu_mixed_ = static_cast<uint16_t*>(pm);
                 h_prefill_cpu_out_ = static_cast<uint16_t*>(po);
                 h_prefill_cpu_cap_toks_ = batch;
             } else {
                 if (pm) cuda_free_pinned_small(pm);
                 if (po) cuda_free_pinned_small(po);
+                if (has_sc6_outliers || !oom) {
+                    err = has_sc6_outliers ? "SC6 CPU-only experts require prefill staging buffers: " + perr : perr;
+                    flush_ignore();
+                    return false;
+                }
                 hybrid_cpu_enabled = false;
             }
         }
@@ -677,14 +684,18 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint64_t hp_meta = hp_bump(meta_total_bytes);
     const uint64_t hp_need = (hp_off + 4095ull) & ~4095ull;
     if (!h_mega_pinned_ || h_mega_pinned_bytes_ < hp_need) {
-        if (h_mega_pinned_) {
-            cuda_free_pinned_small(h_mega_pinned_);
-            h_mega_pinned_ = nullptr;
-            h_mega_pinned_bytes_ = 0;
-        }
-        if (!cuda_alloc_pinned_small(h_mega_pinned_, hp_need, err)) {
-            flush_ignore();
-            return false;
+        release_mega_host();
+        std::string perr;
+        bool oom = false;
+        if (!cuda_alloc_pinned_small(h_mega_pinned_, hp_need, perr, &oom)) {
+            if (oom) h_mega_pinned_ = compat::aligned_alloc_bytes(4096, hp_need);
+            if (!h_mega_pinned_) {
+                err = perr;
+                if (oom) err += " and pageable prefill staging allocation failed";
+                flush_ignore();
+                return false;
+            }
+            h_mega_pinned_is_pageable_ = true;
         }
         h_mega_pinned_bytes_ = hp_need;
     }
@@ -2379,7 +2390,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         // Mega-Batch Layerwise Hybrid CPU + GPU Streaming MoE!
         const auto tm0 = pf_t0();
         // Only run standalone F32->BF16 conversion on sm_61 FP32 hybrid CPU (non-pf_f32 already emitted it fused above!).
-        const bool need_cpu_d2h = layer_hybrid_cpu || (layer_has_cpu_only[l] != 0u && h_prefill_cpu_mixed_ != nullptr);
+        const bool need_cpu_d2h = layer_hybrid_cpu || layer_has_cpu_only[l] != 0u;
         if (pf_f32 && need_cpu_d2h) {
             if (!blas_.convert_f32_to_bf16(d_m_mixed, d_m_mixed_bf16, batch * S::kHiddenSize, stream_, err)) return fail();
         }
@@ -2387,6 +2398,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         // Start async BF16 D2H of d_m_mixed_bf16 on idle commit_stream_ (2x smaller PCIe transfer, overlaps Router + Shared!)
         bool d2h_mixed_in_flight = false;
         if (need_cpu_d2h) {
+            EXTENSA_ASSERT(h_prefill_cpu_mixed_ && h_prefill_cpu_out_ && h_prefill_cpu_cap_toks_ >= batch);
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return fail();
             if (!cuda_stream_wait_event(commit_stream_, ev_commit_fork_, err)) return fail();
             if (!cuda_copy_d2h_async(h_prefill_cpu_mixed_, d_m_mixed_bf16,

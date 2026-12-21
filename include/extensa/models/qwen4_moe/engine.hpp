@@ -1042,7 +1042,9 @@ private:
 
     // Small pinned host buffers for fast async transfers
     void* h_pinned_block_{nullptr};
-    void* h_mega_pinned_{nullptr};  // Lazy pinned host block for layerwise GPU prefill (grows up to 16K mega-batch)
+    void release_mega_host();
+    bool h_mega_pinned_is_pageable_{false};
+    void* h_mega_pinned_{nullptr};  // Lazy host block for layerwise GPU prefill (grows up to 16K mega-batch)
     uint64_t h_mega_pinned_bytes_{0};
     uint16_t* h_prefill_cpu_mixed_{nullptr};  // Lazy pinned [cap_toks, 2048] BF16 activations for hybrid CPU prefill MoE
     uint16_t* h_prefill_cpu_out_{nullptr};    // Lazy pinned [cap_toks, 2048] FP16 partial outputs for hybrid CPU prefill MoE

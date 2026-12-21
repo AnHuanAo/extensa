@@ -139,6 +139,9 @@ enum class MapAdvice : uint8_t {
     Sequential = 2,
 };
 
+// WDDM shared memory is typically capped at half of physical RAM.
+uint64_t compute_wddm_pin_ceiling(uint64_t total_ram_bytes, uint64_t reserve_bytes = 512ull << 20);
+
 // Planning result for zero-cliff partial 2 MiB THP pinning.
 struct PartialPinPlan {
     uint64_t total_bytes{0};
@@ -239,12 +242,15 @@ public:
     };
     bool copy_h2d_batch_async(const H2DBatchCopy* copies, size_t count, void* stream, std::string& err) const;
 
-private:
     struct RegisteredSlab {
         uint64_t offset{0};
         uint64_t bytes{0};
     };
 
+    static size_t slabs_to_keep_after_failure(const std::vector<RegisteredSlab>& slabs);
+
+private:
+    bool unwind_failed_pin(std::string& err);
     uint8_t* host_base_{nullptr};
     uint8_t* dev_base_{nullptr};
     uint64_t capacity_{0};
@@ -282,7 +288,8 @@ bool cuda_sync(std::string& err);
 bool cuda_stream_create(void*& out_stream, std::string& err);
 void cuda_stream_destroy(void* stream);
 bool cuda_stream_sync(void* stream, std::string& err);
-bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err);
+// Consume allocation OOM so optional staging buffers cannot poison the next launch.
+bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err, bool* out_oom = nullptr);
 bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err);
 void cuda_free_pinned_small(void* host_ptr);
 bool cuda_event_create(void*& out_event, std::string& err);

@@ -259,6 +259,34 @@ void test_stop_sequence_filter_and_host_mem() {
         EXTENSA_ASSERT(streamed == "value <|");
     }
 
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr uint64_t gib = 1ull << 30;
+    using extensa::compute_wddm_pin_ceiling;
+    EXTENSA_ASSERT(compute_wddm_pin_ceiling(16 * gib) == 8 * gib - 512 * mib);
+    EXTENSA_ASSERT(compute_wddm_pin_ceiling(32 * gib) == 16 * gib - 512 * mib);
+    EXTENSA_ASSERT(compute_wddm_pin_ceiling(64 * gib) == 32 * gib - 512 * mib);
+    EXTENSA_ASSERT(compute_wddm_pin_ceiling(gib) == 0);
+    EXTENSA_ASSERT(compute_wddm_pin_ceiling(64 * mib) == 0);
+    EXTENSA_ASSERT(compute_wddm_pin_ceiling(0) == 0);
+
+    using extensa::PinnedArena;
+    std::vector<PinnedArena::RegisteredSlab> slabs;
+    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 0);
+    slabs.push_back({0, 64 * mib});
+    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 0);
+    slabs.clear();
+    uint64_t offset = 0;
+    for (unsigned i = 0; i < 33; ++i) {
+        const uint64_t bytes = (i < 29 ? 512 : 64) * mib;
+        slabs.push_back({offset, bytes});
+        offset += bytes;
+    }
+    const size_t keep = PinnedArena::slabs_to_keep_after_failure(slabs);
+    EXTENSA_ASSERT(keep == 29 && offset - slabs[keep].offset == 256 * mib);
+    slabs.pop_back();  // Three small slabs require releasing one large slab too.
+    EXTENSA_ASSERT(PinnedArena::slabs_to_keep_after_failure(slabs) == 28);
+    std::printf("[PASS] WDDM pin ceiling and trailing slab reserve\n");
+
     const auto hmem = extensa::query_host_mem_info();
     EXTENSA_ASSERT(hmem.total_bytes > 0);
     EXTENSA_ASSERT(hmem.available_bytes > 0);

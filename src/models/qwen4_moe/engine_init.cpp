@@ -113,6 +113,17 @@ uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
 
 Qwen4Engine::~Qwen4Engine() { release(); }
 
+void Qwen4Engine::release_mega_host() {
+    if (h_mega_pinned_is_pageable_) {
+        compat::aligned_free_bytes(h_mega_pinned_);
+    } else {
+        cuda_free_pinned_small(h_mega_pinned_);
+    }
+    h_mega_pinned_ = nullptr;
+    h_mega_pinned_bytes_ = 0;
+    h_mega_pinned_is_pageable_ = false;
+}
+
 void Qwen4Engine::release() {
     if (commit_stream_) {
         std::string ignore_err;
@@ -158,11 +169,7 @@ void Qwen4Engine::release() {
         cuda_free_pinned_small(h_pinned_block_);
         h_pinned_block_ = nullptr;
     }
-    if (h_mega_pinned_) {
-        cuda_free_pinned_small(h_mega_pinned_);
-        h_mega_pinned_ = nullptr;
-        h_mega_pinned_bytes_ = 0;
-    }
+    release_mega_host();
     if (h_prefill_cpu_mixed_) {
         cuda_free_pinned_small(h_prefill_cpu_mixed_);
         h_prefill_cpu_mixed_ = nullptr;

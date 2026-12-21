@@ -216,6 +216,45 @@ uint64_t query_host_mem_available() {
     return query_host_mem_info().available_bytes;
 }
 
+uint64_t compute_wddm_pin_ceiling(uint64_t total_ram_bytes, uint64_t reserve_bytes) {
+    const uint64_t quota = total_ram_bytes / 2;
+    return quota > reserve_bytes ? quota - reserve_bytes : 0;
+}
+
+static uint64_t pin_mem_available(uint64_t& max_pin_bytes) {
+    const auto info = query_host_mem_info();
+#ifdef _WIN32
+    if (max_pin_bytes == UINT64_MAX) {
+        max_pin_bytes = compute_wddm_pin_ceiling(info.total_bytes);
+    }
+#endif
+    return info.available_bytes;
+}
+
+size_t PinnedArena::slabs_to_keep_after_failure(const std::vector<RegisteredSlab>& slabs) {
+    constexpr uint64_t kPostFailurePinReserveBytes = 256ull << 20;
+    uint64_t remaining = kPostFailurePinReserveBytes;
+    size_t keep = slabs.size();
+    while (keep > 0 && remaining > 0) {
+        remaining -= std::min(remaining, slabs[--keep].bytes);
+    }
+    return keep;
+}
+
+bool PinnedArena::unwind_failed_pin(std::string& err) {
+    const size_t keep = slabs_to_keep_after_failure(registered_slabs_);
+    while (registered_slabs_.size() > keep) {
+        const auto& slab = registered_slabs_.back();
+        if (!check_cuda(cudaHostUnregister(host_base_ + slab.offset), "cudaHostUnregister(reserve)", err)) {
+            return false;
+        }
+        pinned_bytes_ = slab.offset;
+        registered_slabs_.pop_back();
+    }
+    // Both registration loops publish the final flags and slab stride after unwinding.
+    return true;
+}
+
 PartialPinPlan compute_partial_pin_plan(uint64_t capacity_bytes,
                                         uint64_t mem_avail_bytes,
                                         uint64_t ram_headroom_bytes,
@@ -585,7 +624,7 @@ bool PinnedArena::init(uint64_t capacity_bytes,
         }
     }
 
-    const uint64_t mem_avail = query_host_mem_available();
+    const uint64_t mem_avail = pin_mem_available(eff_max_pin);
     const PartialPinPlan plan = compute_partial_pin_plan(capacity_bytes, mem_avail, eff_headroom, eff_slab, eff_max_pin);
 
     // Stage 5A + Phase 3 zero-cliff partial 2 MiB THP pinning:
@@ -663,6 +702,7 @@ bool PinnedArena::init(uint64_t capacity_bytes,
                             uniform_slabs = false;
                             continue;
                         }
+                        if (!unwind_failed_pin(err)) return false;
                         break;
                     }
                 }
@@ -825,7 +865,7 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
         }
     }
 
-    const uint64_t post_avail = query_host_mem_available();
+    const uint64_t post_avail = pin_mem_available(eff_max_pin);
     uint64_t eff_avail = post_avail;
     if (already_populated) {
         const uint64_t credited = (post_avail > UINT64_MAX - capacity_) ? UINT64_MAX : (post_avail + capacity_);
@@ -881,6 +921,7 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
                 uniform_slabs = false;
                 continue;
             }
+            if (!unwind_failed_pin(err)) return false;
             break;
         }
     }
@@ -889,7 +930,6 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
         registered_ = true;
         pinned_ = (pinned_bytes_ >= capacity_);
     }
-    (void) err;
     return true;
 }
 
@@ -1157,9 +1197,14 @@ bool cuda_stream_sync(void* stream, std::string& err) {
     return check_cuda(cudaStreamSynchronize(s), "cudaStreamSynchronize", err);
 }
 
-bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err) {
-    out_host = nullptr;
-    return check_cuda(cudaHostAlloc(&out_host, bytes, cudaHostAllocDefault), "cudaHostAlloc(small)", err);
+bool cuda_alloc_pinned_small(void*& out_host, uint64_t bytes, std::string& err, bool* out_oom) {
+    void* ptr = nullptr;
+    const auto status = cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault);
+    out_host = status == cudaSuccess ? ptr : nullptr;
+    const bool oom = status == cudaErrorMemoryAllocation;
+    if (out_oom) *out_oom = oom;
+    if (oom) (void) cudaGetLastError();
+    return check_cuda(status, "cudaHostAlloc(small)", err);
 }
 
 bool cuda_alloc_pinned_mapped(void*& out_host, void*& out_dev, uint64_t bytes, std::string& err) {
