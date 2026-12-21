@@ -6,6 +6,8 @@
 
 #include "ops_qsa_common.cuh"
 
+#include <mutex>
+
 namespace extensa::models::qwen4_moe::kernels {
 using namespace qsa_internal;
 
@@ -2930,8 +2932,8 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
 }  // namespace
 
 static void ensure_qsa_prefill_tc_smem_carveout() {
-    static bool i4_set = false;
-    if (!i4_set) {
+    static std::once_flag once;
+    std::call_once(once, [] {
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_dense_i4_tc_4q_kernel<false, false, true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_dense_i4_tc_4q_kernel<false, false, false>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_dense_i4_tc_4q_kernel<true, true, true>));
@@ -2942,23 +2944,19 @@ static void ensure_qsa_prefill_tc_smem_carveout() {
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_2q_v2_kernel<true, true, true, false>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_2q_v2_kernel<true, true, false, true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_2q_v2_kernel<true, true, false, false>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<false, false, false, true>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<false, false, false, false>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<true, true, true, true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<true, true, true, false>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<true, true, false, true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i4_tc_4q_bn64_kernel<true, true, false, false>));
-        i4_set = true;
-    }
+    });
 }
 
 static void ensure_qsa_radix12_smem_carveout() {
-    static bool r12_set = false;
-    if (!r12_set) {
+    static std::once_flag once;
+    std::call_once(once, [] {
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_indexer_radix12_fused_kernel<true>));
         qsa_set_max_smem(reinterpret_cast<const void*>(qsa_indexer_radix12_fused_kernel<false>));
-        r12_set = true;
-    }
+    });
 }
 
 namespace qsa_internal {

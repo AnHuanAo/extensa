@@ -5,12 +5,19 @@
 #include <atomic>
 #include <cstdlib>
 #include <type_traits>
+#include <vector>
 
 namespace extensa::models::qwen4_moe::kernels {
 using namespace detail;
 
 namespace {
 
+size_t device_cache_slot_count() {
+    int count = 0;
+    return (cudaGetDeviceCount(&count) == cudaSuccess && count > 0)
+               ? static_cast<size_t>(count)
+               : 0u;
+}
 
 __device__ __forceinline__ float4 ld_cs_f4(const float4* p) {
     float4 r;
@@ -3281,25 +3288,36 @@ __global__ void add_gated_shared_batch_f16_cpu_mapped_kernel(float* __restrict__
 
 bool hc_cluster4_supported() {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    static std::vector<std::atomic<int>> cached(device_cache_slot_count());
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
-        cached = 0;
         return false;
     }
-    int major = 0, cl_ok = 0;
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&cl_ok, cudaDevAttrClusterLaunch, dev);
-    cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gr_post_residual_rmsnorm_inject_cluster_kernel)) != cudaSuccess) {
-        (void) cudaGetLastError();
-        cached = 0;
-        return false;
+    if (dev < 0) return false;
+    const size_t index = static_cast<size_t>(dev);
+    std::atomic<int>* slot = index < cached.size() ? &cached[index] : nullptr;
+    int result = slot != nullptr ? slot->load(std::memory_order_acquire) : 0;
+    if (result == 0) {
+        int major = 0, cl_ok = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&cl_ok, cudaDevAttrClusterLaunch, dev);
+        cudaFuncAttributes fa{};
+        const void* fn = reinterpret_cast<const void*>(gr_post_residual_rmsnorm_inject_cluster_kernel);
+        if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+            result = (major >= 9 && cl_ok != 0 && fa.binaryVersion >= 90) ? 1 : -1;
+        } else {
+            (void) cudaGetLastError();
+            result = -1;
+        }
+        if (slot != nullptr) {
+            int expected = 0;
+            slot->compare_exchange_strong(expected, result, std::memory_order_release,
+                                          std::memory_order_relaxed);
+            result = (expected == 0) ? result : expected;
+        }
     }
-    cached = (major >= 9 && cl_ok != 0 && fa.binaryVersion >= 90) ? 1 : 0;
-    return cached != 0;
+    return result > 0;
 #else
     return false;
 #endif
@@ -3942,23 +3960,33 @@ bool quantize_f32_to_q8_16_interleaved(const float* x_dev,
 }
 
 bool device_join_gpu_supported() {
-    static int cached = -1;
-    if (cached >= 0) return cached != 0;
+    static std::vector<std::atomic<int>> cached(device_cache_slot_count());
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
-        cached = 0;
         return false;
     }
-    int major = 0, can_map = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        cached = 0;
-        return false;
+    if (dev < 0) return false;
+    const size_t index = static_cast<size_t>(dev);
+    std::atomic<int>* slot = index < cached.size() ? &cached[index] : nullptr;
+    int result = slot != nullptr ? slot->load(std::memory_order_acquire) : 0;
+    if (result == 0) {
+        int major = 0, can_map = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) == cudaSuccess) {
+            result = (major >= 7 && can_map != 0) ? 1 : -1;
+        } else {
+            (void) cudaGetLastError();
+            result = -1;
+        }
+        if (slot != nullptr) {
+            int expected = 0;
+            slot->compare_exchange_strong(expected, result, std::memory_order_release,
+                                          std::memory_order_relaxed);
+            result = (expected == 0) ? result : expected;
+        }
     }
-    cached = (major >= 7 && can_map != 0) ? 1 : 0;
-    return cached != 0;
+    return result > 0;
 }
 
 bool device_join_kick_stream(void* stream, std::string& err) {

@@ -8,8 +8,9 @@
 
 #include "ops_common.cuh"
 
+#include <atomic>
 #include <cstdlib>
-#include <mutex>
+#include <vector>
 
 
 namespace extensa::models::qwen4_moe::kernels {
@@ -277,15 +278,40 @@ inline void qsa_set_max_smem(const void* fn) {
                                 cudaSharedmemCarveoutMaxShared);
 }
 
-inline int qsa_device_sm() {
-    static const int cached = []() -> int {
-        int dev = 0;
+// Cache states are 0 (unknown), -1 (query failed), or SM version + 1.
+inline int qsa_device_sm_state(int dev) {
+    static std::vector<std::atomic<int>> cached([]() -> size_t {
+        int count = 0;
+        return (cudaGetDeviceCount(&count) == cudaSuccess && count > 0)
+                   ? static_cast<size_t>(count)
+                   : 0u;
+    }());
+    auto query = [dev]() -> int {
         cudaDeviceProp prop{};
-        if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 0;
-        return prop.major * 10 + prop.minor;
-    }();
-    return cached;
+        return (cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+                   ? prop.major * 10 + prop.minor + 1
+                   : -1;
+    };
+    if (dev < 0) return -1;
+    const size_t index = static_cast<size_t>(dev);
+    if (index >= cached.size()) return query();
+    auto& slot = cached[index];
+    int state = slot.load(std::memory_order_acquire);
+    if (state == 0) {
+        state = query();
+        int expected = 0;
+        slot.compare_exchange_strong(expected, state, std::memory_order_release,
+                                     std::memory_order_relaxed);
+        state = (expected == 0) ? state : expected;
+    }
+    return state;
+}
+
+inline int qsa_device_sm() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    const int state = qsa_device_sm_state(dev);
+    return state > 0 ? state - 1 : 0;
 }
 
 inline bool use_qsa_prefill_v2() {
@@ -300,14 +326,10 @@ inline bool use_qsa_qmma_sf() {
 }
 
 inline bool is_sm61_qsa() {
-    static const bool cached = []() -> bool {
-        int dev = 0;
-        cudaDeviceProp prop{};
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-        return prop.major < 7;
-    }();
-    return cached;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    const int state = qsa_device_sm_state(dev);
+    return state > 0 && state - 1 < 70;
 }
 
 bool launch_indexer_append_k_prefill(const float* idx_qk_dev, uint32_t idx_qk_stride, uint32_t idx_k_off,

@@ -6,6 +6,9 @@
 
 #include "ops_qsa_common.cuh"
 
+#include <mutex>
+#include <unordered_map>
+
 namespace extensa::models::qwen4_moe::kernels {
 using namespace qsa_internal;
 
@@ -2531,25 +2534,18 @@ static uint32_t choose_radix_par_p(uint32_t b, uint32_t max_blocks) {
 static QsaRadixParRowState* get_lazy_radix_par_scratch(uint32_t rows) {
     if (rows > 8u) return nullptr;
     static std::mutex mu;
-    static int cached_dev = -1;
-    static QsaRadixParRowState* cached_ptr = nullptr;
+    static std::unordered_map<int, QsaRadixParRowState*> cached;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
-    if (cached_ptr != nullptr && cached_dev == dev) return cached_ptr;
+    if (const auto it = cached.find(dev); it != cached.end()) return it->second;
     QsaRadixParRowState* ptr = nullptr;
     if (cudaMalloc(&ptr, 8u * sizeof(QsaRadixParRowState)) != cudaSuccess) {
         (void) cudaGetLastError();
         return nullptr;
     }
-    if (cached_ptr == nullptr) {
-        cached_ptr = ptr;
-        cached_dev = dev;
-        return cached_ptr;
-    }
-    // Multi-GPU rare fallback: keep old pointer intact, return fresh only on same dev (shouldn't happen on single GPU).
-    (void) cudaFree(ptr);
-    return nullptr;
+    cached.emplace(dev, ptr);
+    return ptr;
 }
 
 static bool launch_radix_par_window_chunk(const float* block_scores_batch_dev,

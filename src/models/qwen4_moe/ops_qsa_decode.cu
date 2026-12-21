@@ -6,6 +6,8 @@
 
 #include "ops_qsa_common.cuh"
 
+#include <mutex>
+
 namespace extensa::models::qwen4_moe::kernels {
 using namespace qsa_internal;
 
@@ -2768,21 +2770,23 @@ static uint32_t choose_qsa_tc_splits(uint32_t batch, uint32_t h_q, uint32_t max_
 }
 
 static void ensure_qsa_decode_tc_smem_carveout(bool q4_kv) {
-    static bool i4_set = false;
-    static bool i8_set = false;
-    if (q4_kv && !i4_set) {
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<false, true>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<false, false>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<true, true>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<true, false>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<false, true>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<false, false>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<true, true>));
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<true, false>));
-        i4_set = true;
-    } else if (!q4_kv && !i8_set) {
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i8_tc_kernel));
-        i8_set = true;
+    static std::once_flag i4_once;
+    static std::once_flag i8_once;
+    if (q4_kv) {
+        std::call_once(i4_once, [] {
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<false, true>));
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<false, false>));
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<true, true>));
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i4_tc_kernel<true, false>));
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<false, true>));
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<false, false>));
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<true, true>));
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_dense_splitkv_2tok_i4_tc_kernel<true, false>));
+        });
+    } else {
+        std::call_once(i8_once, [] {
+            qsa_set_max_smem(reinterpret_cast<const void*>(qsa_sparse_splitkv_i8_tc_kernel));
+        });
     }
 }
 
