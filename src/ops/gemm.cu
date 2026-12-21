@@ -5,6 +5,7 @@
 // Targets: sm_61/sm_75/sm_86/sm_89/sm_120a (FP8-TC on cc>=8.9 with BF16/FP32 fallbacks on older GPUs).
 
 #include "gemm_internal.cuh"
+#include "gemv_common.cuh"
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
@@ -29,22 +30,7 @@ __device__ __forceinline__ float2 fp8x2_to_f32x2(uint16_t pair) {
 #endif
 }
 
-__device__ __forceinline__ float2 fp4x2_to_f32x2(uint8_t byte) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
-    const uint32_t u = static_cast<uint32_t>(byte);
-    const uint32_t lo = u & 0xFu;
-    const uint32_t hi = (u >> 4) & 0xFu;
-    const uint32_t e0 = (lo >> 1) & 3u, m0 = lo & 1u;
-    const uint32_t e1 = (hi >> 1) & 3u, m1 = hi & 1u;
-    const uint32_t exp0 = e0 ? (126u + e0) : (m0 ? 126u : 0u);
-    const uint32_t exp1 = e1 ? (126u + e1) : (m1 ? 126u : 0u);
-    const uint32_t bits0 = ((lo & 8u) << 28) | (exp0 << 23) | (e0 ? (m0 << 22) : 0u);
-    const uint32_t bits1 = ((hi & 8u) << 28) | (exp1 << 23) | (e1 ? (m1 << 22) : 0u);
-    return make_float2(__uint_as_float(bits0), __uint_as_float(bits1));
-#else
-    return __half22float2(__half2(fp4x2_e2m1_to_halfraw2(byte)));
-#endif
-}
+using detail::fp4x2_to_f32x2;
 
 // Fast vectorized NVFP4 (group=16 FP8 scales + per-row scale) -> BF16 dequantizer for cuBLAS prefill.
 __global__ void dequant_nvfp4_to_bf16_kernel(const uint8_t* __restrict__ src_data,
@@ -1265,19 +1251,7 @@ bool prefill_fp8_tc_enabled() {
     if (const char* env_v = std::getenv("EXTENSA_PREFILL_FP8_TC"); env_v && env_v[0] != '\0') {
         if (std::atoi(env_v) == 0) return false;
     }
-    static int s_has_fp8_tc = -1;
-    if (s_has_fp8_tc < 0) {
-        int dev = 0;
-        int major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            s_has_fp8_tc = (major > 8 || (major == 8 && minor >= 9)) ? 1 : 0;
-        } else {
-            s_has_fp8_tc = 0;
-        }
-    }
-    return s_has_fp8_tc == 1;
+    return detail::current_device_cc() >= 89;
 }
 
 BlasContext::~BlasContext() { release(); }
@@ -1301,14 +1275,9 @@ bool BlasContext::init(void* stream, std::string& err) {
     (void) cublasSetWorkspace(h, nullptr, 0);
     handle_ = static_cast<void*>(h);
 
-    int dev = 0, major = 0, minor = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-        cc_ = major * 10 + minor;
-        is_sm61_ = (major < 7);
-        is_sm75_ = (cc_ >= 70 && cc_ < 80);
-    }
+    cc_ = detail::current_device_cc();
+    is_sm61_ = cc_ > 0 && cc_ < 70;
+    is_sm75_ = cc_ >= 70 && cc_ < 80;
     // sm_61: eagerly allocate the dp4a x-quantization slab BEFORE any CUDA graph capture
     // (draft graphs would otherwise hit cudaMalloc-inside-capture failures).
     if (is_sm61_ && !ensure_sm61_q8_scratch(err)) {
@@ -1379,6 +1348,7 @@ bool BlasContext::ensure_sm75_ws(void*& ws_ptr, uint64_t& ws_cap, std::string& e
 }
 
 void BlasContext::release() {
+    if (is_sm61_) release_sm61_q8_scratch();
     if (nvfp4_fp8_cache_dev_) {
         cudaFree(nvfp4_fp8_cache_dev_);
         nvfp4_fp8_cache_dev_ = nullptr;

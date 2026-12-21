@@ -1984,17 +1984,7 @@ namespace {
 std::atomic<int> g_moe_stream8_override{-1};
 
 bool is_blackwell_gpu_cached() {
-    static int s_is_blackwell = -1;
-    if (s_is_blackwell < 0) {
-        int dev = 0;
-        cudaDeviceProp prop{};
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            s_is_blackwell = (prop.major >= 10) ? 1 : 0;
-        } else {
-            s_is_blackwell = 0;
-        }
-    }
-    return s_is_blackwell == 1;
+    return detail::current_device_cc() >= 100;
 }
 }  // namespace
 

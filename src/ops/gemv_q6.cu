@@ -10,7 +10,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <mutex>
 
 namespace extensa::ops {
 using namespace detail;
@@ -1024,24 +1023,6 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
 
 std::atomic<int> g_q6_fuse_inputs_override{-1};
 std::atomic<int> g_pdl_v2_override{-1};
-
-int current_device_cc() {
-    static std::mutex mu;
-    static int cached_dev = -1;
-    static int cached_cc = 0;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
-    std::lock_guard<std::mutex> lk(mu);
-    if (dev == cached_dev && cached_cc > 0) return cached_cc;
-    int major = 0, minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-        return 0;
-    }
-    cached_dev = dev;
-    cached_cc = major * 10 + minor;
-    return cached_cc;
-}
 
 }  // namespace
 

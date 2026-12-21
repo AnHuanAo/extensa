@@ -725,7 +725,7 @@ using ::extensa::ops::detail::f32_to_f16_scalar_rn;
 EXTENSA_FORCEINLINE void store_f32_to_f16_slice(const float* EXTENSA_RESTRICT src,
                                                 uint16_t* EXTENSA_RESTRICT dst,
                                                 uint32_t n) {
-#ifdef __F16C__
+#if defined(__F16C__) || (defined(_MSC_VER) && defined(__AVX2__))
     const __m256 kLo = _mm256_set1_ps(-65504.0f);
     const __m256 kHi = _mm256_set1_ps(65504.0f);
     uint32_t i = 0u;

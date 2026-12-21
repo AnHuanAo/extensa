@@ -10,6 +10,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +19,27 @@
 
 namespace extensa::ops {
 namespace detail {
+
+// Each slot publishes just one immutable capability. Concurrent misses may
+// repeat the query, and failed queries leave the slot available for retry.
+inline int current_device_cc() {
+    constexpr int kCachedDevices = 16;
+    static std::atomic<int> cache[kCachedDevices]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return 0;
+    if (dev < kCachedDevices) {
+        const int cc = cache[dev].load(std::memory_order_relaxed);
+        if (cc != 0) return cc;
+    }
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return 0;
+    }
+    const int cc = major * 10 + minor;
+    if (dev < kCachedDevices) cache[dev].store(cc, std::memory_order_relaxed);
+    return cc;
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll

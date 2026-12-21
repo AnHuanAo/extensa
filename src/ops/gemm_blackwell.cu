@@ -5,6 +5,7 @@
 // Targets: sm_120a default-ON (CUDA>=13.4 for L2 discard; safe no-op/arch guards on older GPUs).
 
 #include "gemm_internal.cuh"
+#include "gemv_common.cuh"
 
 namespace extensa::ops {
 using gemm_internal::warp_max_f32;
@@ -114,18 +115,7 @@ bool prefill_l2_discard_enabled() {
 #if !defined(CUDART_VERSION) || CUDART_VERSION < 13040
     return false;
 #else
-    static int s_is_sm120 = -1;
-    if (s_is_sm120 < 0) {
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            s_is_sm120 = (major >= 12) ? 1 : 0;
-        } else {
-            s_is_sm120 = 0;
-        }
-    }
-    return s_is_sm120 == 1;
+    return detail::current_device_cc() >= 120;
 #endif
 }
 
@@ -1130,21 +1120,6 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
 #endif
 }
 
-int query_device_cc() {
-    static int s_cc = -1;
-    if (s_cc < 0) {
-        int dev = 0, major = 0, minor = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-            s_cc = major * 10 + minor;
-        } else {
-            s_cc = 0;
-        }
-    }
-    return s_cc;
-}
-
 }  // namespace
 
 bool prefill_moe_opt_enabled() {
@@ -1153,9 +1128,9 @@ bool prefill_moe_opt_enabled() {
 #else
     if (const char* env_v = std::getenv("EXTENSA_PREFILL_MOE_OPT"); env_v && env_v[0] != '\0') {
         if (std::atoi(env_v) == 0) return false;
-        return query_device_cc() >= 100;
+        return detail::current_device_cc() >= 100;
     }
-    return query_device_cc() >= 120;  // Default ON on Blackwell sm_120a!
+    return detail::current_device_cc() >= 120;  // Default ON on Blackwell sm_120a!
 #endif
 }
 
@@ -1312,7 +1287,7 @@ bool gemm_fp8_qmma_sf_dense(const uint8_t* w_fp8_dev,
                             void* stream,
                             std::string& err) {
     if (batch == 0u || rows == 0u || cols == 0u) return true;
-    if ((cols & 63u) != 0u || query_device_cc() < 89) {
+    if ((cols & 63u) != 0u || detail::current_device_cc() < 89) {
         err = "gemm_fp8_qmma_sf_dense requires cols % 64 == 0 on sm_89+";
         return false;
     }

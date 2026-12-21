@@ -435,6 +435,7 @@ bool fp4_i8_lut_sm61_check(int32_t* host_out32, void* stream, std::string& err);
 // cudaDeviceReset succeeds (--idle-sleep) so bookkeeping stays intact if teardown fails and no
 // CUDA call runs against a destroyed context after success.
 bool ensure_sm61_q8_scratch(std::string& err);
+void release_sm61_q8_scratch();
 void reset_sm61_q8_scratch_state(bool free_device_mem = false);
 
 }  // namespace extensa::ops

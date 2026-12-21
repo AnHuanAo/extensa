@@ -1,5 +1,6 @@
 #include "gemv_common.cuh"
 
+#include <mutex>
 #include <type_traits>
 
 namespace extensa::ops {
@@ -8,19 +9,47 @@ using namespace detail;
 
 namespace {
 
+__device__ __forceinline__ void unpack_fp4x16(uint2 u, float (&wv)[16]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t word = i < 4 ? u.x : u.y;
+        const float2 pair = fp4x2_to_f32x2(static_cast<uint8_t>(word >> (8 * (i & 3))));
+        wv[2 * i] = pair.x;
+        wv[2 * i + 1] = pair.y;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // sm_61 INT8 scratch slab: sized for B=8 x cols=10240 (160 KiB).
 //   [0   ..  96 KiB): x_q8    (8 * 10240 = 80 KiB)
 //   [96  .. 128 KiB): x_sum16 (8 * 640  int32 = 20 KiB)
 //   [128 .. 160 KiB): x_sc32  (8 * 320  f32  = 10 KiB)
 // Eagerly allocated at BlasContext::init (never inside CUDA graph capture) and
-// cleared only after cudaDeviceReset succeeds (--idle-sleep) via reset_sm61_q8_scratch_state(false).
+// freed at BlasContext::release after graph users have stopped.
 // ---------------------------------------------------------------------------
 static constexpr uint32_t kSm61Q8MaxCols = 10240u;
+std::mutex g_sm61_q8_mutex;
 static uint8_t* g_sm61_q8_scratch_base = nullptr;
 
-static bool sm61_q8_scratch(uint8_t*& x_q8, int32_t*& x_sum16, float*& x_sc32, std::string& err) {
-    if (g_sm61_q8_scratch_base == nullptr && !ensure_sm61_q8_scratch(err)) return false;
+bool ensure_sm61_q8_scratch_locked(std::string& err) {
+    if (g_sm61_q8_scratch_base != nullptr) return true;
+    const cudaError_t ce = cudaMalloc(&g_sm61_q8_scratch_base, 160ull * 1024ull);
+    if (ce != cudaSuccess) {
+        g_sm61_q8_scratch_base = nullptr;
+        err = std::string("sm61 q8 scratch alloc: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+// Keep the slab alive through both launch submissions. Leave fallback paths unlocked.
+bool sm61_q8_scratch(std::unique_lock<std::mutex>& lock, uint8_t*& x_q8,
+                     int32_t*& x_sum16, float*& x_sc32, std::string& err) {
+    lock = std::unique_lock<std::mutex>(g_sm61_q8_mutex);
+    if (!ensure_sm61_q8_scratch_locked(err)) {
+        lock.unlock();
+        return false;
+    }
     x_q8 = g_sm61_q8_scratch_base;
     x_sum16 = reinterpret_cast<int32_t*>(g_sm61_q8_scratch_base + (96ull << 10));
     x_sc32 = reinterpret_cast<float*>(g_sm61_q8_scratch_base + (128ull << 10));
@@ -598,16 +627,8 @@ nvfp4_grouped_gate_up_f16_sm61_kernel(const uint8_t* const* __restrict__ unique_
                 {
                     const uint2 u = reinterpret_cast<const uint2*>(g_w_row)[kg];
                     const float gsc = ue4m3_to_f32_fast(g_s_row[kg] & 0x7Fu);
-                    const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x & 0xFFu));
-                    const float2 p1 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 8) & 0xFFu));
-                    const float2 p2 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 16) & 0xFFu));
-                    const float2 p3 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x >> 24));
-                    const float2 p4 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y & 0xFFu));
-                    const float2 p5 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 8) & 0xFFu));
-                    const float2 p6 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 16) & 0xFFu));
-                    const float2 p7 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y >> 24));
-                    const float wv[16] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                                          p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+                    float wv[16];
+                    unpack_fp4x16(u, wv);
                     for (uint32_t t = 0; t < tc; ++t) {
                         float dot = 0.0f;
 #pragma unroll
@@ -618,16 +639,8 @@ nvfp4_grouped_gate_up_f16_sm61_kernel(const uint8_t* const* __restrict__ unique_
                 {
                     const uint2 u = reinterpret_cast<const uint2*>(u_w_row)[kg];
                     const float usc = ue4m3_to_f32_fast(u_s_row[kg] & 0x7Fu);
-                    const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x & 0xFFu));
-                    const float2 p1 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 8) & 0xFFu));
-                    const float2 p2 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 16) & 0xFFu));
-                    const float2 p3 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x >> 24));
-                    const float2 p4 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y & 0xFFu));
-                    const float2 p5 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 8) & 0xFFu));
-                    const float2 p6 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 16) & 0xFFu));
-                    const float2 p7 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y >> 24));
-                    const float wv[16] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                                          p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+                    float wv[16];
+                    unpack_fp4x16(u, wv);
                     for (uint32_t t = 0; t < tc; ++t) {
                         float dot = 0.0f;
 #pragma unroll
@@ -760,16 +773,8 @@ nvfp4_grouped_down_accum_f16_sm61_kernel(const uint8_t* const* __restrict__ uniq
                 if (ok0) {
                     const uint2 u = reinterpret_cast<const uint2*>(w0_row)[kg];
                     const float gsc = ue4m3_to_f32_fast(s0_row[kg] & 0x7Fu);
-                    const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x & 0xFFu));
-                    const float2 p1 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 8) & 0xFFu));
-                    const float2 p2 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 16) & 0xFFu));
-                    const float2 p3 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x >> 24));
-                    const float2 p4 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y & 0xFFu));
-                    const float2 p5 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 8) & 0xFFu));
-                    const float2 p6 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 16) & 0xFFu));
-                    const float2 p7 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y >> 24));
-                    const float wv[16] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                                          p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+                    float wv[16];
+                    unpack_fp4x16(u, wv);
                     for (uint32_t t = 0; t < tc; ++t) {
                         float dot = 0.0f;
 #pragma unroll
@@ -780,16 +785,8 @@ nvfp4_grouped_down_accum_f16_sm61_kernel(const uint8_t* const* __restrict__ uniq
                 if (ok1) {
                     const uint2 u = reinterpret_cast<const uint2*>(w1_row)[kg];
                     const float gsc = ue4m3_to_f32_fast(s1_row[kg] & 0x7Fu);
-                    const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x & 0xFFu));
-                    const float2 p1 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 8) & 0xFFu));
-                    const float2 p2 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 16) & 0xFFu));
-                    const float2 p3 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x >> 24));
-                    const float2 p4 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y & 0xFFu));
-                    const float2 p5 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 8) & 0xFFu));
-                    const float2 p6 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 16) & 0xFFu));
-                    const float2 p7 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y >> 24));
-                    const float wv[16] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                                          p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+                    float wv[16];
+                    unpack_fp4x16(u, wv);
                     for (uint32_t t = 0; t < tc; ++t) {
                         float dot = 0.0f;
 #pragma unroll
@@ -2017,16 +2014,8 @@ gemv_nvfp4_sm61_batch_kernel(const uint8_t* __restrict__ w_data,
             const uint32_t kg = g0 + lane;
             const uint2 u = w_row[kg];
             const float gsc = ue4m3_to_f32_fast(s_row[kg] & 0x7Fu);
-            const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x & 0xFFu));
-            const float2 p1 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 8) & 0xFFu));
-            const float2 p2 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 16) & 0xFFu));
-            const float2 p3 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x >> 24));
-            const float2 p4 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y & 0xFFu));
-            const float2 p5 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 8) & 0xFFu));
-            const float2 p6 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 16) & 0xFFu));
-            const float2 p7 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y >> 24));
-            const float wv[16] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                                  p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+            float wv[16];
+            unpack_fp4x16(u, wv);
             for (uint32_t b = 0; b < batch; ++b) {
                 float dot = 0.0f;
 #pragma unroll
@@ -2117,16 +2106,8 @@ gemv_nvfp4_sm61_gate_up_swiglu_kernel(const uint8_t* __restrict__ g_data,
             {
                 const uint2 u = gw_row[kg];
                 const float gsc = ue4m3_to_f32_fast(gs_row[kg] & 0x7Fu);
-                const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x & 0xFFu));
-                const float2 p1 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 8) & 0xFFu));
-                const float2 p2 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 16) & 0xFFu));
-                const float2 p3 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x >> 24));
-                const float2 p4 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y & 0xFFu));
-                const float2 p5 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 8) & 0xFFu));
-                const float2 p6 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 16) & 0xFFu));
-                const float2 p7 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y >> 24));
-                const float wv[16] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                                      p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+                float wv[16];
+                unpack_fp4x16(u, wv);
 #pragma unroll
                 for (int b = 0; b < B; ++b) {
                     float dot = 0.0f;
@@ -2138,16 +2119,8 @@ gemv_nvfp4_sm61_gate_up_swiglu_kernel(const uint8_t* __restrict__ g_data,
             {
                 const uint2 u = uw_row[kg];
                 const float usc = ue4m3_to_f32_fast(us_row[kg] & 0x7Fu);
-                const float2 p0 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x & 0xFFu));
-                const float2 p1 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 8) & 0xFFu));
-                const float2 p2 = fp4x2_to_f32x2(static_cast<uint8_t>((u.x >> 16) & 0xFFu));
-                const float2 p3 = fp4x2_to_f32x2(static_cast<uint8_t>(u.x >> 24));
-                const float2 p4 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y & 0xFFu));
-                const float2 p5 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 8) & 0xFFu));
-                const float2 p6 = fp4x2_to_f32x2(static_cast<uint8_t>((u.y >> 16) & 0xFFu));
-                const float2 p7 = fp4x2_to_f32x2(static_cast<uint8_t>(u.y >> 24));
-                const float wv[16] = {p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y,
-                                      p4.x, p4.y, p5.x, p5.y, p6.x, p6.y, p7.x, p7.y};
+                float wv[16];
+                unpack_fp4x16(u, wv);
 #pragma unroll
                 for (int b = 0; b < B; ++b) {
                     float dot = 0.0f;
@@ -2561,26 +2534,21 @@ hc_down_q6_sm61_kernel(const uint8_t* __restrict__ blocks,
 
 bool ensure_sm61_q8_scratch(std::string& err) {
     if (!detail::sm61_device()) return true;
-    if (g_sm61_q8_scratch_base != nullptr) return true;
-    const cudaError_t ce = cudaMalloc(&g_sm61_q8_scratch_base, 160ull * 1024ull);
-    if (ce != cudaSuccess) {
+    std::lock_guard<std::mutex> lock(g_sm61_q8_mutex);
+    return ensure_sm61_q8_scratch_locked(err);
+}
+
+void release_sm61_q8_scratch() {
+    std::lock_guard<std::mutex> lock(g_sm61_q8_mutex);
+    if (!g_sm61_q8_scratch_base) return;
+    if (cudaFree(g_sm61_q8_scratch_base) == cudaSuccess) {
         g_sm61_q8_scratch_base = nullptr;
-        err = std::string("sm61 q8 scratch alloc: ") + cudaGetErrorString(ce);
-        return false;
     }
-    return true;
 }
 
 void reset_sm61_q8_scratch_state(bool free_device_mem) {
-    if (free_device_mem) {
-        if (g_sm61_q8_scratch_base != nullptr) {
-            const cudaError_t fe = cudaFree(g_sm61_q8_scratch_base);
-            (void) cudaGetLastError();
-            if (fe != cudaSuccess) return;
-            g_sm61_q8_scratch_base = nullptr;
-        }
-        return;
-    }
+    if (free_device_mem) return release_sm61_q8_scratch();
+    std::lock_guard<std::mutex> lock(g_sm61_q8_mutex);
     g_sm61_q8_scratch_base = nullptr;
 }
 
@@ -2715,15 +2683,8 @@ bool nvfp4_experts_batch_grouped_q8(const uint8_t* const* unique_slots_dev,
 namespace detail {
 
 bool sm61_device() {
-    static const bool is_sm61 = [] {
-        int dev = 0;
-        cudaDeviceProp p{};
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
-            return false;
-        }
-        return p.major < 7;
-    }();
-    return is_sm61;
+    const int cc = current_device_cc();
+    return cc > 0 && cc < 70;
 }
 
 bool hc_read_fused_fp8_batch_sm61(const Fp8Matrix& down,
@@ -2962,9 +2923,10 @@ bool gemv_nvfp4_batch_sm61(const Nvfp4Matrix& w,
         uint8_t* xq8 = nullptr;
         int32_t* xsum16 = nullptr;
         float* xsc32 = nullptr;
+        std::unique_lock<std::mutex> scratch_lock;
         std::string scratch_err;
         if ((w.cols & 31u) == 0u && w.cols <= kSm61Q8MaxCols &&
-            sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
+            sm61_q8_scratch(scratch_lock, xq8, xsum16, xsc32, scratch_err)) {
             quantize_mixed_q8_per32_sm61_kernel<<<dim3(w.cols >> 5, b), 32u, 0, cs>>>(
                 xb, xq8, xsc32, w.cols);
             const uint32_t grid = (w.rows + 3u) / 4u;
@@ -3019,9 +2981,10 @@ bool gemv_nvfp4_gate_up_swiglu_batch_sm61(const Nvfp4Matrix& gate_w,
         uint8_t* xq8 = nullptr;
         int32_t* xsum16 = nullptr;
         float* xsc32 = nullptr;
+        std::unique_lock<std::mutex> scratch_lock;
         std::string scratch_err;
         if ((gate_w.cols & 31u) == 0u && gate_w.cols <= kSm61Q8MaxCols &&
-            sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
+            sm61_q8_scratch(scratch_lock, xq8, xsum16, xsc32, scratch_err)) {
             quantize_mixed_q8_per32_sm61_kernel<<<dim3(gate_w.cols >> 5, b), 32u, 0, cs>>>(
                 xb, xq8, xsc32, gate_w.cols);
             const uint32_t grid_dp4a = (gate_w.rows + 3u) / 4u;
@@ -3089,8 +3052,9 @@ bool gemv_q6_batch_sm61(const Q6Matrix& w,
             uint8_t* xq8 = nullptr;
             int32_t* xsum16 = nullptr;
             float* xsc32 = nullptr;
+            std::unique_lock<std::mutex> scratch_lock;
             std::string scratch_err;
-            if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
+            if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(scratch_lock, xq8, xsum16, xsc32, scratch_err)) {
                 quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, b), 32u, 0, cs>>>(xb, xq8, xsum16, xsc32, w.cols);
                 const cudaError_t qe = cudaGetLastError();
                 if (qe != cudaSuccess) {
@@ -3164,8 +3128,9 @@ bool gemv_q6_gather_batch_sm61(const Q6Matrix& w,
         uint8_t* xq8 = nullptr;
         int32_t* xsum16 = nullptr;
         float* xsc32 = nullptr;
+        std::unique_lock<std::mutex> scratch_lock;
         std::string scratch_err;
-        if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
+        if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(scratch_lock, xq8, xsum16, xsc32, scratch_err)) {
             quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, b), 32u, 0, cs>>>(xb, xq8, xsum16, xsc32, w.cols);
             const cudaError_t qe = cudaGetLastError();
             if (qe != cudaSuccess) {
@@ -3212,8 +3177,9 @@ bool gemv_q6_lmhead_argmax_tile16_sm61(const Q6Matrix& w,
     uint8_t* xq8 = nullptr;
     int32_t* xsum16 = nullptr;
     float* xsc32 = nullptr;
+    std::unique_lock<std::mutex> scratch_lock;
     std::string scratch_err;
-    if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
+    if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(scratch_lock, xq8, xsum16, xsc32, scratch_err)) {
         quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, batch), 32u, 0, cs>>>(
             x_dev, xq8, xsum16, xsc32, w.cols);
         const cudaError_t qe = cudaGetLastError();
@@ -3259,8 +3225,9 @@ bool gemv_q6_lmhead_topk_persistent_sm61(const Q6Matrix& w,
     uint8_t* xq8 = nullptr;
     int32_t* xsum16 = nullptr;
     float* xsc32 = nullptr;
+    std::unique_lock<std::mutex> scratch_lock;
     std::string scratch_err;
-    if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
+    if (w.cols <= kSm61Q8MaxCols && sm61_q8_scratch(scratch_lock, xq8, xsum16, xsc32, scratch_err)) {
         quantize_x_q8_sm61_kernel<<<dim3(w.cols >> 5, batch), 32u, 0, cs>>>(
             x_dev, xq8, xsum16, xsc32, w.cols);
         const cudaError_t qe = cudaGetLastError();
@@ -3295,8 +3262,9 @@ bool hc_read_fused_q6_fp8_batch_sm61(const Q6Matrix& down,
     uint8_t* xq8 = nullptr;
     int32_t* xsum16 = nullptr;
     float* xsc32 = nullptr;
+    std::unique_lock<std::mutex> scratch_lock;
     std::string scratch_err;
-    if (sm61_q8_scratch(xq8, xsum16, xsc32, scratch_err)) {
+    if (sm61_q8_scratch(scratch_lock, xq8, xsum16, xsc32, scratch_err)) {
         quantize_x_q8_sm61_kernel<<<dim3(down.cols >> 5, batch), 32u, 0, cs>>>(
             xn_dev, xq8, xsum16, xsc32, down.cols);
         const cudaError_t qe = cudaGetLastError();

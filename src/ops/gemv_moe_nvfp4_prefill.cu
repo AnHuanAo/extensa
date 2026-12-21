@@ -2367,17 +2367,7 @@ bool prefill_fp4_tc_enabled() {
     if (const char* env_v = std::getenv("EXTENSA_PREFILL_FP4_TC"); env_v && env_v[0] != '\0') {
         if (std::atoi(env_v) == 0) return false;
     }
-    static int s_is_blackwell = -1;
-    if (s_is_blackwell < 0) {
-        int dev = 0;
-        cudaDeviceProp prop{};
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            s_is_blackwell = (prop.major >= 10) ? 1 : 0;
-        } else {
-            s_is_blackwell = 0;
-        }
-    }
-    return s_is_blackwell == 1;
+    return detail::current_device_cc() >= 100;
 #endif
 }
 
