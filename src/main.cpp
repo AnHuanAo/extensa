@@ -103,7 +103,7 @@ std::string compiled_models_list() {
     return s.empty() ? "(none)" : s;
 }
 
-constexpr const char* kExtensaVersion = "0.8.0";
+constexpr const char* kExtensaVersion = "0.8.1";
 
 void print_usage() {
     const std::string mods = compiled_models_list();

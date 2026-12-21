@@ -9,6 +9,23 @@ This file holds the chronological milestone log and the detailed architecture no
 - "Bit-exact" or "`0.00e+00`" means zero measured divergence from the path it replaces. Only such claims use that wording.
 - Earlier versions of the README quoted `12–16×`, `~165×` and `~189×` speedups over `llama.cpp`. Those were ratios against reference figures (`10–15 tok/s` decode, `~30 tok/s` prefill for `Q4_K_XL`), not controlled same-run comparisons, and the large ratios applied only to cold prefill. They are kept below only where they are part of the historical record, with that qualification.
 
+## `v0.8.0` → `v0.8.1` — Windows/CUDA 13.1 fixes, WDDM prefill OOM recovery, and CI/hygiene
+
+Shipped changes:
+
+- **Windows & CUDA 13.1 fixes (PRs #15–#18, `@WillyTsai1006`):**
+  - Removed invalid `.noftz` PTX modifier on `red.relaxed.gpu.global.add.v2.f32` (`d38ffd4`) for CUDA 13.1 assembly.
+  - Added Windows fallback to individual async H2D copies when `PinnedArena` holds `cudaHostRegister` slabs (`f60848b`).
+  - Fixed scalar FP32→FP16 round-to-nearest-even rounding and mantissa-overflow exponent carry, plus a 190,465-case boundary test run in `--cpu-only` CI (`29a4ee4`), and enabled hardware F16C stores on MSVC `/arch:AVX2` (`cdce525`).
+  - Guarded the Linux-only `init_file_backed` mmap unit test on Windows (`ca72ecf`).
+- **Windows WDDM long-prompt prefill OOM fix (Issue #4, `@skianwang`):**
+  - Capped default Windows pinning below WDDM's ~50% RAM shared-memory quota (`total_ram / 2 - 512 MiB`, still overridable via `EXTENSA_PIN_MAX_MIB`) and unwound trailing slabs to preserve `>= 256 MiB` headroom on registration failure (`4c7f513`).
+  - Consumed `cudaErrorMemoryAllocation` inside `cuda_alloc_pinned_small()` so optional staging failures cannot poison later kernel launches (`replicate_embed`), and added an aligned pageable fallback for `h_mega_pinned_`.
+- **Tool-calling & runtime hygiene:**
+  - Repaired lone invalid JSON backslash escapes (e.g. `\d`, `\s`, `\'`) and unwrapped double-encoded JSON strings in structured tool arguments (`35e7123`).
+  - Freed Pascal `sm_61` scratch on `BlasContext::release()`, unified thread-safe per-device CUDA capability/carveout caches, culled dead `EXTENSA_*` knobs, and removed decode-loop heap allocations (`cdce525`, `5c0cf8d`, `55e5c5f`).
+  - Added CUDA 13.1 Blackwell (`sm_120a`) and `--enable-vk-igpu` compile jobs to Linux CI (`3783e27`).
+
 ## `v0.7.3` → `v0.8.0` — release receipts
 
 Measured on an 8 GB RTX 5060 Laptop (`sm_120a`, 115 W, `30 GiB` usable RAM, `--kv-mode int4 --dflash`, strict 8/8 routed experts, single-stream `c=1`).
