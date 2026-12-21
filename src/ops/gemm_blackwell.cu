@@ -1287,8 +1287,8 @@ bool gemm_fp8_qmma_sf_dense(const uint8_t* w_fp8_dev,
                             void* stream,
                             std::string& err) {
     if (batch == 0u || rows == 0u || cols == 0u) return true;
-    if ((cols & 63u) != 0u || detail::current_device_cc() < 89) {
-        err = "gemm_fp8_qmma_sf_dense requires cols % 64 == 0 on sm_89+";
+    if ((cols & 63u) != 0u || detail::current_device_cc() < 120) {
+        err = "gemm_fp8_qmma_sf_dense requires cols % 64 == 0 on Blackwell (sm_120+)";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);

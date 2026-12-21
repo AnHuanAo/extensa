@@ -287,8 +287,9 @@ inline void test_w2_moe_and_dense_prefill_bench() {
     EXTENSA_ASSERT(cuda_event_create(ev0, err));
     EXTENSA_ASSERT(cuda_event_create(ev1, err));
 
-    // 4a. Dense QMMA.SF FP8 GEMM parity + bench vs cublasLt on key prefill shapes
-    {
+    // 4a. Dense QMMA.SF FP8 GEMM parity + bench vs cublasLt on key prefill shapes (Blackwell sm_120a only;
+    // Ada sm_89 uses cublasLt in serving because raw sm_89 mma.f32.e4m3 has low-precision internal accumulation over K=8192).
+    if (prefill_moe_opt_enabled()) {
         VramArena arena;
         EXTENSA_ASSERT(arena.init(96ull << 20, err));
         uint64_t off = 0;
@@ -393,6 +394,8 @@ inline void test_w2_moe_and_dense_prefill_bench() {
                         s.name, t_lt, t_sf, t_lt / std::max(t_sf, 1e-6), rel);
         }
         EXTENSA_ASSERT(blas.set_workspace(nullptr, 0, err));
+    } else {
+        std::printf("[w2-test] dense-fp8 QMMA.SF SKIP (Blackwell sm_120a only; sm_89 uses cublasLt)\n");
     }
 
     // 4b. 1-Term Blackwell mxf4nvf4 Grouped MoE Opt vs Baseline (realistic 32-expert Zipf wave, <120 MiB VRAM!)
