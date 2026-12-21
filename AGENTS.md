@@ -3,13 +3,13 @@
 ## Principles
 - **Zero Python at runtime:** Single native C++20 + CUDA binary built via `python3 configure.py && ninja`.
 - **Raw safetensors first:** Never require proprietary repacking; load Hugging Face safetensors directly (with optional on-load FP8 dense packing for 8 GB VRAM).
-- **Compile-time model specialization:** Keep `core/` and `ops/` model-agnostic via C++20 templates instantiated per model shape (`--models=qwen4_moe`). Never pay virtual dispatch inside the token loop.
+- **Qwen4-MoE-first, compile-time model selection:** `qwen4_moe` is the primary target and `inkling2_mini` the portability target. `--models=...` selects model sources and defines at configure time; there is no virtual dispatch inside the token loop.
 - **TigerStyle discipline:** Release-active invariants (`EXTENSA_ASSERT`), explicit memory arenas, zero hidden allocations in hot paths.
 
 ## Build & Test
 - Configure: `python3 configure.py --models=qwen4_moe` (auto-detects CUDA and GPU architecture `sm_61`–`sm_120a`, or pass `--cuda-arch=89 --portable`).
 - Build: `ninja` (produces `./build/extensa` and `./build/extensa-test`).
-- Experimental backends are opt-in at configure time and OFF by default: `--enable-npu-vision` (Intel NPU vision via OpenVINO C API, `vision_npu.cpp`) and `--enable-vk-igpu` (Vulkan iGPU NVFP4 MoE co-processor, `vk_igpu_nvfp4.cpp`). Neither has CI hardware coverage.
+- Experimental backends are opt-in at configure time and OFF by default: `--enable-npu-vision` (Intel NPU vision via OpenVINO C API, `vision_npu.cpp`) and `--enable-vk-igpu` (Vulkan iGPU NVFP4 MoE co-processor, `vk_igpu_nvfp4.cpp`). Vulkan iGPU has Linux CI compile coverage; neither backend has CI hardware coverage.
 - Unit tests: `./build/extensa-test` (CPU-only subset: `./build/extensa-test --cpu-only`). Test temp paths are isolated per PID, so `--cpu-only` is safe to run concurrently across worktrees.
 - Real-model sanity checks (requires GPU + local `Qwen4-35B-A3B-NVFP4` directory):
   - `./build/extensa inspect <model_dir>`
@@ -22,9 +22,9 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | Path | Owns |
 |---|---|
 | `src/main.cpp` | CLI entry: `inspect`, `tokenize`, `load-test`, `generate`, `dump-logits`, `serve`, `setup`, `--help`, `--version` |
-| `src/core/` | Model-agnostic runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
+| `src/core/` | Shared runtime: safetensors loader, device memory arenas (`memory.cu`), expert store (RAM/mmap), `io_uring`/IOCP NVMe reads, radix prefix cache, JSON |
 | `src/core/agent_setup.cpp`, `include/extensa/core/agent_setup.hpp` | Zero-dependency `extensa setup` CLI helper (`pi`, `omp`, `claude-code`, `codex`, `opencode`; dry-run, atomic `0600` apply, conflict guard, check, uninstall) |
-| `src/ops/` | Model-agnostic kernels and CPU compute, grouped below |
+| `src/ops/` | Shared CUDA/CPU compute plus Qwen4-specific kernels, grouped below |
 | `src/ops/gemv_q6.cu` | Q6 decode GEMV: single/batch-8 tensor-core GEMVs, gather, fused GDN/QSA input projections, `hc` down/up Q6 paths |
 | `src/ops/gemv_q6_lmhead.cu` | Q6 `lm_head`: argmax/top-k, bit-plane repack and registry, screened `lm_head` |
 | `src/ops/gemv_moe_nvfp4_decode.cu` | NVFP4 MoE expert GEMVs for decode (small token counts) |

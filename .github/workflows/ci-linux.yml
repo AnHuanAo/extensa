@@ -15,12 +15,29 @@ jobs:
         include:
           - name: gcc-release
             cxx: g++
+            cuda: '12.8.0'
+            cuda_arch: "89"
             extra_flags: ""
             env_asan: ""
           - name: gcc-asan-ubsan
             cxx: g++
+            cuda: '12.8.0'
+            cuda_arch: "89"
             extra_flags: "--asan --ubsan"
             env_asan: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+          - name: gcc-cuda13-sm120a
+            cxx: g++
+            cuda: '13.1.0'
+            cuda_arch: "120a"
+            extra_flags: ""
+            env_asan: ""
+          # Runtime Vulkan loading and embedded SPIR-V mean this compile check needs no Vulkan SDK.
+          - name: gcc-vk-igpu
+            cxx: g++
+            cuda: '12.8.0'
+            cuda_arch: "89"
+            extra_flags: "--enable-vk-igpu"
+            env_asan: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -29,17 +46,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build liburing-dev libpcre2-dev
 
-      - name: Install CUDA Toolkit
+      - name: Install CUDA Toolkit (${{ matrix.cuda }})
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: '12.8.0'
+          cuda: ${{ matrix.cuda }}
           method: 'network'
+          # Verified package names for CUDA 12.8, 13.0, and 13.1 on Ubuntu 24.04.
           sub-packages: '["nvcc", "cudart-dev", "cccl"]'
           non-cuda-sub-packages: '["libcublas-dev"]'
+          log-file-suffix: '${{ matrix.name }}.txt'
 
       - name: Configure Ninja build (${{ matrix.name }})
         run: |
-          python3 configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=89 --portable --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
+          python3 configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=${{ matrix.cuda_arch }} --portable --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
 
       - name: Build extensa and extensa-test
         run: |

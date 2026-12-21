@@ -105,7 +105,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 **Verification & honest scope:**
 - **Reproducible tools:** Run [`tools/bench_suite.py`](tools/bench_suite.py) for end-to-end chat + 10.4K timings, [`tools/bench_ab.py`](tools/bench_ab.py) for interleaved `A/B/B/A` comparisons, and [`tools/eval_kld.py`](tools/eval_kld.py) against a raw BF16 dense gold reference (`EXTENSA_DENSE_BF16=1`).
-- **Single-machine disclosure:** CI builds CUDA and runs CPU/loopback tests on Linux (including ASan/UBSan) and Windows (3 MSVC configs), with no GPU CI runner yet — all GPU figures come from one laptop.
+- **Single-machine disclosure:** CI compiles Linux CUDA 12.8 `sm_89` and CUDA 13.1 `sm_120a` (plus the experimental Vulkan iGPU path), and runs CPU/loopback tests on Linux (including ASan/UBSan) and Windows (3 MSVC configs). There is no GPU CI runner yet — all GPU figures come from one laptop.
 
 ## How It Works
 
@@ -166,7 +166,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 - Runtime tuning: `EXTENSA_CPU_THREADS`, `EXTENSA_DENSE_BF16=1` (gold KLD reference), `EXTENSA_VRAM_HEADROOM_MIB`, `EXTENSA_MAX_VRAM_SLOTS`, `EXTENSA_KV_NVME_SPILL`, `EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager`, `EXTENSA_IOURING_WORKERS`.
 - **Experimental backends (OFF by default, opt-in at configure time, no CI hardware coverage):**
   - Intel NPU Vision (`configure.py --enable-npu-vision`, `EXTENSA_NPU_VISION=1`): runs Qwen4 ViT via runtime-loaded `libopenvino_c.so` with `0 MiB` VRAM.
-  - Vulkan iGPU MoE (`configure.py --enable-vk-igpu`, `EXTENSA_IGPU=1`): offloads a fraction of CPU MoE misses to an integrated GPU (`subgroupSize=32`).
+  - Vulkan iGPU MoE (`configure.py --enable-vk-igpu`, `EXTENSA_IGPU=1`): offloads a fraction of CPU MoE misses to an integrated GPU (`subgroupSize=32`); CI compile coverage only.
 
 </details>
 

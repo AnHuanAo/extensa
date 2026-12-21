@@ -14,6 +14,7 @@
 ## Install & Build
 - Prebuilt Linux binaries: https://github.com/dialectmaterial/extensa/releases/latest
 - From source (Linux needs `ninja`, `liburing`, `pcre2`, CUDA): `python3 configure.py --models=qwen4_moe && ninja`
+- Models: `qwen4_moe` is primary, `inkling2_mini` is the portability target; `--models=...` selects sources at configure time, with no virtual dispatch in the token loop.
 - CLI probe: `./build/extensa --help` and `./build/extensa --version` (both exit 0)
 
 ## Serve & Connect Coding Agents
@@ -32,5 +33,6 @@
 
 ## Verification & Documentation
 - Unit tests: `./build/extensa-test` (`--cpu-only` for GPU-less CI)
+- CI: Linux CUDA 12.8 `sm_89`, CUDA 13.1 `sm_120a`, ASan/UBSan, and Vulkan iGPU compile coverage; 3 Windows MSVC configs. No GPU CI runner.
 - Benchmarks & KLD: `tools/bench_suite.py`, `tools/bench_ab.py`, `tools/eval_kld.py`, `tools/suites/chat_6prompt.json`
 - Docs: `README.md`, `AGENTS.md`, `docs/HISTORY.md`, `docs/SM61_DP4A_REPORT.md`, `LICENSE` (Apache-2.0)
