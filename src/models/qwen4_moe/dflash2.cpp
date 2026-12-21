@@ -1383,8 +1383,6 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     const uint32_t eff_k_clamped = std::min<uint32_t>(
         std::max<uint32_t>(target_top_k > 0u ? target_top_k : k_cand, 1u), k_cand);
     const uint32_t eff_k_p0_clamped = eff_k_clamped;
-    const char* env_dtm = std::getenv("EXTENSA_DRAFT_T_MULT");
-    (void) env_dtm;
     const bool slot_shaping_active = false;
     const float online_alpha = 0.0f;
     const bool tree_mode = (stochastic && gpu_sel_active);

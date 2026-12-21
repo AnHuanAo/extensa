@@ -85,11 +85,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     }
 
     // Layerwise PCIe streaming GPU prefill for prompts >= 96 tokens (1,000-2,500+ tok/s vs ~220 tok/s!)
-    uint32_t gpu_prefill_min = 96u;
-    if (const char* env_m = std::getenv("EXTENSA_GPU_PREFILL_MIN")) {
-        const int v = std::atoi(env_m);
-        gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
-    }
+    constexpr uint32_t gpu_prefill_min = 96u;
     const bool all_vram_prefill_ok =
         (w_->pinned_experts.host_base() == nullptr &&
          active_expert_slots_ >= Qwen4A3BShape::kTotalExperts + 1024u &&
@@ -562,11 +558,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
     }
 
     uint32_t vision_cursor = 0;
-    uint32_t gpu_prefill_min = 96u;
-    if (const char* env_m = std::getenv("EXTENSA_GPU_PREFILL_MIN")) {
-        const int v = std::atoi(env_m);
-        gpu_prefill_min = (v <= 0) ? 0xFFFFFFFFu : static_cast<uint32_t>(v);
-    }
+    constexpr uint32_t gpu_prefill_min = 96u;
 
     bool ok = true;
     const bool all_vram_prefill_ok =

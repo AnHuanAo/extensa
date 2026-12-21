@@ -16,6 +16,7 @@
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -130,17 +131,6 @@ inline void host_umwait_c02_u32_lt(uint32_t*, uint32_t, uint64_t) { host_cpu_pau
 #define EXTENSA_DECODE_HAS_WAITPKG 0
 #endif
 
-bool device_join_enabled() {
-    static const bool enabled = []() -> bool {
-        const char* env_v = std::getenv("EXTENSA_DEVICE_JOIN");
-        if (env_v != nullptr && env_v[0] != '\0') {
-            return std::atoi(env_v) != 0;
-        }
-        return true;
-    }();
-    return enabled;
-}
-
 uint32_t device_join_spin_us() {
     static const uint32_t spin_us = []() -> uint32_t {
         const char* env_v = std::getenv("EXTENSA_PCORE_SPIN_US");
@@ -153,17 +143,6 @@ uint32_t device_join_spin_us() {
     return spin_us;
 }
 
-int device_join_wait_mode() {
-    static const int mode = []() -> int {
-        const char* env_v = std::getenv("EXTENSA_DEVICE_JOIN_WAIT");
-        if (env_v != nullptr && env_v[0] != '\0') {
-            return std::atoi(env_v);
-        }
-        return 0;  // 0 = hybrid 35us P-core short-spin + UMWAIT C0.2; 1 = cpu_low_power_cuda_wait_step; 2 = pure pause
-    }();
-    return mode;
-}
-
 bool wait_mapped_seq_u32(uint32_t& field, uint32_t target, void* stream, bool kick_on_wait, std::string& err) {
     std::atomic_ref<uint32_t> ref(field);
     if (static_cast<int32_t>(ref.load(std::memory_order_acquire) - target) >= 0) return true;
@@ -171,7 +150,6 @@ bool wait_mapped_seq_u32(uint32_t& field, uint32_t target, void* stream, bool ki
         if (!kernels::device_join_kick_stream(stream, err)) return false;
         if (static_cast<int32_t>(ref.load(std::memory_order_acquire) - target) >= 0) return true;
     }
-    const int wmode = device_join_wait_mode();
     const bool use_waitpkg = (EXTENSA_DECODE_HAS_WAITPKG != 0) && ops::cpu_low_power_cuda_wait_enabled();
     const uint64_t tpu = host_tsc_per_us();
     const uint64_t spin_tsc = static_cast<uint64_t>(device_join_spin_us()) * tpu;
@@ -181,10 +159,8 @@ bool wait_mapped_seq_u32(uint32_t& field, uint32_t target, void* stream, bool ki
     uint32_t poll_iter = 0u;
     std::chrono::steady_clock::time_point t0{};
     while (static_cast<int32_t>(ref.load(std::memory_order_acquire) - target) < 0) {
-        if (wmode == 1 && use_waitpkg) {
-            ops::cpu_low_power_cuda_wait_step(poll_iter++);
-            ++sleep_iters;
-        } else if (wmode == 2 || !use_waitpkg) {
+        // Hybrid wait: P-core short-spin (EXTENSA_PCORE_SPIN_US), then UMWAIT C0.2 slices; pure pause without WAITPKG.
+        if (!use_waitpkg) {
             host_cpu_pause();
             ++poll_iter;
             if ((poll_iter & 65535u) == 0u) ++sleep_iters;
@@ -915,13 +891,11 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const bool all_vram = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
                            w_->sc6_outlier_count == 0u);
     const bool join_prof = (profile_ && verify_mode);
-    static const bool disable_dev_plan = (std::getenv("EXTENSA_DISABLE_DEV_PLAN") != nullptr &&
-                                          std::atoi(std::getenv("EXTENSA_DISABLE_DEV_PLAN")) != 0);
 
     // B3: Dedicated zero-sync all_vram path for 24-96 GB GPUs where all 10,240 experts fit in VRAM!
     // Uses moe_router_top8_and_plan_batch directly on d_expert_to_slot_ (identity gid -> gid) with
     // 0 D2H copies, 0 ev_router_ syncs, 0 host grouping, and 0 LRFU/heap updates!
-    if (all_vram && !disable_dev_plan && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
+    if (all_vram && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
         batch <= kMaxVerifyWindow) {
         if (device_expert_map_dirty_) {
             if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
@@ -1017,7 +991,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                                nullptr, all_gpu_mask, 0u, S::kHiddenSize, batch, stream_, err);
     }
 
-    const bool use_device_plan = (!disable_dev_plan && verify_mode && !all_vram &&
+    const bool use_device_plan = (verify_mode && !all_vram &&
                                   batch <= kMaxVerifyWindow && d_expert_to_slot_ != nullptr && cache_base != nullptr &&
                                   free_slot_cursor_ >= n_slots && !device_expert_map_dirty_);
     const bool fused_router_plan = (use_device_plan && batch <= 16u);
@@ -1041,7 +1015,7 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
     const size_t inter_q8_bytes = ((static_cast<size_t>(batch) * S::kTopK * S::kMoeInter) + 255ull) & ~255ull;
     auto* d_inter_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_b_moe_inter_) + inter_q8_bytes);
 
-    const bool use_mapped_pub = (!pre_moe_graphed && device_join_enabled() && fused_router_plan &&
+    const bool use_mapped_pub = (!pre_moe_graphed && fused_router_plan &&
                                  !all_vram && use_gpu_q8_f16 && !use_sm61_q8 && batch >= 1u && batch <= 8u &&
                                  ensure_device_join_arena(err));
     const uint32_t mapped_slot_idx = layer_idx & 1u;
@@ -1827,7 +1801,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                 } else if (!heap_slot_.empty()) {
                     const float min_sc = heap_min_score();
                     if (expert_lrfu_[gid] >= min_sc * 1.05f) {
-                        std::vector<uint32_t> skipped;
+                        // Fixed stack scratch: at most kMaxHeapSkip slots are popped before giving up.
+                        constexpr uint32_t kMaxHeapSkip = 16u;
+                        std::array<uint32_t, kMaxHeapSkip> skipped{};
+                        uint32_t n_skipped = 0u;
                         while (!heap_slot_.empty()) {
                             const int32_t cand = heap_pop_min();
                             if (cand < 0) break;
@@ -1837,14 +1814,16 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
                                 if (expert_lrfu_[gid] >= sc * 1.05f) {
                                     victim = cand;
                                 } else {
-                                    skipped.push_back(static_cast<uint32_t>(cand));
+                                    EXTENSA_ASSERT(n_skipped < kMaxHeapSkip);
+                                    skipped[n_skipped++] = static_cast<uint32_t>(cand);
                                 }
                                 break;
                             }
-                            skipped.push_back(static_cast<uint32_t>(cand));
-                            if (skipped.size() >= 16u) break;
+                            EXTENSA_ASSERT(n_skipped < kMaxHeapSkip);
+                            skipped[n_skipped++] = static_cast<uint32_t>(cand);
+                            if (n_skipped >= kMaxHeapSkip) break;
                         }
-                        for (uint32_t s : skipped) heap_push(s);
+                        for (uint32_t si = 0u; si < n_skipped; ++si) heap_push(skipped[si]);
                     }
                 }
                 if (victim < 0) continue;
@@ -1909,13 +1888,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
     // 0. Validate token IDs & compute PLE row IDs upfront at round entry so NVMe io_uring PLE reads
     //    can launch asynchronously before round housekeeping and Layer 0.
-    uint64_t ple_rows_stack[kMaxPrefillBatch * S::kPleNumHeads];
-    std::vector<uint64_t> ple_rows_vec;
-    uint64_t* ple_rows_ptr = ple_rows_stack;
+    //    Device chunk scratch is sized by kMaxPrefillBatch, so the PLE row IDs fit a fixed stack array.
     if (batch > kMaxPrefillBatch) {
-        ple_rows_vec.resize(static_cast<size_t>(batch) * S::kPleNumHeads);
-        ple_rows_ptr = ple_rows_vec.data();
+        err = "forward_chunk batch exceeds kMaxPrefillBatch";
+        return false;
     }
+    std::array<uint64_t, kMaxPrefillBatch * S::kPleNumHeads> ple_rows_stack;
+    uint64_t* ple_rows_ptr = ple_rows_stack.data();
     const int32_t init_prev1 = prev_tok1_;
     const int32_t init_prev2 = prev_tok2_;
     int32_t cur_p1 = init_prev1;
@@ -2053,10 +2032,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
     // Track D3: Per-layer pre-MoE CUDA Graphs (40 graphs + CUDA 12.8+ IF conditional nodes) +
     // full 40-layer verify graph hook for all_vram (24-96 GB cards).
-    static const bool disable_dev_plan_g = (std::getenv("EXTENSA_DISABLE_DEV_PLAN") != nullptr &&
-                                            std::atoi(std::getenv("EXTENSA_DISABLE_DEV_PLAN")) != 0);
     const bool all_vram_g = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts);
-    const bool dev_plan_ready_g = (!disable_dev_plan_g && verify_mode &&
+    const bool dev_plan_ready_g = (verify_mode &&
                                    d_expert_to_slot_ != nullptr && w_->expert_cache_vram.base() != nullptr &&
                                    free_slot_cursor_ >= active_expert_slots_ && !device_expert_map_dirty_);
     const bool use_decode_graph = (decode_graph_enabled() && decode_graphs_.is_initialized() &&

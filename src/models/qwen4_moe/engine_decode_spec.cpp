@@ -360,16 +360,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // Parallel DFlash2 draft (produces B-1 = 7 draft proposals + calibrated token probabilities + pos-0 runner-up).
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
         // for lossless Leviathan-Chen / Block Verification rejection sampling!
-        bool use_stoch = (params.temperature > 0.0f);
-        if (const char* env_s = std::getenv("EXTENSA_STOCH_DRAFT")) {
-            use_stoch = (std::atoi(env_s) != 0) && (params.temperature > 0.0f);
-        }
-        float fixed_mult = use_stoch ? 0.60f : 0.0f;
-        if (const char* env_m = std::getenv("EXTENSA_DRAFT_T_MULT")) {
-            if (env_m[0] != '\0') {
-                fixed_mult = static_cast<float>(std::atof(env_m));
-            }
-        }
+        const bool use_stoch = (params.temperature > 0.0f);
+        const float fixed_mult = use_stoch ? 0.60f : 0.0f;
         const float eff_draft_top_p = use_stoch ? std::min(params.top_p, 0.90f) : 1.0f;
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
@@ -508,23 +500,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr &&
             V >= 4u && V <= TreeSpecDesc::kMaxNodes &&
             stoch_alt.b0_tok >= 0 && stoch_alt.b0_tok != draft_ids[0]) {
-            static const bool stoch_alt_env = []() {
-                const char* e = std::getenv("EXTENSA_STOCH_ALT_BRANCH");
-                return (e == nullptr || e[0] == '\0') ? true : (std::atoi(e) != 0);
-            }();
-            if (stoch_alt_env) {
-                const bool has_b1 = (max_new_tokens >= 3u && stoch_alt.b1_tok >= 0);
-                const auto& cm = drafter_->cost_model(true);
-                const uint32_t chosen_vb = choose_stoch_alt_branch_width(
-                    V, stoch_alt.h0, stoch_alt.res_mass0, stoch_alt.top1_nom0,
-                    cm.sigma, cm.slot_obs, SpecCostModel::kMaxSlots, has_b1);
-                if (chosen_vb > 0u && chosen_vb <= 2u && V > chosen_vb + 1u) {
-                    V_A = V - chosen_vb;
-                    V_B = chosen_vb;
-                    branch_b_ids[0] = stoch_alt.b0_tok;
-                    if (V_B == 2u) branch_b_ids[1] = stoch_alt.b1_tok;
-                    stoch_alt_branch_used = true;
-                }
+            const bool has_b1 = (max_new_tokens >= 3u && stoch_alt.b1_tok >= 0);
+            const auto& cm = drafter_->cost_model(true);
+            const uint32_t chosen_vb = choose_stoch_alt_branch_width(
+                V, stoch_alt.h0, stoch_alt.res_mass0, stoch_alt.top1_nom0,
+                cm.sigma, cm.slot_obs, SpecCostModel::kMaxSlots, has_b1);
+            if (chosen_vb > 0u && chosen_vb <= 2u && V > chosen_vb + 1u) {
+                V_A = V - chosen_vb;
+                V_B = chosen_vb;
+                branch_b_ids[0] = stoch_alt.b0_tok;
+                if (V_B == 2u) branch_b_ids[1] = stoch_alt.b1_tok;
+                stoch_alt_branch_used = true;
             }
         } else if (is_greedy && sam_alt_len >= 2u && sam_alt_ids[0] != draft_ids[0] && max_total_V >= 5u) {
             // Hybrid SAM + DFlash2: trim Branch A tail by 1..2 if needed so V_A + V_B <= max_total_V!

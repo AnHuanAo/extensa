@@ -320,12 +320,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         align_up(static_cast<uint64_t>(kMaxLogitsRows) * d_idx_scores_static_cap_blocks_ * sizeof(float), 256);
     vram_reclaim_ = vram_reclaim_enabled();
     decode_pcie_min_cnt_ = 4u;
-    if (const char* env_pm = std::getenv("EXTENSA_DECODE_PCIE_MIN_CNT"); env_pm && env_pm[0] != '\0') {
-        const int v = std::atoi(env_pm);
-        if (v >= 0 && v <= static_cast<int>(kMaxVerifyWindow)) {
-            decode_pcie_min_cnt_ = static_cast<uint32_t>(v);
-        }
-    }
     bool will_all_vram = (w_->expert_cache_slots >= S::kTotalExperts);
     if (!will_all_vram && w_->expert_cache_vram.base() == nullptr) {
         uint64_t free_b = 0, tot_b = 0;
@@ -711,10 +705,6 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     round_decode_misses_ = 0;
     decode_miss_ema_ = 0.25f;
     promo_max_burst_ = 72u;
-    if (const char* env_pb = std::getenv("EXTENSA_PROMO_BURST"); env_pb && env_pb[0] != '\0') {
-        const int v = std::atoi(env_pb);
-        if (v >= 0 && v <= 256) promo_max_burst_ = static_cast<uint32_t>(v);
-    }
     slot_heap_pos_.assign(w_->expert_cache_slots, -1);
     slot_last_hit_round_.assign(w_->expert_cache_slots, 0u);
     heap_slot_.clear();
@@ -748,7 +738,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
     pending_round_promos_.clear();
     in_place_round_promos_.clear();
-    in_place_round_promos_.reserve(64);
+    // Upper bound per round: kMaxDecodePciePerLayer in-place promotions per layer, so push_back never reallocates.
+    in_place_round_promos_.reserve(static_cast<size_t>(kMaxDecodePciePerLayer) * Qwen4A3BShape::kNumLayers);
 
     if (w_->expert_cache_slots >= S::kTotalExperts && w_->pinned_experts.host_base() != nullptr) {
         const uint64_t total_exp_bytes = static_cast<uint64_t>(S::kTotalExperts) * slot_bytes;
@@ -858,11 +849,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     ple_cache_tags_.assign(ple_cache_layout_.entries, UINT64_MAX);
     ple_cache_data_.resize(static_cast<size_t>(ple_cache_layout_.entries) * S::kPleRowDim);
 #ifndef _WIN32
-    decode_ple_.reset();
-    const char* early = std::getenv("EXTENSA_PLE_EARLY_SUBMIT");
-    if (!early || std::atoi(early) != 0) {
-        decode_ple_ = std::make_unique<DecodePleBatch>();
-    }
+    decode_ple_ = std::make_unique<DecodePleBatch>();
 #endif
 
     // 7. Initialize Vision config metadata (0 VRAM / 0 weight RAM until first image is processed)
