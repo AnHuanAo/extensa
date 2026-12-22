@@ -1484,9 +1484,7 @@ bool cuda_graph_add_if_node(void* graph,
     cnp.conditional.handle = handle;
     cnp.conditional.type = cudaGraphCondTypeIf;
     cnp.conditional.size = want_else ? 2u : 1u;
-#if CUDART_VERSION >= 13000
-    cnp.conditional.ctx = nullptr;
-#endif
+    // cnp{} already zeroes ctx on toolkits that expose it. CUDA 13.0 lacks this field.
 
     cudaGraphNode_t cond_node = nullptr;
 #if CUDART_VERSION >= 13000
