@@ -1,5 +1,5 @@
 #include "test_common.hpp"
-#include "../src/core/radix_prefix_cache.hpp"
+#include "../src/core/cache_paths.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -768,7 +768,142 @@ void test_phase6_disk_prefix_cache() {
         track_disk_prompt(disk, prompt);
         EXTENSA_ASSERT_MSG(flush_disk_prompt(ram, disk, err, saved), err.c_str());
         EXTENSA_ASSERT(!saved && disk.total_disk_bytes() == 0);
+
+        // Preflight: protected P plus unrelated U fit, C fits alone, P + C never fits. Neither save
+        // path may evict U before discovering that.
+        const auto unique_cp = [&](int32_t base, size_t n, uint8_t tag) {
+            std::vector<int32_t> toks(n);
+            std::iota(toks.begin(), toks.end(), base);
+            auto cp = checkpoint(toks);
+            for (uint32_t pg = 0; pg < cp->kv_pages; ++pg) {
+                (*cp->kv_page_data[pg])[0] = tag;
+                (*cp->kv_page_data[pg])[1] = static_cast<uint8_t>(pg);
+            }
+            return cp;
+        };
+        const auto cp_p = unique_cp(1, 37000, 0xA1);
+        const auto cp_u = unique_cp(1000000, 3000, 0xB2);
+        const auto cp_c = unique_cp(2000000, 20000, 0xC3);
+        opts.disk_budget_bytes = 16ull << 20;
+        open_cache("a9-measure");
+        uint64_t sizes[3] = {};
+        const PrefixCheckpoint* measured[3] = {cp_p.get(), cp_u.get(), cp_c.get()};
+        for (int i = 0; i < 3; ++i) {
+            const uint64_t before = disk.total_disk_bytes();
+            EXTENSA_ASSERT_MSG(disk.save(*measured[i], err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved);
+            sizes[i] = disk.total_disk_bytes() - before;
+        }
+        opts.disk_budget_bytes = sizes[0] + sizes[1] + 64;
+        EXTENSA_ASSERT(sizes[2] <= opts.disk_budget_bytes && sizes[0] + sizes[2] > opts.disk_budget_bytes);
+        const auto stream_save = [&](const PrefixCheckpoint& cp) {
+            DiskCheckpointMeta meta;
+            meta.tokens = &cp.tokens;
+            meta.pos = cp.pos;
+            meta.prev_tok1 = cp.prev_tok1;
+            meta.prev_tok2 = cp.prev_tok2;
+            meta.state_bytes = &cp.state_bytes;
+            meta.dflash_ring_bytes = &cp.dflash_ring_bytes;
+            meta.kv_pages = cp.kv_pages;
+            meta.kv_page_bytes = ctx.kv_page_bytes;
+            bool ok_saved = false;
+            EXTENSA_ASSERT_MSG(disk.save_streaming(meta, [&](uint32_t page, uint8_t* dst, uint64_t n, std::string&) {
+                std::memcpy(dst, cp.kv_page_data[page]->data(), static_cast<size_t>(n));
+                return true;
+            }, err, &ok_saved), err.c_str());
+            return ok_saved;
+        };
+        for (const char* name : {"a9-preflight", "a9-preflight-stream", "a9-preflight-free"}) {
+            const bool streaming = std::strcmp(name, "a9-preflight-stream") == 0;
+            const bool protect = std::strcmp(name, "a9-preflight-free") != 0;
+            open_cache(name);
+            if (protect) track_disk_prompt(disk, cp_p->tokens);
+            EXTENSA_ASSERT_MSG(disk.save(*cp_p, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT_MSG(disk.save(*cp_u, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved);
+            if (streaming) {
+                saved = stream_save(*cp_c);
+            } else {
+                EXTENSA_ASSERT_MSG(disk.save(*cp_c, err, &saved), err.c_str());
+            }
+            if (protect) {
+                EXTENSA_ASSERT(!saved && disk.evictions_count() == 0);
+                EXTENSA_ASSERT(disk.touch_if_present(cp_u->tokens) && disk.touch_if_present(cp_p->tokens));
+                EXTENSA_ASSERT(disk.total_disk_bytes() == sizes[0] + sizes[1]);
+            } else {
+                EXTENSA_ASSERT(saved && disk.touch_if_present(cp_c->tokens));  // feasible saves still evict
+            }
+        }
+
+        // Pending vs committed: a prompt rejected by RAM and disk keeps the prior prompt protected.
+        opts.disk_budget_bytes = 16ull << 20;
+        open_cache("a9-pending");
+        track_disk_prompt(disk, prompt);
+        EXTENSA_ASSERT_MSG(disk.save(*checkpoint(prompt), err, &saved), err.c_str());
+        EXTENSA_ASSERT_MSG(disk.save(*checkpoint(generated), err, &saved), err.c_str());
+        disk.track_pending_prompt(other);
+        EXTENSA_ASSERT(disk.is_protected_prompt(prompt) && disk.is_protected_prompt(other));
+        disk.drop_pending_prompt(other);
+        EXTENSA_ASSERT(disk.committed_prompt() == prompt && disk.pending_prompt().empty());
+        EXTENSA_ASSERT(disk.prune_superseded_ancestors(generated) == 0);
+        // Admission on disk commits the pending prompt and releases the old one.
+        disk.track_pending_prompt(other);
+        EXTENSA_ASSERT_MSG(disk.save(*checkpoint(other), err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && disk.committed_prompt() == other && disk.pending_prompt().empty());
+        EXTENSA_ASSERT(disk.prune_superseded_ancestors(generated) == 1);
+        // A pending prompt found in RAM is flushed first and committed.
+        open_cache("a9-pending-flush");
+        disk.track_pending_prompt(prompt);
+        EXTENSA_ASSERT_MSG(flush_disk_prompt(ram, disk, err, saved), err.c_str());
+        EXTENSA_ASSERT(saved && disk.committed_prompt() == prompt && disk.pending_prompt().empty());
         std::printf("[PASS] A9 idle-sleep prompt persistence\n");
+    }
+
+    // Cache root resolver and private warm-cache directories.
+    {
+        using extensa::extensa_cache_root;
+        const fs::path croot = fs::absolute(root / "cache-root");
+        const std::string xdg = (croot / "xdg").string();
+        const std::string home = (croot / "home").string();
+        const std::string local = (croot / "local").string();
+        EXTENSA_ASSERT(extensa_cache_root({xdg.c_str(), home.c_str(), local.c_str()}) == fs::path(xdg));
+        EXTENSA_ASSERT(extensa_cache_root({"relative", home.c_str(), local.c_str()}) == fs::path(local));
+        EXTENSA_ASSERT(extensa_cache_root({"relative", home.c_str(), nullptr}) == fs::path(home) / ".cache");
+        EXTENSA_ASSERT(extensa_cache_root({nullptr, "relative", nullptr}).empty());
+        EXTENSA_ASSERT(extensa_cache_root({nullptr, nullptr, nullptr}).empty());
+
+        const fs::path model = croot / "model";
+        const fs::path lora = croot / "adapters" / "pi";
+        fs::create_directories(model);
+        fs::create_directories(lora);
+        const extensa::WarmCacheEnv env{xdg.c_str(), home.c_str(), nullptr};
+        using enum extensa::WarmAccess;
+        const auto base = extensa::warm_cache_path(model.string(), "", Read, env);
+        const auto with_lora = extensa::warm_cache_path(model.string(), "", Read, env, lora.string());
+        EXTENSA_ASSERT(with_lora != base && fs::path(with_lora).parent_path() == fs::path(base).parent_path());
+        EXTENSA_ASSERT(extensa::warm_cache_path(model.string(), "", Read, env, (lora / ".").string()) == with_lora);
+        EXTENSA_ASSERT(fs::path(with_lora).filename().string().starts_with("model_pi-"));
+
+        // First write seeds the new profile from the legacy one, keeping the legacy file.
+        { std::ofstream(model / ".extensa-warm-cache.bin", std::ios::binary) << "legacy-history"; }
+        const auto seeded = extensa::warm_cache_path(model.string(), "", Write, env, lora.string());
+        EXTENSA_ASSERT(seeded == with_lora && fs::exists(model / ".extensa-warm-cache.bin"));
+        std::ifstream sin(seeded, std::ios::binary);
+        const std::string seeded_body((std::istreambuf_iterator<char>(sin)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(seeded_body == "legacy-history");
+        { std::ofstream(seeded, std::ios::binary | std::ios::trunc) << "new"; }
+        (void) extensa::warm_cache_path(model.string(), "", Write, env, lora.string());
+        std::ifstream sin2(seeded, std::ios::binary);
+        const std::string kept((std::istreambuf_iterator<char>(sin2)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(kept == "new");  // an existing profile is never overwritten by the legacy one
+#ifndef _WIN32
+        for (const fs::path& d : {fs::path(xdg), fs::path(xdg) / "extensa", fs::path(xdg) / "extensa" / "warm-cache"}) {
+            struct stat st{};
+            EXTENSA_ASSERT(::stat(d.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700);
+        }
+#endif
+        std::printf("[PASS] cache root resolver, LoRA warm profiles, legacy seeding\n");
     }
 
     // 3. Round-trip save/restore across simulated --idle-sleep / restart + min-token threshold + mismatch/corruption rejection

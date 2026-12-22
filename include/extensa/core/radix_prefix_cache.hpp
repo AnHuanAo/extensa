@@ -633,6 +633,20 @@ public:
                              std::string& err,
                              bool delete_if_corrupt = true);
 
+    // A9 prompt protection. The latest eligible completed text prompt stays reusable for a replay that
+    // drops generated reasoning, so LRU eviction and ancestor pruning skip it. `track_prompt` protects a
+    // prompt that is already reusable (in RAM or on disk). `track_pending_prompt` protects a prompt whose
+    // admission is still undecided without releasing the committed one; it is committed by a successful
+    // save/touch or by `commit_prompt`, and `drop_pending_prompt` keeps the prior prompt on failure.
+    // Prompts shorter than min_persist_tokens() are ignored. close() clears both.
+    void track_prompt(const std::vector<int32_t>& tokens);
+    void track_pending_prompt(const std::vector<int32_t>& tokens);
+    void commit_prompt(const std::vector<int32_t>& tokens);
+    void drop_pending_prompt(const std::vector<int32_t>& tokens);
+    bool is_protected_prompt(const std::vector<int32_t>& tokens) const;
+    const std::vector<int32_t>& committed_prompt() const { return committed_prompt_; }
+    const std::vector<int32_t>& pending_prompt() const { return pending_prompt_; }
+
     void fill_stats(RadixCacheStats& st) const;
     uint32_t matching_checkpoint_count() const;
     uint32_t total_file_count() const { return static_cast<uint32_t>(entries_.size()); }
@@ -674,6 +688,9 @@ private:
 
     bool query_free_space(uint64_t& out_avail_bytes) const;
     bool evict_one_lru(const std::string& exclude_path);
+    // Bytes LRU eviction can never free: protected prompt manifests plus the unique pages they or
+    // `pinned` reference. Eviction is pointless when this plus the incoming delta exceeds the budget.
+    uint64_t retained_floor_bytes(const std::vector<PageKey>& pinned, const std::string& exclude_path) const;
     void remove_entry_at(size_t idx, bool unlink_file);
     void add_page_ref(const PageKey& key);
     void release_page_ref(const PageKey& key);
@@ -704,12 +721,20 @@ private:
     uint64_t pages_written_{0};
     uint64_t bytes_written_{0};
     uint64_t pages_gc_deleted_{0};
+    std::vector<int32_t> committed_prompt_;
+    std::vector<int32_t> pending_prompt_;
 #ifdef _WIN32
     void* lock_handle_{nullptr};
 #else
     int lock_fd_{-1};
 #endif
 };
+
+// Protect `tokens` as the reusable prompt (same as disk.track_prompt).
+void track_disk_prompt(DiskPrefixCache& disk, const std::vector<int32_t>& tokens);
+
+// Persist the pending and committed protected prompts from RAM if they are not on disk yet.
+bool flush_disk_prompt(RadixPrefixCache& ram, DiskPrefixCache& disk, std::string& err, bool& saved);
 
 // Flush all leaf (deepest, non-superseded) RAM checkpoints in `radix` meeting `disk.min_persist_tokens()`
 // that are not already persisted or superseded by a longer descendant on disk.

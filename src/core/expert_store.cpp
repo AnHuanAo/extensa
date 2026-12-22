@@ -1,4 +1,5 @@
 #include "extensa/core/expert_store.hpp"
+#include "cache_paths.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -287,7 +288,7 @@ bool expert_store_build(const std::string& path, const ExpertStoreSpec& spec, ui
     const std::string dir = parent_dir(path);
     {
         std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
+        (void) create_private_cache_dirs(dir, ec);
     }
     remove_stale_tmp_files(path);
 
@@ -443,18 +444,12 @@ std::string expert_store_default_path(const std::string& model_dir, uint64_t fin
     const std::string in_model_dir = model_dir + "/.extensa-expert-store.bin";
     std::error_code ec;
     if (std::filesystem::exists(in_model_dir, ec) || ::access(model_dir.c_str(), W_OK) == 0) return in_model_dir;
-    // Read-only model dir: fall back to $XDG_CACHE_HOME/extensa (or ~/.cache/extensa), keyed by fingerprint.
-    std::string base;
-    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] == '/') {
-        base = xdg;
-    } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        base = std::string(home) + "/.cache";
-    } else {
-        return in_model_dir;
-    }
+    // Read-only model dir: fall back to <cache root>/extensa, keyed by fingerprint.
+    const auto root = extensa_cache_root();
+    if (root.empty()) return in_model_dir;
     char name[64];
-    std::snprintf(name, sizeof(name), "/extensa/expert-store-%016llx.bin", static_cast<unsigned long long>(fingerprint));
-    return base + name;
+    std::snprintf(name, sizeof(name), "expert-store-%016llx.bin", static_cast<unsigned long long>(fingerprint));
+    return (root / "extensa" / name).string();
 }
 
 #else  // _WIN32: the store builder and mapping are POSIX-only for now; the CLI rejects --expert-store mmap.
