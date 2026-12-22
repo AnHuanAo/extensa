@@ -1,0 +1,73 @@
+# Contributing to Extensa
+
+Extensa is a single native C++20 + CUDA binary with no Python at runtime. Python appears only in `configure.py` and in dev-only tools under `tools/` and `scripts/`. [AGENTS.md](AGENTS.md) has the source map and design principles; [docs/STABILITY.md](docs/STABILITY.md) says which surfaces are frozen.
+
+## Build and test without a GPU
+
+Building needs the CUDA toolkit, but not a GPU. The CPU-only test subset runs anywhere:
+
+```sh
+python3 configure.py --models=qwen4_moe --cuda-arch=89 --portable
+ninja
+./build/extensa-test --cpu-only
+```
+
+Add `--asan --ubsan` to `configure.py` for a sanitizer build, and `--models=qwen4_moe,inkling2_mini` to compile both models. Test temp paths are isolated per process, so `--cpu-only` runs can share a machine.
+
+Dev tool self-tests (`eval_kld.py` needs NumPy):
+
+```sh
+python3 -B tools/eval_kld.py --self-test
+python3 -B tools/lora_eval_gate.py --self-test
+python3 -B tools/bench_ab.py --self-test
+python3 -B tools/bench_suite.py --self-test
+python3 -B scripts/check_env_docs.py --self-test
+python3 -B scripts/check_env_docs.py
+```
+
+`scripts/check_env_docs.py` fails if an `EXTENSA_*` environment variable read in `src/` or `include/` is missing from [docs/ENV.md](docs/ENV.md), or if ENV.md lists one the code no longer reads. Add or remove the row in the same PR as the code change.
+
+## With a GPU
+
+```sh
+python3 configure.py --models=qwen4_moe   # auto-detects CUDA and the GPU architecture
+ninja
+./build/extensa-test                      # full suite, including GPU parity tests
+./build/extensa inspect   <model_dir>
+./build/extensa load-test <model_dir>
+```
+
+## GPU and kernel PRs need receipts
+
+CI has no GPU runner: it compiles every target and runs the CPU-only tests, but it cannot check numerics or speed. A PR that touches a CUDA kernel, a CPU expert kernel, weight packing, KV or cache formats, or anything else on the inference path must include, in the PR description:
+
+1. **Fidelity:** `tools/eval_kld.py` output comparing `dump-logits` from the change against a BF16 weights + INT8 KV gold run on the same prompt IDs. Report mean KLD (must be `<= 0.025`), `p95` and `max`, plus the GPU, model and prompt set.
+2. **Speed:** `tools/bench_ab.py` paired A/B/B/A output, old binary as A and the new one as B, on the same machine, with the GPU and settings stated. A change that claims a speedup also needs the A/A noise floor (`--aa`) so the gain can be told apart from noise.
+3. **Prefill:** `dump-logits` checks the decode path only (see the known gap in [docs/STABILITY.md](docs/STABILITY.md)). If the change touches prefill code, say so and add evidence for it: the relevant `extensa-test` GPU parity results and a generation comparison on a long prompt.
+
+A PR without these receipts can still be reviewed, but it will not be merged until someone with suitable hardware has produced them.
+
+## Portability matrix
+
+Changes must build and behave on all of these:
+
+- CUDA architectures `sm_61` (Pascal, INT8 fallbacks), `sm_75`, `sm_86`, `sm_89` and `sm_120a` (Blackwell). Guard newer instructions by compute capability and keep the older path working.
+- Both models: `qwen4_moe` (primary) and `inkling2_mini` (portability target).
+- Linux with GCC, including an `--asan --ubsan` build, on CUDA 12.8 and 13.1.
+- Windows with MSVC.
+
+The experimental backends (`--enable-npu-vision`, `--enable-vk-igpu`) are off by default. Changes to them must not affect the default build.
+
+## Style
+
+- TigerStyle: release-active invariants with `EXTENSA_ASSERT`, explicit memory arenas, and no hidden allocations in the token loop.
+- Model selection happens at configure time; no virtual dispatch inside the token loop.
+- Load Hugging Face safetensors directly; never require a repacked checkpoint.
+- A new tuning knob starts as an `EXTENSA_*` environment variable documented in [docs/ENV.md](docs/ENV.md). It becomes a CLI flag, and part of the frozen surface, only once its behaviour has settled.
+
+## Commits and PRs
+
+- Write clear commit messages that say what changed and why.
+- Keep commit messages free of AI `Co-Authored-By:` lines and session trailers.
+- One logical change per PR. Update the docs that describe the changed behaviour in the same PR.
+- Report security problems privately as described in [SECURITY.md](SECURITY.md), not in a public issue or PR.
