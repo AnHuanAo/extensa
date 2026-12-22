@@ -1501,7 +1501,8 @@ bool Qwen4Engine::flush_round_promotions(std::string& err) {
     }
 
     std::sort(active_q.begin(), active_q.end(), [&](uint32_t a, uint32_t b) {
-        return expert_lrfu_[a] > expert_lrfu_[b];
+        if (expert_lrfu_[a] != expert_lrfu_[b]) return expert_lrfu_[a] > expert_lrfu_[b];
+        return a < b;
     });
 
     // Miss-spike-aware round-boundary burst promoter (PCIe-BW-calibrated under B7):

@@ -75,7 +75,7 @@ These may change or disappear in any release, with no deprecation period:
 - **Every `EXTENSA_*` environment variable.** They are tuning and diagnostic knobs; [ENV.md](ENV.md) lists all of them. Use a frozen CLI flag where one exists.
 - **The Intel NPU vision backend** (`--enable-npu-vision`, `EXTENSA_NPU_VISION*`) and **the Vulkan iGPU MoE co-processor** (`--enable-vk-igpu`, `EXTENSA_IGPU*`). Both are off by default, and neither has CI hardware coverage.
 - **`--spec-relaxed TAU[/H]`** (and `EXTENSA_SPEC_RELAXED`). Relaxed acceptance trades exactness for speed: output no longer follows the target distribution exactly, and the flag's syntax and presets may change.
-- **`--deterministic-promotions`.** A repeatability aid for A/B runs; its semantics may change.
+- **`--deterministic-promotions`.** Drains async expert-cache promotions synchronously at fixed boundaries to remove promotion-timing races (the same mechanism `dump-logits` uses); it does not guarantee byte-identical `generate` text, because batched prefill/verify GPU kernels use floating-point `atomicAdd` reductions and dynamic VRAM cache sizing can vary across runs. Its semantics may change.
 - **`--expert-store`, `--expert-store-path`**, other flags not in the frozen table above, and any flag that only exists for one model.
 - **`/metrics` diagnostic keys** beyond those listed above.
 - **Performance figures.** Throughput, latency and memory use are not part of the contract.
