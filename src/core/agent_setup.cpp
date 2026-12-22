@@ -270,6 +270,20 @@ bool write_file_atomic(const fs::path& p, const std::string& content, std::strin
             }
             written += static_cast<size_t>(n);
         }
+        // Durability: flush the temp file's data before the rename makes it visible, so a crash
+        // cannot leave the agent config replaced by an empty or truncated file.
+        int fsync_rc = 0;
+        do {
+            fsync_rc = ::fsync(fd);
+        } while (fsync_rc != 0 && errno == EINTR);
+        if (fsync_rc != 0) {
+            const int saved = errno;
+            ::close(fd);
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            err = "failed to fsync temp file " + tmp.string() + ": " + std::strerror(saved);
+            return false;
+        }
         if (::close(fd) != 0) {
             const int saved = errno;
             std::error_code rm_ec;
@@ -286,6 +300,21 @@ bool write_file_atomic(const fs::path& p, const std::string& content, std::strin
         err = "failed to replace " + p.string() + ": " + ec.message();
         return false;
     }
+#ifndef _WIN32
+    // Persist the rename itself: fsync the parent directory entry. Best-effort (some filesystems
+    // reject fsync on directories); the file contents were already synced above.
+    {
+        const fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
+        const int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dfd >= 0) {
+            int drc = 0;
+            do {
+                drc = ::fsync(dfd);
+            } while (drc != 0 && errno == EINTR);
+            ::close(dfd);
+        }
+    }
+#endif
     return true;
 }
 
