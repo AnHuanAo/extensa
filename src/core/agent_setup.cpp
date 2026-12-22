@@ -6,6 +6,8 @@
 #include "extensa/core/json.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +18,7 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #else
 #include <cerrno>
 #include <fcntl.h>
@@ -216,8 +219,39 @@ bool read_file_text(const fs::path& p, std::string& out, bool& existed, std::str
     return true;
 }
 
-bool write_file_atomic(const fs::path& p, const std::string& content, std::string& err) {
+// Unique sibling temp name: pid + per-process counter + clock bits, created exclusively (O_EXCL /
+// CREATE_NEW) so a stale or concurrent temp is never truncated and a planted symlink is never followed.
+fs::path unique_temp_sibling(const fs::path& p, unsigned attempt) {
+    static std::atomic<unsigned> counter{0};
+    const auto ticks = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    return fs::path(p.string() + ".extensa-tmp." + std::to_string(current_pid()) + "." +
+                    std::to_string(counter.fetch_add(1u) + 1u) + "." + std::to_string((ticks ^ (ticks >> 20)) & 0xffffffull) +
+                    "." + std::to_string(attempt));
+}
+
+#ifndef _WIN32
+// Directory fsync is best-effort on filesystems that cannot sync a directory; real I/O errors are not.
+bool fsync_unsupported(int e) {
+    return e == EINVAL || e == ENOTSUP || e == EOPNOTSUPP || e == EBADF || e == EROFS;
+}
+#endif
+
+// Atomically replaces p with content (0600 on POSIX). Any failure before the rename leaves p untouched
+// and removes the temp. A symlinked p (dotfile managers) is resolved first so the link survives and the
+// real file is replaced. A failed post-rename directory sync is reported as a warning, not an error: the
+// new content is already in place, only its crash durability is uncertain.
+bool write_file_atomic(const fs::path& p_in, const std::string& content, std::string& err) {
     std::error_code ec;
+    fs::path p = p_in;
+    if (fs::is_symlink(fs::symlink_status(p_in, ec))) {
+        p = fs::canonical(p_in, ec);
+        if (ec) {
+            err = "cannot resolve symlinked config " + p_in.string() + ": " + ec.message() +
+                  " (fix or remove the dangling link)";
+            return false;
+        }
+    }
     if (p.has_parent_path()) {
         fs::create_directories(p.parent_path(), ec);
         if (ec) {
@@ -225,48 +259,77 @@ bool write_file_atomic(const fs::path& p, const std::string& content, std::strin
             return false;
         }
     }
-    const fs::path tmp = p.string() + ".extensa-tmp." + std::to_string(current_pid());
+    fs::path tmp;
+    const auto cleanup = [&tmp]() {
+        std::error_code rm_ec;
+        fs::remove(tmp, rm_ec);
+    };
 #ifdef _WIN32
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            err = "failed to open temp file " + tmp.string();
-            return false;
+        HANDLE h = INVALID_HANDLE_VALUE;
+        DWORD code = 0;
+        for (unsigned attempt = 0; attempt < 16u && h == INVALID_HANDLE_VALUE; ++attempt) {
+            tmp = unique_temp_sibling(p, attempt);
+            h = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            code = (h == INVALID_HANDLE_VALUE) ? ::GetLastError() : 0;
+            if (code != 0 && code != ERROR_FILE_EXISTS) break;
         }
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        out.flush();
-        if (!out) {
-            err = "failed to write temp file " + tmp.string();
+        if (h == INVALID_HANDLE_VALUE) {
+            err = "failed to create temp file " + tmp.string() + " (error " + std::to_string(code) + ")";
+            return false;  // not ours to remove: CREATE_NEW failed
+        }
+        const char* what = nullptr;
+        size_t written = 0;
+        while (what == nullptr && written < content.size()) {
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(content.size() - written, size_t{1} << 30));
+            DWORD n = 0;
+            if (!::WriteFile(h, content.data() + written, chunk, &n, nullptr) || n == 0) {
+                code = ::GetLastError();
+                what = "write";
+            }
+            written += n;
+        }
+        // FlushFileBuffers is the Windows fsync: the data must be on disk before the rename exposes it.
+        if (what == nullptr && !::FlushFileBuffers(h)) {
+            code = ::GetLastError();
+            what = "flush";
+        }
+        if (!::CloseHandle(h) && what == nullptr) {
+            code = ::GetLastError();
+            what = "close";
+        }
+        if (what != nullptr) {
+            cleanup();
+            err = std::string("failed to ") + what + " temp file " + tmp.string() + " (error " + std::to_string(code) + ")";
             return false;
         }
     }
 #else
     {
-        // Create temp file directly with 0600 permissions before writing any secret material.
-        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, static_cast<mode_t>(0600));
+        int fd = -1;
+        for (unsigned attempt = 0; attempt < 16u && fd < 0; ++attempt) {
+            tmp = unique_temp_sibling(p, attempt);
+            fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, static_cast<mode_t>(0600));
+            if (fd < 0 && errno != EEXIST) break;
+        }
         if (fd < 0) {
             err = "failed to create temp file " + tmp.string() + ": " + std::strerror(errno);
-            return false;
+            return false;  // not ours to remove: O_EXCL failed or nothing was created
         }
-        if (::fchmod(fd, static_cast<mode_t>(0600)) != 0) {
-            const int saved = errno;
+        const auto fail_fd = [&](const char* what, int saved) {
             ::close(fd);
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
-            err = "failed to set 0600 permissions on " + tmp.string() + ": " + std::strerror(saved);
+            cleanup();
+            err = std::string("failed to ") + what + " temp file " + tmp.string() + ": " + std::strerror(saved);
             return false;
-        }
+        };
+        // umask may have narrowed 0600; set it exactly before writing any secret material.
+        if (::fchmod(fd, static_cast<mode_t>(0600)) != 0) return fail_fd("chmod 0600", errno);
         size_t written = 0;
         while (written < content.size()) {
             const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
             if (n < 0) {
                 if (errno == EINTR) continue;
-                const int saved = errno;
-                ::close(fd);
-                std::error_code rm_ec;
-                fs::remove(tmp, rm_ec);
-                err = "failed to write temp file " + tmp.string() + ": " + std::strerror(saved);
-                return false;
+                return fail_fd("write", errno);
             }
             written += static_cast<size_t>(n);
         }
@@ -276,18 +339,10 @@ bool write_file_atomic(const fs::path& p, const std::string& content, std::strin
         do {
             fsync_rc = ::fsync(fd);
         } while (fsync_rc != 0 && errno == EINTR);
-        if (fsync_rc != 0) {
-            const int saved = errno;
-            ::close(fd);
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
-            err = "failed to fsync temp file " + tmp.string() + ": " + std::strerror(saved);
-            return false;
-        }
+        if (fsync_rc != 0) return fail_fd("fsync", errno);
         if (::close(fd) != 0) {
             const int saved = errno;
-            std::error_code rm_ec;
-            fs::remove(tmp, rm_ec);
+            cleanup();
             err = "failed to close temp file " + tmp.string() + ": " + std::strerror(saved);
             return false;
         }
@@ -295,23 +350,32 @@ bool write_file_atomic(const fs::path& p, const std::string& content, std::strin
 #endif
     fs::rename(tmp, p, ec);
     if (ec) {
-        std::error_code rm_ec;
-        fs::remove(tmp, rm_ec);
+        cleanup();
         err = "failed to replace " + p.string() + ": " + ec.message();
         return false;
     }
 #ifndef _WIN32
-    // Persist the rename itself: fsync the parent directory entry. Best-effort (some filesystems
-    // reject fsync on directories); the file contents were already synced above.
+    // Persist the rename itself by syncing the parent directory. Filesystems that cannot sync or open
+    // a directory are skipped silently; a real error (EIO, ENOSPC, ...) is a durability warning.
     {
         const fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
         const int dfd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd >= 0) {
+        int derr = 0;
+        if (dfd < 0) {
+            if (errno != EACCES && !fsync_unsupported(errno)) derr = errno;
+        } else {
             int drc = 0;
             do {
                 drc = ::fsync(dfd);
             } while (drc != 0 && errno == EINTR);
-            ::close(dfd);
+            if (drc != 0 && !fsync_unsupported(errno)) derr = errno;
+            if (::close(dfd) != 0 && derr == 0 && errno != EINTR) derr = errno;
+        }
+        if (derr != 0) {
+            std::fprintf(stderr,
+                         "[extensa] WARNING: wrote %s, but syncing its directory failed (%s); the change may not "
+                         "survive a crash\n",
+                         p.string().c_str(), std::strerror(derr));
         }
     }
 #endif

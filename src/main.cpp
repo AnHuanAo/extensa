@@ -104,7 +104,7 @@ std::string compiled_models_list() {
     return s.empty() ? "(none)" : s;
 }
 
-constexpr const char* kExtensaVersion = "0.8.1";
+constexpr const char* kExtensaVersion = "0.8.2";
 
 void print_usage() {
     const std::string mods = compiled_models_list();
@@ -112,25 +112,32 @@ void print_usage() {
         "Extensa v%s — 8 GB+ Consumer GPU Inference Engine [models=%s]\n"
         "Usage:\n"
         "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4]\n"
-        "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort xhigh|high|low|off]\n"
+        "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
         "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort xhigh|high|low|off]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
         "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
+        "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort low|high|xhigh|off] [--buffered-ple]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME])\n"
         "  extensa --help | --version\n"
         "\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
         "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n"
-        "  --effort also accepts the server aliases none|disabled (off), minimal (low), medium (high) and max (xhigh).\n"
+        "  --effort LEVEL: off|none|disabled, minimal, low, medium, high, xhigh|max, or a number in [0, 1]; qwen4_moe folds\n"
+        "  minimal->low and medium->high, inkling2_mini keeps each level (0.1/0.2/0.7/0.9/0.99) and numbers as given.\n"
+        "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
+        "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
+        "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
+        "  dump-logits --rows-from N still runs every token but writes only rows >= N (default 0).\n"
+        "  generate --deterministic-promotions (qwen4_moe): fixed-order expert-cache promotions for repeatability A/B; off by default.\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
         kExtensaVersion, mods.c_str());
 }
@@ -160,21 +167,6 @@ bool parse_i32_cli(std::string_view s, int32_t& out, int32_t min_v = INT32_MIN, 
     if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || v < min_v || v > max_v) return false;
     out = static_cast<int32_t>(v);
     return true;
-}
-
-// Mirrors the server's reasoning-effort alias table (http_server.cpp normalize_reasoning_effort,
-// anthropic_protocol.cpp normalize_effort) so CLI and HTTP accept identical spellings. Returns ""
-// for an unrecognised value instead of the server's silent fallback, so the CLI can reject it.
-std::string normalize_effort_cli(std::string_view raw) {
-    std::string s(raw);
-    for (char& ch : s) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    if (s == "off" || s == "none" || s == "disabled") return "off";
-    if (s == "minimal" || s == "low") return "low";
-    if (s == "medium" || s == "high") return "high";
-    if (s == "xhigh" || s == "max") return "xhigh";
-    return {};
 }
 
 // Strict dotted-quad IPv4 parse (the server binds AF_INET only). Sets first_octet on success.
@@ -221,7 +213,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
-        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema",
+        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -229,14 +221,16 @@ bool cli_flag_takes_value(std::string_view a) {
     return false;
 }
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
 // --spec-relaxed takes an optional value: consume the next argument unless it is another flag.
 // A leading '-' followed by a digit or '.' is a (negative) number, not a flag, so it is consumed
 // and rejected by the parser with a clear message instead of surfacing as "unknown flag: -0.3".
 bool spec_relaxed_next_is_value(const char* next) {
     if (next == nullptr) return false;
-    if (next[0] != '-') return true;  // includes "" so an empty value is rejected by the parser
+    if (next[0] != '-') return true;  // includes "", which the caller rejects explicitly
     return (next[1] >= '0' && next[1] <= '9') || next[1] == '.';
 }
+#endif
 
 bool parse_f32_cli(std::string_view s, float& out) {
     if (s.empty()) return false;
@@ -549,6 +543,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
                        float spec_relaxed_tau,
                        float spec_relaxed_entropy,
                        const std::string& expert_profile,
+                       bool deterministic_promotions,
                        const std::string& prompt,
                        const std::vector<int32_t>& pretokenized_ids,
                        const std::vector<std::string>& image_paths,
@@ -683,6 +678,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
+    // Opt-in fixed-order expert-cache promotions for repeatability A/B (dump-logits always enables it).
+    eng.set_deterministic_promotions(deterministic_promotions);
     eng.set_spec_window(spec_window);
     if (spec_relaxed_set) {
         eng.set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
@@ -940,6 +937,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
                           const std::string& prompt,
                           const std::vector<int32_t>& pretokenized_ids,
                           const std::string& out_path,
+                          uint64_t rows_from,
                           uint32_t ctx_tokens,
                           bool q4_kv,
                           bool direct_ple,
@@ -963,6 +961,11 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     if (ids.empty()) {
         std::fprintf(stderr, "error: 0 tokens\n");
         return 1;
+    }
+    if (rows_from >= ids.size()) {
+        std::fprintf(stderr, "error: --rows-from %llu leaves no rows (prompt has %zu tokens)\n",
+                     static_cast<unsigned long long>(rows_from), ids.size());
+        return 2;
     }
 
     Qwen4Weights w;
@@ -991,14 +994,21 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
             return 1;
         }
+        if (i < rows_from) continue;  // the token still ran; only its row is not written
         if (!eng.copy_logits_to_host(row, err)) {
             std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
             return 1;
         }
         ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
     }
-    std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each) to %s (slots=%u)\n",
-                 ids.size(), row.size(), out_path.c_str(), w.expert_cache_slots);
+    ofs.flush();
+    if (!ofs) {
+        std::fprintf(stderr, "write error on --out %s\n", out_path.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",
+                 ids.size() - static_cast<size_t>(rows_from), row.size(), static_cast<unsigned long long>(rows_from),
+                 ids.size() - 1, out_path.c_str(), w.expert_cache_slots);
     return 0;
 }
 
@@ -1598,6 +1608,7 @@ int cmd_dump_logits_inkling2(const std::string& model_dir,
                              const std::string& prompt,
                              const std::vector<int32_t>& pretokenized_ids,
                              const std::string& out_path,
+                             uint64_t rows_from,
                              uint32_t ctx_tokens) {
     using namespace extensa;
     using namespace extensa::models::inkling2_mini;
@@ -1617,6 +1628,11 @@ int cmd_dump_logits_inkling2(const std::string& model_dir,
     if (ids.empty()) {
         std::fprintf(stderr, "error: 0 tokens\n");
         return 1;
+    }
+    if (rows_from >= ids.size()) {
+        std::fprintf(stderr, "error: --rows-from %llu leaves no rows (prompt has %zu tokens)\n",
+                     static_cast<unsigned long long>(rows_from), ids.size());
+        return 2;
     }
 
     Inkling2Weights w;
@@ -1640,14 +1656,21 @@ int cmd_dump_logits_inkling2(const std::string& model_dir,
             std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
             return 1;
         }
+        if (i < rows_from) continue;  // the token still ran; only its row is not written
         if (!eng.copy_logits_to_host(row, err)) {
             std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
             return 1;
         }
         ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
     }
-    std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each) to %s (slots=%u)\n",
-                 ids.size(), row.size(), out_path.c_str(), w.expert_cache_slots);
+    ofs.flush();
+    if (!ofs) {
+        std::fprintf(stderr, "write error on --out %s\n", out_path.c_str());
+        return 1;
+    }
+    std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",
+                 ids.size() - static_cast<size_t>(rows_from), row.size(), static_cast<unsigned long long>(rows_from),
+                 ids.size() - 1, out_path.c_str(), w.expert_cache_slots);
     return 0;
 }
 
@@ -1823,6 +1846,8 @@ int main(int argc, char** argv) {
     bool spec_relaxed_set = false;
     float spec_relaxed_tau = 0.0f;
     float spec_relaxed_entropy = 1.2f;
+    bool deterministic_promotions = false;
+    uint64_t rows_from = 0;
     std::string expert_profile;
     std::string effort = "low";
     std::string host = "127.0.0.1";
@@ -1882,32 +1907,42 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (a == "--spec-relaxed") {
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+            // Bare flag, "1", "on" or "true" select the 0.5/1.2 preset; write "1.0" for tau = 1.
             spec_relaxed_set = true;
+            spec_relaxed_tau = 0.5f;
+            spec_relaxed_entropy = 1.2f;
             if (i + 1 < argc && spec_relaxed_next_is_value(argv[i + 1])) {
                 const char* raw = argv[++i];
-#ifdef EXTENSA_MODEL_QWEN4_MOE
                 extensa::models::qwen4_moe::SpecRelaxedConfig parsed{};
-                if (!extensa::models::qwen4_moe::parse_spec_relaxed_spec(raw, parsed)) {
+                if (raw[0] == '\0' || !extensa::models::qwen4_moe::parse_spec_relaxed_spec(raw, parsed)) {
                     std::fprintf(stderr, "invalid --spec-relaxed '%s' (expected TAU or TAU/H, e.g. 0.5/1.2 or 0)\n", raw);
                     return 2;
                 }
                 spec_relaxed_tau = parsed.tau;
                 spec_relaxed_entropy = parsed.min_entropy;
+            }
 #else
-                (void) raw;
+            std::fprintf(stderr, "error: --spec-relaxed is only implemented for qwen4_moe (compiled models: %s)\n",
+                         compiled_models_list().c_str());
+            return 2;
 #endif
-            } else {
-                spec_relaxed_tau = 0.5f;
-                spec_relaxed_entropy = 1.2f;
+        } else if (a == "--deterministic-promotions") {
+            deterministic_promotions = true;
+        } else if (a == "--rows-from" && i + 1 < argc) {
+            if (!parse_u64_cli(argv[++i], rows_from)) {
+                std::fprintf(stderr, "invalid --rows-from (expected unsigned integer row index)\n");
+                return 2;
             }
         } else if (a == "--expert-profile" && i + 1 < argc) {
             expert_profile = argv[++i];
         } else if (a == "--effort" && i + 1 < argc) {
             const char* raw = argv[++i];
-            effort = normalize_effort_cli(raw);
+            effort = extensa::tokenizer::normalize_reasoning_effort(raw);
             if (effort.empty()) {
                 std::fprintf(stderr,
-                             "invalid --effort '%s' (expected off|none|disabled, minimal|low, medium|high, xhigh|max)\n",
+                             "invalid --effort '%s' (expected off|none|disabled, minimal, low, medium, high, xhigh|max, "
+                             "or a number in [0, 1])\n",
                              raw);
                 return 2;
             }
@@ -2014,6 +2049,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (deterministic_promotions && cmd != "generate") {
+        std::fprintf(stderr, "error: --deterministic-promotions is only valid for generate\n");
+        return 2;
+    }
+    if (rows_from != 0 && cmd != "dump-logits") {
+        std::fprintf(stderr, "error: --rows-from is only valid for dump-logits\n");
+        return 2;
+    }
+
     if (!prompt_file.empty()) {
         std::ifstream ifs(prompt_file, std::ios::binary);
         if (!ifs) {
@@ -2061,6 +2105,7 @@ int main(int argc, char** argv) {
     (void) spec_relaxed_set;
     (void) spec_relaxed_tau;
     (void) spec_relaxed_entropy;
+    (void) deterministic_promotions;
     (void) expert_profile;
     (void) direct_ple;
     (void) q4_kv;
@@ -2135,7 +2180,7 @@ int main(int argc, char** argv) {
             }
             return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
                                       spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
-                                      expert_profile, prompt,
+                                      expert_profile, deterministic_promotions, prompt,
                                       pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
                                       max_tokens, temperature, top_p, top_k, rep_penalty, seed, direct_ple, raw_prompt,
                                       profile, vram_headroom_mib, ple_cache_mb, json_object_mode, json_schema_file,
@@ -2147,7 +2192,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, prompt, pretokenized_ids, out_path,
-                                         ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
+                                         rows_from, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
@@ -2182,6 +2227,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "error: --prefix-cache-disk-mib is only implemented for qwen4_moe checkpoints\n");
             return 2;
         }
+        if (spec_relaxed_set) {
+            std::fprintf(stderr, "error: --spec-relaxed is only implemented for qwen4_moe checkpoints\n");
+            return 2;
+        }
+        if (deterministic_promotions) {
+            std::fprintf(stderr, "error: --deterministic-promotions is only implemented for qwen4_moe checkpoints\n");
+            return 2;
+        }
 #ifdef EXTENSA_MODEL_INKLING2_MINI
         const std::string eff_name = model_name.empty() ? "inkling-2-mini" : model_name;
         const uint64_t eff_headroom = headroom_set ? vram_headroom_mib : 128ull;
@@ -2205,7 +2258,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
                 return 2;
             }
-            return cmd_dump_logits_inkling2(model_dir, prompt, pretokenized_ids, out_path, ctx_tokens);
+            return cmd_dump_logits_inkling2(model_dir, prompt, pretokenized_ids, out_path, rows_from, ctx_tokens);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;

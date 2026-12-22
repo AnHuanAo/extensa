@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -189,30 +190,54 @@ bool parse_nonneg_token_id(std::string_view sv, int32_t& out) {
     return true;
 }
 
-std::string format_inkling_effort(const std::string& effort) {
-    std::string k = trim_ws(effort);
+}  // namespace
+
+std::string normalize_reasoning_effort(std::string_view raw) {
+    std::string k = trim_ws(raw);
     for (char& c : k) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    if (k == "off" || k == "none" || k == "disabled") return "0";
+    if (k == "off" || k == "none" || k == "disabled") return "off";
+    if (k == "minimal" || k == "low" || k == "medium" || k == "high") return k;
+    if (k == "xhigh" || k == "max") return "xhigh";
+    // Numeric: digits with at most one '.', no sign/exponent/hex, so "inf", "1e0" and "-0" are unknown.
+    if (k.empty() || k.size() > 16 || k.find_first_not_of("0123456789.") != std::string::npos ||
+        std::count(k.begin(), k.end(), '.') > 1 || k == ".") {
+        return {};
+    }
+    double v = 0.0;
+    const auto res = std::from_chars(k.data(), k.data() + k.size(), v);
+    if (res.ec != std::errc{} || res.ptr != k.data() + k.size() || !std::isfinite(v) || v < 0.0 || v > 1.0) {
+        return {};
+    }
+    if (v == 0.0) return "off";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.6g", v);
+    return std::string(buf);
+}
+
+std::string qwen4_template_effort(std::string_view effort) {
+    const std::string k = normalize_reasoning_effort(effort);
+    if (k.empty()) return "high";
+    if (k == "off" || k == "low" || k == "high" || k == "xhigh") return k;
+    if (k == "minimal") return "low";
+    if (k == "medium") return "high";
+    const double v = std::strtod(k.c_str(), nullptr);  // canonical numeric in (0, 1]
+    return v < 0.5 ? "low" : (v < 0.95 ? "high" : "xhigh");
+}
+
+std::string inkling_template_effort(std::string_view effort) {
+    const std::string k = normalize_reasoning_effort(effort);
+    if (k == "off") return "0";
     if (k == "minimal") return "0.1";
     if (k == "low") return "0.2";
     if (k == "medium") return "0.7";
-    if (k == "high" || k.empty()) return "0.9";
-    if (k == "xhigh" || k == "max") return "0.99";
-    try {
-        double v = std::stod(k);
-        if (!std::isfinite(v) || v <= 0.0) return "0";
-        if (v > 0.99) v = 0.99;
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.6g", v);
-        return std::string(buf);
-    } catch (...) {
-        return "0.9";
-    }
+    if (k.empty() || k == "high") return "0.9";
+    if (k == "xhigh") return "0.99";
+    const double v = std::strtod(k.c_str(), nullptr);  // canonical numeric in (0, 1]
+    if (v > 0.99) return "0.99";
+    return k;
 }
-
-}  // namespace
 
 TiktokenTokenizer::~TiktokenTokenizer() {
     if (pcre2_code_ != nullptr) {
@@ -667,7 +692,8 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
     };
 
     push_ctrl(im_start, "<|im_start|>");
-    push_ord("system\nReasoning effort is set to " + opts.reasoning_effort + ".");
+    const std::string qwen_effort = qwen4_template_effort(opts.reasoning_effort);
+    push_ord("system\nReasoning effort is set to " + qwen_effort + ".");
     if (!opts.tools.empty()) {
         push_ord("\n\n");
         push_ord(
@@ -801,7 +827,7 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
         push_ctrl(im_start, "<|im_start|>");
         push_ord("assistant\n");
         push_ctrl(think_o, "<think>");
-        if (opts.reasoning_effort == "off") {
+        if (qwen_effort == "off") {
             push_ctrl(think_c, "</think>");
         }
     }
@@ -852,7 +878,7 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<C
     auto emit_effort = [&]() {
         push_tok(msg_sys);
         push_tok(cnt_txt);
-        push_ord("Thinking effort level: " + format_inkling_effort(opts.reasoning_effort));
+        push_ord("Thinking effort level: " + inkling_template_effort(opts.reasoning_effort));
         push_tok(end_msg);
     };
 
