@@ -559,12 +559,12 @@ inline bool socket_is_disconnected(socket_t s) {
     }
     if ((pfd.revents & POLLRDNORM) != 0) {
         u_long nb = 1;
-        ::ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &nb);
+        if (::ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &nb) != 0) return true;
         char b = 0;
         const int n = ::recv(static_cast<SOCKET>(s), &b, 1, MSG_PEEK);
         const int werr = (n < 0) ? ::WSAGetLastError() : 0;
         nb = 0;
-        ::ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &nb);
+        if (::ioctlsocket(static_cast<SOCKET>(s), FIONBIO, &nb) != 0) return true;
         if (n == 0) return true;
         if (n < 0 && werr != WSAEWOULDBLOCK && werr != WSAEINTR) {
             return true;

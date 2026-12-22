@@ -382,6 +382,17 @@ bool parse_decimal_size(std::string_view sv, size_t& out) {
     return true;
 }
 
+bool allowed_loopback_host(std::string_view value) {
+    const auto colon = value.find(':');
+    const auto name = value.substr(0, colon);
+    if (name != "127.0.0.1" && to_lower_ascii(name) != "localhost") return false;
+    if (colon == std::string_view::npos) return true;
+    const auto digits = value.substr(colon + 1);
+    size_t port = 0;
+    return digits.find_first_not_of("0123456789") == std::string_view::npos &&
+           parse_decimal_size(digits, port) && port > 0 && port <= 65535;
+}
+
 bool parse_hex_size(std::string_view sv, size_t& out) {
     const std::string trimmed = trim_ws(sv);
     if (trimmed.empty()) return false;
@@ -660,6 +671,7 @@ bool parse_http_headers(std::string_view raw_headers, HttpRequest& req, std::str
     }
     req.http_version = std::string(version);
 
+    bool has_host = false;
     bool has_transfer_encoding = false;
     size_t pos = (line_end == std::string_view::npos) ? raw_headers.size() : line_end + 2u;
     while (pos < raw_headers.size()) {
@@ -682,7 +694,10 @@ bool parse_http_headers(std::string_view raw_headers, HttpRequest& req, std::str
         const std::string key = to_lower_ascii(raw_key);
         const std::string val = trim_ws(line.substr(colon + 1u));
 
-        if (key == "content-length") {
+        if (key == "host") {
+            req.loopback_host_allowed = !has_host && allowed_loopback_host(val);
+            has_host = true;
+        } else if (key == "content-length") {
             size_t cl = 0;
             if (!parse_decimal_size(val, cl)) {
                 if (err) *err = "invalid Content-Length header";
@@ -791,6 +806,13 @@ HttpReadStatus read_http_request(socket_t fd,
 
     if (!parse_http_headers(std::string_view(raw.data(), hdr_end), req, err)) {
         return HttpReadStatus::BadRequest;
+    }
+
+    // The listener accepts only validated IPv4 literals. Protect all unauthenticated
+    // loopback routes from DNS rebinding, including public health checks.
+    if (auth_cfg && !req.loopback_host_allowed && auth_cfg->host.starts_with("127.") &&
+        !has_configured_auth(*auth_cfg)) {
+        return HttpReadStatus::Forbidden;
     }
 
     // Enforce authentication right after headers — BEFORE sending 100 Continue or reserving body RAM!
@@ -1017,7 +1039,7 @@ struct Metrics {
         const ServeEngine* eng = available && hooks.peek_engine ? hooks.peek_engine() : nullptr;
         if (eng && !eng->valid()) eng = nullptr;
         stats = eng ? eng->stats() : ServeEngineStats{};
-        const auto capabilities = capability_fields(stats);
+        const auto capabilities = capability_fields(eng && eng->is_cuda_healthy() ? stats : ServeEngineStats{});
         auto next = std::make_shared<MetricsSnapshot>(MetricsSnapshot{
             sleep_failed ? 503 : 200,
             sleep_failed ? "Service Unavailable" : "OK",
@@ -1038,30 +1060,38 @@ struct Metrics {
 class SseKeepalive {
 public:
     SseKeepalive(socket_t fd, uint32_t interval_ms) : fd_(fd), interval_(interval_ms) {
-        if (interval_ms > 0) worker_ = std::thread([this] { run(); });
+        if (!interval_ms) return;
+        try {
+            worker_ = std::thread([this] { run(); });
+        } catch (...) {
+            // HTTP 200 is committed. Prefill can continue without heartbeats.
+            std::fprintf(stderr, "[extensa-srv] could not start SSE keepalive worker\n");
+        }
     }
     SseKeepalive(const SseKeepalive&) = delete;
     SseKeepalive& operator=(const SseKeepalive&) = delete;
     ~SseKeepalive() { finish(); }
 
-    void finish() {
+    bool finish() {
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
         }
         cv_.notify_all();
         if (worker_.joinable()) worker_.join();
+        return !send_failed_;
     }
 
     bool client_gone() {
-        std::lock_guard<std::mutex> lk(mu_);
-        return send_failed_ || is_client_disconnected(fd_);
+        std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+        return lk.owns_lock() && (send_failed_ || is_client_disconnected(fd_));
     }
 
 private:
     void run() {
         std::unique_lock<std::mutex> lk(mu_);
         while (!cv_.wait_for(lk, interval_, [this] { return stop_; })) {
+            if (g_stop.load(std::memory_order_acquire)) return;
             if (!send_chunked_frame(fd_, ": keepalive\n\n")) {
                 send_failed_ = true;
                 return;
@@ -1110,21 +1140,35 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Cancelled;
             return;
         }
-        keepalive.emplace(fd, cb.keepalive_ms);
+        if (cb.keepalive_ms) {
+            compat::set_socket_timeout_ms(fd, SO_SNDTIMEO, 5000);
+            keepalive.emplace(fd, cb.keepalive_ms);
+        }
     }
 
     struct SocketCancelCtx {
         socket_t fd;
         SseKeepalive* keepalive;
+        bool disconnected{false};
     };
     SocketCancelCtx cancel_ctx{fd, keepalive ? &*keepalive : nullptr};
     CancelCheck cancel_check{
         [](void* p) -> bool {
             if (g_stop.load(std::memory_order_acquire)) return true;
-            const auto* c = static_cast<SocketCancelCtx*>(p);
-            return c->keepalive ? c->keepalive->client_gone() : is_client_disconnected(c->fd);
+            auto* c = static_cast<SocketCancelCtx*>(p);
+            if (!c->disconnected)
+                c->disconnected = c->keepalive ? c->keepalive->client_gone() : is_client_disconnected(c->fd);
+            return c->disconnected;
         },
         &cancel_ctx,
+    };
+
+    // Let each protocol terminate a live stream with its normal error frame.
+    auto shutting_down = [&]() {
+        if (cancel_ctx.disconnected || !g_stop.load(std::memory_order_acquire)) return false;
+        res.stop_reason = StopReasonKind::Error;
+        res.err = "server shutting down";
+        return true;
     };
 
     // Batched + Radix Tree prefix-cached prefill with mid-prefill disconnect cancellation.
@@ -1141,7 +1185,12 @@ void run_generation(socket_t fd,
                                       sys_prefix_hint, extra_ckpt_hints,
                                       cancel_check, &res.prefill_cancelled);
     }
-    if (keepalive) keepalive->finish();  // From here the owner thread is again the only socket writer.
+    // A partial heartbeat can fail after the final poll, even on prefill error.
+    if (keepalive) {
+        if (!keepalive->finish()) cancel_ctx.disconnected = true;
+        compat::set_socket_timeout_ms(fd, SO_SNDTIMEO, 30000);
+    }
+    res.client_alive = !cancel_ctx.disconnected;
     const uint32_t max_tokens = (res.prompt_tokens < engine.max_ctx())
                                     ? std::min<uint32_t>(params.max_tokens, engine.max_ctx() - res.prompt_tokens)
                                     : 0u;
@@ -1164,6 +1213,7 @@ void run_generation(socket_t fd,
                      static_cast<unsigned long long>(query_host_mem_info().available_bytes >> 20));
     }
     if (!pf_ok) {
+        if (res.prefill_cancelled && shutting_down()) return;
         if (res.prefill_cancelled) {
             res.client_alive = false;
             res.stop_reason = StopReasonKind::Cancelled;
@@ -1177,6 +1227,7 @@ void run_generation(socket_t fd,
     }
 
     if (cancel_check.is_cancelled()) {
+        if (shutting_down()) return;
         res.client_alive = false;
         res.stop_reason = StopReasonKind::Cancelled;
         std::fprintf(stderr, "[extensa-srv] req=%s prompt=%u/%uc cancelled after prefill\n",
@@ -1409,6 +1460,7 @@ void run_generation(socket_t fd,
             while (generated.size() < max_tokens && res.client_alive) {
                 if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
+                    if (shutting_down()) return;
                     // Only the poll after a fully emitted step qualifies. A failed send exits the loop.
                     res.cancel_decode(engine, !step_toks.empty() && params.images.empty() && !g_stop.load(),
                                       prompt_ids, generated, res.err);
@@ -1454,7 +1506,8 @@ void run_generation(socket_t fd,
                 }
             }
         }
-    } else if (max_tokens > 0 && cancel_check.is_cancelled()) {
+    } else if (max_tokens > 0) {
+        if (shutting_down()) return;
         res.client_alive = false;
         res.stop_reason = StopReasonKind::Cancelled;
     }
@@ -2012,8 +2065,7 @@ void handle_chat_completions(socket_t fd,
             const std::string err_chunk =
                 "{\"error\":{\"message\":\"" + json_escape(res.err.empty() ? "generation error" : res.err) +
                 "\",\"type\":\"server_error\"}}";
-            send_sse_chunk(fd, err_chunk);
-            send_sse_done(fd);
+            if (send_sse_chunk(fd, err_chunk)) send_sse_done(fd);
         } else {
             send_error_response(fd, /*anthropic_format=*/false, 500, "Internal Server Error",
                                 "server_error", res.err.empty() ? "generation error" : res.err, cfg.cors_origin);
@@ -3333,6 +3385,12 @@ int run_openai_server(const ServerHooks& hooks,
                 const bool is_anthropic_path =
                     (req.path == "/v1/messages" || req.path == "/v1/messages/count_tokens");
 
+                if (rst == HttpReadStatus::Forbidden) {
+                    send_error_response(cfd, is_anthropic_path, 403, "Forbidden",
+                                        "permission_error", "invalid loopback Host", cfg.cors_origin);
+                    compat::close_socket(cfd);
+                    continue;
+                }
                 if (rst == HttpReadStatus::Unauthorized) {
                     send_error_response(cfd, is_anthropic_path, 401, "Unauthorized",
                                         "authentication_error", "invalid or missing API key", cfg.cors_origin);
@@ -3451,6 +3509,21 @@ int run_openai_server(const ServerHooks& hooks,
     auto last_activity = Clock::now();
     auto last_sleep_attempt = Clock::time_point::min();
     bool engine_dirty = false;
+    // Both sleep_now and the caller after return flush the live prefix. Reset
+    // invalid history first, leaving completed radix checkpoints available.
+    auto prepare_teardown = [&]() {
+        if (!engine_dirty || (hooks.is_awake && !hooks.is_awake())) return true;
+        auto* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
+        if (!eng) return true;
+        std::string reset_err;
+        if (!eng->reset_fn || !eng->reset(reset_err)) {
+            std::fprintf(stderr, "[extensa-srv] dirty engine reset before teardown failed: %s\n",
+                         reset_err.c_str());
+            return false;
+        }
+        engine_dirty = false;
+        return true;
+    };
 
     while (!g_stop.load(std::memory_order_acquire)) {
         ParsedWorkItem item;
@@ -3468,7 +3541,7 @@ int run_openai_server(const ServerHooks& hooks,
                     std::chrono::duration_cast<std::chrono::seconds>(now - last_sleep_attempt).count() >=
                         static_cast<int64_t>(cfg.idle_sleep_sec);
                 if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec) && retry_due) {
-                    if (hooks.sleep_now()) {
+                    if (prepare_teardown() && hooks.sleep_now()) {
                         metrics.hit_ratio = -1;
                         metrics.stats = {};
                         metrics.previous_evictions = 0;
@@ -3511,16 +3584,21 @@ int run_openai_server(const ServerHooks& hooks,
             last_activity = Clock::now();
             std::string wake_err;
             ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
-            const bool healthy_wake = (eng && eng->is_cuda_healthy());
-            const bool next_sleep_failed = healthy_wake ? false : sleep_failed_flag.load(std::memory_order_acquire);
             const bool awake = hooks.is_awake ? hooks.is_awake() : (eng != nullptr);
-            metrics.publish(next_sleep_failed);
-            if (healthy_wake) {
-                sleep_failed_flag.store(false, std::memory_order_release);
+            bool teardown_failed = sleep_failed_flag.load(std::memory_order_acquire);
+            if (!eng) {
+                // is_awake() is false both after a clean failed load and with
+                // teardown pending. The idempotent sleep hook confirms or retries reset.
+                teardown_failed = awake || !hooks.sleep_now || !hooks.sleep_now();
+                engine_dirty = teardown_failed;
+                last_sleep_attempt = Clock::now();
+            } else if (eng->is_cuda_healthy()) {
+                teardown_failed = false;
                 last_sleep_attempt = Clock::time_point::min();
             }
-            sleeping_flag.store(awake ? false : !next_sleep_failed,
-                                std::memory_order_release);
+            metrics.publish(teardown_failed);
+            sleep_failed_flag.store(teardown_failed, std::memory_order_release);
+            sleeping_flag.store(!awake && !teardown_failed, std::memory_order_release);
             if (!eng) {
                 send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                     is_anthropic_path ? "overloaded_error" : "server_error",
@@ -3560,6 +3638,7 @@ int run_openai_server(const ServerHooks& hooks,
     }
 
     sd_notify_state("STOPPING=1");
+    const bool teardown_ready = prepare_teardown();
     g_stop.store(true, std::memory_order_release);
     compat::close_socket(sfd);
     io_queue.close();
@@ -3570,6 +3649,10 @@ int run_openai_server(const ServerHooks& hooks,
     }
     io_queue.drain([](socket_t& fd) { compat::close_socket(fd); });
     gpu_queue.drain([](ParsedWorkItem& it) { compat::close_socket(it.fd); });
+    if (!teardown_ready) {
+        err = "failed to reset dirty engine before shutdown";
+        return 1;
+    }
     std::fprintf(stderr, "[extensa-srv] stopped cleanly.\n");
     return 0;
 }

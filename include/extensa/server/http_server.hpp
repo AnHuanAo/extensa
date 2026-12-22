@@ -105,6 +105,7 @@ struct HttpRequest {
     bool chunked{false};
     bool expect_continue{false};
     std::string body;
+    bool loopback_host_allowed{true};  // Missing Host is allowed.
 };
 
 enum class HttpReadStatus : uint8_t {
@@ -115,6 +116,7 @@ enum class HttpReadStatus : uint8_t {
     Unauthorized,
     RequestTimeout,
     IoError,
+    Forbidden,
 };
 
 // Parses HTTP/1.1 request line + headers (raw text before the terminating "\r\n\r\n").
