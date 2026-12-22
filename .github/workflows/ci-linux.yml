@@ -28,6 +28,11 @@ jobs:
           python3 -B tools/bench_ab.py --self-test
           python3 -B tools/bench_suite.py --self-test
 
+      - name: Check EXTENSA_* env docs
+        run: |
+          python3 -B scripts/check_env_docs.py --self-test
+          python3 -B scripts/check_env_docs.py
+
   build-linux:
     runs-on: ubuntu-24.04
     strategy:
