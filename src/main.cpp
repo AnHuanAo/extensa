@@ -694,7 +694,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
         }
     }
-    const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read);
+    const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read, {}, lora_dir);
     uint32_t warm_loaded = 0;
     const auto t_warm0 = std::chrono::steady_clock::now();
     if (!eng.load_warm_profile(warm_path, err, &warm_loaded)) {
@@ -923,7 +923,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", ferr.c_str());
         }
     }
-    const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write);
+    const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write, {}, lora_dir);
     if (!save_path.empty()) {
         std::string serr;
         (void) eng.save_warm_profile(save_path, serr);
@@ -1178,7 +1178,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
             }
         }
-        const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read);
+        const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read, {}, lora_dir);
         uint32_t warm_loaded = 0;
         const auto t_warm0 = std::chrono::steady_clock::now();
         std::string wwarn;
@@ -1279,7 +1279,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", cerr.c_str());
             }
         }
-        const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write);
+        const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write, {}, lora_dir);
         if (!save_path.empty()) {
             std::string serr;
             (void) engine->save_warm_profile(save_path, serr);

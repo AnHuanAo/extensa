@@ -551,15 +551,6 @@ compat::ssize_t recv_with_timeout(socket_t fd,
     return -1;
 }
 
-std::string normalize_reasoning_effort(const std::string& raw, const std::string& fallback) {
-    const std::string s = to_lower_ascii(raw);
-    if (s == "off" || s == "none" || s == "disabled") return "off";
-    if (s == "minimal" || s == "low") return "low";
-    if (s == "medium" || s == "high") return "high";
-    if (s == "xhigh" || s == "max") return "xhigh";
-    return fallback;
-}
-
 // Single-pass O(T) prefix hint extraction directly from encode_chat turn boundaries
 // (eliminates O(T^2) repeated full-history re-tokenization and supports Anthropic cache_control breakpoints).
 void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessage>& msgs,
@@ -1822,9 +1813,12 @@ void handle_chat_completions(socket_t fd,
         }
     }
 
-    gen.chat_opts.reasoning_effort = normalize_reasoning_effort(cfg.default_effort, "low");
+    gen.chat_opts.reasoning_effort = tokenizer::normalize_reasoning_effort(cfg.default_effort);
+    if (gen.chat_opts.reasoning_effort.empty()) gen.chat_opts.reasoning_effort = "low";
     if (const auto* re = root.get("reasoning_effort"); re && re->is_string()) {
-        gen.chat_opts.reasoning_effort = normalize_reasoning_effort(re->as_string(), gen.chat_opts.reasoning_effort);
+        if (auto e = tokenizer::normalize_reasoning_effort(re->as_string()); !e.empty()) {
+            gen.chat_opts.reasoning_effort = std::move(e);
+        }
     }
     if (const auto* ctk = root.get("chat_template_kwargs"); ctk && ctk->is_object()) {
         if (const auto* et = ctk->get("enable_thinking"); et && !et->as_bool(true)) {
@@ -2534,13 +2528,18 @@ void handle_openai_responses(socket_t fd,
         }
     }
 
-    gen.chat_opts.reasoning_effort = normalize_reasoning_effort(cfg.default_effort, "low");
+    gen.chat_opts.reasoning_effort = tokenizer::normalize_reasoning_effort(cfg.default_effort);
+    if (gen.chat_opts.reasoning_effort.empty()) gen.chat_opts.reasoning_effort = "low";
     if (const auto* rs = root.get("reasoning"); rs && rs->is_object()) {
         if (const auto* ef = rs->get("effort"); ef && ef->is_string()) {
-            gen.chat_opts.reasoning_effort = normalize_reasoning_effort(ef->as_string(), gen.chat_opts.reasoning_effort);
+            if (auto e = tokenizer::normalize_reasoning_effort(ef->as_string()); !e.empty()) {
+                gen.chat_opts.reasoning_effort = std::move(e);
+            }
         }
     } else if (const auto* re = root.get("reasoning_effort"); re && re->is_string()) {
-        gen.chat_opts.reasoning_effort = normalize_reasoning_effort(re->as_string(), gen.chat_opts.reasoning_effort);
+        if (auto e = tokenizer::normalize_reasoning_effort(re->as_string()); !e.empty()) {
+            gen.chat_opts.reasoning_effort = std::move(e);
+        }
     }
 
     // Parse OpenAI Responses API `tools` (supports both flat {type:"function", name, description, parameters}

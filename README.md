@@ -104,7 +104,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 | Output fidelity (`tools/eval_kld.py`, 4K INT8 KV vs BF16 gold) | **KLD = 0.0237 <= 0.025** | `100%` top-5 · deterministic `0.0001` run-to-run noise |
 
 **Verification & honest scope:**
-- **Reproducible tools:** Run [`tools/bench_suite.py`](tools/bench_suite.py) for end-to-end chat + 10.4K timings, [`tools/bench_ab.py`](tools/bench_ab.py) for interleaved `A/B/B/A` comparisons, and [`tools/eval_kld.py`](tools/eval_kld.py) against a raw BF16 dense gold reference (`EXTENSA_DENSE_BF16=1`).
+- **Reproducible tools:** Run [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile` for isolated runs) for end-to-end chat + 10.4K timings, [`tools/bench_ab.py`](tools/bench_ab.py) for interleaved `A/B/B/A` comparisons (supports `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (emits mean, `p95`, and `max`) against a raw BF16 dense gold reference (`EXTENSA_DENSE_BF16=1`), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py) for LoRA release gating.
 - **Single-machine disclosure:** CI compiles Linux CUDA 12.8 `sm_89` and CUDA 13.1 `sm_120a` (plus the experimental Vulkan iGPU path), and runs CPU/loopback tests on Linux (including ASan/UBSan) and Windows (3 MSVC configs). There is no GPU CI runner yet — all GPU figures come from one laptop.
 
 ## How It Works
@@ -127,7 +127,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 ./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4 --ctx 16384
 ./build/extensa tokenize ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "Hello"
-./build/extensa dump-logits ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt-file prompt.txt --out out.f32
+./build/extensa dump-logits ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt-file prompt.txt --rows-from 0 --out out.f32
 ./build/extensa --version
 ./build/extensa-test              # full unit & GPU parity suite (--cpu-only for host-only)
 ```
@@ -141,7 +141,10 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 | `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged KV + host/NVMe spill up to `1M`) |
 | `--kv-mode auto\|int8\|int4` | `auto` | Auto-selects `int4` on `<= 10 GiB` VRAM at `--ctx >= 32768`, else `int8` |
 | `--spec-window <N>` / `--spec-relaxed <TAU[/H]>` | `8` / off | Max DFlash2 verify window (suffix cache widens to `16`); opt-in non-exact relaxed accept |
-| `--effort <off\|low\|high\|xhigh>` | `low` | Qwen4 reasoning effort control |
+| `--effort <level>` | `low` | Reasoning effort: `off\|none\|disabled`, `minimal\|low`, `medium\|high`, `xhigh\|max`, or `[0,1]` (Qwen4 folds to 4 levels) |
+| `--expert-profile <PATH>` | XDG cache | Override warm expert profile path (default `$XDG_CACHE_HOME/extensa/warm-cache/<model>[_<lora>]-<hash>.bin`, legacy read fallback `<model_dir>/.extensa-warm-cache.bin`) |
+| `--deterministic-promotions` | off | Opt-in synchronous expert promotions drain during `generate` |
+| `--rows-from <N>` | `0` | Write logit rows `>= N` only in `dump-logits` (shrinks long-context dumps) |
 | `--temp` / `--top-p` / `--top-k` / `--rep-penalty` / `--seed` | `0.0` (`0.7` serve) / `0.95` / `40` / `1.0` / `42` | On-GPU sampling and deterministic Philox4x32-10 RNG controls |
 | `--json-object` / `--json-schema <PATH>` | off | Compiled PDA grammar enforcement with `0.00 ms` forced-token speculation (`generate`) |
 | `--host` / `--port` / `--model-name` | `127.0.0.1` / `8087` / `qwen4-35b-a3b` | Server bind address, port, and advertised `/v1/models` ID (`serve`) |
@@ -154,11 +157,11 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 ### HTTP Endpoints (`extensa serve`)
 
-- `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming, `<think>` separation, `reasoning_effort`, streaming `tool_calls`, forced `tool_choice`, `response_format` JSON / JSON Schema, exact SSE `stop` sequences).
+- `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming with prefill `: keepalive` comments, `<think>` separation, `reasoning_effort`, streaming `tool_calls`, forced `tool_choice`, `response_format` JSON / JSON Schema, exact SSE `stop` sequences).
 - `POST /v1/responses` — OpenAI Responses API (used by Codex CLI).
-- `POST /v1/messages` & `POST /v1/messages/count_tokens` — Anthropic Messages API (SSE event stream, `thinking`, `output_config.effort`, streaming `tool_use` / `tool_result`, multimodal inputs, `x-api-key` auth).
-- `GET /v1/models` — Non-blocking model metadata.
-- `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup).
+- `POST /v1/messages` & `POST /v1/messages/count_tokens` — Anthropic Messages API (SSE event stream with prefill `: keepalive` comments, `thinking`, `output_config.effort`, streaming `tool_use` / `tool_result`, multimodal inputs, `x-api-key` auth).
+- `GET /v1/models` — Non-blocking model metadata plus `capabilities` (`version`, `kv_vram_cap_pages`, `kv_page_tokens`; `null` while asleep/unhealthy).
+- `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup, `capabilities`).
 - `GET /health` · `GET /` — Non-blocking liveness and sleep-state probe.
 
 ### Key Environment Overrides & Experimental Backends

@@ -9,6 +9,25 @@ This file holds the chronological milestone log and the detailed architecture no
 - "Bit-exact" or "`0.00e+00`" means zero measured divergence from the path it replaces. Only such claims use that wording.
 - Earlier versions of the README quoted `12–16×`, `~165×` and `~189×` speedups over `llama.cpp`. Those were ratios against reference figures (`10–15 tok/s` decode, `~30 tok/s` prefill for `Q4_K_XL`), not controlled same-run comparisons, and the large ratios applied only to cold prefill. They are kept below only where they are part of the historical record, with that qualification.
 
+## `v0.8.1` → `v0.8.2` — idle-sleep prompt persistence, P-1 capabilities, SSE keepalives, XDG warm profiles & CLI hardening
+
+Shipped changes:
+
+- **Prefix cache & P-1 capabilities:**
+  - **A9 (`--idle-sleep` thinking-mode prompt persistence):** Tracks the latest eligible `Role::Prompt` checkpoint on `DiskPrefixCache` (distinguishing pending vs committed admission), preserves it across sleep/eviction/streaming/LRU pruning, and verifies full `37038/37038` disk wake restore on RTX 5060 even when reasoning is omitted. Added preflight retained-footprint checks before eviction and dirty-live-state guards before sleep/stop capture.
+  - **P-1 immutable snapshots:** Exposes `kv_vram_cap_pages` and `capabilities: {version: 1, kv_vram_cap_pages, kv_page_tokens}` on `/metrics` and `/v1/models` without peeking the GPU while sleeping or unhealthy (`null` while asleep, after failed teardown, or when CUDA-unhealthy).
+- **SSE keepalives & loopback hardening:**
+  - Emits timed `: keepalive\n\n` SSE comments during prefill across OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses with single-writer serialization, `try_lock` disconnect probes, thread-launch fallback, clean stop-vs-disconnect handling, and valid protocol-native post-commit terminal error events.
+  - Added strict IPv4 loopback `Host` header validation when auth is off (DNS-rebinding defense) and Windows `FIONBIO` return checks.
+- **CLI, effort table, XDG warm profiles & setup safety:**
+  - Unified reasoning-effort normalization into `extensa::tokenizer::normalize_reasoning_effort()` (preserving 6 canonical levels + numeric `[0, 1]` for Inkling-2-Mini while folding to Qwen4's 4 levels only at template emission).
+  - Hardened `--spec-relaxed` parsing, missing-value diagnostics, `--host localhost` IPv4 normalization, unauthenticated non-loopback bind warnings, and `agent_setup` atomic writes (`O_EXCL|O_NOFOLLOW|O_CLOEXEC`, symlink preservation, POSIX `fsync`, Windows `FlushFileBuffers`).
+  - Added opt-in `generate --deterministic-promotions` and `dump-logits --rows-from N`.
+  - Centralized cache-root resolution (`extensa_cache_root()`), moved default warm profiles to `$XDG_CACHE_HOME/extensa/warm-cache/` (`0700` dirs, per-process `.tmp.<pid>`, optional LoRA key, legacy read/seed fallback), and deleted the temporary shadow `src/core/radix_prefix_cache.hpp`.
+- **Release CI & evaluation tooling:**
+  - Added tag-triggered `.github/workflows/release.yml` (draft releases, version guard, `sm_89 --portable` & `sm_120a` tarballs + `.sha256`, SHA-pinned actions) and tool self-tests in `ci-linux.yml`.
+  - Added `tools/bench_suite.py --frozen-profile` (snapshotted/validated/hashed once), `tools/bench_ab.py` per-side `--dflash-a/-b` & `--extra-args-a/-b`, `tools/eval_kld.py` `p95`/`max` + `--per-row-out`, and `tools/lora_eval_gate.py` (with strict typed/finite validation, thinking-token efficiency ratio vs base, and drafter-alignment checks).
+
 ## `v0.8.0` → `v0.8.1` — Windows/CUDA 13.1 fixes, WDDM prefill OOM recovery, and CI/hygiene
 
 Shipped changes:
