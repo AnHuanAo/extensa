@@ -12,10 +12,13 @@ manifest object like tools/suites/chat_6prompt.json; manifest per-prompt seeds
 are applied, and manifest generation settings are validated against the pinned
 harness with missing flags auto-populated.
 
---frozen-profile PATH mirrors bench_ab.py: every engine run gets a fresh temp
-copy of PATH via --expert-profile plus --prefix-cache-disk-mib 0, so runs cannot
-warm or overwrite the profile or share a disk prefix cache. Any --expert-profile
-reaching the engine (from --flags too) is copied per run and never mutated.
+--frozen-profile PATH is read, validated (EXWP0001 header, sample count, exact
+size) and SHA-256 hashed once before any run into a private snapshot. Every
+engine run gets a fresh copy of that snapshot in its own temp directory via
+--expert-profile plus --prefix-cache-disk-mib 0, so runs cannot warm or
+overwrite the profile, see a replaced source, or share a disk prefix cache.
+--flags are parsed with the engine's option arity, so --expert-profile belongs
+to --frozen-profile only and a value never passes for an option.
 """
 import argparse
 import hashlib
@@ -23,12 +26,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import statistics
 import subprocess
 import tempfile
 from unittest.mock import patch
 
-from bench_ab import RE_DECODE, RE_PREFILL, prepare_frozen_profile_copy
+from bench_ab import RE_DECODE, RE_PREFILL
 
 CHAT = [
     "Write a short story in which a lighthouse keeper receives a letter from tomorrow.",
@@ -41,6 +45,53 @@ CHAT = [
 NAMES = ["creative-1", "creative-2", "technical-1", "technical-2", "coding-1", "coding-2", "long"]
 LONG = "".join(f"Record {i}: station reports normal pressure and clear skies.\n" for i in range(700))
 LONG += "Summarize these observations and propose a validation algorithm for missing records."
+# Mirrors cli_flag_takes_value() in src/main.cpp; --spec-relaxed takes an optional value.
+VALUE_FLAGS = frozenset((
+    "--ctx", "--prompt", "--prompt-file", "--prompt-ids-file", "--image", "--out", "--lora", "--lora-scale",
+    "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
+    "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
+    "--idle-sleep", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
+    "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema"))
+BOOL_FLAGS = frozenset(("--buffered-ple", "--json-object", "--profile", "--raw"))
+PROFILE_MAGIC = b"EXWP0001"  # + u32 experts + u64 samples + experts x f32 (engine_cache.cpp)
+
+
+def parse_flags(tokens):
+    """Split engine options into (index, option, value) by arity, so a value is never taken for
+    an option and a trailing value flag cannot swallow a fixed harness flag such as --temp."""
+    out, i = [], 0
+    while i < len(tokens):
+        opt, nxt = tokens[i], tokens[i + 1] if i + 1 < len(tokens) else None
+        if opt in VALUE_FLAGS:
+            if nxt is None or nxt.startswith("--"):
+                raise ValueError(f"{opt} in flags has no value")
+            out.append((i, opt, nxt))
+            i += 2
+        elif opt == "--spec-relaxed":
+            takes = nxt is not None and (not nxt.startswith("-") or nxt[1:2].isdigit() or nxt[1:2] == ".")
+            out.append((i, opt, nxt if takes else None))
+            i += 2 if takes else 1
+        elif opt in BOOL_FLAGS:
+            out.append((i, opt, None))
+            i += 1
+        else:
+            raise ValueError(f"unknown engine option {opt!r} in flags")
+    return out
+
+
+def snapshot_profile(src, dest_dir):
+    """Read and validate an expert profile once; return (snapshot path, sha256, header facts)."""
+    data = Path(src).read_bytes()
+    if len(data) < 20 or data[:8] != PROFILE_MAGIC:
+        raise ValueError(f"--frozen-profile {src}: no {PROFILE_MAGIC.decode()} header (empty or not a profile)")
+    experts, samples = int.from_bytes(data[8:12], "little"), int.from_bytes(data[12:20], "little")
+    if not experts or len(data) != 20 + 4 * experts:
+        raise ValueError(f"--frozen-profile {src}: {len(data)} bytes does not match {experts} experts (truncated?)")
+    if not samples:
+        raise ValueError(f"--frozen-profile {src}: zero routing samples (a cold profile)")
+    snap = Path(dest_dir) / "frozen-profile.bin"
+    snap.write_bytes(data)
+    return snap, hashlib.sha256(data).hexdigest(), dict(experts=experts, samples=samples, bytes=len(data))
 
 
 def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx, frozen_profile=None):
@@ -48,14 +99,17 @@ def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx, frozen_
     if any(not x or not x.strip() or "\n" in x or "\r" in x for x in labels + [flags]):
         raise ValueError("provide binary, model, engine version, quant, GPU and clocks as single lines")
     extra = shlex.split(flags)
+    opts = {opt for _, opt, _ in parse_flags(extra)}
     fixed = ["--temp", "0.7", "--max-tokens", "256", "--seed", str(seed), "--ctx", str(ctx)]
     reserved = set(fixed[::2]) | {"--prompt", "--prompt-file", "--prompt-ids-file", "--profile", "--raw"}
-    if reserved.intersection(extra):
+    if reserved & opts:
         raise ValueError("flags must preserve unprofiled chat, seed, context and token budget")
+    if "--expert-profile" in opts:
+        raise ValueError("pass expert profiles with --frozen-profile (snapshotted and hashed once), not in flags")
     isolation = []
     if frozen_profile:
-        if {"--expert-profile", "--prefix-cache-disk-mib", "--prefix-cache-dir"}.intersection(extra):
-            raise ValueError("--frozen-profile owns --expert-profile and the disk prefix cache; drop them from flags")
+        if {"--prefix-cache-disk-mib", "--prefix-cache-dir"} & opts:
+            raise ValueError("--frozen-profile owns the disk prefix cache; drop it from flags")
         isolation = ["--expert-profile", str(frozen_profile), "--prefix-cache-disk-mib", "0"]
     cmd = [binary, "generate", model, *extra, *fixed, *isolation]
     prefix = f"Extensa version={version} quant={quant} GPU={gpu} clocks={clocks} "
@@ -66,7 +120,7 @@ def reseed(engine_result, seed):
     """Return (cmd, config) for one run with an explicit sampling seed."""
     cmd, _, prefix = engine_result
     cmd = list(cmd)
-    cmd[cmd.index("--seed") + 1] = str(seed)
+    cmd[cmd.index("--seed", 3) + 1] = str(seed)  # after binary, subcommand and model
     return cmd, prefix + "flags=" + shlex.join(cmd)
 
 
@@ -112,19 +166,17 @@ def resolve_manifest_flags(flags, manifest):
     in --flags is rejected because the engine would silently use the last one.
     """
     extra = shlex.split(flags)
+    parsed = parse_flags(extra)
     for key, flag_name in (("kv_mode", "--kv-mode"), ("effort", "--effort")):
         if key not in manifest:
             continue
         want = manifest[key]
-        hits = [i for i, tok in enumerate(extra) if tok == flag_name]
+        hits = [value for _, opt, value in parsed if opt == flag_name]
         if len(hits) > 1:
             raise ValueError(f"{flag_name} appears {len(hits)} times in flags; "
                              "the engine uses the last value; pass it once")
         if hits:
-            idx = hits[0]
-            if idx + 1 >= len(extra) or extra[idx + 1].startswith("--"):
-                raise ValueError(f"{flag_name} in flags has no value")
-            got = extra[idx + 1]
+            got = hits[0]
             if got != want:
                 raise ValueError(f"manifest {key}={want!r} does not match --flags "
                                  f"({flag_name} {got!r})")
@@ -134,29 +186,34 @@ def resolve_manifest_flags(flags, manifest):
 
 
 def isolate_profile(cmd):
-    """Return (cmd, temp_copy): every --expert-profile value is swapped for a fresh temp copy."""
+    """Return (cmd, run_dir): the --expert-profile value becomes a fresh copy in its own temp
+    directory, so engine writes (including a sibling .tmp) never reach the snapshot or outlive the run."""
     cmd = list(cmd)
-    hits = [i for i, tok in enumerate(cmd) if tok == "--expert-profile"]
+    hits = [i + 3 for i, opt, _ in parse_flags(cmd[3:]) if opt == "--expert-profile"]
     if len(hits) > 1:
         raise ValueError("--expert-profile appears more than once")
     if not hits:
         return cmd, None
-    if hits[0] + 1 >= len(cmd):
-        raise ValueError("--expert-profile has no value")
-    tmp = prepare_frozen_profile_copy(cmd[hits[0] + 1])
-    cmd[hits[0] + 1] = tmp
-    return cmd, tmp
+    run_dir = tempfile.mkdtemp(prefix="extensa-bench-suite-run-")
+    copy = str(Path(run_dir) / "expert-profile.bin")
+    try:
+        shutil.copyfile(cmd[hits[0] + 1], copy)
+    except BaseException:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    cmd[hits[0] + 1] = copy
+    return cmd, run_dir
 
 
 def measure(cmd, path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("EXTENSA_")}
-    cmd, tmp = isolate_profile(cmd)
+    cmd, run_dir = isolate_profile(cmd)
     try:
         proc = subprocess.run([*cmd, "--prompt-file", str(path)], env=env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE, text=True)
     finally:
-        if tmp:
-            Path(tmp).unlink(missing_ok=True)
+        if run_dir:
+            shutil.rmtree(run_dir, ignore_errors=True)
     pre, dec = RE_PREFILL.search(proc.stderr), RE_DECODE.search(proc.stderr)
     if proc.returncode or not pre or not dec:
         raise RuntimeError(f"missing telemetry or command failed: {proc.stderr[-1500:]}")
@@ -306,13 +363,15 @@ def self_test():
             used = argv[argv.index("--expert-profile") + 1]
             assert used != str(prof) and Path(used).read_bytes() == b"frozen-profile-bytes"
             Path(used).write_bytes(b"engine-overwrote-profile")
-            seen.append(used)
+            Path(used + ".tmp").write_bytes(b"failed engine write")  # engine_cache.cpp's sibling temp
+            seen.extend((used, used + ".tmp"))
             return subprocess.CompletedProcess(argv, 0, stderr=telemetry)
 
         with patch("subprocess.run", side_effect=fake_run):
             measure(fcmd, "input")
             measure(reseed(frozen, 9)[0], "input")
-        assert len(set(seen)) == 2 and not any(Path(u).exists() for u in seen)
+        assert len(set(seen)) == 4 and not any(Path(u).exists() for u in seen)
+        assert not any(Path(u).parent.exists() for u in seen), "per-run directory leaked"
         assert prof.read_bytes() == b"frozen-profile-bytes"
 
         def failing_run(argv, **kw):
@@ -327,7 +386,53 @@ def self_test():
         assert not Path(seen[-1]).exists(), "temp profile leaked after a failed run"
         plain_cmd, plain_tmp = isolate_profile(a[0])
         assert plain_tmp is None and plain_cmd == a[0] and "--expert-profile" not in a[0]
-    print("PASS six chats + long probe, JSON, Markdown, inline baseline config, separate means, frozen profile")
+        # A model directory literally named --expert-profile is positional, not an option.
+        odd = engine("new", "--expert-profile", *args[1:])
+        assert isolate_profile(odd[0])[1] is None and reseed(odd, 5)[0][2] == "--expert-profile"
+
+        # Snapshot: validated, hashed once, later source replacement cannot leak into runs.
+        header = PROFILE_MAGIC + (4).to_bytes(4, "little") + (9).to_bytes(8, "little")
+        good = header + bytes(16)
+        prof.write_bytes(good)
+        snap_dir = Path(tmp) / "snap"
+        snap_dir.mkdir()
+        snap, sha, info = snapshot_profile(prof, snap_dir)
+        assert sha == hashlib.sha256(good).hexdigest() and info == dict(experts=4, samples=9, bytes=36)
+        prof.write_bytes(header + b"\x01" * 16)  # replaced mid-suite
+        seen.clear()
+
+        def snap_run(argv, **kw):
+            seen.append(Path(argv[argv.index("--expert-profile") + 1]).read_bytes())
+            return subprocess.CompletedProcess(argv, 0, stderr=telemetry)
+
+        with patch("subprocess.run", side_effect=snap_run):
+            measure(engine("new", *args, frozen_profile=str(snap))[0], "input")
+        assert seen == [good] and snap.read_bytes() == good
+        for bad in (b"", b"EXWP0001", header + bytes(12), header + bytes(20), b"EXLG0001" + good[8:],
+                    PROFILE_MAGIC + (4).to_bytes(4, "little") + bytes(8) + bytes(16)):
+            prof.write_bytes(bad)
+            try:
+                snapshot_profile(prof, snap_dir)
+            except ValueError:
+                continue
+            raise AssertionError(f"bad frozen profile accepted: {bad[:24]!r}")
+
+    # Option arity: values are never options and trailing value flags cannot eat fixed flags.
+    assert parse_flags(["--kv-mode", "int4", "--profile", "--spec-relaxed", "--lora", "a"]) == [
+        (0, "--kv-mode", "int4"), (2, "--profile", None), (3, "--spec-relaxed", None), (4, "--lora", "a")]
+    assert parse_flags(["--spec-relaxed", "0.5"])[0][2] == "0.5"
+    assert parse_flags(["--spec-relaxed", "-0.3"])[0][2] == "-0.3"
+    for bad_flags in ("--lora", "--lora --kv-mode int4", "--expert-profile p", "--model-dir x", "stray",
+                      "--dflash d --lora", "--lora-scale --temp"):
+        try:
+            engine("new", "model", "abc", "NVFP4", bad_flags, *args[4:])
+        except ValueError:
+            continue
+        raise AssertionError(f"bad flags accepted: {bad_flags}")
+    assert engine("new", "model", "abc", "NVFP4", "--lora a --dflash d", *args[4:])[0][3:7] == [
+        "--lora", "a", "--dflash", "d"]
+    print("PASS six chats + long probe, JSON, Markdown, inline baseline config, separate means, frozen profile "
+          "snapshot/validation/per-run dir, option arity")
 
 
 def main():
@@ -350,10 +455,11 @@ def main():
     if args.self_test:
         return self_test()
     hardware = (args.gpu, args.clocks, args.seed, args.ctx)
-    if args.frozen_profile and not args.frozen_profile.is_file():
-        parser.error(f"--frozen-profile not found: {args.frozen_profile}")
-    frozen = str(args.frozen_profile) if args.frozen_profile else None
+    snap_dir = tempfile.TemporaryDirectory(prefix="extensa-bench-suite-snapshot-")
+    frozen = frozen_sha = frozen_info = None
     try:
+        if args.frozen_profile:
+            frozen, frozen_sha, frozen_info = snapshot_profile(args.frozen_profile, snap_dir.name)
         manifest = None
         prompt_sha = None
         chat_entries = None
@@ -376,14 +482,18 @@ def main():
         primary = engine(args.bin, args.model, args.version, args.quant, flags, *hardware, frozen_profile=frozen)
         long = args.long_file.read_text(encoding="utf-8") if args.long_file else LONG
         report = suite(chat_entries + [dict(name="long", prompt=long, seed=None)], primary, baseline)
+        if frozen and hashlib.sha256(frozen.read_bytes()).hexdigest() != frozen_sha:
+            raise RuntimeError("frozen profile snapshot changed during the suite")
     except (OSError, ValueError, RuntimeError) as exc:
         parser.error(str(exc))
+    finally:
+        snap_dir.cleanup()
     report.update(chat_source=str(args.prompts or "bundled-mix-v1"), long_source=str(args.long_file or "bundled-v1"))
     if prompt_sha:
         report["prompts_sha256"] = prompt_sha
     if frozen:
-        report["frozen_profile"] = frozen
-        report["frozen_profile_sha256"] = hashlib.sha256(args.frozen_profile.read_bytes()).hexdigest()
+        report.update(frozen_profile=str(args.frozen_profile), frozen_profile_sha256=frozen_sha,
+                      frozen_profile_header=frozen_info)
     md = markdown(report)
     args.out.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     args.out.with_suffix(".md").write_text(md, encoding="utf-8")

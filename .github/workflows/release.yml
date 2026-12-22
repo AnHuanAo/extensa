@@ -17,12 +17,19 @@ jobs:
         include:
           - arch: '89'
             cuda: '12.8.0'
+            gpu: 'NVIDIA RTX 40 series / Ada (compute capability 8.9 only)'
+            driver: '570'
+            cublas: 'libcudart.so.12 and libcublas.so.12/libcublasLt.so.12'
           - arch: '120a'
             cuda: '13.1.0'
+            gpu: 'NVIDIA RTX 50 series / consumer Blackwell (compute capability 12.0 only)'
+            driver: '580'
+            cublas: 'libcudart.so.13 and libcublas.so.13/libcublasLt.so.13'
     env:
       PACKAGE: extensa-linux-x86_64-sm_${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
 
@@ -31,7 +38,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build liburing-dev libpcre2-dev
 
-      - uses: Jimver/cuda-toolkit@v0.2.36
+      # Jimver/cuda-toolkit v0.2.36, pinned by commit: it runs before the build of the shipped binary.
+      - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d
         with:
           cuda: ${{ matrix.cuda }}
           method: 'network'
@@ -46,31 +54,70 @@ jobs:
           ./build/extensa --help
           ./build/extensa-test --cpu-only
 
+      - name: Check the binary version matches the tag
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          got=$(./build/extensa --version | awk 'NR == 1 { print $2 }')
+          want=${GITHUB_REF_NAME#v}
+          if [ "$got" != "$want" ]; then
+            echo "::error::tag $GITHUB_REF_NAME but ./build/extensa --version reports '$got': bump kExtensaVersion in src/main.cpp"
+            exit 1
+          fi
+
       - name: Package
         shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
         run: |
           mkdir "$PACKAGE"
           install -m 755 build/extensa "$PACKAGE/extensa"
           install -m 644 LICENSE "$PACKAGE/LICENSE"
-          cat > "$PACKAGE/README-RELEASE.txt" <<EOF
-          Extensa $GITHUB_REF_NAME for Linux x86_64, sm_${{ matrix.arch }}
-          Requires AVX2/FMA/F16C, a compatible NVIDIA driver, CUDA ${{ matrix.cuda }}
-          runtime and cuBLAS, liburing and PCRE2 (built on Ubuntu 24.04).
+          readme="$PACKAGE/README-RELEASE.txt"
+          cat > "$readme" <<EOF
+          Extensa $GITHUB_REF_NAME for Linux x86_64, sm_${{ matrix.arch }} ($GITHUB_SHA)
 
-          Download and verify from a fresh directory, or skip to hf if unpacked.
+          Requirements (the build ships sm_${{ matrix.arch }} SASS only, no PTX, and links CUDA dynamically):
+            - GPU: ${{ matrix.gpu }}
+            - NVIDIA driver ${{ matrix.driver }} or newer, with the CUDA ${{ matrix.cuda }} runtime and cuBLAS
+              installed (${{ matrix.cublas }})
+            - x86_64 CPU with AVX2, FMA and F16C
+            - glibc 2.39 or newer (built on Ubuntu 24.04; Ubuntu 22.04 and Debian 12 cannot run it),
+              liburing and PCRE2
+          The sm_89 archive is for RTX 40 (CUDA 12.8, driver 570+); the sm_120a archive is for RTX 50
+          (CUDA 13.1, driver 580+). Neither runs on RTX 30 or older.
+
+          EOF
+          if [ "$EVENT" = push ]; then
+            cat >> "$readme" <<EOF
+          Download and verify from a fresh directory, or skip to hf if already unpacked.
           set -e
           pkg=$PACKAGE
           base=https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME
           EOF
-          cat >> "$PACKAGE/README-RELEASE.txt" <<'EOF'
+            cat >> "$readme" <<'EOF'
           curl -fLO "$base/$pkg.tar.gz"
           curl -fLO "$base/$pkg.tar.gz.sha256"
           sha256sum -c "$pkg.tar.gz.sha256"
           tar -xzf "$pkg.tar.gz"
           cd "$pkg"
+          EOF
+          else
+            cat >> "$readme" <<EOF
+          This is a manual workflow_dispatch build of $GITHUB_REF_NAME, not a published release.
+          Download $PACKAGE from the artifacts of
+          https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          then, in a fresh directory, verify and unpack it:
+          sha256sum -c $PACKAGE.tar.gz.sha256
+          tar -xzf $PACKAGE.tar.gz
+          cd $PACKAGE
+          EOF
+          fi
+          cat >> "$readme" <<'EOF'
           hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./model
-          # Replace the adapter path or omit --lora and its argument.
-          ./extensa serve ./model --lora /path/to/adapter
+          hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./dflash2
+          ./extensa serve ./model --dflash ./dflash2 --ctx 131072 --idle-sleep 300
+          # Optional: add --lora DIR to serve a LoRA adapter you have downloaded.
 
           # In a second terminal in the unpacked directory, preview Pi setup.
           ./extensa setup pi
@@ -79,7 +126,8 @@ jobs:
             gzip -n > "$PACKAGE.tar.gz"
           sha256sum "$PACKAGE.tar.gz" > "$PACKAGE.tar.gz.sha256"
 
-      - uses: actions/upload-artifact@v4
+      # actions/upload-artifact v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: ${{ env.PACKAGE }}
           path: ${{ env.PACKAGE }}.tar.gz*
@@ -92,16 +140,26 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      # actions/download-artifact v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: extensa-linux-x86_64-sm_*
           merge-multiple: true
 
-      - name: Verify and publish both builds
+      - name: Verify both builds and create a draft release
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
+          files=(extensa-linux-x86_64-sm_{89,120a}.tar.gz extensa-linux-x86_64-sm_{89,120a}.tar.gz.sha256)
           sha256sum -c extensa-linux-x86_64-sm_{89,120a}.tar.gz.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --notes 'Linux x86_64 (Ubuntu 24.04). Both builds require AVX2/FMA/F16C, liburing, PCRE2 and a compatible NVIDIA driver. Choose sm_89 for Ada (CUDA 12.8 runtime and cuBLAS) or sm_120a for consumer Blackwell (CUDA 13.1 runtime and cuBLAS). Verify with sha256sum -c and see README-RELEASE.txt inside the archive.' \
-            *.tar.gz *.tar.gz.sha256
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::a release for $GITHUB_REF_NAME already exists; delete it (if it is an unwanted draft) and rerun, or attach the run artifacts by hand. Published files are never overwritten."
+            exit 1
+          fi
+          prerelease=()
+          case "$GITHUB_REF_NAME" in *-*) prerelease=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Extensa $GITHUB_REF_NAME" "${prerelease[@]}" \
+            --notes 'Linux x86_64 builds (Ubuntu 24.04, glibc 2.39 or newer). Both require an x86_64 CPU with AVX2/FMA/F16C, liburing, PCRE2 and a dynamically linked CUDA runtime plus cuBLAS. sm_89: NVIDIA RTX 40 / Ada only (CUDA 12.8 runtime and cuBLAS, driver 570+). sm_120a: NVIDIA RTX 50 / consumer Blackwell only (CUDA 13.1 runtime and cuBLAS, driver 580+). Neither runs on RTX 30 or older. Verify with sha256sum -c and see README-RELEASE.txt inside each archive, which also downloads the DFlash2 drafter.' \
+            "${files[@]}"
