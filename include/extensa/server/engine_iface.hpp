@@ -5,6 +5,7 @@
 #include "extensa/core/sampling.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,9 @@ struct ServeEngineStats {
     uint32_t kv_spill_pages{0};
     int32_t live_lcp{-1}, radix_lcp{-1};
     RadixCacheStats radix{};
+    // Zero is a valid effective cap. Engines without paged KV leave both unset.
+    std::optional<uint32_t> kv_vram_cap_pages;
+    std::optional<uint32_t> kv_page_tokens;
 };
 
 // Lightweight request-boundary engine facade (plain function pointers, zero virtual tables,
@@ -196,6 +200,8 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
         out.grammar_forced_tokens = s.grammar_forced_tokens;
         out.radix = e->radix_cache_stats();
         if constexpr (requires { e->kv_spill_pages(); }) out.kv_spill_pages = e->kv_spill_pages();
+        if constexpr (requires { e->kv_vram_cap_pages(); }) out.kv_vram_cap_pages = e->kv_vram_cap_pages();
+        if constexpr (requires { e->kv_page_tokens(); }) out.kv_page_tokens = e->kv_page_tokens();
         if constexpr (requires { e->live_lcp(); }) out.live_lcp = e->live_lcp();
         if constexpr (requires { e->radix_lcp(); }) out.radix_lcp = e->radix_lcp();
         return out;
