@@ -13,6 +13,7 @@
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "core/cache_paths.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/engine.hpp"
@@ -696,7 +697,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
         }
     }
-    const std::string warm_path = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
+    const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read);
     uint32_t warm_loaded = 0;
     const auto t_warm0 = std::chrono::steady_clock::now();
     if (!eng.load_warm_profile(warm_path, err, &warm_loaded)) {
@@ -925,9 +926,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
             std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", ferr.c_str());
         }
     }
-    if (!warm_path.empty()) {
+    const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write);
+    if (!save_path.empty()) {
         std::string serr;
-        (void) eng.save_warm_profile(warm_path, serr);
+        (void) eng.save_warm_profile(save_path, serr);
     }
     return 0;
 }
@@ -1166,7 +1168,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
             }
         }
-        const std::string warm_path = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
+        const std::string warm_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Read);
         uint32_t warm_loaded = 0;
         const auto t_warm0 = std::chrono::steady_clock::now();
         std::string wwarn;
@@ -1259,7 +1261,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return result;
     };
 
-    const std::string warm_path_save = expert_profile.empty() ? (model_dir + "/.extensa-warm-cache.bin") : expert_profile;
     auto flush_before_teardown = [&]() {
         if (!engine) return;
         if (engine->disk_prefix_cache_enabled()) {
@@ -1268,9 +1269,10 @@ int cmd_serve_qwen4(const std::string& model_dir,
                 std::fprintf(stderr, "[extensa] prefix-cache flush warning: %s\n", cerr.c_str());
             }
         }
-        if (!warm_path_save.empty()) {
+        const auto save_path = warm_cache_path(model_dir, expert_profile, WarmAccess::Write);
+        if (!save_path.empty()) {
             std::string serr;
-            (void) engine->save_warm_profile(warm_path_save, serr);
+            (void) engine->save_warm_profile(save_path, serr);
         }
     };
     auto sleep_now = [&]() -> bool {
