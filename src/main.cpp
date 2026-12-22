@@ -124,6 +124,7 @@ void print_usage() {
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
+        "                      [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME])\n"
@@ -138,6 +139,7 @@ void print_usage() {
         "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
         "  dump-logits --rows-from N still runs every token but writes only rows >= N (default 0).\n"
         "  generate --deterministic-promotions (qwen4_moe): fixed-order expert-cache promotions for repeatability A/B; off by default.\n"
+        "  serve --sse-keepalive-ms N: SSE keepalive comment period while streaming prefill runs (default 15000, 0 disables).\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
         kExtensaVersion, mods.c_str());
 }
@@ -212,7 +214,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--ctx", "--prompt", "--prompt-file", "--prompt-ids-file", "--image", "--out", "--lora", "--lora-scale",
         "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
-        "--idle-sleep", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
+        "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
         "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from",
     };
     for (const auto f : kValueFlags) {
@@ -1027,6 +1029,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& api_key_file,
                     const std::string& cors_origin,
                     uint32_t idle_sleep_sec,
+                    uint32_t sse_keepalive_ms,
                     float default_temp,
                     float default_top_p,
                     int32_t default_top_k,
@@ -1321,6 +1324,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     scfg.default_effort = effort;
     scfg.max_ctx = ctx_tokens;
     scfg.idle_sleep_sec = idle_sleep_sec;
+    scfg.sse_keepalive_ms = sse_keepalive_ms;
     scfg.default_temperature = default_temp;
     scfg.default_top_p = default_top_p;
     scfg.default_top_k = default_top_k;
@@ -1681,6 +1685,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
                        const std::string& api_key_file,
                        const std::string& cors_origin,
                        uint32_t idle_sleep_sec,
+                       uint32_t sse_keepalive_ms,
                        float default_temp,
                        float default_top_p,
                        int32_t default_top_k,
@@ -1769,6 +1774,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
     scfg.default_effort = effort;
     scfg.max_ctx = ctx_tokens;
     scfg.idle_sleep_sec = idle_sleep_sec;
+    scfg.sse_keepalive_ms = sse_keepalive_ms;
     scfg.default_temperature = default_temp;
     scfg.default_top_p = default_top_p;
     scfg.default_top_k = default_top_k;
@@ -1856,6 +1862,8 @@ int main(int argc, char** argv) {
     std::string api_key_file;
     std::string cors_origin;
     uint32_t idle_sleep_sec = 0;
+    uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
+    bool sse_keepalive_set = false;
     bool direct_ple = true;
     bool q4_kv = false;
     bool kv_mode_explicit = false;
@@ -1997,6 +2005,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "invalid --idle-sleep (expected unsigned integer seconds)\n");
                 return 2;
             }
+        } else if (a == "--sse-keepalive-ms" && i + 1 < argc) {
+            if (!parse_u32_cli(argv[++i], sse_keepalive_ms, 0u, 3600000u)) {
+                std::fprintf(stderr, "invalid --sse-keepalive-ms (expected unsigned integer milliseconds 0..3600000, 0 disables)\n");
+                return 2;
+            }
+            sse_keepalive_set = true;
         } else if (a == "--vram-headroom" && i + 1 < argc) {
             if (!parse_u64_cli(argv[++i], vram_headroom_mib)) {
                 std::fprintf(stderr, "invalid --vram-headroom (expected unsigned integer MiB)\n");
@@ -2051,6 +2065,10 @@ int main(int argc, char** argv) {
 
     if (deterministic_promotions && cmd != "generate") {
         std::fprintf(stderr, "error: --deterministic-promotions is only valid for generate\n");
+        return 2;
+    }
+    if (sse_keepalive_set && cmd != "serve") {
+        std::fprintf(stderr, "error: --sse-keepalive-ms is only valid for serve\n");
         return 2;
     }
     if (rows_from != 0 && cmd != "dump-logits") {
@@ -2199,7 +2217,7 @@ int main(int argc, char** argv) {
             return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
-                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, serve_temp, top_p, top_k, effort,
+                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
                                    ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }
@@ -2263,7 +2281,7 @@ int main(int argc, char** argv) {
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
             return cmd_serve_inkling2(model_dir, host, port, eff_name, api_key_file, cors_origin, idle_sleep_sec,
-                                      serve_temp, top_p, top_k, effort, ctx_tokens, eff_headroom);
+                                      sse_keepalive_ms, serve_temp, top_p, top_k, effort, ctx_tokens, eff_headroom);
         }
 #else
         std::fprintf(stderr,

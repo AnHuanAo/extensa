@@ -6018,6 +6018,17 @@ void test_track_a_security_and_protocols() {
                 std::to_string(ok_body.size()) + "\r\nConnection: close\r\n\r\n" + ok_body;
             const std::string r_503 = send_loopback_http(port, req_503);
             EXTENSA_ASSERT(http_headers_of(r_503).find("503 Service Unavailable") != std::string::npos);
+            // CUDA-unhealthy engine: /metrics keeps awake diagnostics but publishes null caps on
+            // both /metrics and /v1/models (no stale KV page limits from a dead device).
+            {
+                const auto j = extensa::json::parse(metrics());
+                EXTENSA_ASSERT(j.ok && j.value.is_object());
+                EXTENSA_ASSERT(j.value.get("status")->as_string() == "awake");
+                EXTENSA_ASSERT(j.value.get("cuda_healthy") && !j.value.get("cuda_healthy")->as_bool());
+                EXTENSA_ASSERT(j.value.get("kv_spill_pages"));
+                check_cap(j.value, -1);
+                check_model(port, cfg, -1);
+            }
             mock.cuda_healthy = true;
         }
 
@@ -6062,6 +6073,23 @@ void test_track_a_security_and_protocols() {
             const std::string r = send_loopback_http(
                 cors_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
             EXTENSA_ASSERT(http_headers_of(r).find("Access-Control-Allow-Origin: http://localhost:3000") != std::string::npos);
+            // Unauthenticated loopback bind: Host allowlist (missing, 127.0.0.1, case-insensitive
+            // localhost with decimal port 1..65535). Anything else, or a duplicate Host, is 403.
+            {
+                auto get = [&](const std::string& headers) {
+                    return http_headers_of(send_loopback_http(cors_port,
+                        "GET /health HTTP/1.1\r\n" + headers + "Connection: close\r\n\r\n"));
+                };
+                for (const char* h : {"", "Host: LoCaLhOsT:65535\r\n", "Host: 127.0.0.1\r\n"}) {
+                    const std::string resp = get(h);
+                    EXTENSA_ASSERT_MSG(resp.find("200 OK") != std::string::npos, h);
+                }
+                for (const char* h : {"Host: localhost.invalid\r\n", "Host: localhost:65536\r\n",
+                                      "Host: localhost:\r\n", "Host: localhost\r\nHost: localhost\r\n"}) {
+                    const std::string resp = get(h);
+                    EXTENSA_ASSERT_MSG(resp.find("403 Forbidden") != std::string::npos, h);
+                }
+            }
             request_server_stop();
             ct.join();
             EXTENSA_ASSERT_MSG(crc == 0, cerr.c_str());
@@ -6227,6 +6255,126 @@ void test_track_a_security_and_protocols() {
             request_server_stop();
             st.join();
             EXTENSA_ASSERT_MSG(src == 0, serr.c_str());
+        }
+
+        // 9l. Failed wake (ensure_awake -> nullptr, is_awake() false) plus failed sleep_now(): POST,
+        // /health and /metrics are 503 with sleeping=false and null caps; the idle retry then confirms
+        // teardown (clean sleep) and the next wake is healthy, publishes new limits and skips reset().
+        {
+            uint16_t wake_port = 0;
+            ServerConfig wcfg;
+            wcfg.host = "127.0.0.1";
+            wcfg.port = 0;
+            wcfg.model_id = "wake-fail-test";
+            wcfg.idle_sleep_sec = 1;
+
+            std::atomic<bool> awake{false};
+            std::atomic<bool> wake_should_fail{true};
+            std::atomic<bool> sleep_should_succeed{false};
+            std::atomic<int> sleep_calls{0};
+            std::atomic<int> wake_calls{0};
+            mock.cuda_healthy = true;
+            mock.stats.kv_vram_cap_pages = 5;  // Stale limits from earlier fixtures must not leak.
+            mock.stats.kv_page_tokens = 1024;
+            ServerHooks whooks;
+            whooks.ensure_awake = [&](std::string& err) -> ServeEngine* {
+                wake_calls.fetch_add(1, std::memory_order_acq_rel);
+                if (wake_should_fail.load(std::memory_order_acquire)) {
+                    err = "injected wake failure";
+                    return nullptr;
+                }
+                mock.stats.kv_vram_cap_pages = 9u;
+                mock.stats.kv_page_tokens = 1024;
+                awake.store(true, std::memory_order_release);
+                return &eng;
+            };
+            whooks.is_awake = [&]() -> bool { return awake.load(std::memory_order_acquire); };
+            whooks.peek_engine = [&]() -> ServeEngine* { return awake.load() ? &eng : nullptr; };
+            whooks.sleep_now = [&]() -> bool {
+                sleep_calls.fetch_add(1, std::memory_order_acq_rel);
+                awake.store(false, std::memory_order_release);
+                return sleep_should_succeed.load(std::memory_order_acquire);
+            };
+            whooks.on_listening = [&](uint16_t p) {
+                {
+                    std::lock_guard<std::mutex> lk(port_mu);
+                    wake_port = p;
+                }
+                port_cv.notify_all();
+            };
+
+            std::string werr;
+            int wrc = -1;
+            std::thread wt([&]() { wrc = run_openai_server(whooks, synth_tok, wcfg, werr); });
+            {
+                std::unique_lock<std::mutex> lk(port_mu);
+                EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return wake_port != 0; }));
+            }
+
+            auto get_json = [&](const char* path, const char* want_status, const char* want_field,
+                                const std::string& want_value, bool want_sleeping) {
+                const std::string r = send_loopback_http(
+                    wake_port, std::string("GET ") + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                EXTENSA_ASSERT_MSG(http_headers_of(r).find(want_status) != std::string::npos, r.c_str());
+                const auto j = extensa::json::parse(http_body_of(r));
+                EXTENSA_ASSERT_MSG(j.ok && j.value.is_object(), http_body_of(r).c_str());
+                EXTENSA_ASSERT_MSG(j.value.get("status")->as_string() == want_value, r.c_str());
+                if (want_field) {
+                    EXTENSA_ASSERT_MSG(j.value.get(want_field) && j.value.get(want_field)->as_bool() == want_sleeping,
+                                       r.c_str());
+                }
+                return j.value;
+            };
+            const std::string ok_body = R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})";
+            const std::string req_wake =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(ok_body.size()) + "\r\nConnection: close\r\n\r\n" + ok_body;
+
+            // 1) Failed wake + failed teardown confirmation -> 503 everywhere, never "sleeping".
+            const int sleeps_before = sleep_calls.load();
+            const std::string r1 = send_loopback_http(wake_port, req_wake);
+            EXTENSA_ASSERT_MSG(http_headers_of(r1).find("503 Service Unavailable") != std::string::npos, r1.c_str());
+            EXTENSA_ASSERT(http_body_of(r1).find("injected wake failure") != std::string::npos);
+            EXTENSA_ASSERT(wake_calls.load() == 1 && sleep_calls.load() > sleeps_before && !awake.load());
+            get_json("/health", "503 Service Unavailable", "sleeping", "error", false);
+            check_cap(get_json("/metrics", "503 Service Unavailable", "sleeping", "error", false), -1);
+            check_model(wake_port, wcfg, -1);
+
+            // 2) Allow the idle retry to confirm teardown: clean sleep, still null caps, no wake.
+            const int calls_at_fail = sleep_calls.load(std::memory_order_acquire);
+            sleep_should_succeed.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (sleep_calls.load(std::memory_order_acquire) <= calls_at_fail &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            EXTENSA_ASSERT(sleep_calls.load(std::memory_order_acquire) > calls_at_fail);
+            for (int i = 0; i < 40; ++i) {
+                const std::string r = send_loopback_http(
+                    wake_port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                if (http_headers_of(r).find("200 OK") != std::string::npos) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            get_json("/health", "200 OK", "sleeping", "ok", true);
+            check_cap(get_json("/metrics", "200 OK", nullptr, "sleeping", false), -1);
+            check_model(wake_port, wcfg, -1);
+            EXTENSA_ASSERT(wake_calls.load() == 1);
+
+            // 3) Healthy wake: 200, fresh limits, and confirmed teardown means no dirty reset().
+            wake_should_fail.store(false, std::memory_order_release);
+            const int resets_before = mock.reset_calls.load();
+            mock.queue_tokens({267, 'o', 'k', 261});
+            const std::string r3 = send_loopback_http(wake_port, req_wake);
+            EXTENSA_ASSERT_MSG(http_headers_of(r3).find("200 OK") != std::string::npos, r3.c_str());
+            EXTENSA_ASSERT(mock.reset_calls.load() == resets_before);
+            EXTENSA_ASSERT(wake_calls.load() == 2 && awake.load());
+            check_cap(get_json("/metrics", "200 OK", "cuda_healthy", "awake", true), 9);
+            check_model(wake_port, wcfg, 9);
+
+            request_server_stop();
+            wt.join();
+            EXTENSA_ASSERT_MSG(wrc == 0, werr.c_str());
         }
     }
 
