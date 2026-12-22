@@ -465,9 +465,19 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(dump + "--rows-from x", 2, "invalid --rows-from", nullptr);
     expect(dump + "--rows-from", 2, "missing value for --rows-from", nullptr);
     expect(gen + "--rows-from 4", 2, "only valid for dump-logits", nullptr);
+    // --sse-keepalive-ms: serve-only, unsigned ms in [0, 3600000] (0 disables keepalives).
+    for (const char* ok : {"0", "15000", "3600000"}) {
+        expect(srv + "--sse-keepalive-ms " + ok, 1, nullptr, "sse-keepalive-ms");
+    }
+    for (const char* bad : {"-1", "x", "3600001", "''"}) {
+        expect(srv + "--sse-keepalive-ms " + bad, 2, "invalid --sse-keepalive-ms", "unknown flag");
+    }
+    expect(srv + "--sse-keepalive-ms", 2, "missing value for --sse-keepalive-ms", "unknown flag");
+    expect(gen + "--sse-keepalive-ms 100", 2, "--sse-keepalive-ms is only valid for serve", nullptr);
     // --version / --help: version string and the warm-profile location line.
     expect("--version", 0, "extensa 0.8.2", nullptr);
     expect("--help", 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
+    expect("--help", 0, "[--sse-keepalive-ms N]", nullptr);
     // --host: localhost maps to IPv4 loopback; IPv6 and malformed addresses fail before model load.
     expect(srv + "--host localhost", 1, nullptr, "WARNING: binding");
     expect(srv + "--host 127.0.0.2", 1, nullptr, "WARNING: binding");
@@ -495,7 +505,7 @@ static void test_cli_flag_parsing(const char* argv0) {
         std::printf("[PASS] qwen4 encoded effort (medium -> high, minimal -> low)\n");
     }
     std::printf("[PASS] cli flag parsing (--effort table, tokenize dispatch, missing values, --spec-relaxed, "
-                "--deterministic-promotions, --rows-from, --version/--help, --host, auth warning)\n");
+                "--deterministic-promotions, --rows-from, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
 }
 #endif
 
