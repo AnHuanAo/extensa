@@ -1,3 +1,4 @@
+#include "../src/core/cache_paths.hpp"
 #include "test_common.hpp"
 #include "extensa/core/agent_setup.hpp"
 #include "extensa/core/json.hpp"
@@ -110,6 +111,52 @@ static void test_sleeping_weights() {
     std::printf("[PASS] sleeping weights ownership, fingerprint, pressure, fatal error and shutdown\n");
 }
 #endif
+
+static void test_warm_cache_paths() {
+    namespace fs = std::filesystem;
+    using extensa::warm_cache_path;
+    using enum extensa::WarmAccess;
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
+    const auto tmp = fs::absolute(fs::temp_directory_path()) / ("extensa_warm_" + std::to_string(pid));
+    EXTENSA_ASSERT(fs::create_directory(tmp));
+    const auto model = tmp / "a" / "same model";
+    const auto other = tmp / "b" / "same model";
+    fs::create_directories(model);
+    fs::create_directories(other);
+    const auto xdg = (tmp / "xdg").string();
+    const auto home = (tmp / "home").string();
+    const auto resolve = [&](const fs::path& dir, extensa::WarmAccess access, const char* cache,
+                             const char* profile = "") {
+        return fs::path(warm_cache_path(dir.string(), profile, access, {cache, home.c_str(), nullptr}));
+    };
+    const auto target = resolve(model, Read, xdg.c_str());
+    EXTENSA_ASSERT(target.parent_path() == tmp / "xdg/extensa/warm-cache");
+    EXTENSA_ASSERT(target.filename().string().starts_with("same-model-") && target.extension() == ".bin");
+    EXTENSA_ASSERT(!fs::exists(target.parent_path()));
+    EXTENSA_ASSERT(resolve(model / ".", Read, xdg.c_str()) == target);
+    EXTENSA_ASSERT(resolve(other, Read, xdg.c_str()) != target);
+    const auto fallback = tmp / "home/.cache/extensa/warm-cache" / target.filename();
+    EXTENSA_ASSERT(resolve(model, Read, nullptr) == fallback);
+    EXTENSA_ASSERT(resolve(model, Read, "relative") == fallback);
+    const auto local = warm_cache_path(model.string(), "", Read, {nullptr, home.c_str(), xdg.c_str()});
+    EXTENSA_ASSERT(fs::path(local) == target);
+    const auto legacy = model / ".extensa-warm-cache.bin";
+    std::ofstream(legacy) << "legacy";
+    EXTENSA_ASSERT(resolve(model, Read, xdg.c_str()) == legacy);
+    EXTENSA_ASSERT(resolve(model, Write, xdg.c_str()) == target);
+    EXTENSA_ASSERT(fs::is_directory(target.parent_path()));
+    std::ofstream(target) << "new";
+    EXTENSA_ASSERT(resolve(model, Read, xdg.c_str()) == target && fs::exists(legacy));
+    for (auto access : {Read, Write}) {
+        EXTENSA_ASSERT(resolve(model, access, xdg.c_str(), "custom.bin") == "custom.bin");
+    }
+    fs::remove_all(tmp);
+    std::puts("Warm cache path tests passed");
+}
 
 static void test_agent_setup() {
     namespace fs = std::filesystem;
@@ -319,6 +366,7 @@ int main(int argc, char** argv) {
 
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
     test_json();
+    test_warm_cache_paths();
     test_agent_setup();
 #ifndef _WIN32
     test_cli_flag_parsing(argv[0]);
