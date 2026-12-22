@@ -2,6 +2,7 @@
 #include "test_common.hpp"
 #include "extensa/core/agent_setup.hpp"
 #include "extensa/core/json.hpp"
+#include "extensa/tokenizer/tiktoken_bpe.hpp"
 #include <filesystem>
 #include <fstream>
 #ifdef _WIN32
@@ -158,6 +159,30 @@ static void test_warm_cache_paths() {
     std::puts("Warm cache path tests passed");
 }
 
+static void test_reasoning_effort_table() {
+    using namespace extensa::tokenizer;
+    struct Case { const char* raw; const char* canon; const char* qwen; const char* inkling; };
+    static constexpr Case kCases[] = {
+        {"off", "off", "off", "0"},          {"None", "off", "off", "0"},        {"disabled", "off", "off", "0"},
+        {"minimal", "minimal", "low", "0.1"}, {"low", "low", "low", "0.2"},       {" Medium ", "medium", "high", "0.7"},
+        {"high", "high", "high", "0.9"},     {"xhigh", "xhigh", "xhigh", "0.99"}, {"MAX", "xhigh", "xhigh", "0.99"},
+        {"0", "off", "off", "0"},            {"0.0", "off", "off", "0"},          {"0.1", "0.1", "low", "0.1"},
+        {"0.5", "0.5", "high", "0.5"},       {"0.50", "0.5", "high", "0.5"},      {".7", "0.7", "high", "0.7"},
+        {"0.95", "0.95", "xhigh", "0.95"},   {"1", "1", "xhigh", "0.99"},         {"1.0", "1", "xhigh", "0.99"},
+    };
+    for (const auto& c : kCases) {
+        EXTENSA_ASSERT_MSG(normalize_reasoning_effort(c.raw) == c.canon, c.raw);
+        EXTENSA_ASSERT_MSG(qwen4_template_effort(c.raw) == c.qwen, c.raw);
+        EXTENSA_ASSERT_MSG(inkling_template_effort(c.raw) == c.inkling, c.raw);
+    }
+    for (const char* bad : {"", " ", "bogus", "1.5", "-0.3", "-0", "+0.5", "1e-1", "inf", "nan", "0x1", "0..5", ".", "0.5/1"}) {
+        EXTENSA_ASSERT_MSG(normalize_reasoning_effort(bad).empty(), bad);
+        EXTENSA_ASSERT_MSG(qwen4_template_effort(bad) == "high", bad);    // ChatOptions default
+        EXTENSA_ASSERT_MSG(inkling_template_effort(bad) == "0.9", bad);
+    }
+    std::printf("[PASS] reasoning effort table (canonical 6 levels + numerics; Qwen4 4-level fold; Inkling scale)\n");
+}
+
 static void test_agent_setup() {
     namespace fs = std::filesystem;
     using namespace extensa::setup;
@@ -289,8 +314,82 @@ static void test_agent_setup() {
         EXTENSA_ASSERT(remaining.find("extensa-setup") == std::string::npos);
     }
 
+#ifndef _WIN32
+    // 3. Symlinked config (dotfile manager): apply/uninstall replace the link target and keep the link.
+    //    A stale temp at the old fixed name (here a symlink to a sentinel) is neither followed nor truncated.
+    {
+        const fs::path real = tmp_dir / "dotfiles" / "settings.json";
+        const fs::path link = tmp_dir / "linked-settings.json";
+        const fs::path sentinel = tmp_dir / "sentinel.txt";
+        fs::create_directories(real.parent_path(), ec);
+        std::ofstream(real) << "{\"keep_me\": 7}\n";
+        std::ofstream(sentinel) << "untouched";
+        fs::create_symlink(real, link, ec);
+        EXTENSA_ASSERT(!ec);
+        const fs::path stale = real.string() + ".extensa-tmp." + std::to_string(pid);
+        fs::create_symlink(sentinel, stale, ec);
+        EXTENSA_ASSERT(!ec);
+        SetupOptions o;
+        o.agent = "claude-code";
+        o.base_url = "http://127.0.0.1:8087";
+        o.config_path_override = link.string();
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        EXTENSA_ASSERT(fs::is_symlink(fs::symlink_status(link)));
+        auto parsed = extensa::json::parse_file(real.string());
+        EXTENSA_ASSERT(parsed.ok && parsed.value.get("keep_me") != nullptr && parsed.value.get("env") != nullptr);
+        EXTENSA_ASSERT((fs::status(real).permissions() & (fs::perms::group_all | fs::perms::others_all)) ==
+                       fs::perms::none);
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok && fs::is_symlink(fs::symlink_status(link)));
+        std::ifstream sin(sentinel);
+        std::string sbody((std::istreambuf_iterator<char>(sin)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(sbody == "untouched" && fs::is_symlink(fs::symlink_status(stale)));
+        size_t temps = 0;
+        for (const auto& de : fs::directory_iterator(real.parent_path())) {
+            temps += de.path().filename().string().find(".extensa-tmp.") != std::string::npos;
+        }
+        EXTENSA_ASSERT(temps == 1u);  // only the planted stale link remains
+        fs::remove(stale, ec);
+
+        // A dangling link is refused instead of silently replaced by a regular file.
+        const fs::path dangling = tmp_dir / "dangling.json";
+        fs::create_symlink(tmp_dir / "missing" / "x.json", dangling, ec);
+        o.config_path_override = dangling.string();
+        o.mode = Mode::Apply;
+        const auto r = run_agent_setup(o);
+        EXTENSA_ASSERT(!r.ok && r.error.find("symlink") != std::string::npos);
+        EXTENSA_ASSERT(fs::is_symlink(fs::symlink_status(dangling)));
+    }
+    // 4. Pre-rename failure (unwritable directory) leaves the old config byte-identical and no temp.
+    if (::geteuid() != 0) {
+        const fs::path ro = tmp_dir / "ro";
+        fs::create_directories(ro, ec);
+        const fs::path cfg = ro / "settings.json";
+        const std::string before = "{\"keep_me\": 1}\n";
+        std::ofstream(cfg) << before;
+        fs::permissions(ro, fs::perms::owner_read | fs::perms::owner_exec, ec);
+        SetupOptions o;
+        o.agent = "claude-code";
+        o.config_path_override = cfg.string();
+        o.mode = Mode::Apply;
+        const auto r = run_agent_setup(o);
+        fs::permissions(ro, fs::perms::owner_all, ec);
+        EXTENSA_ASSERT(!r.ok && r.error.find("temp file") != std::string::npos);
+        std::ifstream in(cfg);
+        std::string after((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(after == before);
+        for (const auto& de : fs::directory_iterator(ro)) {
+            EXTENSA_ASSERT(de.path().filename().string().find(".extensa-tmp.") == std::string::npos);
+        }
+    }
+#endif
+
     fs::remove_all(tmp_dir, ec);
-    std::printf("[PASS] agent_setup (pi, omp, claude-code, codex, opencode: dry-run/redaction/apply/check/uninstall)\n");
+    std::printf("[PASS] agent_setup (pi, omp, claude-code, codex, opencode: dry-run/redaction/apply/check/uninstall, "
+                "symlinked target, stale temp, pre-rename failure)\n");
 }
 
 #ifndef _WIN32
@@ -327,11 +426,18 @@ static void test_cli_flag_parsing(const char* argv0) {
             EXTENSA_ASSERT(false);
         }
     };
-    // --effort: server alias table, case-insensitive; unknown values and missing values rejected.
-    for (const char* ok : {"off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh", "MAX"}) {
+    // --effort: shared table, case-insensitive, numerics in [0, 1]; unknown and missing values rejected.
+    for (const char* ok : {"off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh", "MAX", "0", "0.5", "1"}) {
         expect(gen + "--effort " + ok, 1, nullptr, "invalid --effort");
     }
     expect(gen + "--effort bogus", 2, "invalid --effort 'bogus'", nullptr);
+    expect(gen + "--effort 1.5", 2, "invalid --effort '1.5'", nullptr);
+    expect(gen + "--effort -0.3", 2, "invalid --effort '-0.3'", nullptr);
+    // tokenize dispatches before model detection, so it must see the same parsed effort.
+    const std::string tok = "tokenize /nonexistent-extensa-cli-test --prompt hi ";
+    expect(tok + "--effort medium", 1, "no tiktoken model found", "invalid --effort");
+    expect(tok + "--effort 0.5", 1, "no tiktoken model found", "invalid --effort");
+    expect(tok + "--effort bogus", 2, "invalid --effort 'bogus'", nullptr);
     expect(gen + "--effort", 2, "missing value for --effort", "unknown flag");
     expect(gen + "--temp", 2, "missing value for --temp", "unknown flag");
     // --spec-relaxed: optional value; a following flag is not consumed, a negative number is.
@@ -340,7 +446,28 @@ static void test_cli_flag_parsing(const char* argv0) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     expect(gen + "--spec-relaxed -0.3", 2, "invalid --spec-relaxed '-0.3'", "unknown flag");
     expect(gen + "--spec-relaxed 0.5/1.2", 1, nullptr, "invalid --spec-relaxed");
+    expect(gen + "--spec-relaxed ''", 2, "invalid --spec-relaxed ''", nullptr);
+    expect(gen + "--spec-relaxed 1", 1, nullptr, "invalid --spec-relaxed");    // preset 0.5/1.2
+    expect(gen + "--spec-relaxed 1.0", 1, nullptr, "invalid --spec-relaxed");  // tau = 1
+    for (const char* bad : {"0.5/", "/1.2", "0.5/1.2/3", "0.5//1.2", "a/b", "6", "0.5/11"}) {
+        expect(gen + "--spec-relaxed '" + bad + "'", 2, "invalid --spec-relaxed", "unknown flag");
+    }
+    expect(gen + "--spec-relaxed --effort high", 1, nullptr, "invalid");
+    // --deterministic-promotions is generate-only; --rows-from is dump-logits-only.
+    expect(gen + "--deterministic-promotions", 1, nullptr, "deterministic-promotions");
+    expect(srv + "--deterministic-promotions", 2, "only valid for generate", nullptr);
+#else
+    expect(gen + "--spec-relaxed 0.5", 2, "only implemented for qwen4_moe", nullptr);
 #endif
+    const std::string dump = "dump-logits /nonexistent-extensa-cli-test --prompt hi --out /dev/null ";
+    expect(dump + "--rows-from 4", 1, nullptr, "rows-from");
+    expect(dump + "--rows-from -1", 2, "invalid --rows-from", nullptr);
+    expect(dump + "--rows-from x", 2, "invalid --rows-from", nullptr);
+    expect(dump + "--rows-from", 2, "missing value for --rows-from", nullptr);
+    expect(gen + "--rows-from 4", 2, "only valid for dump-logits", nullptr);
+    // --version / --help: version string and the warm-profile location line.
+    expect("--version", 0, "extensa 0.8.2", nullptr);
+    expect("--help", 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
     // --host: localhost maps to IPv4 loopback; IPv6 and malformed addresses fail before model load.
     expect(srv + "--host localhost", 1, nullptr, "WARNING: binding");
     expect(srv + "--host 127.0.0.2", 1, nullptr, "WARNING: binding");
@@ -352,7 +479,23 @@ static void test_cli_flag_parsing(const char* argv0) {
     // Unauthenticated non-loopback bind warns; an API key file suppresses the warning.
     expect(srv + "--host 0.0.0.0", 1, "WARNING: binding 0.0.0.0:8087 without authentication", nullptr);
     expect(srv + "--host 0.0.0.0 --api-key-file /nonexistent-key", 1, nullptr, "WARNING: binding");
-    std::printf("[PASS] cli flag parsing (--effort aliases, missing values, --spec-relaxed, --host, auth warning)\n");
+    // Optional encoded-prompt check against real tokenizers (CPU only): EXTENSA_TEST_INKLING_DIR / EXTENSA_TEST_QWEN4_DIR.
+    if (const char* ink = std::getenv("EXTENSA_TEST_INKLING_DIR"); ink && *ink) {
+        const std::string t = std::string("tokenize '") + ink + "' --prompt hi --effort ";
+        // o200k splits digits, so the level shows up as its last digit token; "hi" has no digits and 0.9 is the default.
+        for (const auto& [e, want] : {std::pair{"medium", "'7'"}, std::pair{"minimal", "'1'"}, std::pair{"0.5", "'5'"}}) {
+            expect(t + e, 0, want, "'9'");
+        }
+        std::printf("[PASS] inkling encoded effort (medium 0.7, minimal 0.1, 0.5)\n");
+    }
+    if (const char* qw = std::getenv("EXTENSA_TEST_QWEN4_DIR"); qw && *qw) {
+        const std::string t = std::string("tokenize '") + qw + "' --prompt hi --effort ";
+        expect(t + "medium", 0, "' high'", "' medium'");
+        expect(t + "minimal", 0, "' low'", "' minimal'");
+        std::printf("[PASS] qwen4 encoded effort (medium -> high, minimal -> low)\n");
+    }
+    std::printf("[PASS] cli flag parsing (--effort table, tokenize dispatch, missing values, --spec-relaxed, "
+                "--deterministic-promotions, --rows-from, --version/--help, --host, auth warning)\n");
 }
 #endif
 
@@ -367,6 +510,7 @@ int main(int argc, char** argv) {
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
     test_json();
     test_warm_cache_paths();
+    test_reasoning_effort_table();
     test_agent_setup();
 #ifndef _WIN32
     test_cli_flag_parsing(argv[0]);

@@ -44,18 +44,6 @@ std::string json_quote(std::string_view s) {
     return out;
 }
 
-std::string normalize_effort(std::string_view raw, std::string_view fallback) {
-    std::string s(raw);
-    for (char& ch : s) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    if (s == "off" || s == "none" || s == "disabled") return "off";
-    if (s == "minimal" || s == "low") return "low";
-    if (s == "medium" || s == "high") return "high";
-    if (s == "xhigh" || s == "max") return "xhigh";
-    return std::string(fallback);
-}
-
 bool fail(std::string& err_type, std::string& err_msg, std::string_view msg,
           std::string_view type = "invalid_request_error") {
     err_type = std::string(type);
@@ -299,8 +287,9 @@ bool parse_anthropic_messages_request(std::string_view body,
         }
     }
 
-    // 4. Thinking + output_config.effort -> Qwen4 reasoning_effort ("off" | "low" | "high" | "xhigh").
-    out.chat_opts.reasoning_effort = normalize_effort(defaults.reasoning_effort, "low");
+    // 4. Thinking + output_config.effort -> canonical reasoning_effort (the chat template collapses it per model).
+    out.chat_opts.reasoning_effort = tokenizer::normalize_reasoning_effort(defaults.reasoning_effort);
+    if (out.chat_opts.reasoning_effort.empty()) out.chat_opts.reasoning_effort = "low";
     out.chat_opts.add_generation_prompt = true;
     out.chat_opts.preserve_thinking = true;
     bool thinking_disabled = false;
@@ -332,8 +321,9 @@ bool parse_anthropic_messages_request(std::string_view body,
         if (const auto* ef = oc->get("effort"); ef && !ef->is_null()) {
             if (!ef->is_string()) return fail(err_type, err_msg, "output_config.effort must be a string");
             if (!thinking_disabled) {
-                out.chat_opts.reasoning_effort =
-                    normalize_effort(ef->as_string(), out.chat_opts.reasoning_effort);
+                if (std::string e = tokenizer::normalize_reasoning_effort(ef->as_string()); !e.empty()) {
+                    out.chat_opts.reasoning_effort = std::move(e);
+                }
             }
         }
     }

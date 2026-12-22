@@ -39,8 +39,24 @@ struct ChatMessage {
     bool cache_breakpoint{false};   // optional Anthropic cache_control breakpoint hint
 };
 
+// The one reasoning-effort table shared by the CLI and both HTTP protocols. Returns the canonical level
+// ("off", "minimal", "low", "medium", "high", "xhigh"; case-insensitive, surrounding whitespace ignored,
+// aliases none|disabled -> off and max -> xhigh) or a numeric effort in [0, 1] (Inkling-2-Mini's native
+// scale, printed with %.6g; 0 -> "off"). Returns "" for an unknown value so callers can reject or fall back.
+// Model-specific collapsing happens only where a chat template is emitted (see the two helpers below).
+std::string normalize_reasoning_effort(std::string_view raw);
+
+// Qwen4's template knows four levels: off, low (minimal, numeric < 0.5), high (medium, numeric < 0.95)
+// and xhigh. Unknown values render as "high", the ChatOptions default.
+std::string qwen4_template_effort(std::string_view effort);
+
+// Inkling-2-Mini's "Thinking effort level" value: off 0, minimal 0.1, low 0.2, medium 0.7, high 0.9,
+// xhigh 0.99; numerics pass through clamped to (0, 0.99]; unknown values render as 0.9.
+std::string inkling_template_effort(std::string_view effort);
+
 struct ChatOptions {
-    std::string reasoning_effort{"high"};  // "xhigh", "high", "medium", "low", "minimal", "off"
+    // Any spelling normalize_reasoning_effort accepts; each template collapses it to its own levels.
+    std::string reasoning_effort{"high"};
     bool add_generation_prompt{true};
     bool preserve_thinking{true};
     // One JSON object per tool, as {"type": "function", "function": {...}} with Python json.dumps spacing.
