@@ -59,7 +59,9 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/core/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
 | `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests), `test_core_server.cpp` (CPU-only), `test_qwen4_kernels.cpp` & `test_qwen4_phases.cpp` (GPU parity), `test_prefill_qsa.cu`, `test_inkling2.cpp` |
 | `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate) |
-| `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1 + tool self-tests), `ci-windows.yml`, `release.yml` (tag-triggered draft Linux tarballs) |
+| `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1 + tool/env self-tests), `ci-windows.yml`, `release.yml` (tag-triggered draft Linux tarballs) |
+| `scripts/` | `check_env_docs.py` (enforces `docs/ENV.md` parity with `EXTENSA_*` reads) |
+| `docs/` | `STABILITY.md`, `ENV.md`, `HISTORY.md`, `SM61_DP4A_REPORT.md` (plus root `CONTRIBUTING.md`, `SECURITY.md`) |
 
 ## Verification & PR Hygiene
 - Keep changes portable across `sm_61`, `sm_75`, `sm_86`, `sm_89`, `sm_120a`, `inkling2_mini`, Linux (`--asan --ubsan`), and Windows MSVC.

@@ -51,7 +51,8 @@ VALUE_FLAGS = frozenset((
     "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
     "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
     "--idle-sleep", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
-    "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema"))
+    "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema",
+    "--sse-keepalive-ms", "--rows-from"))
 BOOL_FLAGS = frozenset(("--buffered-ple", "--json-object", "--profile", "--raw"))
 PROFILE_MAGIC = b"EXWP0001"  # + u32 experts + u64 samples + experts x f32 (engine_cache.cpp)
 

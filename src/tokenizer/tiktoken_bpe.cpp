@@ -211,9 +211,16 @@ std::string normalize_reasoning_effort(std::string_view raw) {
         return {};
     }
     if (v == 0.0) return "off";
+    // Always emit fixed decimal form (never scientific notation like "1e-05"),
+    // so re-normalizing the canonical string stays accepted and lossless.
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.6g", v);
-    return std::string(buf);
+    std::snprintf(buf, sizeof(buf), "%.12f", v);
+    std::string out(buf);
+    if (out.find('.') != std::string::npos) {
+        while (!out.empty() && out.back() == '0') out.pop_back();
+        if (!out.empty() && out.back() == '.') out.pop_back();
+    }
+    return out == "0" ? "off" : out;
 }
 
 std::string qwen4_template_effort(std::string_view effort) {

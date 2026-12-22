@@ -169,6 +169,7 @@ static void test_reasoning_effort_table() {
         {"0", "off", "off", "0"},            {"0.0", "off", "off", "0"},          {"0.1", "0.1", "low", "0.1"},
         {"0.5", "0.5", "high", "0.5"},       {"0.50", "0.5", "high", "0.5"},      {".7", "0.7", "high", "0.7"},
         {"0.95", "0.95", "xhigh", "0.95"},   {"1", "1", "xhigh", "0.99"},         {"1.0", "1", "xhigh", "0.99"},
+        {"0.00001", "0.00001", "low", "0.00001"},
     };
     for (const auto& c : kCases) {
         EXTENSA_ASSERT_MSG(normalize_reasoning_effort(c.raw) == c.canon, c.raw);

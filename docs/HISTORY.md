@@ -15,7 +15,7 @@ Shipped changes:
 
 - **Prefix cache & P-1 capabilities:**
   - **A9 (`--idle-sleep` thinking-mode prompt persistence):** Tracks the latest eligible `Role::Prompt` checkpoint on `DiskPrefixCache` (distinguishing pending vs committed admission), preserves it across sleep/eviction/streaming/LRU pruning, and verifies full `37038/37038` disk wake restore on RTX 5060 even when reasoning is omitted. Added preflight retained-footprint checks before eviction and dirty-live-state guards before sleep/stop capture.
-  - **P-1 immutable snapshots:** Exposes `kv_vram_cap_pages` and `capabilities: {version: 1, kv_vram_cap_pages, kv_page_tokens}` on `/metrics` and `/v1/models` without peeking the GPU while sleeping or unhealthy (`null` while asleep, after failed teardown, or when CUDA-unhealthy).
+  - **P-1 immutable snapshots:** Exposes `kv_vram_cap_pages` and `capabilities: {version: 1, kv_vram_cap_pages, kv_page_tokens}` on `/metrics` and `/v1/models` without peeking the GPU while sleeping or unhealthy (`kv_vram_cap_pages` and `kv_page_tokens` become `null`, while `version` stays `1`).
 - **SSE keepalives & loopback hardening:**
   - Emits timed `: keepalive\n\n` SSE comments during prefill across OpenAI Chat Completions, Anthropic Messages, and OpenAI Responses with single-writer serialization, `try_lock` disconnect probes, thread-launch fallback, clean stop-vs-disconnect handling, and valid protocol-native post-commit terminal error events.
   - Added strict IPv4 loopback `Host` header validation when auth is off (DNS-rebinding defense) and Windows `FIONBIO` return checks.
