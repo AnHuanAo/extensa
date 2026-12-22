@@ -5197,6 +5197,36 @@ void test_track_a_security_and_protocols() {
     {
         using namespace extensa::server;
 
+        // P-1: the metrics root and model entry carry the same versioned limits.
+        auto check_cap = [](const extensa::json::Value& obj, int expected) {
+            const auto* caps = obj.get("capabilities");
+            EXTENSA_ASSERT(caps && caps->is_object());
+            const auto* version = caps->get("version");
+            EXTENSA_ASSERT(version && version->is_int() && version->as_i64() == 1);
+            const auto* tokens = caps->get("kv_page_tokens");
+            EXTENSA_ASSERT(tokens);
+            if (expected < 0) EXTENSA_ASSERT(tokens->is_null());
+            else EXTENSA_ASSERT(tokens->is_int() && tokens->as_i64() == 1024);
+            for (const auto* cap : {obj.get("kv_vram_cap_pages"), caps->get("kv_vram_cap_pages")}) {
+                EXTENSA_ASSERT(cap);
+                if (expected < 0) EXTENSA_ASSERT(cap->is_null());
+                else EXTENSA_ASSERT(cap->is_int() && cap->as_i64() == expected);
+            }
+        };
+        auto check_model = [&](uint16_t server_port, const ServerConfig& config, int expected) {
+            const auto response = send_loopback_http(server_port,
+                "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: key-one\r\nConnection: close\r\n\r\n");
+            EXTENSA_ASSERT(http_headers_of(response).find("200 OK") != std::string::npos);
+            const auto models = extensa::json::parse(http_body_of(response));
+            EXTENSA_ASSERT(models.ok && models.value.is_object());
+            const auto* data = models.value.get("data");
+            EXTENSA_ASSERT(data && data->is_array() && data->as_array().size() == 1);
+            const auto& model = data->as_array()[0];
+            EXTENSA_ASSERT(model.get("id")->as_string() == config.model_id);
+            EXTENSA_ASSERT(model.get("max_model_len")->as_i64() == config.max_ctx);
+            check_cap(model, expected);
+        };
+
         MockServeState mock;
         ServeEngine eng = make_mock_serve_engine(&mock);
 
@@ -5217,6 +5247,8 @@ void test_track_a_security_and_protocols() {
         std::thread::id owner;
         eng.host_pin_ratio = 0.75;
         mock.stats.kv_spill_pages = 3;
+        mock.stats.kv_vram_cap_pages = 7;  // Independent of max_ctx and spill count.
+        mock.stats.kv_page_tokens = 1024;
         hooks.ensure_awake = [&](std::string&) -> ServeEngine* { awake = true; return &eng; };
         hooks.is_awake = [&]() -> bool { return awake; };
         hooks.peek_engine = [&]() -> ServeEngine* {
@@ -5259,6 +5291,8 @@ void test_track_a_security_and_protocols() {
             auto sleeping = extensa::json::parse(metrics());
             EXTENSA_ASSERT(sleeping.ok && sleeping.value.get("status")->as_string() == "sleeping");
             EXTENSA_ASSERT(!sleeping.value.get("kv_spill_pages"));
+            check_cap(sleeping.value, -1);
+            check_model(port, cfg, -1);
             EXTENSA_ASSERT(send_loopback_http(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
                                .find("401 Unauthorized") != std::string::npos);
             mock.queue_tokens({266, 'o', 'k', 267, 'H', 'i', 261}, 4);
@@ -5271,6 +5305,8 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT(mock.prefill_calls.load());
             auto initial = extensa::json::parse(metrics());
             EXTENSA_ASSERT(initial.ok && initial.value.get("prefix_cache_hit_ratio")->is_null());
+            check_cap(initial.value, 7);
+            check_model(port, cfg, 7);
             std::vector<std::thread> readers;
             std::vector<std::vector<double>> timings(3);
             for (auto& samples : timings) readers.emplace_back([&, dest = &samples] {
@@ -5282,6 +5318,7 @@ void test_track_a_security_and_protocols() {
                     EXTENSA_ASSERT(j.ok && j.value.get("status")->as_string() == "awake");
                     EXTENSA_ASSERT(j.value.get("host_pin_ratio")->as_f64() == 0.75);
                     EXTENSA_ASSERT(j.value.get("kv_spill_pages")->as_i64() == 3);
+                    check_cap(j.value, 7);
                     EXTENSA_ASSERT(j.value.get("prefix_cache_hit_ratio"));
                 }
             });
@@ -5580,14 +5617,20 @@ void test_track_a_security_and_protocols() {
             std::atomic<int> sleep_calls{0};
             mock.cuda_healthy = true;
 
+            std::atomic<int> wakes{0};
+            mock.stats.kv_vram_cap_pages.reset();  // Unsupported while awake.
+            mock.stats.kv_page_tokens.reset();
             ServerHooks shooks;
             shooks.ensure_awake = [&](std::string&) -> ServeEngine* {
+                mock.stats.kv_vram_cap_pages = ++wakes == 1 ? 0u : 5u;
+                mock.stats.kv_page_tokens = 1024;
                 awake.store(true, std::memory_order_release);
                 return &eng;
             };
             shooks.is_awake = [&]() -> bool { return awake.load(std::memory_order_acquire); };
             shooks.peek_engine = [&]() -> ServeEngine* {
-                return awake.load(std::memory_order_acquire) ? &eng : nullptr;
+                EXTENSA_ASSERT(awake.load());
+                return &eng;
             };
             shooks.sleep_now = [&]() -> bool {
                 sleep_calls.fetch_add(1, std::memory_order_acq_rel);
@@ -5609,6 +5652,17 @@ void test_track_a_security_and_protocols() {
                 std::unique_lock<std::mutex> lk(port_mu);
                 EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return sleep_port != 0; }));
             }
+
+            auto check_limits = [&](int expected, int expected_wakes) {
+                const auto response = send_loopback_http(
+                    sleep_port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                const auto parsed = extensa::json::parse(http_body_of(response));
+                EXTENSA_ASSERT(parsed.ok);
+                check_cap(parsed.value, expected);
+                check_model(sleep_port, scfg, expected);
+                EXTENSA_ASSERT(wakes.load() == expected_wakes);
+            };
+            check_limits(-1, 0);
 
             // 1) Wait for injected sleep failure #1; /health and /metrics must NOT report healthy sleeping.
             const auto deadline1 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -5640,6 +5694,8 @@ void test_track_a_security_and_protocols() {
                 EXTENSA_ASSERT(jm.value.get("sleeping")->as_bool() == false);
             }
 
+            check_limits(-1, 0);
+
             // 2) Next request after failed sleep MUST call eng.reset() (engine_dirty stayed true).
             const int resets_before = mock.reset_calls.load();
             mock.queue_tokens({267, 'o', 'k', 261});
@@ -5651,6 +5707,8 @@ void test_track_a_security_and_protocols() {
             const std::string rw = send_loopback_http(sleep_port, req_wake);
             EXTENSA_ASSERT_MSG(http_headers_of(rw).find("200 OK") != std::string::npos, rw.c_str());
             EXTENSA_ASSERT(mock.reset_calls.load() > resets_before);
+
+            check_limits(0, 1);  // A real zero survives serialization.
 
             // 3) Wait for injected sleep failure #2, then allow retry while is_awake() == false.
             const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -5691,6 +5749,8 @@ void test_track_a_security_and_protocols() {
                 EXTENSA_ASSERT(jm2.value.get("status")->as_string() == "sleeping");
             }
 
+            check_limits(-1, 1);  // No stale cap or wake on either GET.
+
             // 4) Wake after confirmed sleep success must NOT force a dirty eng.reset().
             const int resets_before_clean_wake = mock.reset_calls.load();
             mock.queue_tokens({267, 'o', 'k', 261});
@@ -5698,6 +5758,7 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT_MSG(http_headers_of(rw2).find("200 OK") != std::string::npos, rw2.c_str());
             EXTENSA_ASSERT(mock.reset_calls.load() == resets_before_clean_wake);
 
+            check_limits(5, 2);
             request_server_stop();
             st.join();
             EXTENSA_ASSERT_MSG(src == 0, serr.c_str());

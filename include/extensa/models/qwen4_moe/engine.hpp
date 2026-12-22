@@ -541,6 +541,8 @@ public:
     uint32_t active_expert_slots() const { return active_expert_slots_; }
     uint32_t max_kv_pages() const { return max_kv_pages_; }
     uint32_t allocated_kv_pages() const { return allocated_kv_pages_; }
+    uint32_t kv_vram_cap_pages() const { return vram_kv_page_cap_; }
+    static constexpr uint32_t kv_page_tokens() { return kernels::QsaKvView::kPageTokens; }
     uint32_t vram_kv_pages() const { return vram_kv_pages_; }
     uint32_t host_kv_pages() const { return host_kv_pages_; }
     uint32_t free_host_kv_pool_pages() const { return static_cast<uint32_t>(free_host_kv_pool_.size()); }

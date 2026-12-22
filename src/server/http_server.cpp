@@ -966,13 +966,24 @@ const char* stop_reason_log_label(StopReasonKind k) {
     return "unknown";
 }
 
-std::string format_metrics_json(const ServerHooks&, const ServerConfig&, double, ServeEngineStats&,
-                                bool sleep_failed = false);
+std::string format_metrics_json(const ServeEngine*, const ServerConfig&, double, const ServeEngineStats&,
+                                bool sleep_failed, const std::string& capabilities);
+
+std::string capability_fields(const ServeEngineStats& stats) {
+    const auto number = [](std::optional<uint32_t> value) {
+        return value ? std::to_string(*value) : std::string("null");
+    };
+    const auto cap = number(stats.kv_vram_cap_pages);
+    return R"(,"kv_vram_cap_pages":)" + cap +
+           R"(,"capabilities":{"version":1,"kv_vram_cap_pages":)" + cap +
+           R"(,"kv_page_tokens":)" + number(stats.kv_page_tokens) + "}";
+}
 
 struct MetricsSnapshot {
     int status{200};
     const char* reason{"OK"};
     std::string body;
+    std::string models;
 };
 
 // Only the GPU owner formats snapshots or touches engine state. Readers hold a
@@ -987,10 +998,19 @@ struct Metrics {
     std::chrono::steady_clock::time_point next_update{};
 
     void publish(bool sleep_failed = false) {
+        // A subsequent wake can choose a different cap. Never reuse stale stats.
+        const bool available = !sleep_failed && (!hooks.is_awake || hooks.is_awake());
+        const ServeEngine* eng = available && hooks.peek_engine ? hooks.peek_engine() : nullptr;
+        if (eng && !eng->valid()) eng = nullptr;
+        stats = eng ? eng->stats() : ServeEngineStats{};
+        const auto capabilities = capability_fields(stats);
         auto next = std::make_shared<MetricsSnapshot>(MetricsSnapshot{
             sleep_failed ? 503 : 200,
             sleep_failed ? "Service Unavailable" : "OK",
-            format_metrics_json(hooks, cfg, hit_ratio, stats, sleep_failed),
+            format_metrics_json(eng, cfg, hit_ratio, stats, sleep_failed, capabilities),
+            R"({"object":"list","data":[{"id":")" + json_escape(cfg.model_id) +
+                R"(","object":"model","owned_by":"extensa","max_model_len":)" +
+                std::to_string(cfg.max_ctx) + capabilities + "}]}",
         });
         snapshot.store(std::move(next), std::memory_order_release);
         next_update = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
@@ -2786,10 +2806,8 @@ std::string format_double_fixed(double v, int prec) {
     return std::string(b);
 }
 
-std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cfg, double hit_ratio, ServeEngineStats& st,
-                                bool sleep_failed) {
-    const ServeEngine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
-    const bool awake = (eng != nullptr && eng->valid());
+std::string format_metrics_json(const ServeEngine* eng, const ServerConfig& cfg, double hit_ratio,
+                                const ServeEngineStats& st, bool sleep_failed, const std::string& capabilities) {
     const std::string esc_model = json_escape(cfg.model_id);
     const unsigned long long reqs_total =
         static_cast<unsigned long long>(g_req_seq.load(std::memory_order_relaxed));
@@ -2802,10 +2820,10 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
         out += std::to_string(cfg.max_ctx);
         out += ",\"requests_total\":";
         out += std::to_string(reqs_total);
-        out += "}";
+        out += capabilities + "}";
         return out;
     }
-    if (!awake) {
+    if (!eng) {
         std::string out;
         out.reserve(128 + esc_model.size());
         out += "{\"status\":\"sleeping\",\"model\":\"";
@@ -2814,10 +2832,9 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
         out += std::to_string(cfg.max_ctx);
         out += ",\"requests_total\":";
         out += std::to_string(reqs_total);
-        out += "}";
+        out += capabilities + "}";
         return out;
     }
-    st = eng->stats();
     const auto rc = st.radix;
     const uint64_t exp_tot = st.expert_cache_hits + st.expert_cache_misses;
     const double exp_hr = exp_tot > 0 ? (100.0 * static_cast<double>(st.expert_cache_hits) / exp_tot) : 0.0;
@@ -2840,6 +2857,7 @@ std::string format_metrics_json(const ServerHooks& hooks, const ServerConfig& cf
     out += std::to_string(cfg.max_ctx);
     out += ",\"host_pin_ratio\":";
     out += eng->host_pin_ratio < 0 ? "null" : std::to_string(eng->host_pin_ratio);
+    out += capabilities;
     out += ",\"kv_spill_pages\":" + std::to_string(st.kv_spill_pages);
     out += ",\"prefix_cache_hit_ratio\":";
     out += hit_ratio < 0 ? "null" : std::to_string(hit_ratio);
@@ -3312,11 +3330,8 @@ int run_openai_server(const ServerHooks& hooks,
                     continue;
                 }
                 if (req.method == "GET" && req.path == "/v1/models") {
-                    send_json_response(cfd, 200, "OK",
-                                       "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(cfg.model_id) +
-                                           "\",\"object\":\"model\",\"owned_by\":\"extensa\",\"max_model_len\":" +
-                                           std::to_string(cfg.max_ctx) + "}]}",
-                                       cfg.cors_origin);
+                    const auto snapshot = metrics.snapshot.load(std::memory_order_acquire);
+                    send_json_response(cfd, 200, "OK", snapshot->models, cfg.cors_origin);
                     compat::close_socket(cfd);
                     continue;
                 }
