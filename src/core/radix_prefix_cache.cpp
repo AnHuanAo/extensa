@@ -1,4 +1,5 @@
-#include "radix_prefix_cache.hpp"
+#include "extensa/core/radix_prefix_cache.hpp"
+#include "cache_paths.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -10,7 +11,6 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <mutex>
 #include <unordered_set>
 
 #ifndef _WIN32
@@ -657,26 +657,8 @@ uint64_t hash_kv_page(const void* data, uint64_t bytes) {
 }
 
 std::string default_prefix_cache_dir() {
-#ifndef _WIN32
-    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] == '/') {
-        return std::string(xdg) + "/extensa/prefix-cache";
-    }
-    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
-        return std::string(home) + "/.cache/extensa/prefix-cache";
-    }
-    return {};
-#else
-    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg != nullptr && xdg[0] != '\0') {
-        return std::string(xdg) + "\\extensa\\prefix-cache";
-    }
-    if (const char* local = std::getenv("LOCALAPPDATA"); local != nullptr && local[0] != '\0') {
-        return std::string(local) + "\\extensa\\prefix-cache";
-    }
-    if (const char* home = std::getenv("USERPROFILE"); home != nullptr && home[0] != '\0') {
-        return std::string(home) + "\\.cache\\extensa\\prefix-cache";
-    }
-    return {};
-#endif
+    const auto root = extensa_cache_root();
+    return root.empty() ? std::string() : (root / "extensa" / "prefix-cache").string();
 }
 
 bool resolve_prefix_cache_options(const std::string& cli_dir,
@@ -749,45 +731,74 @@ uint64_t compute_model_fingerprint(const std::string& arch,
     return fh.finish();
 }
 
-namespace {
-
-// Only cache owners mutate their tracking entry. Independent cache instances
-// may run concurrently, so release the registry lock before any filesystem I/O.
-using PromptTokens = std::shared_ptr<const std::vector<int32_t>>;
-std::mutex prompt_mutex;
-std::unordered_map<const DiskPrefixCache*, PromptTokens> disk_prompts;
-
-PromptTokens tracked_prompt(const DiskPrefixCache& disk) {
-    std::lock_guard lock(prompt_mutex);
-    auto it = disk_prompts.find(&disk);
-    return it == disk_prompts.end() ? nullptr : it->second;
+void DiskPrefixCache::track_prompt(const std::vector<int32_t>& tokens) {
+    if (!enabled_ || tokens.empty() || tokens.size() < opts_.min_persist_tokens) return;
+    committed_prompt_ = tokens;
+    if (pending_prompt_ == tokens) pending_prompt_.clear();
 }
 
-}  // namespace
+void DiskPrefixCache::track_pending_prompt(const std::vector<int32_t>& tokens) {
+    if (!enabled_ || tokens.empty() || tokens.size() < opts_.min_persist_tokens) return;
+    if (committed_prompt_ == tokens) return;
+    pending_prompt_ = tokens;
+}
+
+void DiskPrefixCache::commit_prompt(const std::vector<int32_t>& tokens) {
+    if (!pending_prompt_.empty() && pending_prompt_ == tokens) {
+        committed_prompt_ = std::move(pending_prompt_);
+        pending_prompt_.clear();
+    }
+}
+
+void DiskPrefixCache::drop_pending_prompt(const std::vector<int32_t>& tokens) {
+    if (!pending_prompt_.empty() && pending_prompt_ == tokens) pending_prompt_.clear();
+}
+
+bool DiskPrefixCache::is_protected_prompt(const std::vector<int32_t>& tokens) const {
+    return !tokens.empty() && (tokens == committed_prompt_ || tokens == pending_prompt_);
+}
+
+uint64_t DiskPrefixCache::retained_floor_bytes(const std::vector<PageKey>& pinned,
+                                               const std::string& exclude_path) const {
+    uint64_t bytes = 0;
+    std::unordered_set<PageKey, PageKeyHash> pages;
+    const auto add_page = [&](const PageKey& k) {
+        if (pages.insert(k).second) (void) checked_add_u64(bytes, k.bytes, bytes);
+    };
+    for (const auto& k : pinned) add_page(k);
+    for (const auto& e : entries_) {
+        if (!e.matches_ctx || e.path == exclude_path || !is_protected_prompt(e.tokens)) continue;
+        (void) checked_add_u64(bytes, e.file_size, bytes);
+        for (const auto& k : e.page_keys) add_page(k);
+    }
+    return bytes;
+}
 
 void track_disk_prompt(DiskPrefixCache& disk, const std::vector<int32_t>& tokens) {
-    if (!disk.enabled() || tokens.empty() || tokens.size() < disk.min_persist_tokens()) return;
-    auto prompt = std::make_shared<const std::vector<int32_t>>(tokens);
-    std::lock_guard lock(prompt_mutex);
-    disk_prompts[&disk] = std::move(prompt);
+    disk.track_prompt(tokens);
 }
 
 bool flush_disk_prompt(RadixPrefixCache& ram, DiskPrefixCache& disk, std::string& err, bool& saved) {
     saved = false;
-    auto tokens = tracked_prompt(disk);
-    if (!tokens) return true;
-    const auto* cp = ram.find_exact(*tokens);
-    if (!cp || disk.touch_if_present(*tokens)) return true;
-    if (!disk.save(*cp, err, &saved)) return false;
-    if (saved) disk.prune_superseded_ancestors(*tokens);
+    // Newest first: a pending prompt found in RAM is reusable and becomes the committed one.
+    const std::vector<int32_t> prompts[2] = {disk.pending_prompt(), disk.committed_prompt()};
+    for (const auto& tokens : prompts) {
+        if (tokens.empty() || disk.touch_if_present(tokens)) continue;
+        const auto* cp = ram.find_exact(tokens);
+        if (!cp) continue;
+        bool one = false;
+        if (!disk.save(*cp, err, &one)) return false;
+        if (one) {
+            disk.prune_superseded_ancestors(tokens);
+            saved = true;
+        }
+    }
     return true;
 }
 
 void DiskPrefixCache::close() {
-    {
-        std::lock_guard lock(prompt_mutex);
-        disk_prompts.erase(this);
-    }
+    committed_prompt_.clear();
+    pending_prompt_.clear();
 #ifdef _WIN32
     if (lock_handle_ != nullptr) {
         ::CloseHandle(static_cast<HANDLE>(lock_handle_));
@@ -988,12 +999,11 @@ void DiskPrefixCache::remove_entry_at(size_t idx, bool unlink_file) {
 }
 
 bool DiskPrefixCache::evict_one_lru(const std::string& exclude_path) {
-    const auto prompt = tracked_prompt(*this);
     size_t victim_idx = entries_.size();
     uint64_t best_seq = std::numeric_limits<uint64_t>::max();
     for (size_t i = 0; i < entries_.size(); ++i) {
         if (!exclude_path.empty() && entries_[i].path == exclude_path) continue;
-        if (prompt && entries_[i].matches_ctx && entries_[i].tokens == *prompt) continue;
+        if (entries_[i].matches_ctx && is_protected_prompt(entries_[i].tokens)) continue;
         if (entries_[i].lru_seq < best_seq) {
             best_seq = entries_[i].lru_seq;
             victim_idx = i;
@@ -1337,6 +1347,7 @@ bool DiskPrefixCache::touch_if_present(const std::vector<int32_t>& tokens) {
         }
         e.lru_seq = ++lru_seq_;
         touch_file_mtime(e.path);
+        commit_prompt(tokens);  // on disk, so reusable
         return true;
     }
     return false;
@@ -1366,11 +1377,10 @@ bool DiskPrefixCache::has_exact_or_longer_descendant(const std::vector<int32_t>&
 
 size_t DiskPrefixCache::prune_superseded_ancestors(const std::vector<int32_t>& leaf_tokens) {
     if (!enabled_ || leaf_tokens.empty()) return 0u;
-    const auto prompt = tracked_prompt(*this);
     size_t pruned = 0u;
     for (size_t i = 0; i < entries_.size();) {
         const auto& cand = entries_[i];
-        if (!cand.matches_ctx || (prompt && cand.tokens == *prompt) || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
+        if (!cand.matches_ctx || is_protected_prompt(cand.tokens) || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
             ++i;
             continue;
         }
@@ -1460,6 +1470,7 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
                     verify_entry_pages_present(entries_[i])) {
                     entries_[i].lru_seq = ++lru_seq_;
                     touch_file_mtime(target_path);
+                    commit_prompt(entries_[i].tokens);
                     return true;
                 }
                 remove_entry_at(i, /*unlink_file=*/false);
@@ -1531,6 +1542,13 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
 
     uint64_t bytes_to_write_now = 0;
     if (!checked_add_u64(needed_manifest_bytes, new_page_bytes, bytes_to_write_now)) return true;
+
+    // A9: never evict unrelated entries for a save that cannot fit beside the protected prompt anyway.
+    uint64_t floor_total = 0;
+    if (!checked_add_u64(retained_floor_bytes(pinned_existing_keys, target_path), bytes_to_write_now, floor_total) ||
+        floor_total > opts_.disk_budget_bytes) {
+        return true;
+    }
 
     // 2. Enforce total disk budget (manifests + pages) via LRU eviction.
     auto projected_total = [&]() -> uint64_t {
@@ -1731,6 +1749,7 @@ bool DiskPrefixCache::save(const PrefixCheckpoint& cp, std::string& err, bool* o
     total_disk_bytes_ = manifest_disk_bytes_ + page_disk_bytes_;
     entries_.push_back(std::move(de));
     ++saves_;
+    commit_prompt(cp.tokens);
     if (out_saved) *out_saved = true;
     return true;
 }
@@ -1794,6 +1813,7 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
                     verify_entry_pages_present(entries_[i])) {
                     entries_[i].lru_seq = ++lru_seq_;
                     touch_file_mtime(target_path);
+                    commit_prompt(entries_[i].tokens);
                     return true;
                 }
                 remove_entry_at(i, /*unlink_file=*/false);
@@ -1804,6 +1824,38 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
         }
     }
 
+    // RAII guard releases any pinned/created page refs if streaming aborts before manifest rename!
+    struct StreamPinGuard {
+        DiskPrefixCache* self{nullptr};
+        std::vector<PageKey> pinned;
+        bool active{true};
+        ~StreamPinGuard() {
+            if (!active || !self) return;
+            for (const auto& k : pinned) {
+                self->release_page_ref(k);
+            }
+        }
+    };
+    StreamPinGuard guard{this, {}, true};
+
+    // A9: pages are hashed only while streaming, so estimate the final footprint before evicting anything.
+    // KV pages are positional: assume C shares only the full pages of a protected prompt's token prefix.
+    uint32_t shared_hint = 0;
+    for (const auto& e : entries_) {
+        if (!e.matches_ctx || e.path == target_path || !is_protected_prompt(e.tokens)) continue;
+        const size_t n = std::min(e.tokens.size(), tokens.size());
+        const size_t common = static_cast<size_t>(
+            std::mismatch(e.tokens.begin(), e.tokens.begin() + static_cast<ptrdiff_t>(n), tokens.begin()).first -
+            e.tokens.begin());
+        shared_hint = std::max(shared_hint, std::min<uint32_t>(external_pages, static_cast<uint32_t>(common / kKvPageTokens)));
+    }
+    uint64_t est_total = 0;  // logical_bytes <= budget above, so the page product cannot overflow
+    const bool may_evict =
+        checked_add_u64(retained_floor_bytes({}, target_path),
+                        needed_manifest_bytes + static_cast<uint64_t>(external_pages - shared_hint) * meta.kv_page_bytes,
+                        est_total) &&
+        est_total <= opts_.disk_budget_bytes;
+
     auto ensure_budget_and_space = [&](uint64_t extra_bytes, bool& out_low_space) -> bool {
         out_low_space = false;
         auto projected = [&]() -> uint64_t {
@@ -1811,6 +1863,16 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
             uint64_t sum = 0;
             return checked_add_u64(base, extra_bytes, sum) ? sum : std::numeric_limits<uint64_t>::max();
         };
+        if (projected() > opts_.disk_budget_bytes) {
+            // Evicting is pointless if what must stay (protected prompt + pages pinned so far) plus this
+            // step already exceeds the budget, or if the estimate says the whole checkpoint cannot fit.
+            uint64_t floor_total = 0;
+            if (!may_evict ||
+                !checked_add_u64(retained_floor_bytes(guard.pinned, target_path), extra_bytes, floor_total) ||
+                floor_total > opts_.disk_budget_bytes) {
+                return false;
+            }
+        }
         while (projected() > opts_.disk_budget_bytes) {
             if (!evict_one_lru(target_path)) break;
         }
@@ -1869,20 +1931,6 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
             }
         }
     }
-
-    // RAII guard releases any pinned/created page refs if streaming aborts before manifest rename!
-    struct StreamPinGuard {
-        DiskPrefixCache* self{nullptr};
-        std::vector<PageKey> pinned;
-        bool active{true};
-        ~StreamPinGuard() {
-            if (!active || !self) return;
-            for (const auto& k : pinned) {
-                self->release_page_ref(k);
-            }
-        }
-    };
-    StreamPinGuard guard{this, {}, true};
 
     std::vector<uint8_t> page_buf;
     if (meta.kv_pages > 0) {
@@ -2095,6 +2143,7 @@ bool DiskPrefixCache::save_streaming(const DiskCheckpointMeta& meta,
     total_disk_bytes_ = manifest_disk_bytes_ + page_disk_bytes_;
     entries_.push_back(std::move(de));
     ++saves_;
+    commit_prompt(tokens);
     if (out_saved) *out_saved = true;
     return true;
 }
@@ -2902,8 +2951,7 @@ bool persist_evicted_ram_leaf(const PrefixCheckpoint& evicted,
     if (out_saved) *out_saved = false;
     if (!disk.enabled()) return true;
     if (evicted.tokens.size() < disk.min_persist_tokens()) return true;
-    const auto prompt = tracked_prompt(disk);
-    if (prompt && *prompt == evicted.tokens) {
+    if (disk.is_protected_prompt(evicted.tokens)) {
         if (disk.touch_if_present(evicted.tokens)) return true;
     } else {
         if (!is_leaf || (pending_tokens && is_strict_token_prefix(evicted.tokens, *pending_tokens))) return true;

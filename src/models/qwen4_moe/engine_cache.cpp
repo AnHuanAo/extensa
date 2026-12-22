@@ -1,5 +1,4 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
-#include "../../core/radix_prefix_cache.hpp"
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
@@ -15,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 
@@ -255,11 +255,23 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
     uint32_t flushed = 0u;
 
     // 1. Capture live engine state into RAM (or force-flush streaming directly to disk if > 1.5 GiB).
+    // Sleep and stop can run right after a failed request, before the next-request reset. Every forward
+    // path commits prev_tok1_/prev_tok2_ before touching layer state and advances pos_/history only on
+    // success, so a partial layer failure breaks this invariant: skip capture of such dirty live state.
+    const size_t n_hist = history_tokens_.size();
+    const bool live_clean = n_hist >= 2u && static_cast<size_t>(pos_) == n_hist &&
+                            prev_tok1_ == history_tokens_[n_hist - 1u] &&
+                            prev_tok2_ == history_tokens_[n_hist - 2u] && cuda_is_healthy();
+    std::string live_err;
+    bool live_ok = true;
     if (!last_req_aborted_ && !has_multimodal_history_ && !history_tokens_.empty() &&
         pos_ >= static_cast<int32_t>(disk_cache_.min_persist_tokens())) {
         bool stream_saved = false;
-        if (!save_checkpoint_entry(err, /*force_streaming_flush=*/true, &stream_saved)) {
-            return false;
+        if (!live_clean) {
+            std::fprintf(stderr, "[extensa] prefix-cache: live state is not checkpoint-consistent, skipping capture\n");
+        } else if (!save_checkpoint_entry(live_err, /*force_streaming_flush=*/true, &stream_saved)) {
+            // Keep going: completed RAM checkpoints and logits are still valid and worth persisting.
+            live_ok = false;
         }
         if (stream_saved) {
             ++flushed;
@@ -298,8 +310,8 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
                      static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(rc.disk_budget_bytes) / (1024.0 * 1024.0));
     }
-    if (!prompt_ok || !ok) {
-        err = prompt_ok ? ferr : prompt_err;
+    if (!live_ok || !prompt_ok || !ok) {
+        err = !live_ok ? live_err : (prompt_ok ? ferr : prompt_err);
         return false;
     }
     return true;
@@ -328,7 +340,19 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     if (n_pages > allocated_kv_pages_) return true;
 
     const bool prompt = role == RadixPrefixCache::Role::Prompt;
-    if (prompt) track_disk_prompt(disk_cache_, history_tokens_);
+    // Protect the new prompt as pending: if neither RAM nor disk admits it, the previous reusable
+    // prompt keeps its protection. Successful disk saves/touches commit it inside DiskPrefixCache.
+    struct PendingPrompt {
+        DiskPrefixCache* disk;
+        std::vector<int32_t> tokens;
+        ~PendingPrompt() {
+            if (disk) disk->drop_pending_prompt(tokens);
+        }
+    } pending{prompt && disk_cache_.enabled() ? &disk_cache_ : nullptr, {}};
+    if (pending.disk) {
+        pending.tokens = history_tokens_;
+        disk_cache_.track_pending_prompt(pending.tokens);
+    }
 
     auto make_ram_evict_cb = [&](const std::vector<int32_t>* pending_toks) {
         return [this, pending_toks](const PrefixCheckpoint& evicted, bool is_leaf) {
@@ -346,6 +370,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, make_ram_evict_cb(nullptr));
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
     if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
+        if (prompt) disk_cache_.commit_prompt(history_tokens_);
         radix_cache_.protect(role, existing);
         existing->last_used_seq = radix_cache_.next_lru();
         if (disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
@@ -505,6 +530,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     if (!cuda_stream_sync(stream_, err)) return false;
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
+    if (prompt && stored) disk_cache_.commit_prompt(stored->tokens);
     radix_cache_.protect(role, stored);
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
@@ -1654,8 +1680,14 @@ bool Qwen4Engine::save_warm_profile(const std::string& path, std::string& err) c
             if (ifs && std::memcmp(magic, "EXWP0001", 8) == 0 && n_exp == S::kTotalExperts) {
                 ifs.read(reinterpret_cast<char*>(scores.data()),
                          static_cast<std::streamsize>(scores.size() * sizeof(float)));
-            } else {
+            }
+            // A torn or foreign file must not poison the merged history.
+            const bool valid = ifs && std::memcmp(magic, "EXWP0001", 8) == 0 && n_exp == S::kTotalExperts &&
+                               std::all_of(scores.begin(), scores.end(),
+                                           [](float v) { return std::isfinite(v) && v >= 0.0f; });
+            if (!valid) {
                 total_samples = 0;
+                std::fill(scores.begin(), scores.end(), 0.0f);
             }
         }
     }
@@ -1667,12 +1699,16 @@ bool Qwen4Engine::save_warm_profile(const std::string& path, std::string& err) c
     }
     total_samples += static_cast<uint64_t>(session_sum);
 
-    const std::string tmp_path = path + ".tmp";
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        err = "failed to open warm profile for write: " + tmp_path;
+    // Callers ignore the result, so report failures here. A per-process sibling temp keeps two services
+    // that sleep or stop together from interleaving writes; rename then replaces the profile atomically.
+    const auto fail = [&](const std::string& msg) {
+        err = msg;
+        std::fprintf(stderr, "[extensa] warm profile save warning: %s\n", msg.c_str());
         return false;
-    }
+    };
+    const std::string tmp_path = path + ".tmp." + std::to_string(compat::current_pid());
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return fail("failed to open warm profile for write: " + tmp_path);
     const char magic[8] = {'E', 'X', 'W', 'P', '0', '0', '0', '1'};
     const uint32_t n_exp = S::kTotalExperts;
     ofs.write(magic, 8);
@@ -1681,14 +1717,17 @@ bool Qwen4Engine::save_warm_profile(const std::string& path, std::string& err) c
     ofs.write(reinterpret_cast<const char*>(scores.data()),
               static_cast<std::streamsize>(scores.size() * sizeof(float)));
     ofs.close();
+    std::error_code ec;
     if (!ofs) {
-        err = "failed to write warm profile: " + tmp_path;
-        return false;
+        std::filesystem::remove(tmp_path, ec);
+        return fail("failed to write warm profile: " + tmp_path);
     }
-    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
-        err = "failed to rename warm profile into place: " + path;
-        return false;
+    // Unlike CRT rename on Windows, std::filesystem::rename replaces an existing profile on every platform.
+    std::filesystem::rename(tmp_path, path, ec);
+    if (ec) {
+        std::error_code rec;
+        std::filesystem::remove(tmp_path, rec);
+        return fail("failed to replace warm profile " + path + ": " + ec.message());
     }
     return true;
 }

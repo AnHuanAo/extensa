@@ -5,7 +5,6 @@
 // Targets: host orchestration (text & multimodal prefill; NPU vision gated by ENABLE_EXPERIMENTAL_NPU_VISION).
 
 #include "extensa/models/qwen4_moe/engine.hpp"
-#include "../../core/radix_prefix_cache.hpp"
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
 
 #include <future>
