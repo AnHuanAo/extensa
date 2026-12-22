@@ -6,6 +6,7 @@
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #include "test_fp16_scalar.hpp"
@@ -160,6 +161,14 @@ static void test_agent_setup() {
         auto parsed = extensa::json::parse_file(cfg.string());
         EXTENSA_ASSERT(parsed.ok && parsed.value.is_object());
         EXTENSA_ASSERT(parsed.value.get("keep_me") != nullptr && parsed.value.get("keep_me")->as_i64() == 123);
+        // Atomic write (fsync temp, rename, fsync dir) leaves no temp file and keeps 0600.
+        for (const auto& de : fs::directory_iterator(tmp_dir)) {
+            EXTENSA_ASSERT(de.path().filename().string().find(".extensa-tmp.") == std::string::npos);
+        }
+#ifndef _WIN32
+        EXTENSA_ASSERT((fs::status(cfg).permissions() & (fs::perms::group_all | fs::perms::others_all)) ==
+                       fs::perms::none);
+#endif
 
         // Check after apply -> true.
         o.mode = Mode::Check;
@@ -237,6 +246,69 @@ static void test_agent_setup() {
     std::printf("[PASS] agent_setup (pi, omp, claude-code, codex, opencode: dry-run/redaction/apply/check/uninstall)\n");
 }
 
+#ifndef _WIN32
+// Runs the sibling `extensa` binary with a nonexistent model dir: flag parsing finishes before the
+// model is opened, so exit 2 means "rejected by the CLI" and exit 1 means "accepted, then failed to
+// open the model". Returns -1 if the binary cannot be run.
+static int run_extensa_cli(const std::string& bin, const std::string& args, std::string& out) {
+    out.clear();
+    const std::string cmd = "'" + bin + "' " + args + " 2>&1";
+    FILE* p = ::popen(cmd.c_str(), "r");
+    if (p == nullptr) return -1;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), p) != nullptr) out += buf;
+    const int st = ::pclose(p);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void test_cli_flag_parsing(const char* argv0) {
+    namespace fs = std::filesystem;
+    const fs::path bin = fs::path(argv0).parent_path() / "extensa";
+    if (!fs::exists(bin)) {
+        std::printf("[SKIP] cli flag parsing (no %s)\n", bin.string().c_str());
+        return;
+    }
+    const std::string b = bin.string();
+    const std::string gen = "generate /nonexistent-extensa-cli-test --prompt hi ";
+    const std::string srv = "serve /nonexistent-extensa-cli-test ";
+    std::string out;
+    auto expect = [&](const std::string& args, int code, const char* must, const char* must_not) {
+        const int rc = run_extensa_cli(b, args, out);
+        if (rc != code || (must && out.find(must) == std::string::npos) ||
+            (must_not && out.find(must_not) != std::string::npos)) {
+            std::fprintf(stderr, "cli case failed: extensa %s -> rc=%d\n%s\n", args.c_str(), rc, out.c_str());
+            EXTENSA_ASSERT(false);
+        }
+    };
+    // --effort: server alias table, case-insensitive; unknown values and missing values rejected.
+    for (const char* ok : {"off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh", "MAX"}) {
+        expect(gen + "--effort " + ok, 1, nullptr, "invalid --effort");
+    }
+    expect(gen + "--effort bogus", 2, "invalid --effort 'bogus'", nullptr);
+    expect(gen + "--effort", 2, "missing value for --effort", "unknown flag");
+    expect(gen + "--temp", 2, "missing value for --temp", "unknown flag");
+    // --spec-relaxed: optional value; a following flag is not consumed, a negative number is.
+    expect(gen + "--spec-relaxed", 1, nullptr, "unknown flag");
+    expect(gen + "--spec-relaxed --temp 0", 1, nullptr, "unknown flag");
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    expect(gen + "--spec-relaxed -0.3", 2, "invalid --spec-relaxed '-0.3'", "unknown flag");
+    expect(gen + "--spec-relaxed 0.5/1.2", 1, nullptr, "invalid --spec-relaxed");
+#endif
+    // --host: localhost maps to IPv4 loopback; IPv6 and malformed addresses fail before model load.
+    expect(srv + "--host localhost", 1, nullptr, "WARNING: binding");
+    expect(srv + "--host 127.0.0.2", 1, nullptr, "WARNING: binding");
+    expect(srv + "--host ::1", 2, "IPv6 is not supported", nullptr);
+    expect(srv + "--host 256.0.0.1", 2, "invalid --host", nullptr);
+    expect(srv + "--host 01.2.3.4", 2, "invalid --host", nullptr);
+    expect(srv + "--host 1.2.3", 2, "invalid --host", nullptr);
+    expect(srv + "--host example.com", 2, "invalid --host", nullptr);
+    // Unauthenticated non-loopback bind warns; an API key file suppresses the warning.
+    expect(srv + "--host 0.0.0.0", 1, "WARNING: binding 0.0.0.0:8087 without authentication", nullptr);
+    expect(srv + "--host 0.0.0.0 --api-key-file /nonexistent-key", 1, nullptr, "WARNING: binding");
+    std::printf("[PASS] cli flag parsing (--effort aliases, missing values, --spec-relaxed, --host, auth warning)\n");
+}
+#endif
+
 int main(int argc, char** argv) {
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -248,6 +320,9 @@ int main(int argc, char** argv) {
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
     test_json();
     test_agent_setup();
+#ifndef _WIN32
+    test_cli_flag_parsing(argv[0]);
+#endif
     test_platform_compat_and_async_store();
     test_tool_calling();
     test_streaming_tool_call_parser();

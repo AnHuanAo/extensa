@@ -11,6 +11,11 @@ with a JSON array of six prompts (creative x2, technical x2, coding x2) or a
 manifest object like tools/suites/chat_6prompt.json; manifest per-prompt seeds
 are applied, and manifest generation settings are validated against the pinned
 harness with missing flags auto-populated.
+
+--frozen-profile PATH mirrors bench_ab.py: every engine run gets a fresh temp
+copy of PATH via --expert-profile plus --prefix-cache-disk-mib 0, so runs cannot
+warm or overwrite the profile or share a disk prefix cache. Any --expert-profile
+reaching the engine (from --flags too) is copied per run and never mutated.
 """
 import argparse
 import hashlib
@@ -23,7 +28,7 @@ import subprocess
 import tempfile
 from unittest.mock import patch
 
-from bench_ab import RE_DECODE, RE_PREFILL
+from bench_ab import RE_DECODE, RE_PREFILL, prepare_frozen_profile_copy
 
 CHAT = [
     "Write a short story in which a lighthouse keeper receives a letter from tomorrow.",
@@ -38,7 +43,7 @@ LONG = "".join(f"Record {i}: station reports normal pressure and clear skies.\n"
 LONG += "Summarize these observations and propose a validation algorithm for missing records."
 
 
-def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx):
+def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx, frozen_profile=None):
     labels = [binary, model, version, quant, gpu, clocks]
     if any(not x or not x.strip() or "\n" in x or "\r" in x for x in labels + [flags]):
         raise ValueError("provide binary, model, engine version, quant, GPU and clocks as single lines")
@@ -47,7 +52,12 @@ def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx):
     reserved = set(fixed[::2]) | {"--prompt", "--prompt-file", "--prompt-ids-file", "--profile", "--raw"}
     if reserved.intersection(extra):
         raise ValueError("flags must preserve unprofiled chat, seed, context and token budget")
-    cmd = [binary, "generate", model, *extra, *fixed]
+    isolation = []
+    if frozen_profile:
+        if {"--expert-profile", "--prefix-cache-disk-mib", "--prefix-cache-dir"}.intersection(extra):
+            raise ValueError("--frozen-profile owns --expert-profile and the disk prefix cache; drop them from flags")
+        isolation = ["--expert-profile", str(frozen_profile), "--prefix-cache-disk-mib", "0"]
+    cmd = [binary, "generate", model, *extra, *fixed, *isolation]
     prefix = f"Extensa version={version} quant={quant} GPU={gpu} clocks={clocks} "
     return cmd, prefix + f"flags={shlex.join(cmd)}", prefix
 
@@ -123,10 +133,30 @@ def resolve_manifest_flags(flags, manifest):
     return shlex.join(extra)
 
 
+def isolate_profile(cmd):
+    """Return (cmd, temp_copy): every --expert-profile value is swapped for a fresh temp copy."""
+    cmd = list(cmd)
+    hits = [i for i, tok in enumerate(cmd) if tok == "--expert-profile"]
+    if len(hits) > 1:
+        raise ValueError("--expert-profile appears more than once")
+    if not hits:
+        return cmd, None
+    if hits[0] + 1 >= len(cmd):
+        raise ValueError("--expert-profile has no value")
+    tmp = prepare_frozen_profile_copy(cmd[hits[0] + 1])
+    cmd[hits[0] + 1] = tmp
+    return cmd, tmp
+
+
 def measure(cmd, path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("EXTENSA_")}
-    proc = subprocess.run([*cmd, "--prompt-file", str(path)], env=env, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.PIPE, text=True)
+    cmd, tmp = isolate_profile(cmd)
+    try:
+        proc = subprocess.run([*cmd, "--prompt-file", str(path)], env=env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True)
+    finally:
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
     pre, dec = RE_PREFILL.search(proc.stderr), RE_DECODE.search(proc.stderr)
     if proc.returncode or not pre or not dec:
         raise RuntimeError(f"missing telemetry or command failed: {proc.stderr[-1500:]}")
@@ -253,7 +283,51 @@ def self_test():
     assert [r["seed"] for r in seeded["rows"]] == [100, 101, 102, 103, 104, 105, None]
     assert all(f"--seed {100 + i} " in seeded["rows"][i]["config"] for i in range(6))
     assert "--seed 42 " not in seeded["rows"][0]["config"] and "--seed 42 " in seeded["rows"][6]["config"]
-    print("PASS six chats + long probe, JSON, Markdown, inline baseline config and separate means")
+    # --frozen-profile: fresh temp copy per run, disk prefix cache off, source never touched or leaked.
+    with tempfile.TemporaryDirectory() as tmp:
+        prof = Path(tmp) / "profile.bin"
+        prof.write_bytes(b"frozen-profile-bytes")
+        frozen = engine("new", *args, frozen_profile=str(prof))
+        fcmd = frozen[0]
+        assert fcmd[fcmd.index("--expert-profile") + 1] == str(prof)
+        assert fcmd[fcmd.index("--prefix-cache-disk-mib") + 1] == "0"
+        assert f"--expert-profile {prof}" in frozen[1]
+        assert reseed(frozen, 7)[0][-4:] == ["--expert-profile", str(prof), "--prefix-cache-disk-mib", "0"]
+        for clash in ("--expert-profile x", "--prefix-cache-disk-mib 64", "--prefix-cache-dir d"):
+            try:
+                engine("new", "model", "abc", "NVFP4", clash, *args[4:], frozen_profile=str(prof))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"frozen-profile conflict accepted: {clash}")
+        seen = []
+
+        def fake_run(argv, **kw):
+            used = argv[argv.index("--expert-profile") + 1]
+            assert used != str(prof) and Path(used).read_bytes() == b"frozen-profile-bytes"
+            Path(used).write_bytes(b"engine-overwrote-profile")
+            seen.append(used)
+            return subprocess.CompletedProcess(argv, 0, stderr=telemetry)
+
+        with patch("subprocess.run", side_effect=fake_run):
+            measure(fcmd, "input")
+            measure(reseed(frozen, 9)[0], "input")
+        assert len(set(seen)) == 2 and not any(Path(u).exists() for u in seen)
+        assert prof.read_bytes() == b"frozen-profile-bytes"
+
+        def failing_run(argv, **kw):
+            seen.append(argv[argv.index("--expert-profile") + 1])
+            raise OSError("spawn failed")
+
+        with patch("subprocess.run", side_effect=failing_run):
+            try:
+                measure(fcmd, "input")
+            except OSError:
+                pass
+        assert not Path(seen[-1]).exists(), "temp profile leaked after a failed run"
+        plain_cmd, plain_tmp = isolate_profile(a[0])
+        assert plain_tmp is None and plain_cmd == a[0] and "--expert-profile" not in a[0]
+    print("PASS six chats + long probe, JSON, Markdown, inline baseline config, separate means, frozen profile")
 
 
 def main():
@@ -267,12 +341,18 @@ def main():
     parser.add_argument("--ctx", type=int, default=131072)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--prompts", type=Path)
+    parser.add_argument("--frozen-profile", type=Path,
+                        help="Copy PATH to a fresh temp file per run, passing --expert-profile <tmp> "
+                             "--prefix-cache-disk-mib 0 (applies to the baseline too)")
     parser.add_argument("--long-file", type=Path)
     parser.add_argument("--out", type=Path, default=Path("bench-suite"), help="JSON and Markdown output stem")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
     hardware = (args.gpu, args.clocks, args.seed, args.ctx)
+    if args.frozen_profile and not args.frozen_profile.is_file():
+        parser.error(f"--frozen-profile not found: {args.frozen_profile}")
+    frozen = str(args.frozen_profile) if args.frozen_profile else None
     try:
         manifest = None
         prompt_sha = None
@@ -292,8 +372,8 @@ def main():
             elif manifest:
                 baseline_flags = resolve_manifest_flags(baseline_flags, manifest)
             baseline = engine(args.baseline_bin, args.baseline_model or args.model, args.baseline_version,
-                              args.baseline_quant, baseline_flags, *hardware)
-        primary = engine(args.bin, args.model, args.version, args.quant, flags, *hardware)
+                              args.baseline_quant, baseline_flags, *hardware, frozen_profile=frozen)
+        primary = engine(args.bin, args.model, args.version, args.quant, flags, *hardware, frozen_profile=frozen)
         long = args.long_file.read_text(encoding="utf-8") if args.long_file else LONG
         report = suite(chat_entries + [dict(name="long", prompt=long, seed=None)], primary, baseline)
     except (OSError, ValueError, RuntimeError) as exc:
@@ -301,6 +381,9 @@ def main():
     report.update(chat_source=str(args.prompts or "bundled-mix-v1"), long_source=str(args.long_file or "bundled-v1"))
     if prompt_sha:
         report["prompts_sha256"] = prompt_sha
+    if frozen:
+        report["frozen_profile"] = frozen
+        report["frozen_profile_sha256"] = hashlib.sha256(args.frozen_profile.read_bytes()).hexdigest()
     md = markdown(report)
     args.out.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     args.out.with_suffix(".md").write_text(md, encoding="utf-8")

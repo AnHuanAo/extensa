@@ -128,7 +128,9 @@ void print_usage() {
         "  extensa --help | --version\n"
         "\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
-        "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n",
+        "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n"
+        "  --effort also accepts the server aliases none|disabled (off), minimal (low), medium (high) and max (xhigh).\n"
+        "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
         kExtensaVersion, mods.c_str());
 }
 
@@ -157,6 +159,82 @@ bool parse_i32_cli(std::string_view s, int32_t& out, int32_t min_v = INT32_MIN, 
     if (res.ec != std::errc{} || res.ptr != s.data() + s.size() || v < min_v || v > max_v) return false;
     out = static_cast<int32_t>(v);
     return true;
+}
+
+// Mirrors the server's reasoning-effort alias table (http_server.cpp normalize_reasoning_effort,
+// anthropic_protocol.cpp normalize_effort) so CLI and HTTP accept identical spellings. Returns ""
+// for an unrecognised value instead of the server's silent fallback, so the CLI can reject it.
+std::string normalize_effort_cli(std::string_view raw) {
+    std::string s(raw);
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (s == "off" || s == "none" || s == "disabled") return "off";
+    if (s == "minimal" || s == "low") return "low";
+    if (s == "medium" || s == "high") return "high";
+    if (s == "xhigh" || s == "max") return "xhigh";
+    return {};
+}
+
+// Strict dotted-quad IPv4 parse (the server binds AF_INET only). Sets first_octet on success.
+bool parse_ipv4_cli(std::string_view s, uint32_t& first_octet) {
+    uint32_t octets = 0;
+    size_t pos = 0;
+    while (octets < 4) {
+        size_t end = pos;
+        while (end < s.size() && s[end] >= '0' && s[end] <= '9') ++end;
+        uint32_t v = 0;
+        if (end == pos || end - pos > 3 || (end - pos > 1 && s[pos] == '0') || !parse_u32_cli(s.substr(pos, end - pos), v, 0u, 255u)) return false;
+        if (octets == 0) first_octet = v;
+        ++octets;
+        if (octets == 4) return end == s.size();
+        if (end >= s.size() || s[end] != '.') return false;
+        pos = end + 1;
+    }
+    return false;
+}
+
+// Normalises --host: "localhost" maps to 127.0.0.1 because the IPv4-only bind path does not resolve
+// names. Returns false (with err set) for anything that is not an IPv4 literal.
+bool normalize_bind_host_cli(std::string& host, bool& loopback, std::string& err) {
+    std::string lower = host;
+    for (char& ch : lower) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    if (lower == "localhost") host = "127.0.0.1";
+    uint32_t first = 0;
+    if (!parse_ipv4_cli(host, first)) {
+        err = host.find(':') != std::string::npos
+                  ? "invalid --host '" + host + "' (IPv6 is not supported; use 127.0.0.1, 0.0.0.0 or another IPv4 address)"
+                  : "invalid --host '" + host + "' (expected an IPv4 address or 'localhost')";
+        return false;
+    }
+    loopback = (first == 127u);
+    return true;
+}
+
+// Flags that take a value: if one is the last argument, report it as missing instead of unknown.
+bool cli_flag_takes_value(std::string_view a) {
+    static constexpr std::string_view kValueFlags[] = {
+        "--ctx", "--prompt", "--prompt-file", "--prompt-ids-file", "--image", "--out", "--lora", "--lora-scale",
+        "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
+        "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
+        "--idle-sleep", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
+        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema",
+    };
+    for (const auto f : kValueFlags) {
+        if (a == f) return true;
+    }
+    return false;
+}
+
+// --spec-relaxed takes an optional value: consume the next argument unless it is another flag.
+// A leading '-' followed by a digit or '.' is a (negative) number, not a flag, so it is consumed
+// and rejected by the parser with a clear message instead of surfacing as "unknown flag: -0.3".
+bool spec_relaxed_next_is_value(const char* next) {
+    if (next == nullptr) return false;
+    if (next[0] != '-') return true;  // includes "" so an empty value is rejected by the parser
+    return (next[1] >= '0' && next[1] <= '9') || next[1] == '.';
 }
 
 bool parse_f32_cli(std::string_view s, float& out) {
@@ -1768,6 +1846,10 @@ int main(int argc, char** argv) {
 
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
+        if (i + 1 >= argc && cli_flag_takes_value(a)) {
+            std::fprintf(stderr, "missing value for %s\n", a.c_str());
+            return 2;
+        }
         if (a == "--ctx" && i + 1 < argc) {
             if (!parse_u32_cli(argv[++i], ctx_tokens, 1u, 1048576u)) {
                 std::fprintf(stderr, "invalid --ctx (expected integer in 1..1048576)\n");
@@ -1799,7 +1881,7 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--spec-relaxed") {
             spec_relaxed_set = true;
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
+            if (i + 1 < argc && spec_relaxed_next_is_value(argv[i + 1])) {
                 const char* raw = argv[++i];
 #ifdef EXTENSA_MODEL_QWEN4_MOE
                 extensa::models::qwen4_moe::SpecRelaxedConfig parsed{};
@@ -1819,7 +1901,14 @@ int main(int argc, char** argv) {
         } else if (a == "--expert-profile" && i + 1 < argc) {
             expert_profile = argv[++i];
         } else if (a == "--effort" && i + 1 < argc) {
-            effort = argv[++i];
+            const char* raw = argv[++i];
+            effort = normalize_effort_cli(raw);
+            if (effort.empty()) {
+                std::fprintf(stderr,
+                             "invalid --effort '%s' (expected off|none|disabled, minimal|low, medium|high, xhigh|max)\n",
+                             raw);
+                return 2;
+            }
         } else if (a == "--max-tokens" && i + 1 < argc) {
             if (!parse_u32_cli(argv[++i], max_tokens, 1u, UINT32_MAX)) {
                 std::fprintf(stderr, "invalid --max-tokens (expected positive integer)\n");
@@ -2002,6 +2091,21 @@ int main(int argc, char** argv) {
 #ifndef EXTENSA_MODEL_QWEN4_MOE
     (void) prefix_cache_explicit;
 #endif
+
+    if (cmd == "serve") {
+        bool loopback = false;
+        std::string herr;
+        if (!normalize_bind_host_cli(host, loopback, herr)) {
+            std::fprintf(stderr, "%s\n", herr.c_str());
+            return 2;
+        }
+        if (!loopback && api_key_file.empty()) {
+            std::fprintf(stderr,
+                         "[extensa] WARNING: binding %s:%u without authentication; anyone who can reach this address "
+                         "can use the API. Pass --api-key-file PATH or bind 127.0.0.1.\n",
+                         host.c_str(), static_cast<unsigned>(port));
+        }
+    }
 
     if (cmd == "tokenize") {
         if (prompt.empty()) {
