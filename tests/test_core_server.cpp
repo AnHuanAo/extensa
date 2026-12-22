@@ -4645,6 +4645,8 @@ struct MockServeState {
     std::atomic<int> reset_calls{0};
     std::atomic<int> prefill_calls{0};
     std::atomic<bool> pause_prefill{false}, fail_prefill{false};
+    std::atomic<int> slow_prefill_ms{0};    // simulated long prefill that polls the cancel check every 2 ms
+    std::atomic<int> prefill_cancels{0};
     std::atomic<int> multimodal_calls{0};
     extensa::server::ServeEngineStats stats{};
 
@@ -4685,11 +4687,21 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
                              std::string&,
                              uint32_t,
                              const std::vector<uint32_t>&,
-                             extensa::CancelCheck,
-                             bool*) -> bool {
+                             extensa::CancelCheck cancel,
+                             bool* out_cancelled) -> bool {
         auto* s = static_cast<MockServeState*>(p);
         ++s->prefill_calls;
         while (s->pause_prefill.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const auto slow_until =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(s->slow_prefill_ms.load());
+        while (std::chrono::steady_clock::now() < slow_until) {
+            if (cancel.is_cancelled()) {
+                if (out_cancelled) *out_cancelled = true;
+                s->prefill_cancels.fetch_add(1);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
         if (s->fail_prefill.load()) return false;
         if (prompt_ids.size() > 8192) {
             s->stats.live_lcp = 6;
@@ -4752,6 +4764,186 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
         return true;
     };
     return e;
+}
+
+// M2: SSE keepalives during slow prefill, in-band terminal errors after the 200 is committed, and
+// mid-prefill disconnect cancellation, on OpenAI Chat, Anthropic Messages and OpenAI Responses.
+void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& synth_tok) {
+    using namespace extensa::server;
+    MockServeState mock;
+    ServeEngine eng = make_mock_serve_engine(&mock);
+    ServerConfig cfg;
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.max_ctx = mock.max_ctx = 4096;
+    cfg.sse_keepalive_ms = 15;
+
+    std::mutex port_mu;
+    std::condition_variable port_cv;
+    uint16_t port = 0;
+    ServerHooks hooks;
+    hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &eng; };
+    hooks.is_awake = [] { return true; };
+    hooks.peek_engine = [&]() -> ServeEngine* { return &eng; };
+    hooks.on_listening = [&](uint16_t p) {
+        {
+            std::lock_guard<std::mutex> lk(port_mu);
+            port = p;
+        }
+        port_cv.notify_all();
+    };
+    std::string srv_err;
+    int srv_rc = -1;
+    std::thread srv([&] { srv_rc = run_openai_server(hooks, synth_tok, cfg, srv_err); });
+    {
+        std::unique_lock<std::mutex> lk(port_mu);
+        EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&] { return port != 0; }));
+    }
+
+    struct Proto {
+        const char* name;
+        const char* path;
+        std::string body;
+    };
+    const Proto protos[] = {
+        {"chat", "/v1/chat/completions",
+         R"({"model":"m","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]})"},
+        {"anthropic", "/v1/messages",
+         R"({"model":"m","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"hi"}]})"},
+        {"responses", "/v1/responses", R"({"model":"m","max_output_tokens":8,"stream":true,"input":"hi"})"},
+    };
+    auto raw_request = [](const Proto& pr) {
+        return std::string("POST ") + pr.path + " HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\n"
+               "Content-Type: application/json\r\nContent-Length: " + std::to_string(pr.body.size()) +
+               "\r\nConnection: close\r\n\r\n" + pr.body;
+    };
+    // Valid chunk framing; every SSE event is either exactly ": keepalive" or event/data lines whose data is
+    // complete JSON (or [DONE]). Returns the events in order; keepalives are reported as ":".
+    auto parse_sse = [](const std::string& raw, const char* what) {
+        const std::string hdr = http_headers_of(raw);
+        EXTENSA_ASSERT_MSG(hdr.find("HTTP/1.1 200 OK") == 0, what);
+        EXTENSA_ASSERT_MSG(hdr.find("Content-Type: text/event-stream") != std::string::npos, what);
+        std::string body;
+        EXTENSA_ASSERT_MSG(decode_chunked_body(http_body_of(raw), body) == HttpReadStatus::Ok, what);
+        std::vector<std::pair<std::string, std::string>> events;  // (event name or ":", data)
+        size_t pos = 0;
+        while (pos < body.size()) {
+            const size_t end = body.find("\n\n", pos);
+            EXTENSA_ASSERT_MSG(end != std::string::npos, what);
+            const std::string ev = body.substr(pos, end - pos);
+            pos = end + 2;
+            if (ev[0] == ':') {
+                EXTENSA_ASSERT_MSG(ev == ": keepalive", what);
+                events.emplace_back(":", "");
+                continue;
+            }
+            std::string name, data;
+            size_t lp = 0;
+            while (lp <= ev.size()) {
+                const size_t le = std::min(ev.find('\n', lp), ev.size());
+                const std::string line = ev.substr(lp, le - lp);
+                if (line.rfind("event: ", 0) == 0) name = line.substr(7);
+                else if (line.rfind("data: ", 0) == 0) data = line.substr(6);
+                else EXTENSA_ASSERT_MSG(false, (std::string(what) + ": stray line: " + line).c_str());
+                lp = le + 1;
+            }
+            EXTENSA_ASSERT_MSG(data == "[DONE]" || extensa::json::parse(data).ok, data.c_str());
+            events.emplace_back(name, data);
+        }
+        return events;
+    };
+
+    // 1. Keepalives arrive before the first data frame during a slow prefill and never split a JSON frame.
+    for (const auto& pr : protos) {
+        mock.queue_tokens({'H', 'i', 261});
+        mock.slow_prefill_ms = 120;
+        const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
+        mock.slow_prefill_ms = 0;
+        size_t keepalives = 0;
+        while (keepalives < events.size() && events[keepalives].first == ":") ++keepalives;
+        EXTENSA_ASSERT_MSG(keepalives >= 2, pr.name);
+        for (size_t i = keepalives; i < events.size(); ++i) EXTENSA_ASSERT_MSG(events[i].first != ":", pr.name);
+        const auto& last = events.back();
+        const bool completed = (last.second == "[DONE]") || last.first == "message_stop" ||
+                               last.first == "response.completed";
+        EXTENSA_ASSERT_MSG(completed, last.second.c_str());
+    }
+
+    // 2. A prefill failure after the 200 is committed ends the stream with the protocol's terminal error event.
+    for (const auto& pr : protos) {
+        mock.slow_prefill_ms = 40;
+        mock.fail_prefill = true;
+        const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
+        mock.fail_prefill = false;
+        mock.slow_prefill_ms = 0;
+        EXTENSA_ASSERT_MSG(events.size() >= 2 && events.front().first == ":", pr.name);
+        const std::string_view name = pr.name;
+        if (name == "chat") {
+            EXTENSA_ASSERT(events.back().second == "[DONE]");
+            const auto err = extensa::json::parse(events[events.size() - 2].second);
+            EXTENSA_ASSERT(err.ok && err.value.get("error") &&
+                           err.value.get("error")->get("type")->as_string() == "server_error");
+        } else if (name == "anthropic") {
+            EXTENSA_ASSERT(events.back().first == "error");
+            const auto err = extensa::json::parse(events.back().second);
+            EXTENSA_ASSERT(err.ok && err.value.get("type")->as_string() == "error" &&
+                           err.value.get("error")->get("type")->as_string() == "api_error");
+        } else {
+            EXTENSA_ASSERT(events.back().first == "response.failed");
+            const auto err = extensa::json::parse(events.back().second);
+            EXTENSA_ASSERT(err.ok && err.value.get("response")->get("status")->as_string() == "failed");
+        }
+    }
+    // Non-streaming requests still get a real HTTP 500 for the same failure.
+    {
+        mock.fail_prefill = true;
+        const std::string body = R"({"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]})";
+        const std::string r = send_loopback_http(port,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        mock.fail_prefill = false;
+        EXTENSA_ASSERT_MSG(http_headers_of(r).find("500 Internal Server Error") != std::string::npos, r.c_str());
+    }
+
+    // 3. Closing the socket mid-prefill cancels the engine promptly; the server keeps serving.
+    for (const auto& pr : protos) {
+        const int cancels_before = mock.prefill_cancels.load();
+        mock.slow_prefill_ms = 10000;
+        const socket_t fd = static_cast<socket_t>(::socket(AF_INET, SOCK_STREAM, 0));
+        EXTENSA_ASSERT(fd != kInvalidSocket);
+        extensa::compat::set_socket_timeout_ms(fd, SO_RCVTIMEO, 5000);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        EXTENSA_ASSERT(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+        EXTENSA_ASSERT(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        const std::string req = raw_request(pr);
+        EXTENSA_ASSERT(extensa::compat::socket_send(fd, req.data(), req.size()) ==
+                       static_cast<extensa::compat::ssize_t>(req.size()));
+        std::string got;
+        char buf[1024];
+        while (got.find(": keepalive") == std::string::npos) {
+            const auto n = extensa::compat::socket_recv(fd, buf, sizeof(buf));
+            EXTENSA_ASSERT_MSG(n > 0, pr.name);
+            got.append(buf, static_cast<size_t>(n));
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        extensa::compat::close_socket(fd);
+        while (mock.prefill_cancels.load() == cancels_before &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXTENSA_ASSERT_MSG(mock.prefill_cancels.load() == cancels_before + 1, pr.name);
+        EXTENSA_ASSERT(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        mock.slow_prefill_ms = 0;
+    }
+    const std::string health = send_loopback_http(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    EXTENSA_ASSERT(http_headers_of(health).find("200 OK") != std::string::npos);
+
+    request_server_stop();
+    srv.join();
+    EXTENSA_ASSERT_MSG(srv_rc == 0, srv_err.c_str());
+    std::printf("[PASS] SSE prefill keepalives, post-commit terminal errors and disconnect cancel (chat, anthropic, responses)\n");
 }
 
 }  // namespace
@@ -5902,6 +6094,8 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT_MSG(src == 0, serr.c_str());
         }
     }
+
+    test_sse_prefill_keepalives(synth_tok);
 
     fs::remove_all(tmp_root);
     std::printf("[PASS] track_a_security_and_protocols (images, grammar, json, safetensors, bpe, http, disk-cache, loopback-server)\n");

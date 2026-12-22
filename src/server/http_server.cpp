@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -263,6 +264,15 @@ void send_error_response(socket_t fd,
             "\",\"type\":\"" + json_escape(err_type) + "\"}}";
         send_json_response(fd, status, status_text, body, cors_origin);
     }
+}
+
+std::string sse_response_headers(std::string_view cors_origin) {
+    return "HTTP/1.1 200 OK\r\n"
+           "Content-Type: text/event-stream\r\n"
+           "Cache-Control: no-cache\r\n" +
+           build_security_and_cors_headers(cors_origin) +
+           "Transfer-Encoding: chunked\r\n"
+           "Connection: close\r\n\r\n";
 }
 
 bool send_chunked_frame(socket_t fd, std::string_view payload) {
@@ -926,6 +936,10 @@ struct GenerationParams {
 };
 
 struct GenerationCallbacks {
+    // Streaming only: commits the 200 + text/event-stream headers once the prompt is valid, before prefill.
+    // After it returns true every failure must be reported in-band as a terminal SSE event.
+    std::function<bool()> on_stream_open;
+    uint32_t keepalive_ms{0};  // keepalive comment period during prefill after on_stream_open; 0 = off
     std::function<bool(uint32_t prompt_tokens, uint32_t cached_tokens)> on_prefill_done;
     std::function<bool(bool is_reasoning, std::string_view text)> on_text_delta;
     std::function<bool(const ToolStreamEvent& ev)> on_tool_event;
@@ -1017,6 +1031,53 @@ struct Metrics {
     }
 };
 
+// Sends SSE comment keepalives while prefill blocks the GPU owner thread, so clients and proxies with
+// idle timeouts do not drop a long-prefill stream. The worker is the only socket writer until finish()
+// joins it; its mutex also serializes the owner's disconnect probes (the Windows probe toggles FIONBIO),
+// so two threads never touch the fd at once. A failed keepalive send reports the client as gone.
+class SseKeepalive {
+public:
+    SseKeepalive(socket_t fd, uint32_t interval_ms) : fd_(fd), interval_(interval_ms) {
+        if (interval_ms > 0) worker_ = std::thread([this] { run(); });
+    }
+    SseKeepalive(const SseKeepalive&) = delete;
+    SseKeepalive& operator=(const SseKeepalive&) = delete;
+    ~SseKeepalive() { finish(); }
+
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    bool client_gone() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return send_failed_ || is_client_disconnected(fd_);
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lk(mu_);
+        while (!cv_.wait_for(lk, interval_, [this] { return stop_; })) {
+            if (!send_chunked_frame(fd_, ": keepalive\n\n")) {
+                send_failed_ = true;
+                return;
+            }
+        }
+    }
+
+    socket_t fd_;
+    std::chrono::milliseconds interval_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_{false};
+    bool send_failed_{false};
+    std::thread worker_;
+};
+
 // Shared prefill + speculative/token decode + cancellation + stop-filter + incremental tool-call core.
 void run_generation(socket_t fd,
                     GenerationParams& params,
@@ -1042,14 +1103,26 @@ void run_generation(socket_t fd,
                                          turn_bounds, priority_bounds,
                                          sys_prefix_hint, extra_ckpt_hints);
 
+    std::optional<SseKeepalive> keepalive;
+    if (cb.on_stream_open) {
+        if (!cb.on_stream_open()) {
+            res.client_alive = false;
+            res.stop_reason = StopReasonKind::Cancelled;
+            return;
+        }
+        keepalive.emplace(fd, cb.keepalive_ms);
+    }
+
     struct SocketCancelCtx {
         socket_t fd;
+        SseKeepalive* keepalive;
     };
-    SocketCancelCtx cancel_ctx{fd};
+    SocketCancelCtx cancel_ctx{fd, keepalive ? &*keepalive : nullptr};
     CancelCheck cancel_check{
         [](void* p) -> bool {
             if (g_stop.load(std::memory_order_acquire)) return true;
-            return is_client_disconnected(static_cast<SocketCancelCtx*>(p)->fd);
+            const auto* c = static_cast<SocketCancelCtx*>(p);
+            return c->keepalive ? c->keepalive->client_gone() : is_client_disconnected(c->fd);
         },
         &cancel_ctx,
     };
@@ -1068,6 +1141,7 @@ void run_generation(socket_t fd,
                                       sys_prefix_hint, extra_ckpt_hints,
                                       cancel_check, &res.prefill_cancelled);
     }
+    if (keepalive) keepalive->finish();  // From here the owner thread is again the only socket writer.
     const uint32_t max_tokens = (res.prompt_tokens < engine.max_ctx())
                                     ? std::min<uint32_t>(params.max_tokens, engine.max_ctx() - res.prompt_tokens)
                                     : 0u;
@@ -1870,17 +1944,14 @@ void handle_chat_completions(socket_t fd,
     };
 
     GenerationCallbacks cb;
+    bool stream_committed = false;
     if (stream) {
+        cb.on_stream_open = [&]() -> bool {
+            stream_committed = true;
+            return send_str(fd, sse_response_headers(cfg.cors_origin));
+        };
+        cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
-            const std::string hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n" +
-                build_security_and_cors_headers(cfg.cors_origin) +
-                "Transfer-Encoding: chunked\r\n"
-                "Connection: close\r\n\r\n";
-            if (!send_str(fd, hdr)) return false;
-
             const std::string role_chunk =
                 "{\"id\":\"" + req_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                 std::to_string(created) + ",\"model\":\"" + json_escape(cfg.model_id) +
@@ -1929,7 +2000,7 @@ void handle_chat_completions(socket_t fd,
                             "invalid_request_error", res.err, cfg.cors_origin);
         return;
     }
-    if (res.prefill_failed) {
+    if (res.prefill_failed && !stream_committed) {
         send_error_response(fd, /*anthropic_format=*/false, 500, "Internal Server Error",
                             "server_error", res.err, cfg.cors_origin);
         return;
@@ -2124,17 +2195,14 @@ void handle_anthropic_messages(socket_t fd,
 
     AnthropicSseFormatter sse;
     GenerationCallbacks cb;
+    bool stream_committed = false;
     if (areq.stream) {
+        cb.on_stream_open = [&]() -> bool {
+            stream_committed = true;
+            return send_str(fd, sse_response_headers(cfg.cors_origin));
+        };
+        cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t prompt_tokens, uint32_t cached_tokens) -> bool {
-            const std::string hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n" +
-                build_security_and_cors_headers(cfg.cors_origin) +
-                "Transfer-Encoding: chunked\r\n"
-                "Connection: close\r\n\r\n";
-            if (!send_str(fd, hdr)) return false;
-
             AnthropicUsage init_usage;
             init_usage.input_tokens = (prompt_tokens >= cached_tokens) ? (prompt_tokens - cached_tokens) : 0u;
             init_usage.output_tokens = 0;
@@ -2170,7 +2238,7 @@ void handle_anthropic_messages(socket_t fd,
                             "invalid_request_error", res.err, cfg.cors_origin);
         return;
     }
-    if (res.prefill_failed) {
+    if (res.prefill_failed && !stream_committed) {
         send_error_response(fd, /*anthropic_format=*/true, 500, "Internal Server Error",
                             "api_error", res.err, cfg.cors_origin);
         return;
@@ -2615,16 +2683,14 @@ void handle_openai_responses(socket_t fd,
     std::vector<std::string> tool_args_accum;
 
     GenerationCallbacks cb;
+    bool stream_committed = false;
     if (stream) {
+        cb.on_stream_open = [&]() -> bool {
+            stream_committed = true;
+            return send_str(fd, sse_response_headers(cfg.cors_origin));
+        };
+        cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
-            const std::string hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n" +
-                build_security_and_cors_headers(cfg.cors_origin) +
-                "Transfer-Encoding: chunked\r\n"
-                "Connection: close\r\n\r\n";
-            if (!send_str(fd, hdr)) return false;
             const std::string created_ev =
                 "{\"type\":\"response.created\",\"response\":{\"id\":\"" + resp_id +
                 "\",\"object\":\"response\",\"created_at\":" + std::to_string(created) +
@@ -2713,7 +2779,7 @@ void handle_openai_responses(socket_t fd,
         send_error_response(fd, false, 400, "Bad Request", "invalid_request_error", res.err, cfg.cors_origin);
         return;
     }
-    if (res.prefill_failed) {
+    if (res.prefill_failed && !stream_committed) {
         send_error_response(fd, false, 500, "Internal Server Error", "server_error", res.err, cfg.cors_origin);
         return;
     }
