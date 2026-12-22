@@ -70,7 +70,113 @@ bool check_cuda(cudaError_t st, const char* op, std::string& err) {
     return false;
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+PcieLinkSample query_pcie_link_nvml_win32(int device_id) {
+    PcieLinkSample sample{};
+    if (const char* env = std::getenv("EXTENSA_PCIE_SYSFS"); env != nullptr && env[0] == '0' && env[1] == '\0') {
+        return sample;
+    }
+    char bus_id[64]{};
+    if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), device_id) != cudaSuccess || bus_id[0] == '\0') {
+        (void) cudaGetLastError();
+        return sample;
+    }
+
+    // Zero-link-dependency runtime loader for nvml.dll (modern DCH System32 + legacy NVSMI path).
+    HMODULE mod = ::LoadLibraryA("nvml.dll");
+    if (mod == nullptr) {
+        char sys_dir[MAX_PATH]{};
+        const UINT n = ::GetSystemDirectoryA(sys_dir, static_cast<UINT>(sizeof(sys_dir)));
+        if (n > 0u && n < sizeof(sys_dir)) {
+            const std::string p = std::string(sys_dir, n) + "\\nvml.dll";
+            mod = ::LoadLibraryA(p.c_str());
+        } else {
+            mod = ::LoadLibraryA("C:\\Windows\\System32\\nvml.dll");
+        }
+    }
+    if (mod == nullptr) {
+        const char* pf = std::getenv("ProgramFiles");
+        const std::string base = (pf != nullptr && pf[0] != '\0') ? std::string(pf) : std::string("C:\\Program Files");
+        const std::string p = base + "\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+        mod = ::LoadLibraryA(p.c_str());
+    }
+    if (mod == nullptr) {
+        return sample;
+    }
+
+    using NvmlInitFn = int (__cdecl*)();
+    using NvmlShutdownFn = int (__cdecl*)();
+    using NvmlDeviceByPciBusIdFn = int (__cdecl*)(const char*, void**);
+    using NvmlDeviceGetUintFn = int (__cdecl*)(void*, unsigned int*);
+
+    struct NvmlGuard {
+        HMODULE lib{nullptr};
+        NvmlShutdownFn shutdown{nullptr};
+        bool initialized{false};
+        explicit NvmlGuard(HMODULE m) : lib(m) {}
+        NvmlGuard(const NvmlGuard&) = delete;
+        NvmlGuard& operator=(const NvmlGuard&) = delete;
+        ~NvmlGuard() {
+            if (initialized && shutdown != nullptr) {
+                (void) shutdown();
+            }
+            if (lib != nullptr) {
+                ::FreeLibrary(lib);
+            }
+        }
+    };
+
+    NvmlGuard guard(mod);
+    auto p_init = reinterpret_cast<NvmlInitFn>(::GetProcAddress(mod, "nvmlInit_v2"));
+    if (p_init == nullptr) {
+        p_init = reinterpret_cast<NvmlInitFn>(::GetProcAddress(mod, "nvmlInit"));
+    }
+    guard.shutdown = reinterpret_cast<NvmlShutdownFn>(::GetProcAddress(mod, "nvmlShutdown"));
+    auto p_by_pci = reinterpret_cast<NvmlDeviceByPciBusIdFn>(::GetProcAddress(mod, "nvmlDeviceGetHandleByPciBusId_v2"));
+    if (p_by_pci == nullptr) {
+        p_by_pci = reinterpret_cast<NvmlDeviceByPciBusIdFn>(::GetProcAddress(mod, "nvmlDeviceGetHandleByPciBusId"));
+    }
+    auto p_max_gen = reinterpret_cast<NvmlDeviceGetUintFn>(::GetProcAddress(mod, "nvmlDeviceGetMaxPcieLinkGeneration"));
+    auto p_gpu_max_gen =
+        reinterpret_cast<NvmlDeviceGetUintFn>(::GetProcAddress(mod, "nvmlDeviceGetGpuMaxPcieLinkGeneration"));
+    auto p_cur_gen = reinterpret_cast<NvmlDeviceGetUintFn>(::GetProcAddress(mod, "nvmlDeviceGetCurrPcieLinkGeneration"));
+    auto p_cur_width = reinterpret_cast<NvmlDeviceGetUintFn>(::GetProcAddress(mod, "nvmlDeviceGetCurrPcieLinkWidth"));
+    auto p_max_width = reinterpret_cast<NvmlDeviceGetUintFn>(::GetProcAddress(mod, "nvmlDeviceGetMaxPcieLinkWidth"));
+
+    if (p_init == nullptr || guard.shutdown == nullptr || p_by_pci == nullptr) {
+        return sample;
+    }
+    if (p_init() != 0) {
+        return sample;
+    }
+    guard.initialized = true;
+
+    void* nvml_dev = nullptr;
+    if (p_by_pci(bus_id, &nvml_dev) != 0 || nvml_dev == nullptr) {
+        return sample;
+    }
+
+    unsigned int sys_max_gen = 0u;
+    unsigned int gpu_max_gen = 0u;
+    unsigned int cur_gen = 0u;
+    unsigned int cur_width = 0u;
+    unsigned int max_width = 0u;
+    if (p_max_gen != nullptr && p_max_gen(nvml_dev, &sys_max_gen) != 0) sys_max_gen = 0u;
+    if (p_gpu_max_gen != nullptr && p_gpu_max_gen(nvml_dev, &gpu_max_gen) != 0) gpu_max_gen = 0u;
+    if (p_cur_gen != nullptr && p_cur_gen(nvml_dev, &cur_gen) != 0) cur_gen = 0u;
+    if (p_cur_width != nullptr && p_cur_width(nvml_dev, &cur_width) != 0) cur_width = 0u;
+    if (p_max_width != nullptr && p_max_width(nvml_dev, &max_width) != 0) max_width = 0u;
+
+    const auto r = compat::resolve_pcie_link_from_nvml(sys_max_gen, gpu_max_gen, cur_gen, cur_width, max_width);
+    sample.endpoint_max_gen = r.endpoint_max_gen;
+    sample.upstream_max_gen = r.upstream_max_gen;
+    sample.endpoint_cur_gen = r.endpoint_cur_gen;
+    sample.endpoint_cur_width = r.endpoint_cur_width;
+    sample.effective_gen = r.effective_gen;
+    sample.effective_width = r.effective_width;
+    return sample;
+}
+#else
 std::string read_sysfs_line(const std::filesystem::path& path) {
     std::ifstream ifs(path);
     std::string line;
@@ -155,16 +261,18 @@ bool query_device_info(int device_id, DeviceInfo& out, std::string& err) {
     out.pcie_ep_max_gen = 0;
     out.pcie_up_max_gen = 0;
     out.pcie_cur_gen = 0;
-#ifndef _WIN32
     {
+#ifdef _WIN32
+        const PcieLinkSample link = query_pcie_link_nvml_win32(device_id);
+#else
         const PcieLinkSample link = query_pcie_link_sysfs(device_id);
+#endif
         out.pcie_gen = link.effective_gen;
         out.pcie_width = link.effective_width;
         out.pcie_ep_max_gen = link.endpoint_max_gen;
         out.pcie_up_max_gen = link.upstream_max_gen;
         out.pcie_cur_gen = link.endpoint_cur_gen;
     }
-#endif
     return true;
 }
 

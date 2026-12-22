@@ -17,9 +17,11 @@
 #if defined(_MSC_VER)
 #define EXTENSA_RESTRICT __restrict
 #define EXTENSA_FORCEINLINE __forceinline
+#define EXTENSA_NOINLINE __declspec(noinline)
 #else
 #define EXTENSA_RESTRICT __restrict__
 #define EXTENSA_FORCEINLINE __attribute__((always_inline)) inline
+#define EXTENSA_NOINLINE __attribute__((noinline))
 #endif
 
 #ifdef _WIN32
@@ -366,6 +368,82 @@ inline const char* user_home_dir() {
     if (const char* up = std::getenv("USERPROFILE"); up && up[0] != '\0') return up;
 #endif
     return nullptr;
+}
+
+// Opt out of Windows 11 EcoQoS / background execution-speed power throttling on hybrid CPUs.
+// Uses kernel32 SetProcessInformation (zero extra link dependencies on Windows 8+).
+// Safe no-op returning false on non-Windows platforms or older Windows SDKs.
+inline bool disable_windows_power_throttling() {
+#ifdef _WIN32
+#ifdef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    state.StateMask = 0;  // 0 = explicitly disable EcoQoS execution-speed throttling
+    return ::SetProcessInformation(
+               ::GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state)) != 0;
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
+// Pure-C++ mapping from raw NVML PCIe link queries to normalized link capability fields.
+// NVML's nvmlDeviceGetMaxPcieLinkGeneration returns min(endpoint, system/upstream) max gen,
+// avoiding P8 idle Gen1 downclocking; nvmlDeviceGetGpuMaxPcieLinkGeneration (optional) returns
+// the GPU endpoint max gen. Invalid or out-of-range readings are sanitized to 0.
+struct NvmlPcieLinkResolved {
+    int endpoint_max_gen{0};
+    int upstream_max_gen{0};
+    int endpoint_cur_gen{0};
+    int endpoint_cur_width{0};
+    int effective_gen{0};
+    int effective_width{0};
+};
+
+inline NvmlPcieLinkResolved resolve_pcie_link_from_nvml(unsigned int sys_max_gen,
+                                                        unsigned int gpu_max_gen,
+                                                        unsigned int cur_gen,
+                                                        unsigned int cur_width,
+                                                        unsigned int max_width) {
+    auto sanitize_gen = [](unsigned int g) -> int {
+        return (g >= 1u && g <= 6u) ? static_cast<int>(g) : 0;
+    };
+    auto sanitize_width = [](unsigned int w) -> int {
+        return (w >= 1u && w <= 32u) ? static_cast<int>(w) : 0;
+    };
+    NvmlPcieLinkResolved r{};
+    const int sys_max = sanitize_gen(sys_max_gen);
+    const int gpu_max = sanitize_gen(gpu_max_gen);
+    const int cur = sanitize_gen(cur_gen);
+    const int cw = sanitize_width(cur_width);
+    const int mw = sanitize_width(max_width);
+
+    r.endpoint_max_gen = (gpu_max > 0) ? gpu_max : sys_max;
+    r.upstream_max_gen = sys_max;
+    r.endpoint_cur_gen = cur;
+    r.endpoint_cur_width = cw;
+
+    if (sys_max > 0 && gpu_max > 0) {
+        r.effective_gen = (sys_max < gpu_max) ? sys_max : gpu_max;
+    } else if (sys_max > 0) {
+        r.effective_gen = sys_max;
+    } else if (cur > 0) {
+        r.effective_gen = cur;
+    } else {
+        r.effective_gen = gpu_max;
+    }
+
+    if (cw > 0 && mw > 0) {
+        r.effective_width = (cw < mw) ? cw : mw;
+    } else if (cw > 0) {
+        r.effective_width = cw;
+    } else {
+        r.effective_width = mw;
+    }
+    return r;
 }
 
 // ---------------------------------------------------------------------------

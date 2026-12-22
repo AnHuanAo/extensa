@@ -26,6 +26,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <type_traits>
 
 namespace extensa::ops {
 namespace cpu_nvfp4_detail {
@@ -129,6 +130,45 @@ inline void waitpkg_tpause_c02(uint64_t) {
 #define EXTENSA_HAS_WAITPKG_INTRIN 0
 #endif
 
+// VEX-encoded AVX-VNNI (VPDPBUSD on YMM, CPUID.07H.1:EAX[4]):
+// - Linux GCC/Clang: enabled at compile time when -mavxvnni defines __AVXVNNI__.
+// - Windows MSVC (VS 2022 17.4+, _MSC_VER >= 1934) under /arch:AVX2: compiled into a noinline
+//   specialization via _mm256_dpbusd_avx_epi32 (explicit VEX encoding — never EVEX AVX-512
+//   _mm256_dpbusd_epi32) and selected at runtime via CPUID.07H.1:EAX[4] so binaries stay 100%
+//   safe on pre-Alder-Lake CPUs and --portable builds without build-time probing.
+#if defined(__AVXVNNI__)
+#define EXTENSA_HAS_AVXVNNI_INTRIN 1
+#define EXTENSA_AVXVNNI_RUNTIME_DISPATCH 0
+#elif defined(_MSC_VER) && !defined(__clang__) && _MSC_VER >= 1934 && defined(__AVX2__)
+#define EXTENSA_HAS_AVXVNNI_INTRIN 1
+#define EXTENSA_AVXVNNI_RUNTIME_DISPATCH 1
+#else
+#define EXTENSA_HAS_AVXVNNI_INTRIN 0
+#define EXTENSA_AVXVNNI_RUNTIME_DISPATCH 0
+#endif
+
+inline bool cpu_supports_avx_vnni() {
+    static const bool supported = []() -> bool {
+#if EXTENSA_HAS_AVXVNNI_INTRIN
+        if (cpuid_max_leaf() < 7u) return false;
+        uint32_t eax0 = 0, ebx0 = 0, ecx0 = 0, edx0 = 0;
+        query_cpuid(7u, 0u, eax0, ebx0, ecx0, edx0);
+        if (eax0 < 1u || (ebx0 & (1u << 5)) == 0u) return false;  // Require Leaf 7 subleaf 1 + AVX2
+        uint32_t eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+        query_cpuid(7u, 1u, eax1, ebx1, ecx1, edx1);
+        return (eax1 & (1u << 4)) != 0u;  // CPUID.07H.1:EAX[4] = AVX-VNNI (VEX)
+#else
+        return false;
+#endif
+    }();
+    return supported;
+}
+
+template <bool UseVnni, typename Fn>
+EXTENSA_NOINLINE void invoke_noinline_vnni(Fn&& fn) {
+    fn(std::bool_constant<UseVnni>{});
+}
+
 inline uint64_t query_tsc_per_us() {
     static const uint64_t cached = []() -> uint64_t {
         const uint32_t max_leaf = cpuid_max_leaf();
@@ -171,6 +211,13 @@ inline void waitpkg_umwait_u32_lt(const std::atomic<uint32_t>*, uint32_t, uint64
 inline void waitpkg_tpause_c02(uint64_t) {}
 inline uint64_t query_tsc_per_us() { return 3000ull; }
 #define EXTENSA_HAS_WAITPKG_INTRIN 0
+#define EXTENSA_HAS_AVXVNNI_INTRIN 0
+#define EXTENSA_AVXVNNI_RUNTIME_DISPATCH 0
+inline bool cpu_supports_avx_vnni() { return false; }
+template <bool UseVnni, typename Fn>
+EXTENSA_NOINLINE void invoke_noinline_vnni(Fn&& fn) {
+    fn(std::bool_constant<UseVnni>{});
+}
 #endif
 
 extern std::atomic<int> g_low_power_cuda_wait;
@@ -560,37 +607,42 @@ EXTENSA_FORCEINLINE void decode_ue4m3_x16_interleaved_t(const uint8_t* EXTENSA_R
     }
 }
 
+#if EXTENSA_HAS_AVXVNNI_INTRIN
+EXTENSA_FORCEINLINE __m256i dpbusd_vex_epi32(__m256i acc, __m256i u8, __m256i s8) {
+    // Explicit VEX-encoded AVX-VNNI intrinsic (VPDPBUSD on YMM).
+    // Never call _mm256_dpbusd_epi32 on MSVC under /arch:AVX2, as MSVC lowers it to EVEX (AVX-512).
+    return _mm256_dpbusd_avx_epi32(acc, u8, s8);
+}
+#endif
+
 // Phase 12C: Unified zero-Port-5 interleaved 8-group dot (AVX-VNNI AND pure AVX2!).
-// Eliminates vphaddd (3 uops) + vpermq (cross-lane shuffle) in BOTH VNNI and non-VNNI builds.
+// Eliminates vphaddd (3 uops) + vpermq (cross-lane shuffle) in BOTH VNNI and non-VNNI builds,
+// keeping Q8_16 quantization layout 100% invariant across compile-time and runtime VNNI dispatch.
+template <bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 EXTENSA_FORCEINLINE __m256i dot8_v2_interleaved(
     __m256i u0_ev, __m256i u0_od, __m256i u1_ev, __m256i u1_od,
     __m256i xe0, __m256i xo0, __m256i xe1, __m256i xo1, __m256i bias8_perm) {
-#ifdef __AVXVNNI__
-    __m256i s0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u0_ev, xe0);
-    s0 = _mm256_dpbusd_epi32(s0, u0_od, xo0);
-    __m256i s1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u1_ev, xe1);
-    s1 = _mm256_dpbusd_epi32(s1, u1_od, xo1);
-#else
-    const __m256i kOnes16 = _mm256_set1_epi16(1);
-    const __m256i s0 = _mm256_madd_epi16(
-        _mm256_add_epi16(_mm256_maddubs_epi16(u0_ev, xe0), _mm256_maddubs_epi16(u0_od, xo0)), kOnes16);
-    const __m256i s1 = _mm256_madd_epi16(
-        _mm256_add_epi16(_mm256_maddubs_epi16(u1_ev, xe1), _mm256_maddubs_epi16(u1_od, xo1)), kOnes16);
+    __m256i s0, s1;
+#if EXTENSA_HAS_AVXVNNI_INTRIN
+    if constexpr (UseVnni) {
+        s0 = dpbusd_vex_epi32(_mm256_setzero_si256(), u0_ev, xe0);
+        s0 = dpbusd_vex_epi32(s0, u0_od, xo0);
+        s1 = dpbusd_vex_epi32(_mm256_setzero_si256(), u1_ev, xe1);
+        s1 = dpbusd_vex_epi32(s1, u1_od, xo1);
+    } else
 #endif
+    {
+        const __m256i kOnes16 = _mm256_set1_epi16(1);
+        s0 = _mm256_madd_epi16(
+            _mm256_add_epi16(_mm256_maddubs_epi16(u0_ev, xe0), _mm256_maddubs_epi16(u0_od, xo0)), kOnes16);
+        s1 = _mm256_madd_epi16(
+            _mm256_add_epi16(_mm256_maddubs_epi16(u1_ev, xe1), _mm256_maddubs_epi16(u1_od, xo1)), kOnes16);
+    }
     const __m256i p0 = _mm256_add_epi32(s0, _mm256_srli_epi64(s0, 32));
     const __m256i p1 = _mm256_add_epi32(_mm256_slli_epi64(s1, 32), s1);
     const __m256i dots8 = _mm256_blend_epi32(p0, p1, 0xAA);
     return _mm256_sub_epi32(dots8, bias8_perm);
 }
-
-#ifndef __AVXVNNI__
-// Non-VNNI AVX2 zero-Port-5 8-group dot (used by the single-expert path).
-EXTENSA_FORCEINLINE __m256i dot8_avx2_interleaved(
-    __m256i u0_ev, __m256i u0_od, __m256i u1_ev, __m256i u1_od,
-    __m256i xe0, __m256i xo0, __m256i xe1, __m256i xo1, __m256i bias8_perm) {
-    return dot8_v2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, bias8_perm);
-}
-#endif
 
 // Always-interleaved group slot for Phase 12C V2 (both AVX-VNNI and pure AVX2).
 EXTENSA_FORCEINLINE uint32_t group_slot_interleaved(uint32_t g, uint32_t total_groups) {
@@ -625,19 +677,11 @@ inline float apply_gated_swiglu_scalar(float gv, float uv, float gate_softcap, f
     return (g_eff * sig) * u_eff;
 }
 
-// Storage slot for the interleaved [0,4,1,5,2,6,3,7] lane order of dot8_avx2_interleaved:
+// Storage slot for the unified zero-Port-5 interleaved [0,4,1,5,2,6,3,7] lane order:
 // quantizers store bias12/scales at this slot so every hot dot loop drops BOTH
-// _mm256_permutevar8x32_* (Port-5 saved 2x per 8-group step). Partial (<8) tail blocks
-// stay linear so scalar tails keep reading them in order. Identity under AVX-VNNI.
+// vphaddd and _mm256_permutevar8x32_* across both AVX-VNNI and pure AVX2 paths.
 static inline uint32_t avx2_group_slot(uint32_t g, uint32_t total_groups) {
-#ifdef __AVXVNNI__
-    (void) total_groups;
-    return g;
-#else
-    const uint32_t base = g & ~7u;
-    if (base + 8u > total_groups) return g;
-    return base | ((g & 3u) << 1) | ((g >> 2) & 1u);
-#endif
+    return group_slot_interleaved(g, total_groups);
 }
 
 // Inline single-group (16-element) q8_16 quantization: used both for x_batch and fused inline inside Stage 58!
@@ -753,30 +797,6 @@ EXTENSA_FORCEINLINE void store_f32_to_f16_slice(const float* EXTENSA_RESTRICT sr
     }
 }
 
-// Stage 5A: 256-bit 8-group Bias-12 Unsigned-LUT AVX-VNNI dot (1 full 64B cache line / 128 weights per call!)
-EXTENSA_FORCEINLINE __m256i dot8_vnni_u8(
-    __m256i u0_ev, __m256i u0_od, __m256i u1_ev, __m256i u1_od,
-    __m256i xe0, __m256i xo0, __m256i xe1, __m256i xo1, __m256i bias8) {
-#ifdef __AVXVNNI__
-    __m256i a0 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u0_ev, xe0);
-    a0 = _mm256_dpbusd_epi32(a0, u0_od, xo0);
-    __m256i a1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), u1_ev, xe1);
-    a1 = _mm256_dpbusd_epi32(a1, u1_od, xo1);
-    const __m256i h = _mm256_hadd_epi32(a0, a1);
-    const __m256i dots8 = _mm256_permute4x64_epi64(h, _MM_SHUFFLE(3, 1, 2, 0));
-    return _mm256_sub_epi32(dots8, bias8);
-#else
-    const __m256i kOnes16 = _mm256_set1_epi16(1);
-    const __m256i s0 = _mm256_madd_epi16(
-        _mm256_add_epi16(_mm256_maddubs_epi16(u0_ev, xe0), _mm256_maddubs_epi16(u0_od, xo0)), kOnes16);
-    const __m256i s1 = _mm256_madd_epi16(
-        _mm256_add_epi16(_mm256_maddubs_epi16(u1_ev, xe1), _mm256_maddubs_epi16(u1_od, xo1)), kOnes16);
-    const __m256i h = _mm256_hadd_epi32(s0, s1);
-    const __m256i dots8 = _mm256_permute4x64_epi64(h, _MM_SHUFFLE(3, 1, 2, 0));
-    return _mm256_sub_epi32(dots8, bias8);
-#endif
-}
-
 EXTENSA_FORCEINLINE float hsum_m128(__m128 v) {
     __m128 shuf = _mm_movehdup_ps(v);
     __m128 sums = _mm_add_ps(v, shuf);
@@ -809,7 +829,7 @@ EXTENSA_FORCEINLINE __m128 hsum4_m256(__m256 a0, __m256 a1, __m256 a2, __m256 a3
     }
 }
 
-void quantize_split_q8_16_interleaved(const float* EXTENSA_RESTRICT x,
+[[maybe_unused]] void quantize_split_q8_16_interleaved(const float* EXTENSA_RESTRICT x,
                                       uint32_t n,
                                       int8_t* EXTENSA_RESTRICT q_even,
                                       int8_t* EXTENSA_RESTRICT q_odd,
@@ -823,7 +843,8 @@ void quantize_split_q8_16_interleaved(const float* EXTENSA_RESTRICT x,
 }
 
 // Phase 12C V2 1-Row interleaved dot (handles arbitrary num_groups and linear tail when num_groups % 8 != 0)
-template <bool FastScales = false, bool Sc6 = false>
+template <bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
                                    const uint8_t* EXTENSA_RESTRICT w_scales,
                                    const int8_t* EXTENSA_RESTRICT x_even,
@@ -852,7 +873,7 @@ inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
         const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_even + g * 8u + 32u));
         const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_odd + g * 8u + 32u));
         const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g));
-        const __m256i d8 = dot8_v2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
+        const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
         const __m256 wsc = decode_ue4m3_x8_interleaved_t<FastScales, Sc6>(w_scales, scale_g_off + g, base_u8);
         const __m256 xsc = _mm256_loadu_ps(x_scales + g);
         acc8 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc, xsc), acc8);
@@ -879,7 +900,8 @@ inline float nvfp4_row_dot_v2_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
 }
 
 // Phase 12C V2 4-Row ILP dot: 16-wide F16C scale decode + zero-Port-5 interleaved dot + software prefetch + hsum4!
-template <bool FastScales = false, bool Sc6 = false>
+template <bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
                                    const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
                                    const uint8_t* EXTENSA_RESTRICT w2, const uint8_t* EXTENSA_RESTRICT s2,
@@ -930,7 +952,7 @@ inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uin
         const __m256i u0_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0, 4), kMask0F)); \
         const __m256i u1_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r1, kMask0F)); \
         const __m256i u1_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1, 4), kMask0F)); \
-        const __m256i d8 = dot8_v2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8); \
+        const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8); \
         (ACC) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps((WSC), xsc), (ACC)); \
     } while (0)
         DOT8_V2_STEP(w0, wsc0, a0);
@@ -942,15 +964,16 @@ inline void nvfp4_row_dot4_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uin
     _mm_storeu_ps(out, hsum4_m256(a0, a1, a2, a3));
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
-        out[0] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w0 + g * 8u, s0, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base0, g);
-        out[1] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w1 + g * 8u, s1, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base1, g);
-        out[2] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w2 + g * 8u, s2, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base2, g);
-        out[3] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w3 + g * 8u, s3, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base3, g);
+        out[0] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(w0 + g * 8u, s0, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base0, g);
+        out[1] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(w1 + g * 8u, s1, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base1, g);
+        out[2] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(w2 + g * 8u, s2, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base2, g);
+        out[3] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(w3 + g * 8u, s3, x_even + g * 8u, x_odd + g * 8u, x_bias12 + g, x_scales + g, rem, base3, g);
     }
 }
 
 // Phase 12C V2 2-Row x K-Token microkernel (K in {1,2,3,4}) with 16-wide F16C scale decode + interleaved dot!
-template <uint32_t K, bool FastScales = false, bool Sc6 = false>
+template <uint32_t K, bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
                                      const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
                                      const int8_t* EXTENSA_RESTRICT x_even_base,
@@ -1013,7 +1036,7 @@ inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const u
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
-            const __m256i d8 = dot8_v2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
             a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc0, xsc), a0[k]);
         }
 
@@ -1033,7 +1056,7 @@ inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const u
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
-            const __m256i d8 = dot8_v2_interleaved(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
             a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc1, xsc), a1[k]);
         }
     }
@@ -1047,16 +1070,17 @@ inline void nvfp4_row_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const u
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
         for (uint32_t k = 0; k < K; ++k) {
-            out0[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w0 + g * 8u, s0, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+            out0[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(w0 + g * 8u, s0, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
                                                               xb_p[k] + g, xs_p[k] + g, rem, base0, g);
-            out1[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w1 + g * 8u, s1, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+            out1[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(w1 + g * 8u, s1, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
                                                               xb_p[k] + g, xs_p[k] + g, rem, base1, g);
         }
     }
 }
 
 // Wave 1 1-Pass 1-Row x K-Token (K in {5,6,7,8}) V2 microkernel.
-template <uint32_t K, bool FastScales = false, bool Sc6 = false>
+template <uint32_t K, bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
                                      const uint8_t* EXTENSA_RESTRICT s0,
                                      const int8_t* EXTENSA_RESTRICT x_even_base,
@@ -1113,7 +1137,7 @@ inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
-            const __m256i d8 = dot8_v2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
             a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc0, xsc), a0[k]);
         }
     }
@@ -1126,13 +1150,14 @@ inline void nvfp4_row_dot1_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0,
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
         for (uint32_t k = 0; k < K; ++k) {
-            out0[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(w0 + g * 8u, s0, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+            out0[k] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(w0 + g * 8u, s0, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
                                                               xb_p[k] + g, xs_p[k] + g, rem, base0, g);
         }
     }
 }
 
-template <bool FastScales = false, bool Sc6 = false>
+template <bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
                                          const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
                                          const int8_t* EXTENSA_RESTRICT x_even_base,
@@ -1149,49 +1174,49 @@ inline void nvfp4_row_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0, con
     uint32_t k = 0;
     if (cnt >= 5u) {
         while (k + 8u <= cnt) {
-            nvfp4_row_dot1_k_v2_avx2<8u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<8u, FastScales, Sc6, UseVnni>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out0 + k, base0);
-            nvfp4_row_dot1_k_v2_avx2<8u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<8u, FastScales, Sc6, UseVnni>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out1 + k, base1);
             k += 8u;
         }
         const uint32_t rem = cnt - k;
         if (rem == 7u) {
-            nvfp4_row_dot1_k_v2_avx2<7u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<7u, FastScales, Sc6, UseVnni>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out0 + k, base0);
-            nvfp4_row_dot1_k_v2_avx2<7u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<7u, FastScales, Sc6, UseVnni>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out1 + k, base1);
             return;
         }
         if (rem == 6u) {
-            nvfp4_row_dot1_k_v2_avx2<6u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<6u, FastScales, Sc6, UseVnni>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out0 + k, base0);
-            nvfp4_row_dot1_k_v2_avx2<6u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<6u, FastScales, Sc6, UseVnni>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out1 + k, base1);
             return;
         }
         if (rem == 5u) {
-            nvfp4_row_dot1_k_v2_avx2<5u, FastScales, Sc6>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<5u, FastScales, Sc6, UseVnni>(w0, s0, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out0 + k, base0);
-            nvfp4_row_dot1_k_v2_avx2<5u, FastScales, Sc6>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+            nvfp4_row_dot1_k_v2_avx2<5u, FastScales, Sc6, UseVnni>(w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                           tok_ids + k, num_groups, out1 + k, base1);
             return;
         }
     }
     while (k + 4u <= cnt) {
-        nvfp4_row_dot2_k_v2_avx2<4u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+        nvfp4_row_dot2_k_v2_avx2<4u, FastScales, Sc6, UseVnni>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                       tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
         k += 4u;
     }
     const uint32_t rem = cnt - k;
     if (rem == 3u) {
-        nvfp4_row_dot2_k_v2_avx2<3u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+        nvfp4_row_dot2_k_v2_avx2<3u, FastScales, Sc6, UseVnni>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                       tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 2u) {
-        nvfp4_row_dot2_k_v2_avx2<2u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+        nvfp4_row_dot2_k_v2_avx2<2u, FastScales, Sc6, UseVnni>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                       tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 1u) {
-        nvfp4_row_dot2_k_v2_avx2<1u, FastScales, Sc6>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
+        nvfp4_row_dot2_k_v2_avx2<1u, FastScales, Sc6, UseVnni>(w0, s0, w1, s1, x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                       tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     }
 }
@@ -1241,7 +1266,8 @@ inline void prefetch_down_staged(const uint8_t* d_base, const uint8_t* s_base, u
 // Phase 12C specialized Stage 6 down_proj for inter_size == 512 (ng == 32, 256B/row, 4 rows = 1 KB contiguous):
 // Hoists constants across [r0, r1), fully unrolls g = 0,8,16,24, prefetches 8 rows ahead (16-row staged L2/L1
 // lookahead when pf16), uses hsum4 + FMADD!
-template <bool FastScales = false, bool Sc6 = false>
+template <bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     const uint8_t* EXTENSA_RESTRICT s_base,
                                     const int8_t* EXTENSA_RESTRICT ie,
@@ -1312,7 +1338,7 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
             const __m256i u0o = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r0v, 4), kMask0F)); \
             const __m256i u1e = _mm256_shuffle_epi8(kLut, _mm256_and_si256(r1v, kMask0F)); \
             const __m256i u1o = _mm256_shuffle_epi8(kLut, _mm256_and_si256(_mm256_srli_epi16(r1v, 4), kMask0F)); \
-            const __m256i d8 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b8); \
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b8); \
             (A) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps((WS), xsc), (A)); \
         } while (0)
             DOWN1_STEP(w0, ws0, a0);
@@ -1328,12 +1354,13 @@ inline void down_range_cnt1_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
     for (; row < r1; ++row) {
         const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
-        dst[row - out_row_off] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie, io, ib, is, kNg, base_u8) * w;
+        dst[row - out_row_off] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(d0, s0, ie, io, ib, is, kNg, base_u8) * w;
     }
 }
 
 // Phase 12C specialized Stage 6 down_proj for cnt == 2, inter_size == 512 (4 rows x 2 tokens = 8 YMM accs, zero spills!).
-template <bool FastScales = false, bool Sc6 = false>
+template <bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     const uint8_t* EXTENSA_RESTRICT s_base,
                                     const int8_t* EXTENSA_RESTRICT ie0,
@@ -1407,7 +1434,7 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                 const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io0 + g * 8u + 32u)); \
                 const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib0 + g)); \
                 const __m256 xs0 = _mm256_loadu_ps(is0 + g); \
-                const __m256i d0 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b0); \
+                const __m256i d0 = dot8_v2_interleaved<UseVnni>(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b0); \
                 (A0) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_mul_ps((WS), xs0), (A0)); \
             } \
             { \
@@ -1417,7 +1444,7 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                 const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io1 + g * 8u + 32u)); \
                 const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib1 + g)); \
                 const __m256 xs1 = _mm256_loadu_ps(is1 + g); \
-                const __m256i d1 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b1); \
+                const __m256i d1 = dot8_v2_interleaved<UseVnni>(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b1); \
                 (A1) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_mul_ps((WS), xs1), (A1)); \
             } \
         } while (0)
@@ -1435,15 +1462,16 @@ inline void down_range_cnt2_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
         const uint32_t dr = row - out_row_off;
-        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie0, io0, ib0, is0, kNg, base_u8) * wt0;
-        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie1, io1, ib1, is1, kNg, base_u8) * wt1;
+        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(d0, s0, ie0, io0, ib0, is0, kNg, base_u8) * wt0;
+        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(d0, s0, ie1, io1, ib1, is1, kNg, base_u8) * wt1;
     }
 }
 
 // Specialized Stage 6 down_proj for cnt == 3, inter_size == 512 (heaviest CPU verify multiplicity when
 // decode_pcie_min_cnt_ == 4!): 2 rows x 3 tokens = 6 YMM accumulators (zero spills!), unrolled ng==32,
 // 16-wide F16C scale decode, 8-row software prefetch, vectorized hsum4 + scalar-safe aliased accum!
-template <bool FastScales = false, bool Sc6 = false>
+template <bool FastScales = false, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                                     const uint8_t* EXTENSA_RESTRICT s_base,
                                     const int8_t* EXTENSA_RESTRICT ie0,
@@ -1516,7 +1544,7 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                 const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io0 + g * 8u + 32u)); \
                 const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib0 + g)); \
                 const __m256 xs0 = _mm256_loadu_ps(is0 + g); \
-                const __m256i d0 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b0); \
+                const __m256i d0 = dot8_v2_interleaved<UseVnni>(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b0); \
                 (A0) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d0), _mm256_mul_ps((WS), xs0), (A0)); \
             } \
             { \
@@ -1526,7 +1554,7 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                 const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io1 + g * 8u + 32u)); \
                 const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib1 + g)); \
                 const __m256 xs1 = _mm256_loadu_ps(is1 + g); \
-                const __m256i d1 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b1); \
+                const __m256i d1 = dot8_v2_interleaved<UseVnni>(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b1); \
                 (A1) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d1), _mm256_mul_ps((WS), xs1), (A1)); \
             } \
             { \
@@ -1536,7 +1564,7 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
                 const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(io2 + g * 8u + 32u)); \
                 const __m256i b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ib2 + g)); \
                 const __m256 xs2 = _mm256_loadu_ps(is2 + g); \
-                const __m256i d2 = dot8_v2_interleaved(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b2); \
+                const __m256i d2 = dot8_v2_interleaved<UseVnni>(u0e, u0o, u1e, u1o, xe0, xo0, xe1, xo1, b2); \
                 (A2) = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d2), _mm256_mul_ps((WS), xs2), (A2)); \
             } \
         } while (0)
@@ -1556,13 +1584,14 @@ inline void down_range_cnt3_ng32_v2(const uint8_t* EXTENSA_RESTRICT d_base,
         const uint8_t* d0 = d_base + static_cast<size_t>(row) * kRowBytes;
         const uint8_t* s0 = s_base + static_cast<size_t>(row) * kScStride;
         const uint32_t dr = row - out_row_off;
-        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie0, io0, ib0, is0, kNg, base_u8) * wt0;
-        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie1, io1, ib1, is1, kNg, base_u8) * wt1;
-        dst2[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6>(d0, s0, ie2, io2, ib2, is2, kNg, base_u8) * wt2;
+        dst0[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(d0, s0, ie0, io0, ib0, is0, kNg, base_u8) * wt0;
+        dst1[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(d0, s0, ie1, io1, ib1, is1, kNg, base_u8) * wt1;
+        dst2[dr] += nvfp4_row_dot_v2_avx2<FastScales, Sc6, UseVnni>(d0, s0, ie2, io2, ib2, is2, kNg, base_u8) * wt2;
     }
 }
 
-// 1-Row 8-group 256-bit AVX-VNNI dot product (with clean tail for num_groups % 8 != 0)
+// 1-Row 8-group 256-bit AVX-VNNI / AVX2 dot product (with clean tail for num_groups % 8 != 0)
+template <bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline float nvfp4_row_dot_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
                                 const uint8_t* EXTENSA_RESTRICT w_scales,
                                 const int8_t* EXTENSA_RESTRICT x_even,
@@ -1589,13 +1618,8 @@ inline float nvfp4_row_dot_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
         const __m256i xe1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_even + g * 8u + 32u));
         const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_odd + g * 8u + 32u));
         const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_bias12 + g));
-#ifdef __AVXVNNI__
-        const __m256i d8 = dot8_vnni_u8(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
-        const __m256 wsc = decode_ue4m3_x8_avx2(w_scales + g);
-#else
-        const __m256i d8 = dot8_avx2_interleaved(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
+        const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0_ev, u0_od, u1_ev, u1_od, xe0, xo0, xe1, xo1, b8);
         const __m256 wsc = decode_ue4m3_x8_interleaved_avx2(w_scales + g);
-#endif
         const __m256 xsc = _mm256_loadu_ps(x_scales + g);
         acc8 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc, xsc), acc8);
     }
@@ -1619,9 +1643,9 @@ inline float nvfp4_row_dot_avx2(const uint8_t* EXTENSA_RESTRICT w_data,
     return total;
 }
 
-// Stage 5A: Templated Zero-Spill 2-Row x K-Token (K in {1,2,3,4}) 8-group 256-bit AVX-VNNI microkernel!
+// Stage 5A: Templated Zero-Spill 2-Row x K-Token (K in {1,2,3,4}) 8-group 256-bit AVX-VNNI / AVX2 microkernel!
 // Holds all 2*K <= 8 YMM accumulators strictly in registers (zero stack spills!), unpacks weights ONCE per K tokens!
-template <uint32_t K>
+template <uint32_t K, bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint8_t* EXTENSA_RESTRICT s0,
                                   const uint8_t* EXTENSA_RESTRICT w1, const uint8_t* EXTENSA_RESTRICT s1,
                                   const int8_t* EXTENSA_RESTRICT x_even_base,
@@ -1666,11 +1690,7 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
         const __m256i u0a_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0a, 4), kMask0F));
         const __m256i u0b_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r0b, kMask0F));
         const __m256i u0b_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r0b, 4), kMask0F));
-#ifdef __AVXVNNI__
-        const __m256 wsc0 = decode_ue4m3_x8_avx2(s0 + g);
-#else
         const __m256 wsc0 = decode_ue4m3_x8_interleaved_avx2(s0 + g);
-#endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 4
@@ -1682,11 +1702,7 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
-#ifdef __AVXVNNI__
-            const __m256i d8 = dot8_vnni_u8(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
-#else
-            const __m256i d8 = dot8_avx2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
-#endif
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
             a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc0, xsc), a0[k]);
         }
 
@@ -1697,11 +1713,7 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
         const __m256i u1a_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1a, 4), kMask0F));
         const __m256i u1b_ev = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(r1b, kMask0F));
         const __m256i u1b_od = _mm256_shuffle_epi8(kLut256, _mm256_and_si256(_mm256_srli_epi16(r1b, 4), kMask0F));
-#ifdef __AVXVNNI__
-        const __m256 wsc1 = decode_ue4m3_x8_avx2(s1 + g);
-#else
         const __m256 wsc1 = decode_ue4m3_x8_interleaved_avx2(s1 + g);
-#endif
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 4
@@ -1713,11 +1725,7 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
-#ifdef __AVXVNNI__
-            const __m256i d8 = dot8_vnni_u8(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
-#else
-            const __m256i d8 = dot8_avx2_interleaved(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
-#endif
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
             a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(wsc1, xsc), a1[k]);
         }
     }
@@ -1731,9 +1739,9 @@ inline void nvfp4_row_dot2_k_avx2(const uint8_t* EXTENSA_RESTRICT w0, const uint
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
         for (uint32_t k = 0; k < K; ++k) {
-            out0[k] += nvfp4_row_dot_avx2(w0 + g * 8u, s0 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+            out0[k] += nvfp4_row_dot_avx2<UseVnni>(w0 + g * 8u, s0 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
                                           xb_p[k] + g, xs_p[k] + g, rem);
-            out1[k] += nvfp4_row_dot_avx2(w1 + g * 8u, s1 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+            out1[k] += nvfp4_row_dot_avx2<UseVnni>(w1 + g * 8u, s1 + g, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
                                           xb_p[k] + g, xs_p[k] + g, rem);
         }
     }
@@ -1788,7 +1796,8 @@ inline void unpack_nvfp4_row2_v2_avx2(const uint8_t* EXTENSA_RESTRICT w0_data,
     }
 }
 
-template <uint32_t K, bool Sc6 = false>
+template <uint32_t K, bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_preunpacked_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_ev,
                                              const uint8_t* EXTENSA_RESTRICT u0_od,
                                              const float* EXTENSA_RESTRICT wsc0,
@@ -1846,7 +1855,7 @@ inline void nvfp4_preunpacked_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
-            const __m256i d8 = dot8_v2_interleaved(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u0a_ev, u0a_od, u0b_ev, u0b_od, xe0, xo0, xe1, xo1, b8);
             a0[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(ws0, xsc), a0[k]);
         }
 
@@ -1865,7 +1874,7 @@ inline void nvfp4_preunpacked_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_
             const __m256i xo1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xo_p[k] + g * 8u + 32u));
             const __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb_p[k] + g));
             const __m256 xsc = _mm256_loadu_ps(xs_p[k] + g);
-            const __m256i d8 = dot8_v2_interleaved(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
+            const __m256i d8 = dot8_v2_interleaved<UseVnni>(u1a_ev, u1a_od, u1b_ev, u1b_od, xe0, xo0, xe1, xo1, b8);
             a1[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d8), _mm256_mul_ps(ws1, xsc), a1[k]);
         }
     }
@@ -1881,15 +1890,16 @@ inline void nvfp4_preunpacked_dot2_k_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_
     if (g < num_groups) {
         const uint32_t rem = num_groups - g;
         for (uint32_t k = 0; k < K; ++k) {
-            out0[k] += nvfp4_row_dot_v2_avx2<false, Sc6>(w0_raw + g * 8u, s0_raw, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+            out0[k] += nvfp4_row_dot_v2_avx2<false, Sc6, UseVnni>(w0_raw + g * 8u, s0_raw, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
                                                          xb_p[k] + g, xs_p[k] + g, rem, base0, g);
-            out1[k] += nvfp4_row_dot_v2_avx2<false, Sc6>(w1_raw + g * 8u, s1_raw, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
+            out1[k] += nvfp4_row_dot_v2_avx2<false, Sc6, UseVnni>(w1_raw + g * 8u, s1_raw, xe_p[k] + g * 8u, xo_p[k] + g * 8u,
                                                          xb_p[k] + g, xs_p[k] + g, rem, base1, g);
         }
     }
 }
 
-template <bool Sc6 = false>
+template <bool Sc6 = false,
+          bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_preunpacked_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT u0_ev,
                                                  const uint8_t* EXTENSA_RESTRICT u0_od,
                                                  const float* EXTENSA_RESTRICT wsc0,
@@ -1913,7 +1923,7 @@ inline void nvfp4_preunpacked_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT
                                                  uint8_t base1 = 0u) {
     uint32_t k = 0;
     while (k + 4u <= cnt) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<4u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+        nvfp4_preunpacked_dot2_k_v2_avx2<4u, Sc6, UseVnni>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
                                                   w0_raw, s0_raw, w1_raw, s1_raw,
                                                   x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                   tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
@@ -1921,24 +1931,25 @@ inline void nvfp4_preunpacked_dot2_multi_v2_avx2(const uint8_t* EXTENSA_RESTRICT
     }
     const uint32_t rem = cnt - k;
     if (rem == 3u) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<3u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+        nvfp4_preunpacked_dot2_k_v2_avx2<3u, Sc6, UseVnni>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
                                                   w0_raw, s0_raw, w1_raw, s1_raw,
                                                   x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                   tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 2u) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<2u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+        nvfp4_preunpacked_dot2_k_v2_avx2<2u, Sc6, UseVnni>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
                                                   w0_raw, s0_raw, w1_raw, s1_raw,
                                                   x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                   tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     } else if (rem == 1u) {
-        nvfp4_preunpacked_dot2_k_v2_avx2<1u, Sc6>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
+        nvfp4_preunpacked_dot2_k_v2_avx2<1u, Sc6, UseVnni>(u0_ev, u0_od, wsc0, u1_ev, u1_od, wsc1,
                                                   w0_raw, s0_raw, w1_raw, s1_raw,
                                                   x_even_base, x_odd_base, x_bias12_base, x_scales_base,
                                                   tok_ids + k, num_groups, out0 + k, out1 + k, base0, base1);
     }
 }
 
-// Fused Gate + Up 8-group 256-bit AVX-VNNI dot (1 token, loads x ONCE for gate + up!)
+// Fused Gate + Up 8-group 256-bit AVX-VNNI / AVX2 dot (1 token, loads x ONCE for gate + up!)
+template <bool UseVnni = (EXTENSA_HAS_AVXVNNI_INTRIN != 0 && EXTENSA_AVXVNNI_RUNTIME_DISPATCH == 0)>
 inline void nvfp4_gate_up_dot_avx2(const uint8_t* EXTENSA_RESTRICT g_data,
                                    const uint8_t* EXTENSA_RESTRICT g_scales,
                                    const uint8_t* EXTENSA_RESTRICT u_data,
@@ -1951,7 +1962,7 @@ inline void nvfp4_gate_up_dot_avx2(const uint8_t* EXTENSA_RESTRICT g_data,
                                    float& out_g,
                                    float& out_u) {
     const uint32_t tok0 = 0u;
-    nvfp4_row_dot2_k_avx2<1u>(g_data, g_scales, u_data, u_scales,
+    nvfp4_row_dot2_k_avx2<1u, UseVnni>(g_data, g_scales, u_data, u_scales,
                               x_even, x_odd, x_bias12, x_scales,
                               &tok0, num_groups, &out_g, &out_u);
 }

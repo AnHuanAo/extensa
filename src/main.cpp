@@ -7,6 +7,7 @@
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/safetensors.hpp"
 #include "extensa/core/sampling.hpp"
+#include "extensa/core/win_compat.hpp"
 #include "extensa/server/engine_iface.hpp"
 #include "extensa/server/http_server.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -1805,6 +1806,7 @@ int cmd_serve_inkling2(const std::string& model_dir,
 }  // namespace
 
 int main(int argc, char** argv) {
+    (void) extensa::compat::disable_windows_power_throttling();
     if (argc >= 2) {
         const std::string_view a1(argv[1]);
         if (a1 == "-h" || a1 == "--help" || a1 == "help") {

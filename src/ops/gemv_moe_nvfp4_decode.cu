@@ -709,7 +709,7 @@ nvfp4_grouped_gate_up_f16_tc_kernel(const uint8_t* const* __restrict__ unique_sl
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
-    if (cnt == 0) return;
+    if (cnt == 0 || blockIdx.x * 32u >= inter_size) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -860,7 +860,7 @@ nvfp4_grouped_down_accum_f16_tc_kernel(const uint8_t* const* __restrict__ unique
     if (num_unique_dev && u_idx >= *num_unique_dev) return;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
-    if (cnt == 0) return;
+    if (cnt == 0 || blockIdx.x * 64u >= hidden_size) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -994,7 +994,7 @@ nvfp4_grouped_gate_up_tc_kernel(const uint8_t* const* __restrict__ unique_slots,
     const uint32_t u_idx = blockIdx.y;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
-    if (cnt == 0) return;
+    if (cnt == 0 || blockIdx.x * 32u >= inter_size) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -1153,7 +1153,7 @@ nvfp4_grouped_down_accum_tc_kernel(const uint8_t* const* __restrict__ unique_slo
     const uint32_t u_idx = blockIdx.y;
     const uint32_t off = unique_off[u_idx];
     const uint32_t cnt = unique_cnt[u_idx];
-    if (cnt == 0) return;
+    if (cnt == 0 || blockIdx.x * 64u >= hidden_size) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
@@ -2161,8 +2161,8 @@ bool launch_grouped_f16_tc(const uint8_t* const* unique_slots_dev,
                            float up_softcap,
                            cudaStream_t cs,
                            std::string& err) {
-    const dim3 grid_gu((inter_size + 15u) / 16u, num_unique);
-    const dim3 grid_d((hidden_size + 15u) / 16u, num_unique);
+    const dim3 grid_gu((inter_size + 31u) / 32u, num_unique);
+    const dim3 grid_d((hidden_size + 63u) / 64u, num_unique);
     cudaError_t e;
                 if (has_softcap) {
                     nvfp4_grouped_gate_up_f16_tc_kernel<true, Sc6><<<grid_gu, 128u, 0, cs>>>(
@@ -2217,8 +2217,8 @@ bool launch_grouped_tc_fallback(const uint8_t* const* unique_slots_dev,
                                 float up_softcap,
                                 cudaStream_t cs,
                                 std::string& err) {
-    const dim3 grid_gu((inter_size + 15u) / 16u, num_unique);
-    const dim3 grid_d((hidden_size + 15u) / 16u, num_unique);
+    const dim3 grid_gu((inter_size + 31u) / 32u, num_unique);
+    const dim3 grid_d((hidden_size + 63u) / 64u, num_unique);
     cudaError_t e;
             if (has_softcap) {
                 nvfp4_grouped_gate_up_tc_kernel<true, Sc6><<<grid_gu, 128u, 0, cs>>>(

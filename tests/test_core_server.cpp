@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 #include "../src/core/cache_paths.hpp"
+#include "../src/ops/cpu_nvfp4_internal.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -3746,6 +3747,137 @@ void test_p1_cpu_topology_physical_cores() {
         run_parity_case(384u, 160u, 4u, {1u, 2u, 3u}, 7.0f, 7.0f, 0u);
     }
 
+    // 10. AVX-VNNI (VEX _mm256_dpbusd_avx_epi32) vs pure AVX2 bit-exact parity + runtime CPUID dispatch guard
+    {
+        using namespace extensa::ops::cpu_nvfp4_detail;
+        const bool has_vnni = cpu_supports_avx_vnni();
+
+        static constexpr uint8_t kLut[16] = {12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0};
+        uint64_t rng = 0xD1B54A32D192ED03ull;
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return static_cast<uint32_t>(rng);
+        };
+
+        for (int iter = 0; iter < 64; ++iter) {
+            alignas(32) uint8_t u0_ev[32], u0_od[32], u1_ev[32], u1_od[32];
+            alignas(32) int8_t xe0[32], xo0[32], xe1[32], xo1[32];
+            alignas(32) int32_t bias[8];
+            for (int i = 0; i < 32; ++i) {
+                if (iter == 0) {
+                    // Worst-case positive saturation boundary (24 * 127 = 3048/lane -> 12192/pair)
+                    u0_ev[i] = u0_od[i] = u1_ev[i] = u1_od[i] = 24u;
+                    xe0[i] = xo0[i] = xe1[i] = xo1[i] = 127;
+                } else if (iter == 1) {
+                    // Worst-case negative boundary (24 * -127)
+                    u0_ev[i] = u0_od[i] = u1_ev[i] = u1_od[i] = 24u;
+                    xe0[i] = xo0[i] = xe1[i] = xo1[i] = -127;
+                } else {
+                    u0_ev[i] = kLut[next_u32() & 15u];
+                    u0_od[i] = kLut[next_u32() & 15u];
+                    u1_ev[i] = kLut[next_u32() & 15u];
+                    u1_od[i] = kLut[next_u32() & 15u];
+                    xe0[i] = static_cast<int8_t>(static_cast<int>(next_u32() % 255u) - 127);
+                    xo0[i] = static_cast<int8_t>(static_cast<int>(next_u32() % 255u) - 127);
+                    xe1[i] = static_cast<int8_t>(static_cast<int>(next_u32() % 255u) - 127);
+                    xo1[i] = static_cast<int8_t>(static_cast<int>(next_u32() % 255u) - 127);
+                }
+            }
+            for (int i = 0; i < 8; ++i) {
+                bias[i] = static_cast<int32_t>(static_cast<int>(next_u32() % 4001u) - 2000);
+            }
+
+            const __m256i vu0e = _mm256_load_si256(reinterpret_cast<const __m256i*>(u0_ev));
+            const __m256i vu0o = _mm256_load_si256(reinterpret_cast<const __m256i*>(u0_od));
+            const __m256i vu1e = _mm256_load_si256(reinterpret_cast<const __m256i*>(u1_ev));
+            const __m256i vu1o = _mm256_load_si256(reinterpret_cast<const __m256i*>(u1_od));
+            const __m256i vxe0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xe0));
+            const __m256i vxo0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xo0));
+            const __m256i vxe1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xe1));
+            const __m256i vxo1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(xo1));
+            const __m256i vb = _mm256_load_si256(reinterpret_cast<const __m256i*>(bias));
+
+            alignas(32) int32_t out_avx2[8]{};
+            invoke_noinline_vnni<false>([&](auto) {
+                _mm256_store_si256(reinterpret_cast<__m256i*>(out_avx2),
+                                   dot8_v2_interleaved<false>(vu0e, vu0o, vu1e, vu1o, vxe0, vxo0, vxe1, vxo1, vb));
+            });
+
+            // Independent exact scalar reference for interleaved lane order [0,4,1,5,2,6,3,7]
+            int32_t ref_inter[8]{};
+            for (int lane = 0; lane < 4; ++lane) {
+                int32_t s0_sum = 0;
+                int32_t s1_sum = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int idx = lane * 8 + j;
+                    s0_sum += static_cast<int32_t>(u0_ev[idx]) * static_cast<int32_t>(xe0[idx]) +
+                              static_cast<int32_t>(u0_od[idx]) * static_cast<int32_t>(xo0[idx]);
+                    s1_sum += static_cast<int32_t>(u1_ev[idx]) * static_cast<int32_t>(xe1[idx]) +
+                              static_cast<int32_t>(u1_od[idx]) * static_cast<int32_t>(xo1[idx]);
+                }
+                ref_inter[lane * 2 + 0] = s0_sum - bias[lane * 2 + 0];
+                ref_inter[lane * 2 + 1] = s1_sum - bias[lane * 2 + 1];
+            }
+            EXTENSA_ASSERT(std::memcmp(out_avx2, ref_inter, sizeof(out_avx2)) == 0);
+
+#if EXTENSA_HAS_AVXVNNI_INTRIN
+            if (has_vnni) {
+                alignas(32) int32_t out_vnni[8]{};
+                invoke_noinline_vnni<true>([&](auto) {
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(out_vnni),
+                                       dot8_v2_interleaved<true>(vu0e, vu0o, vu1e, vu1o, vxe0, vxo0, vxe1, vxo1, vb));
+                });
+                EXTENSA_ASSERT(std::memcmp(out_avx2, out_vnni, sizeof(out_avx2)) == 0);
+            }
+#endif
+        }
+
+        // Row-dot parity across ng=32 (exact multiple of 8) and ng=13 (scalar tail)
+        for (uint32_t ng : {32u, 13u}) {
+            const uint32_t dim = ng * 16u;
+            std::vector<float> x(dim);
+            std::vector<uint8_t> w_data(ng * 8u);
+            std::vector<uint8_t> w_scales(ng);
+            for (uint32_t i = 0; i < dim; ++i) {
+                x[i] = static_cast<float>(static_cast<int>(next_u32() % 2001u) - 1000) * 0.003f;
+            }
+            for (uint32_t i = 0; i < ng * 8u; ++i) w_data[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+            for (uint32_t i = 0; i < ng; ++i) w_scales[i] = static_cast<uint8_t>(0x18u + (next_u32() % 0x40u));
+
+            std::vector<int8_t> qe(ng * 8u), qo(ng * 8u);
+            std::vector<int32_t> b12(ng);
+            std::vector<float> xsc(ng);
+            quantize_split_q8_16_interleaved(x.data(), dim, qe.data(), qo.data(), b12.data(), xsc.data());
+
+            float v2_avx2 = 0.0f, row_avx2 = 0.0f;
+            invoke_noinline_vnni<false>([&](auto) {
+                v2_avx2 = nvfp4_row_dot_v2_avx2<false, false, false>(
+                    w_data.data(), w_scales.data(), qe.data(), qo.data(), b12.data(), xsc.data(), ng);
+                row_avx2 = nvfp4_row_dot_avx2<false>(
+                    w_data.data(), w_scales.data(), qe.data(), qo.data(), b12.data(), xsc.data(), ng);
+            });
+            EXTENSA_ASSERT(std::memcmp(&v2_avx2, &row_avx2, sizeof(float)) == 0);
+
+#if EXTENSA_HAS_AVXVNNI_INTRIN
+            if (has_vnni) {
+                float v2_vnni = 0.0f, row_vnni = 0.0f;
+                invoke_noinline_vnni<true>([&](auto) {
+                    v2_vnni = nvfp4_row_dot_v2_avx2<false, false, true>(
+                        w_data.data(), w_scales.data(), qe.data(), qo.data(), b12.data(), xsc.data(), ng);
+                    row_vnni = nvfp4_row_dot_avx2<true>(
+                        w_data.data(), w_scales.data(), qe.data(), qo.data(), b12.data(), xsc.data(), ng);
+                });
+                EXTENSA_ASSERT(std::memcmp(&v2_avx2, &v2_vnni, sizeof(float)) == 0);
+                EXTENSA_ASSERT(std::memcmp(&row_avx2, &row_vnni, sizeof(float)) == 0);
+            }
+#endif
+        }
+        std::printf("[PASS] avx_vnni_bit_exact_parity (cpuid_avx_vnni=%d, has_intrin=%d, runtime_dispatch=%d)\n",
+                    has_vnni ? 1 : 0, EXTENSA_HAS_AVXVNNI_INTRIN, EXTENSA_AVXVNNI_RUNTIME_DISPATCH);
+    }
+
     std::printf("[PASS] p1_cpu_topology_physical_cores (SMT sibling dedup, hybrid P+E, spin modes, waitpkg=%d, moe_v2 parity)\n",
                 cpu_supports_waitpkg() ? 1 : 0);
 }
@@ -4095,6 +4227,16 @@ void test_platform_compat_and_async_store() {
     uint64_t free_disk = 0;
     EXTENSA_ASSERT(compat::query_free_disk_bytes(tmp_dir.string().c_str(), free_disk));
     EXTENSA_ASSERT(free_disk > 0);
+
+    // 2b. Windows 11 EcoQoS opt-out helper (safe no-op returning false on non-Windows; zero-crash on Windows)
+    {
+        const bool throttled_opt_out = compat::disable_windows_power_throttling();
+#ifndef _WIN32
+        EXTENSA_ASSERT(!throttled_opt_out);
+#else
+        (void) throttled_opt_out;
+#endif
+    }
 
     // 3. IoUringStore (io_uring on Linux, IOCP on Windows): unaligned multi-read batch + EOF tail read
     const auto tmp_file =
@@ -6472,7 +6614,58 @@ void test_b0_a2_pcie_link_calibration() {
 #endif
     }
 
-    std::printf("[PASS] b0_a2_pcie_link_calibration (Gen1-idle->Gen5=24, asymmetric Gen4=18, fallback, width cap)\n");
+    // 7. Windows NVML PCIe link capability normalization & burst calibration
+    {
+        using extensa::compat::resolve_pcie_link_from_nvml;
+        // RTX 4070 Ti SUPER Gen4 x16 idle at P8 (cur=Gen1) -> eff=Gen4 x16 (burst 24)
+        const auto r4070 = resolve_pcie_link_from_nvml(4u, 4u, 1u, 16u, 16u);
+        EXTENSA_ASSERT(r4070.endpoint_max_gen == 4 && r4070.upstream_max_gen == 4 && r4070.endpoint_cur_gen == 1);
+        EXTENSA_ASSERT(r4070.effective_gen == 4 && r4070.effective_width == 16);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(r4070.effective_gen, r4070.effective_width) == 24u);
+#endif
+        // Older NVML missing nvmlDeviceGetGpuMaxPcieLinkGeneration (gpu_max=0) -> still Gen4 x16 (burst 24)
+        const auto r_old = resolve_pcie_link_from_nvml(4u, 0u, 1u, 16u, 16u);
+        EXTENSA_ASSERT(r_old.endpoint_max_gen == 4 && r_old.upstream_max_gen == 4);
+        EXTENSA_ASSERT(r_old.effective_gen == 4 && r_old.effective_width == 16);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(r_old.effective_gen, r_old.effective_width) == 24u);
+#endif
+        // Gen5 GPU in Gen4 x8 motherboard slot (idle Gen1) -> capped at Gen4 x8 (burst 18)
+        const auto r_asym = resolve_pcie_link_from_nvml(4u, 5u, 1u, 8u, 8u);
+        EXTENSA_ASSERT(r_asym.endpoint_max_gen == 5 && r_asym.upstream_max_gen == 4);
+        EXTENSA_ASSERT(r_asym.effective_gen == 4 && r_asym.effective_width == 8);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(r_asym.effective_gen, r_asym.effective_width) == 18u);
+#endif
+        // Gen5 GPU in Gen5 x8 slot -> Gen5 x8 (burst 24)
+        const auto r_gen5 = resolve_pcie_link_from_nvml(5u, 5u, 1u, 8u, 8u);
+        EXTENSA_ASSERT(r_gen5.effective_gen == 5 && r_gen5.effective_width == 8);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(r_gen5.effective_gen, r_gen5.effective_width) == 24u);
+#endif
+        // Missing max gen -> fallback to current gen; missing cur width -> fallback to max width
+        const auto r_fb1 = resolve_pcie_link_from_nvml(0u, 0u, 3u, 8u, 0u);
+        EXTENSA_ASSERT(r_fb1.effective_gen == 3 && r_fb1.effective_width == 8);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(r_fb1.effective_gen, r_fb1.effective_width) == 12u);
+#endif
+        const auto r_fb2 = resolve_pcie_link_from_nvml(4u, 4u, 4u, 0u, 16u);
+        EXTENSA_ASSERT(r_fb2.effective_gen == 4 && r_fb2.effective_width == 16);
+        // Width clamped by max_width
+        const auto r_cap = resolve_pcie_link_from_nvml(4u, 4u, 4u, 16u, 8u);
+        EXTENSA_ASSERT(r_cap.effective_width == 8);
+        // Unavailable / out-of-range readings sanitized to 0 -> default burst 18
+        const auto r_zero = resolve_pcie_link_from_nvml(0u, 0u, 0u, 0u, 0u);
+        const auto r_bad = resolve_pcie_link_from_nvml(99u, 7u, 100u, 64u, 0u);
+        EXTENSA_ASSERT(r_zero.effective_gen == 0 && r_zero.effective_width == 0);
+        EXTENSA_ASSERT(r_bad.effective_gen == 0 && r_bad.effective_width == 0);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        EXTENSA_ASSERT(calibrate_pcie_base_burst(r_zero.effective_gen, r_zero.effective_width) == 18u);
+#endif
+    }
+
+    std::printf("[PASS] b0_a2_pcie_link_calibration (Gen1-idle->Gen5=24, asymmetric Gen4=18, NVML Win32, fallback, width cap)\n");
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     // Synchronous PCIe promotions are opt-in per engine, even without CUDA initialization.
     extensa::models::qwen4_moe::Qwen4Engine eng;

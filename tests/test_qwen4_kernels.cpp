@@ -5550,6 +5550,230 @@ void test_blackwell_graph_d3_d5_parity() {
         }
     }
 
+    // =========================================================================
+    // 7. Grouped NVFP4 f16_tc / tc_fallback / stream8 / scalar_fallback parity
+    //    vs exact FP32 CPU reference across Qwen4 dims and non-multiple edge dims.
+    // =========================================================================
+    {
+        struct Stream8OverrideGuard {
+            ~Stream8OverrideGuard() { ops::set_moe_stream8_override(-1); }
+        } s8_guard;
+
+        constexpr float kFp4Lut[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        auto decode_e4m3 = [](uint8_t b) -> float {
+            const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+            const uint32_t exp = (b >> 3) & 0xFu;
+            const uint32_t man = b & 0x7u;
+            if (exp == 0u) return sign * std::ldexp(static_cast<float>(man), -9);
+            if (exp == 15u && man == 7u) return 0.0f;
+            return sign * std::ldexp(1.0f + static_cast<float>(man) / 8.0f, static_cast<int>(exp) - 7);
+        };
+        auto align256 = [](uint64_t n) -> uint64_t { return (n + 255ull) & ~255ull; };
+
+        struct ShapeCase {
+            const char* name;
+            uint32_t hidden;
+            uint32_t inter;
+            uint32_t batch;
+        };
+        const ShapeCase cases[] = {
+            {"qwen4_2048x512", 2048u, 512u, 4u},
+            {"edge_192x64", 192u, 64u, 3u},
+            {"edge_320x192", 320u, 192u, 2u},
+            {"scalar_96x48", 96u, 48u, 2u},
+        };
+
+        double worst_rel_f16 = 0.0, worst_rel_tc = 0.0, worst_rel_s8 = 0.0;
+        for (const auto& sc : cases) {
+            const uint32_t H = sc.hidden;
+            const uint32_t I = sc.inter;
+            const uint32_t B = sc.batch;
+            constexpr uint32_t NUM_U = 3u;
+
+            const uint64_t g_data_off = 0ull;
+            const uint64_t g_scale_off = align256(static_cast<uint64_t>(I) * (H >> 1));
+            const uint64_t u_data_off = g_scale_off + align256(static_cast<uint64_t>(I) * (H >> 4));
+            const uint64_t u_scale_off = u_data_off + align256(static_cast<uint64_t>(I) * (H >> 1));
+            const uint64_t d_data_off = u_scale_off + align256(static_cast<uint64_t>(I) * (H >> 4));
+            const uint64_t d_scale_off = d_data_off + align256(static_cast<uint64_t>(H) * (I >> 1));
+            const uint64_t meta_off = d_scale_off + align256(static_cast<uint64_t>(H) * (I >> 4));
+            const uint64_t slot_bytes = meta_off + 256ull;
+
+            std::vector<uint8_t> h_slots(NUM_U * slot_bytes, 0u);
+            static constexpr uint8_t kScaleCodes[4] = {0x30u, 0x34u, 0x38u, 0x3Cu};  // 0.5, 0.75, 1.0, 1.5
+            for (uint32_t u = 0u; u < NUM_U; ++u) {
+                uint8_t* sl = h_slots.data() + static_cast<size_t>(u) * slot_bytes;
+                for (uint64_t i = 0u; i < static_cast<uint64_t>(I) * (H >> 1); ++i) {
+                    const uint32_t h1 = static_cast<uint32_t>(i * 2654435761u + u * 40503u + 17u);
+                    const uint32_t h2 = static_cast<uint32_t>(i * 2246822519u + u * 65537u + 31u);
+                    sl[g_data_off + i] = static_cast<uint8_t>((h1 >> 16) & 0xFFu);
+                    sl[u_data_off + i] = static_cast<uint8_t>((h2 >> 16) & 0xFFu);
+                }
+                for (uint64_t i = 0u; i < static_cast<uint64_t>(I) * (H >> 4); ++i) {
+                    sl[g_scale_off + i] = kScaleCodes[(i + u) & 3u];
+                    sl[u_scale_off + i] = kScaleCodes[(i + 2u * u + 1u) & 3u];
+                }
+                for (uint64_t i = 0u; i < static_cast<uint64_t>(H) * (I >> 1); ++i) {
+                    const uint32_t h3 = static_cast<uint32_t>(i * 3266489917u + u * 99991u + 53u);
+                    sl[d_data_off + i] = static_cast<uint8_t>((h3 >> 16) & 0xFFu);
+                }
+                for (uint64_t i = 0u; i < static_cast<uint64_t>(H) * (I >> 4); ++i) {
+                    sl[d_scale_off + i] = kScaleCodes[(i * 3u + u + 2u) & 3u];
+                }
+                models::qwen4_moe::ExpertMeta meta{};
+                meta.gate_weight_scale2 = 0.05f + 0.01f * static_cast<float>(u);
+                meta.up_weight_scale2 = 0.06f + 0.01f * static_cast<float>(u);
+                meta.down_weight_scale2 = 0.04f + 0.01f * static_cast<float>(u);
+                std::memcpy(sl + meta_off, &meta, sizeof(meta));
+            }
+
+            std::vector<float> h_x(B * H);
+            for (size_t i = 0; i < h_x.size(); ++i) {
+                h_x[i] = std::sin(static_cast<float>(i) * 0.371f + 0.25f) * 0.6f;
+            }
+
+            // Route every token to 2 experts across NUM_U=3 unique experts (non-uniform counts).
+            std::vector<uint32_t> h_uoff, h_ucnt, h_ptok;
+            std::vector<float> h_pw;
+            for (uint32_t u = 0u; u < NUM_U; ++u) {
+                h_uoff.push_back(static_cast<uint32_t>(h_ptok.size()));
+                uint32_t cnt = 0u;
+                for (uint32_t t = 0u; t < B; ++t) {
+                    if (((t + u) % NUM_U) != 2u) {
+                        h_ptok.push_back(t);
+                        h_pw.push_back(0.25f + 0.15f * static_cast<float>((t + u) & 3u));
+                        ++cnt;
+                    }
+                }
+                h_ucnt.push_back(cnt);
+            }
+            const uint32_t total_pairs = static_cast<uint32_t>(h_ptok.size());
+
+            // Exact FP32 CPU reference (independent of all GPU kernels).
+            std::vector<float> h_ref(B * H, 0.0f);
+            for (uint32_t u = 0u; u < NUM_U; ++u) {
+                const uint8_t* sl = h_slots.data() + static_cast<size_t>(u) * slot_bytes;
+                models::qwen4_moe::ExpertMeta meta{};
+                std::memcpy(&meta, sl + meta_off, sizeof(meta));
+                for (uint32_t pi = 0u; pi < h_ucnt[u]; ++pi) {
+                    const uint32_t p = h_uoff[u] + pi;
+                    const uint32_t tok = h_ptok[p];
+                    const float pw = h_pw[p];
+                    const float* xt = h_x.data() + static_cast<size_t>(tok) * H;
+                    std::vector<float> inter(I, 0.0f);
+                    for (uint32_t r = 0u; r < I; ++r) {
+                        double g_acc = 0.0, u_acc = 0.0;
+                        const uint8_t* gd = sl + g_data_off + static_cast<size_t>(r) * (H >> 1);
+                        const uint8_t* gs = sl + g_scale_off + static_cast<size_t>(r) * (H >> 4);
+                        const uint8_t* ud = sl + u_data_off + static_cast<size_t>(r) * (H >> 1);
+                        const uint8_t* us = sl + u_scale_off + static_cast<size_t>(r) * (H >> 4);
+                        for (uint32_t grp = 0u; grp < (H >> 4); ++grp) {
+                            double g_grp = 0.0, u_grp = 0.0;
+                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                const uint8_t gb = gd[grp * 8u + j];
+                                const uint8_t ub = ud[grp * 8u + j];
+                                const float x0 = xt[grp * 16u + j * 2u];
+                                const float x1 = xt[grp * 16u + j * 2u + 1u];
+                                g_grp += static_cast<double>(kFp4Lut[gb & 0xFu]) * x0 +
+                                         static_cast<double>(kFp4Lut[gb >> 4]) * x1;
+                                u_grp += static_cast<double>(kFp4Lut[ub & 0xFu]) * x0 +
+                                         static_cast<double>(kFp4Lut[ub >> 4]) * x1;
+                            }
+                            g_acc += g_grp * static_cast<double>(decode_e4m3(gs[grp]));
+                            u_acc += u_grp * static_cast<double>(decode_e4m3(us[grp]));
+                        }
+                        const float gv = static_cast<float>(g_acc) * meta.gate_weight_scale2;
+                        const float uv = static_cast<float>(u_acc) * meta.up_weight_scale2;
+                        inter[r] = (gv / (1.0f + std::exp(-gv))) * uv;
+                    }
+                    for (uint32_t r = 0u; r < H; ++r) {
+                        double d_acc = 0.0;
+                        const uint8_t* dd = sl + d_data_off + static_cast<size_t>(r) * (I >> 1);
+                        const uint8_t* ds = sl + d_scale_off + static_cast<size_t>(r) * (I >> 4);
+                        for (uint32_t grp = 0u; grp < (I >> 4); ++grp) {
+                            double d_grp = 0.0;
+                            for (uint32_t j = 0u; j < 8u; ++j) {
+                                const uint8_t db = dd[grp * 8u + j];
+                                d_grp += static_cast<double>(kFp4Lut[db & 0xFu]) * inter[grp * 16u + j * 2u] +
+                                         static_cast<double>(kFp4Lut[db >> 4]) * inter[grp * 16u + j * 2u + 1u];
+                            }
+                            d_acc += d_grp * static_cast<double>(decode_e4m3(ds[grp]));
+                        }
+                        h_ref[static_cast<size_t>(tok) * H + r] +=
+                            static_cast<float>(d_acc) * meta.down_weight_scale2 * pw;
+                    }
+                }
+            }
+
+            VramArena arena;
+            const uint64_t arena_bytes =
+                align256(h_slots.size()) + align256(B * H * 16ull) + align256(total_pairs * I * 8ull) + (1ull << 20);
+            EXTENSA_ASSERT_MSG(arena.init(arena_bytes, err), err.c_str());
+
+            auto* d_slots = static_cast<uint8_t*>(arena.alloc(h_slots.size(), 256));
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_slots, h_slots.data(), h_slots.size(), stream, err), err.c_str());
+            const uint8_t* h_ptrs[NUM_U];
+            for (uint32_t u = 0u; u < NUM_U; ++u) h_ptrs[u] = d_slots + static_cast<size_t>(u) * slot_bytes;
+            auto* d_uslots = static_cast<const uint8_t**>(arena.alloc(NUM_U * sizeof(const uint8_t*), 256));
+            auto* d_uoff = static_cast<uint32_t*>(arena.alloc(NUM_U * sizeof(uint32_t), 256));
+            auto* d_ucnt = static_cast<uint32_t*>(arena.alloc(NUM_U * sizeof(uint32_t), 256));
+            auto* d_ptok = static_cast<uint32_t*>(arena.alloc(total_pairs * sizeof(uint32_t), 256));
+            auto* d_pw = static_cast<float*>(arena.alloc(total_pairs * sizeof(float), 256));
+            auto* d_x = static_cast<float*>(arena.alloc(B * H * sizeof(float), 256));
+            auto* d_x_f16 = static_cast<uint16_t*>(arena.alloc(B * H * sizeof(uint16_t), 256));
+            auto* d_inter = static_cast<float*>(arena.alloc(total_pairs * I * sizeof(float), 256));
+            auto* d_out = static_cast<float*>(arena.alloc(B * H * sizeof(float), 256));
+
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_uslots, h_ptrs, sizeof(h_ptrs), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_uoff, h_uoff.data(), NUM_U * sizeof(uint32_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_ucnt, h_ucnt.data(), NUM_U * sizeof(uint32_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_ptok, h_ptok.data(), total_pairs * sizeof(uint32_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_pw, h_pw.data(), total_pairs * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_x, h_x.data(), B * H * sizeof(float), stream, err), err.c_str());
+
+            auto eval_path = [&](int s8_mode, uint16_t* xf16_ptr, const char* tag) -> double {
+                std::vector<float> h_poison(B * H, 123.45f);
+                EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_out, h_poison.data(), B * H * sizeof(float), stream, err), err.c_str());
+                ops::set_moe_stream8_override(s8_mode);
+                EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                    d_uslots, d_uoff, d_ucnt, NUM_U, d_ptok, d_pw,
+                    d_x, d_inter, d_out, B, H, I,
+                    g_data_off, g_scale_off, u_data_off, u_scale_off,
+                    d_data_off, d_scale_off, meta_off, stream, err,
+                    /*zero_out=*/true, xf16_ptr, /*x_f16_ready=*/false), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+                std::vector<float> h_gpu(B * H);
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_gpu.data(), d_out, B * H * sizeof(float), err), err.c_str());
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < h_gpu.size(); ++i) {
+                    const double diff = static_cast<double>(h_gpu[i]) - static_cast<double>(h_ref[i]);
+                    num += diff * diff;
+                    den += static_cast<double>(h_ref[i]) * static_cast<double>(h_ref[i]);
+                }
+                const double rel_l2 = std::sqrt(num / std::max(den, 1e-12));
+                if (rel_l2 >= 2e-3) {
+                    std::fprintf(stderr, "[FAIL] grouped_nvfp4_grid_and_stream8_parity %s/%s rel_l2=%.4e\n",
+                                 sc.name, tag, rel_l2);
+                }
+                EXTENSA_ASSERT_MSG(rel_l2 < 2e-3, "grouped NVFP4 path diverged from exact FP32 CPU ref");
+                return rel_l2;
+            };
+
+            // 1. Direct-FP16 TC path (launch_grouped_f16_tc when 64-aligned, scalar_fallback otherwise)
+            worst_rel_f16 = std::max(worst_rel_f16, eval_path(0, d_x_f16, "f16_tc"));
+            // 2. FP32 TC fallback path (launch_grouped_tc_fallback when 64-aligned, scalar_fallback otherwise)
+            worst_rel_tc = std::max(worst_rel_tc, eval_path(0, nullptr, "tc_fallback"));
+            // 3. Stream8 path (uses launch_grouped_stream8 on 128-aligned shapes, cleanly falls back otherwise)
+            worst_rel_s8 = std::max(worst_rel_s8, eval_path(1, d_x_f16, "stream8"));
+        }
+        ops::set_moe_stream8_override(-1);
+        std::printf("[PASS] grouped_nvfp4_grid_and_stream8_parity (qwen4+edge+scalar vs CPU FP32 ref: f16_tc=%.2e tc_fb=%.2e stream8=%.2e)\n",
+                    worst_rel_f16, worst_rel_tc, worst_rel_s8);
+    }
+
     cuda_stream_destroy(stream);
     extensa::test_prefill_moe::run_all_prefill_moe_tests();
 }
