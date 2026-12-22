@@ -479,14 +479,29 @@ def prepare_frozen_profile_copy(src_path: str) -> str:
     return tmp_path
 
 
+def resolve_sides(args: argparse.Namespace) -> Dict[str, Tuple[str, str]]:
+    """Per-side (drafter dir, extra CLI args): --dflash-a/-b override --dflash, --extra-args-a/-b
+    append to --extra-args. In --aa mode B is A, so B-side options are rejected."""
+    if args.aa and (args.dflash_b is not None or args.extra_args_b):
+        raise ValueError("--dflash-b/--extra-args-b contradict --aa (B runs the A tuple)")
+
+    def side(dflash: Optional[str], extra: str) -> Tuple[str, str]:
+        return (args.dflash if dflash is None else dflash, " ".join(x for x in (args.extra_args, extra) if x))
+
+    a = side(args.dflash_a, args.extra_args_a)
+    return {"A": a, "W": a, "B": a if args.aa else side(args.dflash_b, args.extra_args_b)}
+
+
 def build_command(
     bin_path: str,
     args: argparse.Namespace,
     frozen_profile_copy: Optional[str] = None,
+    side: Optional[Tuple[str, str]] = None,
 ) -> List[str]:
+    dflash, extra_args = side if side is not None else (args.dflash, args.extra_args)
     cmd = [bin_path, "generate", args.model]
-    if args.dflash:
-        cmd += ["--dflash", args.dflash]
+    if dflash:
+        cmd += ["--dflash", dflash]
     if args.prompt_ids_file:
         cmd += ["--prompt-ids-file", args.prompt_ids_file]
     elif args.prompt is not None:
@@ -511,8 +526,8 @@ def build_command(
         cmd += ["--expert-profile", frozen_profile_copy, "--prefix-cache-disk-mib", "0"]
     if not getattr(args, "no_profile", False):
         cmd.append("--profile")
-    if args.extra_args:
-        cmd += shlex.split(args.extra_args)
+    if extra_args:
+        cmd += shlex.split(extra_args)
     return cmd
 
 
@@ -546,7 +561,8 @@ def run_once(
     try:
         if getattr(args, "frozen_profile", ""):
             frozen_copy = prepare_frozen_profile_copy(args.frozen_profile)
-        cmd = build_command(bin_path, args, frozen_profile_copy=frozen_copy)
+        sides = getattr(args, "sides", None)
+        cmd = build_command(bin_path, args, frozen_profile_copy=frozen_copy, side=sides[label] if sides else None)
         t0 = time.monotonic()
         proc = subprocess.run(
             cmd,
@@ -1066,6 +1082,31 @@ def run_self_test() -> int:
         with open(orig_prof, "rb") as f:
             assert f.read() == b"FROZEN_PROFILE_BYTES_12345"
 
+    # 4b. Per-side drafter / extra args: recorded explicitly instead of hidden in wrapper scripts
+    ns_side = argparse.Namespace(**vars(ns_prof))
+    for k, v in dict(aa=False, dflash="D", dflash_a=None, dflash_b="D2", extra_args="--kv-mode int8",
+                     extra_args_a="", extra_args_b="--lora 'my adapter'").items():
+        setattr(ns_side, k, v)
+    sides = resolve_sides(ns_side)
+    assert sides["A"] == sides["W"] == ("D", "--kv-mode int8")
+    assert sides["B"] == ("D2", "--kv-mode int8 --lora 'my adapter'")
+    cmd_b = build_command("./extensa", ns_side, side=sides["B"])
+    assert cmd_b[cmd_b.index("--dflash") + 1] == "D2" and cmd_b[-2:] == ["--lora", "my adapter"]
+    cmd_a = build_command("./extensa", ns_side, side=sides["A"])
+    assert cmd_a[cmd_a.index("--dflash") + 1] == "D" and "--lora" not in cmd_a
+    ns_side.dflash_a = ""  # explicit empty disables the drafter on A only
+    assert resolve_sides(ns_side)["A"][0] == "" and "--dflash" not in build_command("./extensa", ns_side,
+                                                                                      side=resolve_sides(ns_side)["A"])
+    ns_side.aa = True
+    try:
+        resolve_sides(ns_side)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("--aa with B-side options accepted")
+    ns_side.dflash_b, ns_side.extra_args_b = None, ""
+    assert resolve_sides(ns_side)["B"] == resolve_sides(ns_side)["A"]
+
     # 5. GPU query & telemetry CSV parsing
     assert parse_gpu_query_line("47.78, 2") == (48, 2)
     assert parse_gpu_query_line("52, 512") == (52, 512)
@@ -1094,7 +1135,7 @@ def run_self_test() -> int:
 
     print(
         "[PASS] bench_ab.py self-test (parser, wall/joins telemetry, --no-profile, "
-        "--frozen-profile cleanup, ratio-of-sums, decode_round_ms kill-line, nvidia-smi telemetry, suite manifest)"
+        "--frozen-profile cleanup, per-side drafter/extra args, ratio-of-sums, decode_round_ms kill-line, nvidia-smi telemetry, suite manifest)"
     )
     return 0
 
@@ -1107,7 +1148,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--bin-b", help="Candidate extensa binary path (omitted in --aa mode)")
     ap.add_argument("--aa", action="store_true", help="Run A/A noise-floor measurement using --bin-a")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Model directory path")
-    ap.add_argument("--dflash", default="", help="Optional DFlash2 drafter directory")
+    ap.add_argument("--dflash", default="", help="Optional DFlash2 drafter directory (both sides)")
+    ap.add_argument("--dflash-a", default=None, help="Drafter directory for A only (overrides --dflash; '' = none)")
+    ap.add_argument("--dflash-b", default=None, help="Drafter directory for B only (overrides --dflash; '' = none)")
     ap.add_argument("--prompt-file", default="", help="Prompt file path")
     ap.add_argument("--prompt-ids-file", default="", help="Optional pre-tokenized IDs file")
     ap.add_argument("--prompt", default=None, help="Optional inline prompt text")
@@ -1166,6 +1209,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--env-a", action="append", default=[], help="Extra KEY=VAL env for A (repeatable)")
     ap.add_argument("--env-b", action="append", default=[], help="Extra KEY=VAL env for B (repeatable)")
     ap.add_argument("--extra-args", default="", help="Extra CLI args forwarded to both binaries")
+    ap.add_argument("--extra-args-a", default="", help="Extra CLI args for A only, after --extra-args")
+    ap.add_argument("--extra-args-b", default="", help="Extra CLI args for B only, after --extra-args (e.g. '--lora DIR')")
     ap.add_argument("--json-out", default="", help="Optional path to write full JSON results")
     ap.add_argument("--self-test", action="store_true", help="Run built-in non-GPU parser/math self-test and exit")
     args = ap.parse_args(argv)
@@ -1182,6 +1227,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error("--pairs must be >= 1")
     if args.frozen_profile and not os.path.isfile(args.frozen_profile):
         ap.error(f"--frozen-profile not found: {args.frozen_profile}")
+    try:
+        args.sides = resolve_sides(args)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     env_a = parse_env_overrides(args.env_a)
     env_b = env_a if args.aa else parse_env_overrides(args.env_b)
@@ -1231,6 +1280,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             "bin_b": bin_b,
             "model": args.model,
             "dflash": args.dflash,
+            "extra_args": args.extra_args,
+            "dflash_a": args.sides["A"][0],
+            "dflash_b": args.sides["B"][0],
+            "extra_args_a": args.sides["A"][1],
+            "extra_args_b": args.sides["B"][1],
+            "prompt_ids_file": args.prompt_ids_file,
+            "seed": args.seed,
             "prompt_file": args.prompt_file,
             "kv_mode": args.kv_mode,
             "ctx": args.ctx,
