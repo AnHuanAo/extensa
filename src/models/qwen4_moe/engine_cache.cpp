@@ -1,4 +1,5 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "../../core/radix_prefix_cache.hpp"
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
@@ -265,7 +266,14 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
         }
     }
 
-    // 2. Persist ONLY leaf (deepest, non-superseded) RAM checkpoints >= min_persist_tokens not already on disk!
+    // A replay without generated reasoning can only reuse the pre-decode boundary.
+    // Save it before leaves so the prompt wins when the disk budget fits just one.
+    bool prompt_saved = false;
+    std::string prompt_err;
+    const bool prompt_ok = flush_disk_prompt(radix_cache_, disk_cache_, prompt_err, prompt_saved);
+    if (prompt_saved) ++flushed;
+
+    // Persist the remaining non-superseded leaves.
     uint32_t leaf_flushed = 0u;
     std::string ferr;
     const bool ok = flush_radix_leaves_to_disk(radix_cache_, disk_cache_, ferr, &leaf_flushed,
@@ -285,13 +293,13 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
     if (flushed > 0u) {
         const auto rc = radix_cache_stats();
         std::fprintf(stderr,
-                     "[extensa] prefix-cache: flushed %u leaf checkpoint(s) to disk (%.1f / %.0f MiB used)\n",
+                     "[extensa] prefix-cache: flushed %u checkpoint(s) to disk (%.1f / %.0f MiB used)\n",
                      flushed,
                      static_cast<double>(rc.disk_bytes) / (1024.0 * 1024.0),
                      static_cast<double>(rc.disk_budget_bytes) / (1024.0 * 1024.0));
     }
-    if (!ok) {
-        err = ferr;
+    if (!prompt_ok || !ok) {
+        err = prompt_ok ? ferr : prompt_err;
         return false;
     }
     return true;
@@ -318,6 +326,9 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
 
     const uint32_t n_pages = (static_cast<uint32_t>(pos_) + KV::kPageTokens - 1u) / KV::kPageTokens;
     if (n_pages > allocated_kv_pages_) return true;
+
+    const bool prompt = role == RadixPrefixCache::Role::Prompt;
+    if (prompt) track_disk_prompt(disk_cache_, history_tokens_);
 
     auto make_ram_evict_cb = [&](const std::vector<int32_t>* pending_toks) {
         return [this, pending_toks](const PrefixCheckpoint& evicted, bool is_leaf) {
@@ -369,7 +380,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     const bool fits_ram =
         (new_bytes <= ram_cap) &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
-    if (!fits_ram) {
+    auto stream_live = [&]() -> bool {
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
         // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
@@ -382,7 +393,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
                 has_stream_saved_
                     ? std::chrono::duration_cast<std::chrono::seconds>(now - last_stream_save_time_).count()
                     : 0;
-            if (should_throttle_streaming_disk_save(disk_cache_.write_mode(), force_streaming_flush, has_stream_saved_,
+            if (!prompt && should_throttle_streaming_disk_save(disk_cache_.write_mode(), force_streaming_flush, has_stream_saved_,
                                                     static_cast<uint32_t>(history_tokens_.size()),
                                                     last_stream_save_tokens_, elapsed_sec, kLazyStreamMinNewTokens,
                                                     kLazyStreamMinIntervalSec)) {
@@ -438,7 +449,8 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
             }
         }
         return true;
-    }
+    };
+    if (!fits_ram) return stream_live();
 
     auto cp = std::make_unique<PrefixCheckpoint>();
     cp->tokens = history_tokens_;
@@ -453,6 +465,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         cp->kv_page_data[p] = parent_cp->kv_page_data[p];  // ZERO copy, ZERO extra RAM!
     }
     if (!radix_cache_.reserve(*cp, new_bytes, role, kMaxCheckpoints, ram_cap, make_ram_evict_cb(&history_tokens_))) {
+        if (prompt) return stream_live();
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: insufficient RAM for protected checkpoint at %d\n", pos_);
         return true;
@@ -733,6 +746,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         round_decode_misses_ = 0;
         decode_miss_ema_ = 0.25f;
 
+        if (full_prompt && history_tokens_ == prompt) track_disk_prompt(disk_cache_, prompt);
         out_restored_tokens = static_cast<uint32_t>(history_tokens_.size());
         const double restore_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -770,6 +784,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         return false;
     }
 
+    if (full_prompt && disk_cp->tokens == prompt) track_disk_prompt(disk_cache_, prompt);
     out_restored_tokens = static_cast<uint32_t>(disk_cp->tokens.size());
     const double restore_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

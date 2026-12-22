@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include "../src/core/radix_prefix_cache.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -632,6 +633,143 @@ void test_phase6_disk_prefix_cache() {
         avail = 64ull << 30;  // 64 GiB simulated free space
         return true;
     };
+
+    // A9: replay after sleep can omit generated reasoning. P is then the
+    // deepest reusable boundary, even though P+G is a valid checkpoint.
+    {
+        DiskPrefixCacheOptions opts;
+        opts.disk_budget_bytes = 16ull << 20;
+        opts.min_persist_tokens = 2048;
+        DiskPrefixCacheContext ctx;
+        ctx.model_fingerprint = 0xa9;
+        ctx.state_bytes = 4096;
+        ctx.kv_page_bytes = 8192;
+        ctx.dflash_ring_bytes = 1024;
+        DiskPrefixCache disk;
+        auto open_cache = [&](const char* name) {
+            disk.close();
+            opts.dir = (root / name).string();
+            EXTENSA_ASSERT_MSG(disk.open(opts, ctx, err, abundant_space), err.c_str());
+        };
+        std::vector<int32_t> prompt(37000);
+        std::iota(prompt.begin(), prompt.end(), 1);
+        auto generated = prompt;
+        generated.insert(generated.end(), {101, 102, 103});
+        auto stripped = prompt;
+        stripped.push_back(999);
+        auto preserved = generated;
+        preserved.push_back(999);
+        auto other = prompt;
+        other.back() = 0;
+        auto checkpoint = [&](const std::vector<int32_t>& tokens) {
+            return make_cp(tokens, tokens.back(), tokens[tokens.size() - 2], 17, 18,
+                           static_cast<uint32_t>((tokens.size() + 1023) / 1024), 8192, 19);
+        };
+        bool saved = false;
+        uint32_t flushed = 0;
+        uint64_t prompt_bytes = 0;
+        for (bool existing_child : {false, true}) {
+            const char* name = existing_child ? "a9-existing" : "a9-lazy";
+            open_cache(name);
+            RadixPrefixCache ram;
+            // Deliberately leave P unpinned, like a checkpoint above the RAM retention floor.
+            const auto* p = ram.insert(checkpoint(prompt));
+            track_disk_prompt(disk, prompt);
+            track_disk_prompt(disk, {1, 2});  // ineligible replacement
+            const auto* pg = ram.insert(checkpoint(generated));
+            if (existing_child) {
+                EXTENSA_ASSERT_MSG(disk.save(*pg, err, &saved), err.c_str());
+                EXTENSA_ASSERT(saved);
+            }
+            EXTENSA_ASSERT_MSG(flush_disk_prompt(ram, disk, err, saved), err.c_str());
+            EXTENSA_ASSERT(saved);
+            if (!existing_child) prompt_bytes = disk.total_disk_bytes();
+            EXTENSA_ASSERT_MSG(flush_radix_leaves_to_disk(ram, disk, err, &flushed), err.c_str());
+            EXTENSA_ASSERT(flushed == (existing_child ? 0u : 1u));
+            EXTENSA_ASSERT_MSG(flush_disk_prompt(ram, disk, err, saved), err.c_str());
+            EXTENSA_ASSERT(!saved && disk.saves_count() == 2);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+            models::qwen4_moe::PrefixLogitCache logits;
+            const std::vector<float> boundary{1.25f, -2.0f, 3.75f};
+            EXTENSA_ASSERT_MSG(logits.save_to_disk(opts.dir, ctx.model_fingerprint, prompt,
+                                                   boundary.data(), boundary.size(), err), err.c_str());
+#endif
+            open_cache(name);
+            std::unique_ptr<PrefixCheckpoint> restored;
+            EXTENSA_ASSERT_MSG(disk.load_longest_prefix(stripped, false, restored, err), err.c_str());
+            EXTENSA_ASSERT(restored->tokens == prompt && restored->pos == 37000);
+            EXTENSA_ASSERT(restored->state_bytes == p->state_bytes);
+            EXTENSA_ASSERT(*restored->kv_page_data.back() == *p->kv_page_data.back());
+            EXTENSA_ASSERT_MSG(disk.load_longest_prefix(preserved, false, restored, err), err.c_str());
+            EXTENSA_ASSERT(restored->tokens == generated);
+            EXTENSA_ASSERT_MSG(disk.load_longest_prefix(prompt, true, restored, err), err.c_str());
+            EXTENSA_ASSERT(restored->tokens == prompt);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+            std::vector<float> retry;
+            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry));
+            EXTENSA_ASSERT(retry == boundary);
+            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, other, boundary.size(), retry));
+#endif
+            // Equal length does not imply identity. Rotation releases the old prompt.
+            track_disk_prompt(disk, prompt);
+            EXTENSA_ASSERT(disk.prune_superseded_ancestors(generated) == 0);
+            track_disk_prompt(disk, other);
+            EXTENSA_ASSERT(disk.prune_superseded_ancestors(generated) == 1);
+        }
+
+        open_cache("a9-eviction");
+        auto p = checkpoint(prompt);
+        auto pg = checkpoint(generated);
+        track_disk_prompt(disk, prompt);
+        EXTENSA_ASSERT_MSG(persist_evicted_ram_leaf(*p, false, &generated, disk, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved);
+        EXTENSA_ASSERT_MSG(persist_evicted_ram_leaf(*pg, true, nullptr, disk, err, &saved), err.c_str());
+        EXTENSA_ASSERT(saved && disk.touch_if_present(prompt));
+        EXTENSA_ASSERT_MSG(disk.save(*checkpoint(stripped), err, &saved), err.c_str());
+        track_disk_prompt(disk, other);
+        EXTENSA_ASSERT(disk.prune_superseded_ancestors(generated) == 0);  // shared root
+
+        open_cache("a9-stream");
+        track_disk_prompt(disk, prompt);
+        auto stream = [&](const PrefixCheckpoint& cp) {
+            DiskCheckpointMeta meta;
+            meta.tokens = &cp.tokens;
+            meta.pos = cp.pos;
+            meta.prev_tok1 = cp.prev_tok1;
+            meta.prev_tok2 = cp.prev_tok2;
+            meta.state_bytes = &cp.state_bytes;
+            meta.dflash_ring_bytes = &cp.dflash_ring_bytes;
+            meta.kv_pages = cp.kv_pages;
+            meta.kv_page_bytes = ctx.kv_page_bytes;
+            EXTENSA_ASSERT_MSG(disk.save_streaming(meta, [&](uint32_t page, uint8_t* dst, uint64_t n, std::string&) {
+                std::memcpy(dst, cp.kv_page_data[page]->data(), static_cast<size_t>(n));
+                return true;
+            }, err, &saved), err.c_str());
+            EXTENSA_ASSERT(saved);
+            EXTENSA_ASSERT(disk.prune_superseded_ancestors(cp.tokens) == 0);
+        };
+        stream(*p);
+        stream(*pg);
+        open_cache("a9-stream");
+        EXTENSA_ASSERT(disk.find_longest_prefix_len(stripped) == prompt.size());
+
+        RadixPrefixCache ram;
+        ram.insert(checkpoint(prompt));
+        opts.disk_budget_bytes = prompt_bytes + 128;
+        open_cache("a9-budget");
+        track_disk_prompt(disk, prompt);
+        EXTENSA_ASSERT_MSG(flush_disk_prompt(ram, disk, err, saved), err.c_str());
+        EXTENSA_ASSERT(saved);
+        EXTENSA_ASSERT_MSG(disk.save(*pg, err, &saved), err.c_str());
+        EXTENSA_ASSERT(!saved && disk.touch_if_present(prompt));
+        EXTENSA_ASSERT(disk.total_disk_bytes() <= opts.disk_budget_bytes);
+        opts.disk_budget_bytes = prompt_bytes - 1;
+        open_cache("a9-oversize");
+        track_disk_prompt(disk, prompt);
+        EXTENSA_ASSERT_MSG(flush_disk_prompt(ram, disk, err, saved), err.c_str());
+        EXTENSA_ASSERT(!saved && disk.total_disk_bytes() == 0);
+        std::printf("[PASS] A9 idle-sleep prompt persistence\n");
+    }
 
     // 3. Round-trip save/restore across simulated --idle-sleep / restart + min-token threshold + mismatch/corruption rejection
     {

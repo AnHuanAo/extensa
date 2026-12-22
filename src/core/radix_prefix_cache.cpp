@@ -1,4 +1,4 @@
-#include "extensa/core/radix_prefix_cache.hpp"
+#include "radix_prefix_cache.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <unordered_set>
 
 #ifndef _WIN32
@@ -748,7 +749,45 @@ uint64_t compute_model_fingerprint(const std::string& arch,
     return fh.finish();
 }
 
+namespace {
+
+// Only cache owners mutate their tracking entry. Independent cache instances
+// may run concurrently, so release the registry lock before any filesystem I/O.
+using PromptTokens = std::shared_ptr<const std::vector<int32_t>>;
+std::mutex prompt_mutex;
+std::unordered_map<const DiskPrefixCache*, PromptTokens> disk_prompts;
+
+PromptTokens tracked_prompt(const DiskPrefixCache& disk) {
+    std::lock_guard lock(prompt_mutex);
+    auto it = disk_prompts.find(&disk);
+    return it == disk_prompts.end() ? nullptr : it->second;
+}
+
+}  // namespace
+
+void track_disk_prompt(DiskPrefixCache& disk, const std::vector<int32_t>& tokens) {
+    if (!disk.enabled() || tokens.empty() || tokens.size() < disk.min_persist_tokens()) return;
+    auto prompt = std::make_shared<const std::vector<int32_t>>(tokens);
+    std::lock_guard lock(prompt_mutex);
+    disk_prompts[&disk] = std::move(prompt);
+}
+
+bool flush_disk_prompt(RadixPrefixCache& ram, DiskPrefixCache& disk, std::string& err, bool& saved) {
+    saved = false;
+    auto tokens = tracked_prompt(disk);
+    if (!tokens) return true;
+    const auto* cp = ram.find_exact(*tokens);
+    if (!cp || disk.touch_if_present(*tokens)) return true;
+    if (!disk.save(*cp, err, &saved)) return false;
+    if (saved) disk.prune_superseded_ancestors(*tokens);
+    return true;
+}
+
 void DiskPrefixCache::close() {
+    {
+        std::lock_guard lock(prompt_mutex);
+        disk_prompts.erase(this);
+    }
 #ifdef _WIN32
     if (lock_handle_ != nullptr) {
         ::CloseHandle(static_cast<HANDLE>(lock_handle_));
@@ -949,10 +988,12 @@ void DiskPrefixCache::remove_entry_at(size_t idx, bool unlink_file) {
 }
 
 bool DiskPrefixCache::evict_one_lru(const std::string& exclude_path) {
+    const auto prompt = tracked_prompt(*this);
     size_t victim_idx = entries_.size();
     uint64_t best_seq = std::numeric_limits<uint64_t>::max();
     for (size_t i = 0; i < entries_.size(); ++i) {
         if (!exclude_path.empty() && entries_[i].path == exclude_path) continue;
+        if (prompt && entries_[i].matches_ctx && entries_[i].tokens == *prompt) continue;
         if (entries_[i].lru_seq < best_seq) {
             best_seq = entries_[i].lru_seq;
             victim_idx = i;
@@ -1325,10 +1366,11 @@ bool DiskPrefixCache::has_exact_or_longer_descendant(const std::vector<int32_t>&
 
 size_t DiskPrefixCache::prune_superseded_ancestors(const std::vector<int32_t>& leaf_tokens) {
     if (!enabled_ || leaf_tokens.empty()) return 0u;
+    const auto prompt = tracked_prompt(*this);
     size_t pruned = 0u;
     for (size_t i = 0; i < entries_.size();) {
         const auto& cand = entries_[i];
-        if (!cand.matches_ctx || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
+        if (!cand.matches_ctx || (prompt && cand.tokens == *prompt) || !is_strict_token_prefix(cand.tokens, leaf_tokens)) {
             ++i;
             continue;
         }
@@ -2858,13 +2900,14 @@ bool persist_evicted_ram_leaf(const PrefixCheckpoint& evicted,
                               std::string& err,
                               bool* out_saved) {
     if (out_saved) *out_saved = false;
-    if (!is_leaf || !disk.enabled()) return true;
+    if (!disk.enabled()) return true;
     if (evicted.tokens.size() < disk.min_persist_tokens()) return true;
-    if (pending_tokens != nullptr && is_strict_token_prefix(evicted.tokens, *pending_tokens)) {
-        return true;  // Superseded by the checkpoint currently being inserted into RAM
-    }
-    if (disk.has_exact_or_longer_descendant(evicted.tokens)) {
-        return true;  // Already persisted or superseded by a longer child on disk
+    const auto prompt = tracked_prompt(disk);
+    if (prompt && *prompt == evicted.tokens) {
+        if (disk.touch_if_present(evicted.tokens)) return true;
+    } else {
+        if (!is_leaf || (pending_tokens && is_strict_token_prefix(evicted.tokens, *pending_tokens))) return true;
+        if (disk.has_exact_or_longer_descendant(evicted.tokens)) return true;
     }
     bool saved = false;
     if (!disk.save(evicted, err, &saved)) {

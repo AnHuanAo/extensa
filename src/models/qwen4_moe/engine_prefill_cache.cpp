@@ -5,6 +5,7 @@
 // Targets: host orchestration (text & multimodal prefill; NPU vision gated by ENABLE_EXPERIMENTAL_NPU_VISION).
 
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "../../core/radix_prefix_cache.hpp"
 #include "extensa/models/qwen4_moe/vision_npu.hpp"
 
 #include <future>
@@ -317,6 +318,7 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             }
             if (cached_logits != nullptr && cached_logits->size() == Qwen4A3BShape::kVocabSize) {
                 if (!restore_checkpoint_entry(*exact_cp, err)) return false;
+                track_disk_prompt(disk_cache_, prompt_ids);
                 radix_cache_.protect(Role::Prompt, exact_cp);
                 if (!upload_cached_logits(cached_logits->data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
