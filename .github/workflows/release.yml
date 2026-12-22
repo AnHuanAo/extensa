@@ -1,0 +1,107 @@
+name: Linux release
+
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: '89'
+            cuda: '12.8.0'
+          - arch: '120a'
+            cuda: '13.1.0'
+    env:
+      PACKAGE: extensa-linux-x86_64-sm_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build liburing-dev libpcre2-dev
+
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ matrix.cuda }}
+          method: 'network'
+          sub-packages: '["nvcc", "cudart-dev", "cccl"]'
+          non-cuda-sub-packages: '["libcublas-dev"]'
+          log-file-suffix: '${{ matrix.arch }}.txt'
+
+      - name: Build and smoke test without a GPU
+        run: |
+          python3 configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=${{ matrix.arch }} --portable --cxx=g++
+          ninja
+          ./build/extensa --help
+          ./build/extensa-test --cpu-only
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir "$PACKAGE"
+          install -m 755 build/extensa "$PACKAGE/extensa"
+          install -m 644 LICENSE "$PACKAGE/LICENSE"
+          cat > "$PACKAGE/README-RELEASE.txt" <<EOF
+          Extensa $GITHUB_REF_NAME for Linux x86_64, sm_${{ matrix.arch }}
+          Requires AVX2/FMA/F16C, a compatible NVIDIA driver, CUDA ${{ matrix.cuda }}
+          runtime and cuBLAS, liburing and PCRE2 (built on Ubuntu 24.04).
+
+          Download and verify from a fresh directory, or skip to hf if unpacked.
+          set -e
+          pkg=$PACKAGE
+          base=https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME
+          EOF
+          cat >> "$PACKAGE/README-RELEASE.txt" <<'EOF'
+          curl -fLO "$base/$pkg.tar.gz"
+          curl -fLO "$base/$pkg.tar.gz.sha256"
+          sha256sum -c "$pkg.tar.gz.sha256"
+          tar -xzf "$pkg.tar.gz"
+          cd "$pkg"
+          hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./model
+          # Replace the adapter path or omit --lora and its argument.
+          ./extensa serve ./model --lora /path/to/adapter
+
+          # In a second terminal in the unpacked directory, preview Pi setup.
+          ./extensa setup pi
+          EOF
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$PACKAGE" |
+            gzip -n > "$PACKAGE.tar.gz"
+          sha256sum "$PACKAGE.tar.gz" > "$PACKAGE.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ env.PACKAGE }}.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: extensa-linux-x86_64-sm_*
+          merge-multiple: true
+
+      - name: Verify and publish both builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c extensa-linux-x86_64-sm_{89,120a}.tar.gz.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --notes 'Linux x86_64 (Ubuntu 24.04). Both builds require AVX2/FMA/F16C, liburing, PCRE2 and a compatible NVIDIA driver. Choose sm_89 for Ada (CUDA 12.8 runtime and cuBLAS) or sm_120a for consumer Blackwell (CUDA 13.1 runtime and cuBLAS). Verify with sha256sum -c and see README-RELEASE.txt inside the archive.' \
+            *.tar.gz *.tar.gz.sha256
