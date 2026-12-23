@@ -57,10 +57,17 @@ std::vector<uint32_t> compact_prefill_ckpt_bounds(uint32_t start_off,
 
 namespace {
 
-std::string logit_sidecar_path(const std::string& dir, uint64_t token_hash, size_t token_len) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "logits_%016llx_%zu.exlg",
-                  static_cast<unsigned long long>(token_hash), token_len);
+std::string logit_sidecar_path(const std::string& dir,
+                               uint64_t fingerprint,
+                               uint32_t kv_mode,
+                               uint64_t token_hash,
+                               size_t token_len) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                  static_cast<unsigned long long>(fingerprint),
+                  static_cast<unsigned int>(kv_mode),
+                  static_cast<unsigned long long>(token_hash),
+                  token_len);
     if (dir.empty()) return std::string(buf);
     const char last = dir.back();
     if (last == '/' || last == '\\') return dir + buf;
@@ -135,13 +142,16 @@ bool PrefixLogitCache::save_to_disk(const std::string& dir,
                                     const std::vector<int32_t>& tokens,
                                     const float* logits,
                                     size_t vocab_size,
-                                    std::string& err) const {
+                                    std::string& err,
+                                    uint32_t kv_mode) const {
     if (dir.empty() || tokens.empty() || logits == nullptr || vocab_size == 0u) return true;
     const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
-    const std::string final_path = logit_sidecar_path(dir, h, tokens.size());
+    const std::string final_path = logit_sidecar_path(dir, fingerprint, kv_mode, h, tokens.size());
     const std::string tmp_path = final_path + ".tmp";
 
     FastHash64 csum(0x517cc1b727220a95ull);
+    csum.update_pod(fingerprint);
+    csum.update_pod(kv_mode);
     csum.update(tokens.data(), tokens.size() * sizeof(int32_t));
     csum.update(logits, vocab_size * sizeof(float));
     const uint64_t checksum = csum.finish();
@@ -151,11 +161,12 @@ bool PrefixLogitCache::save_to_disk(const std::string& dir,
         err = "failed to open logit sidecar for write: " + tmp_path;
         return false;
     }
-    const char magic[8] = {'E', 'X', 'L', 'G', '0', '0', '0', '1'};
+    const char magic[8] = {'E', 'X', 'L', 'G', '0', '0', '0', '2'};
     const uint32_t tok_cnt = static_cast<uint32_t>(tokens.size());
     const uint32_t voc_cnt = static_cast<uint32_t>(vocab_size);
     ofs.write(magic, 8);
     ofs.write(reinterpret_cast<const char*>(&fingerprint), sizeof(fingerprint));
+    ofs.write(reinterpret_cast<const char*>(&kv_mode), sizeof(kv_mode));
     ofs.write(reinterpret_cast<const char*>(&h), sizeof(h));
     ofs.write(reinterpret_cast<const char*>(&tok_cnt), sizeof(tok_cnt));
     ofs.write(reinterpret_cast<const char*>(&voc_cnt), sizeof(voc_cnt));
@@ -182,25 +193,27 @@ bool PrefixLogitCache::load_from_disk(const std::string& dir,
                                       uint64_t fingerprint,
                                       const std::vector<int32_t>& tokens,
                                       size_t expected_vocab,
-                                      std::vector<float>& out_logits) const {
+                                      std::vector<float>& out_logits,
+                                      uint32_t kv_mode) const {
     out_logits.clear();
     if (dir.empty() || tokens.empty() || expected_vocab == 0u) return false;
     const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
-    const std::string path = logit_sidecar_path(dir, h, tokens.size());
+    const std::string path = logit_sidecar_path(dir, fingerprint, kv_mode, h, tokens.size());
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) return false;
 
     char magic[8]{};
     uint64_t file_fp = 0u, file_h = 0u, file_csum = 0u;
-    uint32_t tok_cnt = 0u, voc_cnt = 0u;
+    uint32_t file_kv_mode = 0u, tok_cnt = 0u, voc_cnt = 0u;
     ifs.read(magic, 8);
     ifs.read(reinterpret_cast<char*>(&file_fp), sizeof(file_fp));
+    ifs.read(reinterpret_cast<char*>(&file_kv_mode), sizeof(file_kv_mode));
     ifs.read(reinterpret_cast<char*>(&file_h), sizeof(file_h));
     ifs.read(reinterpret_cast<char*>(&tok_cnt), sizeof(tok_cnt));
     ifs.read(reinterpret_cast<char*>(&voc_cnt), sizeof(voc_cnt));
     ifs.read(reinterpret_cast<char*>(&file_csum), sizeof(file_csum));
-    if (!ifs || std::memcmp(magic, "EXLG0001", 8) != 0 || file_fp != fingerprint || file_h != h ||
-        tok_cnt != tokens.size() || voc_cnt != expected_vocab) {
+    if (!ifs || std::memcmp(magic, "EXLG0002", 8) != 0 || file_fp != fingerprint || file_kv_mode != kv_mode ||
+        file_h != h || tok_cnt != tokens.size() || voc_cnt != expected_vocab) {
         return false;
     }
     std::vector<int32_t> file_toks(tok_cnt);
@@ -216,6 +229,8 @@ bool PrefixLogitCache::load_from_disk(const std::string& dir,
         return false;
     }
     FastHash64 csum(0x517cc1b727220a95ull);
+    csum.update_pod(file_fp);
+    csum.update_pod(file_kv_mode);
     csum.update(file_toks.data(), file_toks.size() * sizeof(int32_t));
     csum.update(out_logits.data(), out_logits.size() * sizeof(float));
     if (csum.finish() != file_csum) {
@@ -231,6 +246,7 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     disk_cache_.close();
     disk_cache_dir_.clear();
     disk_cache_fingerprint_ = 0ull;
+    disk_cache_kv_mode_ = 0u;
     has_stream_saved_ = false;
     last_stream_save_tokens_ = 0u;
     if (!opts.enabled()) return true;
@@ -245,6 +261,7 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     if (!disk_cache_.open(opts, ctx, err)) return false;
     disk_cache_dir_ = opts.dir;
     disk_cache_fingerprint_ = model_fingerprint;
+    disk_cache_kv_mode_ = ctx.kv_mode;
     return true;
 }
 
@@ -297,7 +314,8 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
             if (le.tokens.size() >= disk_cache_.min_persist_tokens() && !le.logits.empty()) {
                 std::string lerr;
                 (void) prefix_logit_cache_.save_to_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                        le.tokens, le.logits.data(), le.logits.size(), lerr);
+                                                        le.tokens, le.logits.data(), le.logits.size(), lerr,
+                                                        disk_cache_kv_mode_);
             }
         }
     }

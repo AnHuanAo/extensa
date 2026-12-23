@@ -37,12 +37,12 @@ struct Qwen4Config {
 };
 
 struct DenseNvfp4Policy {
-    bool shared_nvfp4{false};  // EXTENSA_SHARED_NVFP4=1/0 (default 1 on sm_80+, auto 0 on <sm_80 / EXTENSA_DENSE_BF16=1)
+    bool shared_nvfp4{false};  // EXTENSA_SHARED_NVFP4=1/0 (default 0; opt-in on sm_70+, ignored on <sm_70 / EXTENSA_DENSE_BF16=1)
     // Reserved policy fields retained for layout compatibility.
     bool qsa_nvfp4{false};
     bool qsa_qo_nvfp4{false};
-    bool hc_nvfp4{false};
-    bool hc_up_nvfp4{false};
+    bool hc_nvfp4{false};      // EXTENSA_HC_NVFP4=1/0 (default 0; opt-in NVFP4 for both hc.down and hc.up)
+    bool hc_up_nvfp4{false};   // EXTENSA_HC_UP_NVFP4=1/0 (default 0; opt-in NVFP4 for hc.up)
 
     bool any() const { return shared_nvfp4 || qsa_nvfp4 || qsa_qo_nvfp4 || hc_nvfp4 || hc_up_nvfp4; }
 };
@@ -77,6 +77,21 @@ inline bool sc6_scales_enabled() {
 }
 
 DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf16);
+
+// Encodes the resolved dense weight packing policy into a stable bitmask for prefix/logit cache invalidation.
+inline uint32_t dense_packing_fingerprint_bits(const DeviceInfo& dev, bool dense_bf16) {
+    if (dense_bf16) return 1u;
+    const DenseNvfp4Policy pol = resolve_dense_nvfp4_policy(dev, /*dense_bf16=*/false);
+    const bool reclaim = vram_reclaim_enabled();
+    const bool reclaim_weights = reclaim && vram_reclaim_weights_enabled();
+    uint32_t bits = 0u;
+    if (pol.shared_nvfp4) bits |= (1u << 1);
+    if (pol.hc_nvfp4)     bits |= (1u << 2);
+    if (pol.hc_up_nvfp4)  bits |= (1u << 3);
+    if (reclaim)          bits |= (1u << 4);
+    if (reclaim_weights)  bits |= (1u << 5);
+    return bits;
+}
 
 struct MemoryPlan {
     uint64_t dense_vram_bytes{0};

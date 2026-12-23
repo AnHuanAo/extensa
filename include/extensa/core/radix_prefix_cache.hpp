@@ -500,13 +500,14 @@ bool resolve_prefix_cache_options(const std::string& cli_dir,
                                   DiskPrefixCacheOptions& out,
                                   std::string& err);
 
-// Computes a deterministic 64-bit fingerprint for a model checkpoint (+ optional LoRA, DFlash2, dense mode).
+// Computes a deterministic 64-bit fingerprint for a model checkpoint (+ optional LoRA, DFlash2, dense mode/policy).
 uint64_t compute_model_fingerprint(const std::string& arch,
                                    const std::string& model_dir,
                                    const std::string& lora_dir,
                                    float lora_scale,
                                    const std::string& dflash_dir,
-                                   bool dense_bf16);
+                                   bool dense_bf16,
+                                   uint32_t dense_policy_bits = 0u);
 
 // Lightweight metadata view for direct-to-disk streaming checkpoint saves (> 1.5 GiB without doubling RAM).
 struct DiskCheckpointMeta {

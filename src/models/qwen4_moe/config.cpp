@@ -85,17 +85,18 @@ DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf
     if (dense_bf16) return pol;
     // Keep sm_61 Pascal (and unknown cc_major == 0 synthetic plans without explicit Blackwell) safe on Q6/MXFP8/FP8.
     if (dev.cc_major > 0 && dev.cc_major < 7) return pol;
-    const bool default_shared_nvfp4 = (dev.cc_major >= 8);
     auto read_toggle = [](const char* env_name, bool def_val) -> bool {
         if (const char* v = std::getenv(env_name); v != nullptr && v[0] != '\0') {
             return std::atoi(v) != 0;
         }
         return def_val;
     };
-    pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", default_shared_nvfp4);
-    const bool default_hc_up_nvfp4 = default_shared_nvfp4 && vram_reclaim_enabled();
+    // Keep dense weights at >= 6-8 bits (Q6_32 / MXFP8 / FP8) by default so INT8 KV passes
+    // the v1.0.0 KLD <= 0.025 gate across dense and sparse positions (and INT4 KV passes the
+    // 3,321-row full-corpus mean). Opt-in NVFP4 dense packings remain available via env toggles.
+    pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", false);
     pol.hc_nvfp4 = read_toggle("EXTENSA_HC_NVFP4", false);
-    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", default_hc_up_nvfp4);
+    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", false);
     return pol;
 }
 
@@ -117,9 +118,9 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
 
     // Exact dense weight bytes:
     //   - GDN (30L), PLE & lm_head: ALWAYS Q6_32 (25/32 B/w = 0.78125 B/w; NEVER 4-bit!)
-    //   - shared_expert (40L): NVFP4 (9/16 B/w + row_scales, -55.78 MiB = +33 slots) on Blackwell when EXTENSA_SHARED_NVFP4=1,
-    //     else Block-32 MXFP8 (33/32 B/w = 1.03125 B/w).
-    //   - QSA uses Q6_32, HC uses Q6_32 down and FP8 or reclaimed Q6_256 up.
+    //   - shared_expert (40L): Block-32 MXFP8 (33/32 B/w = 1.03125 B/w) by default, or opt-in NVFP4
+    //     (9/16 B/w + row_scales, -55.78 MiB = +33 slots) when EXTENSA_SHARED_NVFP4=1.
+    //   - QSA uses Q6_32, HC uses Q6_32 down and FP8 (or opt-in NVFP4 / reclaimed Q6_256) up.
     const uint64_t q6_num = fp8_dense ? 25ull : 64ull;
     const uint64_t q6_den = 32ull;
     const uint64_t mxfp8_num = fp8_dense ? 33ull : 64ull;

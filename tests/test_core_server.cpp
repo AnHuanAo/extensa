@@ -591,10 +591,102 @@ void test_phase6_disk_prefix_cache() {
         const uint64_t fp_bf16 = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", true);
         const uint64_t fp_lora = compute_model_fingerprint("qwen4_moe", mdir.string(), (root / "lora").string(), 1.0f, "", false);
         const uint64_t fp_dflash = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, (root / "dflash").string(), false);
+        const uint64_t fp_pol_sh = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false, (1u << 1));
+        const uint64_t fp_pol_hcup = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false, (1u << 3));
+        const uint64_t fp_pol_both = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false, (1u << 1) | (1u << 3));
         EXTENSA_ASSERT(fp_base == fp_same);
         EXTENSA_ASSERT(fp_base != fp_bf16);
         EXTENSA_ASSERT(fp_base != fp_lora);
         EXTENSA_ASSERT(fp_base != fp_dflash);
+        EXTENSA_ASSERT(fp_base != fp_pol_sh);
+        EXTENSA_ASSERT(fp_base != fp_pol_hcup);
+        EXTENSA_ASSERT(fp_pol_sh != fp_pol_hcup);
+        EXTENSA_ASSERT(fp_pol_sh != fp_pol_both);
+        EXTENSA_ASSERT(fp_pol_hcup != fp_pol_both);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        {
+            auto set_env_var = [](const char* k, const char* v) {
+#ifdef _WIN32
+                _putenv_s(k, v ? v : "");
+#else
+                if (v) setenv(k, v, 1);
+                else unsetenv(k);
+#endif
+            };
+            auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+                const char* v = std::getenv(k);
+                return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
+            };
+            const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
+            const auto prev_hc = save_env("EXTENSA_HC_NVFP4");
+            const auto prev_hcup = save_env("EXTENSA_HC_UP_NVFP4");
+            const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
+            const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
+            set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
+            set_env_var("EXTENSA_HC_NVFP4", nullptr);
+            set_env_var("EXTENSA_HC_UP_NVFP4", nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM", nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
+
+            DeviceInfo d120{};
+            d120.cc_major = 12;
+            d120.cc_minor = 0;
+            DeviceInfo d61{};
+            d61.cc_major = 6;
+            d61.cc_minor = 1;
+
+            const auto pol_def = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(!pol_def.any());
+            const uint32_t b_def = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            const uint32_t b_bf16 = models::qwen4_moe::dense_packing_fingerprint_bits(d120, true);
+            EXTENSA_ASSERT(b_def != b_bf16);
+
+            set_env_var("EXTENSA_SHARED_NVFP4", "1");
+            const auto pol_sh = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(pol_sh.shared_nvfp4 && !pol_sh.hc_up_nvfp4 && !pol_sh.hc_nvfp4);
+            EXTENSA_ASSERT(!models::qwen4_moe::resolve_dense_nvfp4_policy(d61, false).any());
+            EXTENSA_ASSERT(!models::qwen4_moe::resolve_dense_nvfp4_policy(d120, true).any());
+            const uint32_t b_sh = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_sh != b_def);
+
+            set_env_var("EXTENSA_HC_UP_NVFP4", "1");
+            const auto pol_both = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(pol_both.shared_nvfp4 && pol_both.hc_up_nvfp4 && !pol_both.hc_nvfp4);
+            const uint32_t b_both = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_both != b_sh && b_both != b_def);
+
+            set_env_var("EXTENSA_HC_UP_NVFP4", "0");
+            set_env_var("EXTENSA_HC_NVFP4", "1");
+            const auto pol_hc = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(pol_hc.hc_nvfp4 && !pol_hc.hc_up_nvfp4);
+            models::qwen4_moe::Qwen4Config cfg_hc{};
+            DeviceInfo d120_mem = d120;
+            d120_mem.vram_total_bytes = 8ull << 30;
+            d120_mem.vram_free_bytes = 7800ull << 20;
+            const auto plan_hc = models::qwen4_moe::compute_memory_plan(cfg_hc, d120_mem, 131072u, true, true);
+            const uint32_t b_hc = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT((b_hc & (1u << 2)) != 0u && b_hc != b_both && b_hc != b_sh);
+            set_env_var("EXTENSA_HC_NVFP4", "0");
+            const auto plan_sh_only = models::qwen4_moe::compute_memory_plan(cfg_hc, d120_mem, 131072u, true, true);
+            EXTENSA_ASSERT(plan_hc.expert_cache_slots > plan_sh_only.expert_cache_slots + 40u);
+            set_env_var("EXTENSA_HC_UP_NVFP4", "1");
+
+            set_env_var("EXTENSA_VRAM_RECLAIM", "0");
+            const uint32_t b_norec = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_norec != b_both);
+
+            set_env_var("EXTENSA_VRAM_RECLAIM", "1");
+            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", "1");
+            const uint32_t b_recw = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_recw != b_both);
+
+            set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
+            set_env_var("EXTENSA_HC_NVFP4", prev_hc.first ? prev_hc.second.c_str() : nullptr);
+            set_env_var("EXTENSA_HC_UP_NVFP4", prev_hcup.first ? prev_hcup.second.c_str() : nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);
+        }
+#endif
     }
 
     auto make_cp = [](const std::vector<int32_t>& toks,
@@ -691,9 +783,16 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT(!saved && disk.saves_count() == 2);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
             models::qwen4_moe::PrefixLogitCache logits;
+            const uint32_t kv_int8 = 0x100u;
+            const uint32_t kv_int4 = 0x101u;
+            const uint32_t kv_gdn_fp32 = 0x000u;
             const std::vector<float> boundary{1.25f, -2.0f, 3.75f};
+            const std::vector<float> boundary_int4{-9.5f, 4.25f, 0.5f};
             EXTENSA_ASSERT_MSG(logits.save_to_disk(opts.dir, ctx.model_fingerprint, prompt,
-                                                   boundary.data(), boundary.size(), err), err.c_str());
+                                                   boundary.data(), boundary.size(), err, kv_int8), err.c_str());
+            // Saving INT4 logits for the same prompt & fingerprint in the same cache dir must not clobber INT8!
+            EXTENSA_ASSERT_MSG(logits.save_to_disk(opts.dir, ctx.model_fingerprint, prompt,
+                                                   boundary_int4.data(), boundary_int4.size(), err, kv_int4), err.c_str());
 #endif
             open_cache(name);
             std::unique_ptr<PrefixCheckpoint> restored;
@@ -707,9 +806,29 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT(restored->tokens == prompt);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
             std::vector<float> retry;
-            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry));
+            // INT8 -> INT4 -> INT8 isolation in a shared cache directory.
+            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int8));
             EXTENSA_ASSERT(retry == boundary);
-            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, other, boundary.size(), retry));
+            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int4));
+            EXTENSA_ASSERT(retry == boundary_int4);
+            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_gdn_fp32));
+            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, other, boundary.size(), retry, kv_int8));
+            // Swapping an INT4 sidecar file onto the INT8 path must still be rejected by header kv_mode + checksum.
+            {
+                const uint64_t th = hash_token_prefix(prompt.data(), prompt.size());
+                char f_int8[96], f_int4[96];
+                std::snprintf(f_int8, sizeof(f_int8), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                              static_cast<unsigned long long>(ctx.model_fingerprint), kv_int8,
+                              static_cast<unsigned long long>(th), prompt.size());
+                std::snprintf(f_int4, sizeof(f_int4), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                              static_cast<unsigned long long>(ctx.model_fingerprint), kv_int4,
+                              static_cast<unsigned long long>(th), prompt.size());
+                const fs::path p_int8 = fs::path(opts.dir) / f_int8;
+                const fs::path p_int4 = fs::path(opts.dir) / f_int4;
+                EXTENSA_ASSERT(fs::exists(p_int8) && fs::exists(p_int4));
+                fs::copy_file(p_int4, p_int8, fs::copy_options::overwrite_existing);
+                EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int8));
+            }
 #endif
             // Equal length does not imply identity. Rotation releases the old prompt.
             track_disk_prompt(disk, prompt);
