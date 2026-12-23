@@ -6214,11 +6214,14 @@ void test_real_qwen4_idle_think_compact() {
     {
         Qwen4Engine eng;
         EXTENSA_ASSERT_MSG(eng.init(&w, 4096u, err, nullptr, 64, 16, /*q4_kv=*/false), err.c_str());
-        // Preload all VRAM expert cache slots via a temporary warm profile so borrowed tail slots [active_slots..n_slots)
-        // are occupied (slot_to_expert_[s] >= 0) and restore_borrowed_slots actually dispatches H2D restores.
-        const std::string prof_path = "/tmp/extensa_real_compact_warm_test.bin";
+        // Preload all VRAM expert cache slots via a PID-unique temporary warm profile so borrowed tail slots
+        // [active_slots..n_slots) are occupied (slot_to_expert_[s] >= 0) and restore_borrowed_slots dispatches H2D restores.
+        const auto prof_fs_path =
+            std::filesystem::temp_directory_path() /
+            ("extensa_real_compact_warm_" + std::to_string(compat::current_pid()) + ".bin");
+        const std::string prof_path = prof_fs_path.string();
         {
-            std::ofstream ofs(prof_path, std::ios::binary | std::ios::trunc);
+            std::ofstream ofs(prof_fs_path, std::ios::binary | std::ios::trunc);
             EXTENSA_ASSERT(ofs.is_open());
             const char magic[8] = {'E','X','W','P','0','0','0','1'};
             const uint32_t n_exp = Qwen4A3BShape::kTotalExperts;
@@ -6232,8 +6235,10 @@ void test_real_qwen4_idle_think_compact() {
                       static_cast<std::streamsize>(scores.size() * sizeof(float)));
         }
         uint32_t warm_loaded = 0;
-        EXTENSA_ASSERT_MSG(eng.load_warm_profile(prof_path, err, &warm_loaded), err.c_str());
-        std::remove(prof_path.c_str());
+        const bool warm_ok = eng.load_warm_profile(prof_path, err, &warm_loaded);
+        std::error_code rm_ec;
+        std::filesystem::remove(prof_fs_path, rm_ec);
+        EXTENSA_ASSERT_MSG(warm_ok, err.c_str());
         EXTENSA_ASSERT(warm_loaded > 512u);
 
         uint32_t cached = 0;
@@ -6271,6 +6276,7 @@ void test_real_qwen4_idle_think_compact() {
         EXTENSA_ASSERT(cuda_is_healthy() && eng.current_pos() == 0);
         std::printf("[PASS] real_compact_slot_restore_failure_injection (healthy CUDA device returned Error: %s)\n", err.c_str());
     }
+    std::printf("REAL QWEN4 IDLE-COMPACT GPU VERIFICATION PASSED!\n");
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE

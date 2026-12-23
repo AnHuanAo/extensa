@@ -807,16 +807,18 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     // Guarantee borrowed tail expert slots are ALWAYS restored (or prompt-seeded!) and blas_ workspace detached!
     auto restore_borrowed_slots = [&](std::string& rerr, bool apply_prompt_seed) -> bool {
-        deferred_active_slots_ = std::min(deferred_active_slots_, active_slots);
+        uint32_t uncertain_from = active_slots;
+        deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
         auto invalidate_uncertain_tail = [&]() {
-            for (uint32_t s = active_slots; s < n_slots; ++s) {
+            deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
+            for (uint32_t s = uncertain_from; s < n_slots; ++s) {
                 const int32_t gid = slot_to_expert_[s];
                 if (gid >= 0) {
                     expert_to_slot_[gid] = -1;
                     slot_to_expert_[s] = -1;
                 }
             }
-            if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            if (free_slot_cursor_ > uncertain_from) free_slot_cursor_ = uncertain_from;
             device_expert_map_dirty_ = true;
             heap_rebuild();
         };
@@ -923,6 +925,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             // Cold-start / partially-filled cache: NEVER jump free_slot_cursor_ over empty slots!
             // If free_slot_cursor_ overlapped borrowed tail [active_slots..n_slots-1], rewind to active_slots first.
             if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            // Track the earliest slot modified by cold-fill so copy/sync failure invalidates [uncertain_from..n_slots).
+            uncertain_from = std::min(uncertain_from, free_slot_cursor_);
+            deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
             // Fill up to min(eff_borrow, remaining_free) contiguous slots starting at free_slot_cursor_
             // with the hottest prompt experts (~30 ms), keeping the rest genuinely free for decode!
             const uint32_t fill_n = std::min<uint32_t>({n_slots - free_slot_cursor_, eff_borrow,
@@ -3315,8 +3320,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             }
         };
 
+        uint32_t uncertain_from = active_slots;
         if (free_slot_cursor_ < n_slots) {
             if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            uncertain_from = std::min(uncertain_from, free_slot_cursor_);
             const uint32_t fill_n = std::min<uint32_t>({n_slots - free_slot_cursor_, eff_borrow,
                                                         static_cast<uint32_t>(cand_nonres.size())});
             if (fill_n > 0u) {
@@ -3336,7 +3343,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 push_slot_copy(active_slots + i, cand_nonres[i]);
             }
         }
-        deferred_active_slots_ = std::min(deferred_active_slots_, active_slots);
+        deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
         device_expert_map_dirty_ = true;
 
         bool ok_ov = true;
@@ -3388,14 +3395,15 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (!cuda_stream_sync(stream_, serr) && ok_ov) { err = serr; ok_ov = false; }
         if (!cuda_stream_sync(copy_stream_, serr) && ok_ov) { err = serr; ok_ov = false; }
         if (!ok_ov) {
-            for (uint32_t s = active_slots; s < n_slots; ++s) {
+            deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
+            for (uint32_t s = uncertain_from; s < n_slots; ++s) {
                 const int32_t gid = slot_to_expert_[s];
                 if (gid >= 0) {
                     expert_to_slot_[gid] = -1;
                     slot_to_expert_[s] = -1;
                 }
             }
-            if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            if (free_slot_cursor_ > uncertain_from) free_slot_cursor_ = uncertain_from;
             device_expert_map_dirty_ = true;
             heap_rebuild();
             return false;

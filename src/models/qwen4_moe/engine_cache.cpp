@@ -981,6 +981,11 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
             if (cancel.is_cancelled()) {
                 return Status::Preempted;
             }
+            // If RAM admission declined parking the uncompacted live branch (e.g. low host memory),
+            // keep the live branch intact rather than overwriting it without a RAM fallback.
+            if (radix_cache_.find_exact(history_tokens_) == nullptr) {
+                return Status::Skipped;
+            }
             base_cp = radix_cache_.find_exact(base_tokens);
             if (!base_cp) {
                 return Status::Skipped;

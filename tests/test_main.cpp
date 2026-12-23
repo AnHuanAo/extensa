@@ -523,7 +523,6 @@ int main(int argc, char** argv) {
     if (real_compact_only) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         test_real_qwen4_idle_think_compact();
-        std::printf("REAL QWEN4 IDLE-COMPACT GPU VERIFICATION PASSED!\n");
         return 0;
 #else
         std::fprintf(stderr, "--real-compact requires qwen4_moe\n");
