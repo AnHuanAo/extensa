@@ -1573,10 +1573,22 @@ static void test_cli_flag_parsing(const char* argv0) {
 
 int main(int argc, char** argv) {
     bool cpu_only = false;
+    bool real_compact_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu-only") == 0) {
             cpu_only = true;
+        } else if (std::strcmp(argv[i], "--real-compact") == 0) {
+            real_compact_only = true;
         }
+    }
+    if (real_compact_only) {
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        test_real_qwen4_idle_think_compact();
+        return 0;
+#else
+        std::fprintf(stderr, "--real-compact requires qwen4_moe\n");
+        return 1;
+#endif
     }
 
     // Pure CPU-only unit, security, adversarial & loopback HTTP tests (safe in GPU-less CI & ASan/UBSan).
@@ -1624,6 +1636,7 @@ int main(int argc, char** argv) {
     test_stage1_fixes();
     test_phase11_auto_config();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_idle_think_compact_gpu();
     test_stage2_stochastic_gpu_and_block_verify();
     test_track_bc_stoch_tree_gpu_parity();
     test_stage3_serial_gpu_kernels();

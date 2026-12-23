@@ -24,6 +24,7 @@
 #include <vector>
 
 namespace extensa::server {
+enum class CompactPrefixStatus : uint8_t;
 class JsonGrammarRunner;
 class ToolChoiceRunner;
 }
@@ -442,6 +443,15 @@ public:
     bool salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
                               std::string& err);
 
+    // Idle <think>-strip prefix compaction: restores the pre-<think> RAM checkpoint (`base_tokens`),
+    // prefills only the Turn-2 stripped assistant tail (`suffix_tokens`) with preemptible cancellation,
+    // and checkpoints the compacted state into the Radix Prefix Cache (leaving it live in VRAM).
+    server::CompactPrefixStatus compact_prefix(const std::vector<int32_t>& base_tokens,
+                                               const std::vector<int32_t>& suffix_tokens,
+                                               CancelCheck cancel,
+                                               bool& out_engine_dirty,
+                                               std::string& err);
+
     // Run one token through all 40 layers at position `pos` (advances internal state & n-gram history).
     // When `compute_logits` is true, runs final_hc_mixer + lm_head into device logits buffer.
     bool forward_token(int32_t token_id, bool compute_logits, std::string& err);
@@ -715,7 +725,8 @@ private:
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
-                               RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional);
+                               RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional,
+                               bool skip_disk_save = false);
     bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
     bool try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                  bool allow_exact,
