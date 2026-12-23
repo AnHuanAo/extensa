@@ -641,18 +641,25 @@ static void test_agent_setup() {
         EXTENSA_ASSERT(run_agent_setup(o).configured);
 
         const fs::path yml_docend = tmp_dir / "models-docend.yml";
-        std::ofstream(yml_docend) << "theme: dark\n...\n";
+        std::ofstream(yml_docend) << "\xEF\xBB\xBFtheme: dark\n... # end\n";
         o.config_path_override = yml_docend.string();
-        o.provider_id = "true";
+        o.provider_id = "123";
         o.mode = Mode::Apply;
         EXTENSA_ASSERT(run_agent_setup(o).ok);
         {
             std::ifstream in(yml_docend);
             std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-            const size_t p_prov = body.find("\"true\":");
-            const size_t p_dots = body.find("...");
+            const size_t p_prov = body.find("\"123\":");
+            const size_t p_dots = body.find("... # end");
             EXTENSA_ASSERT(p_prov != std::string::npos && p_dots != std::string::npos && p_prov < p_dots);
         }
+        // Root flow YAML after comments/`---` must be rejected cleanly.
+        const fs::path yml_root_flow = tmp_dir / "models-root-flow.yml";
+        std::ofstream(yml_root_flow) << "# comment\n---\n{ providers: {} }\n";
+        o.config_path_override = yml_root_flow.string();
+        o.provider_id = "extensa";
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(!run_agent_setup(o).ok);
     }
 
     // 2. Codex TOML managed block: preserves existing TOML, idempotent apply, check, uninstall,
@@ -766,7 +773,9 @@ static void test_agent_setup() {
             EXTENSA_ASSERT(iafter == inline_toml);
         }
 
-        // P1-1: Codex appends `[mcp_servers.*]` before our EOF end marker; re-apply & uninstall must preserve it!
+        // P1-1 + Codex provider subtables: preserve foreign `[mcp_servers.*]` across apply & uninstall,
+        // keep `[model_providers.extensa.http_headers]` under the parent on re-apply, and remove the
+        // subtable cleanly alongside its parent on --uninstall (no orphan subtable breaking Codex!).
         {
             const fs::path mcp = tmp_dir / "codex-mcp.toml";
             std::ofstream(mcp)
@@ -776,11 +785,14 @@ static void test_agent_setup() {
                    "base_url = \"http://127.0.0.1:8087/v1\"\n"
                    "wire_api = \"responses\"\n"
                    "env_key = \"EXTENSA_API_KEY\"\n"
-                   "# Example usage (does not change Codex's default model/provider): EXTENSA_API_KEY=local-extensa codex -c model_provider=extensa -m qwen4-35b-a3b\n"
+                   "\n"
+                   "[model_providers.extensa.http_headers]\n"
+                   "X-Custom = \"keep\"\n"
                    "\n"
                    "[mcp_servers.mytool]\n"
                    "command = \"echo\"\n"
                    "args = [\"hi\"]\n"
+                   "# Example usage (does not change Codex's default model/provider): EXTENSA_API_KEY=local-extensa codex -c model_provider=extensa -m qwen4-35b-a3b\n"
                    "# <<< extensa-setup (extensa) <<<\n";
             SetupOptions om;
             om.agent = "codex";
@@ -792,7 +804,10 @@ static void test_agent_setup() {
                 std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                 EXTENSA_ASSERT(body.find("[mcp_servers.mytool]") != std::string::npos);
                 EXTENSA_ASSERT(body.find("command = \"echo\"") != std::string::npos);
-                EXTENSA_ASSERT(body.find("[model_providers.extensa]") != std::string::npos);
+                const size_t p_parent = body.find("[model_providers.extensa]");
+                const size_t p_sub = body.find("[model_providers.extensa.http_headers]");
+                EXTENSA_ASSERT(p_parent != std::string::npos && p_sub != std::string::npos && p_parent < p_sub);
+                EXTENSA_ASSERT(body.find("X-Custom = \"keep\"") != std::string::npos);
             }
             om.mode = Mode::Uninstall;
             EXTENSA_ASSERT(run_agent_setup(om).ok);
@@ -803,6 +818,8 @@ static void test_agent_setup() {
                 EXTENSA_ASSERT(body.find("command = \"echo\"") != std::string::npos);
                 EXTENSA_ASSERT(body.find("extensa-setup") == std::string::npos);
                 EXTENSA_ASSERT(body.find("[model_providers.extensa]") == std::string::npos);
+                EXTENSA_ASSERT(body.find("[model_providers.extensa.http_headers]") == std::string::npos);
+                EXTENSA_ASSERT(body.find("X-Custom") == std::string::npos);
             }
         }
 

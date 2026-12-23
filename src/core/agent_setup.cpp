@@ -524,7 +524,9 @@ json::Value build_opencode_provider(const SetupOptions& opts, bool redact_secret
     return make_obj(std::move(provider));
 }
 
-std::string build_codex_block(const SetupOptions& opts, bool redact_secret) {
+std::string build_codex_block(const SetupOptions& opts,
+                              bool redact_secret,
+                              const std::vector<std::string>& extra_subtables = {}) {
     const std::string begin_mark = "# >>> extensa-setup (" + opts.provider_id + ") >>>";
     const std::string end_mark = "# <<< extensa-setup (" + opts.provider_id + ") <<<";
     const bool is_default_key =
@@ -537,8 +539,14 @@ std::string build_codex_block(const SetupOptions& opts, bool redact_secret) {
        << "name = " << toml_escape("Extensa (local)") << "\n"
        << "base_url = " << toml_escape(ensure_v1_url(opts.base_url)) << "\n"
        << "wire_api = \"responses\"\n"
-       << "env_key = \"EXTENSA_API_KEY\"\n"
-       << "# Example usage (does not change Codex's default model/provider): "
+       << "env_key = \"EXTENSA_API_KEY\"\n";
+    if (!extra_subtables.empty()) {
+        ss << "\n";
+        for (const auto& l : extra_subtables) {
+            ss << l << "\n";
+        }
+    }
+    ss << "# Example usage (does not change Codex's default model/provider): "
        << "EXTENSA_API_KEY=" << key_hint
        << " codex -c model_provider=" << opts.provider_id << " -m " << opts.model_id << "\n"
        << end_mark << "\n";
@@ -860,6 +868,7 @@ CodexBlockFields extract_codex_block_fields(const std::vector<std::string>& line
 bool parse_codex_block(const std::string& existing,
                        const std::string& provider_id,
                        std::string& stripped,
+                       std::vector<std::string>& own_subtables,
                        CodexBlockFields& fields,
                        bool& found,
                        std::string& err) {
@@ -867,6 +876,7 @@ bool parse_codex_block(const std::string& existing,
     const std::string end_mark = "# <<< extensa-setup (" + provider_id + ") <<<";
     found = false;
     fields = {};
+    own_subtables.clear();
     stripped = existing;
 
     const std::vector<std::string> lines = split_lines(existing);
@@ -895,17 +905,20 @@ bool parse_codex_block(const std::string& existing,
     found = true;
     fields = extract_codex_block_fields(lines, begin_idx, end_idx, provider_id);
 
-    // P1-1: preserve any foreign tables (e.g. `[mcp_servers.*]` or `[projects.*]`) that Codex
-    // itself inserted before our EOF end marker, removing only the markers, our usage comment,
-    // and `[model_providers.<provider_id>]`.
+    // P1-1: preserve foreign tables (e.g. `[mcp_servers.*]` or `[projects.*]`) that Codex
+    // inserted before our EOF end marker, while tracking provider subtables
+    // (`[model_providers.<id>.*]`) separately so --apply keeps them under the new parent
+    // table and --uninstall drops them cleanly without leaving an orphan subtable.
+    enum class InsideSec : uint8_t { Pre, OwnParent, OwnSubtable, Foreign };
     std::vector<std::string> foreign_inside;
-    bool in_own_table = false;
+    InsideSec sec = InsideSec::Pre;
     int bracket_depth = 0;
     for (size_t i = begin_idx + 1; i < end_idx; ++i) {
         const std::string_view trimmed = trim_ascii_ws(lines[i]);
         const std::string_view code = strip_toml_comment(lines[i]);
         if (bracket_depth > 0) {
-            if (!in_own_table) foreign_inside.push_back(lines[i]);
+            if (sec == InsideSec::OwnSubtable) own_subtables.push_back(lines[i]);
+            else if (sec == InsideSec::Foreign) foreign_inside.push_back(lines[i]);
             update_toml_bracket_depth(code, bracket_depth);
             continue;
         }
@@ -918,22 +931,38 @@ bool parse_codex_block(const std::string& existing,
             }
             std::vector<std::string> segs;
             if (!inner.empty() && parse_toml_dotted_keys(inner, segs) &&
-                segs.size() == 2 && segs[0] == "model_providers" && segs[1] == provider_id) {
-                in_own_table = true;
+                segs.size() >= 2 && segs[0] == "model_providers" && segs[1] == provider_id) {
+                if (segs.size() == 2) {
+                    sec = InsideSec::OwnParent;
+                } else {
+                    sec = InsideSec::OwnSubtable;
+                    if (!own_subtables.empty() && !trim_ascii_ws(own_subtables.back()).empty()) {
+                        own_subtables.push_back("");
+                    }
+                    own_subtables.push_back(lines[i]);
+                }
                 continue;
             }
-            in_own_table = false;
+            sec = InsideSec::Foreign;
             foreign_inside.push_back(lines[i]);
             continue;
         }
-        if (in_own_table) {
+        if (trimmed.rfind("# Example usage", 0) == 0 || trimmed.rfind("# Default model:", 0) == 0) {
+            continue;
+        }
+        if (sec == InsideSec::OwnParent) {
             const size_t eq = code.find('=');
             if (eq != std::string_view::npos) {
                 update_toml_bracket_depth(trim_ascii_ws(code.substr(eq + 1)), bracket_depth);
             }
             continue;
         }
-        if (trimmed.rfind("# Example usage", 0) == 0 || trimmed.rfind("# Default model:", 0) == 0) {
+        if (sec == InsideSec::OwnSubtable) {
+            own_subtables.push_back(lines[i]);
+            const size_t eq = code.find('=');
+            if (eq != std::string_view::npos) {
+                update_toml_bracket_depth(trim_ascii_ws(code.substr(eq + 1)), bracket_depth);
+            }
             continue;
         }
         if (!trimmed.empty() || !foreign_inside.empty()) {
@@ -946,6 +975,9 @@ bool parse_codex_block(const std::string& existing,
     }
     while (!foreign_inside.empty() && trim_ascii_ws(foreign_inside.back()).empty()) {
         foreign_inside.pop_back();
+    }
+    while (!own_subtables.empty() && trim_ascii_ws(own_subtables.back()).empty()) {
+        own_subtables.pop_back();
     }
 
     std::vector<std::string> kept;
@@ -977,17 +1009,18 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
     if (!read_file_text(target, existing, existed, res.error)) return res;
 
     std::string stripped;
+    std::vector<std::string> own_subtables;
     CodexBlockFields fields;
     bool found = false;
     std::string block_err;
-    if (!parse_codex_block(existing, opts.provider_id, stripped, fields, found, block_err)) {
+    if (!parse_codex_block(existing, opts.provider_id, stripped, own_subtables, fields, found, block_err)) {
         res.error = block_err + " in " + res.target_path;
         return res;
     }
 
     const std::string oai_url = ensure_v1_url(opts.base_url);
-    const std::string block_real = build_codex_block(opts, /*redact_secret=*/false);
-    const std::string block_prev = build_codex_block(opts, /*redact_secret=*/true);
+    const std::string block_real = build_codex_block(opts, /*redact_secret=*/false, own_subtables);
+    const std::string block_prev = build_codex_block(opts, /*redact_secret=*/true, own_subtables);
 
     if (opts.mode == Mode::Check) {
         res.configured = found && fields.has_provider_table && fields.base_url == oai_url &&
@@ -1069,8 +1102,19 @@ std::string format_yaml_key(std::string_view key) {
     for (char& c : lower) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    if (lower == "true" || lower == "false" || lower == "yes" || lower == "no" ||
-        lower == "on" || lower == "off" || lower == "null" || lower == "~") {
+    const bool is_keyword =
+        lower == "true" || lower == "false" || lower == "yes" || lower == "no" ||
+        lower == "on" || lower == "off" || lower == "null" || lower == "~";
+    bool all_digits_or_sign = !key.empty();
+    for (size_t i = 0; i < key.size(); ++i) {
+        const char c = key[i];
+        const bool ok = (c >= '0' && c <= '9') || (i == 0 && (c == '-' || c == '+')) || c == '_';
+        if (!ok) {
+            all_digits_or_sign = false;
+            break;
+        }
+    }
+    if (is_keyword || all_digits_or_sign) {
         return json_escape(key);
     }
     return std::string(key);
@@ -1247,6 +1291,13 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
     bool existed = false;
     if (!read_file_text(target, raw, existed, res.error)) return res;
 
+    if (raw.size() >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xefu &&
+        static_cast<unsigned char>(raw[1]) == 0xbbu &&
+        static_cast<unsigned char>(raw[2]) == 0xbfu) {
+        raw.erase(0, 3);
+    }
+
     const std::string_view trimmed_all = trim_ascii_ws(raw);
     if (existed && !trimmed_all.empty() && trimmed_all.front() == '{') {
         // JSON is valid YAML 1.2; preserve JSON structure if the user wrote models.yml as JSON.
@@ -1260,6 +1311,18 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
     }
 
     std::vector<std::string> lines = split_lines(raw);
+    // Reject root flow mapping even when preceded by comments or `---`.
+    for (const auto& l : lines) {
+        const std::string_view t = trim_ascii_ws(l);
+        if (t.empty() || t.front() == '#') continue;
+        if (t == "---" || (t.rfind("---", 0) == 0 && (t[3] == ' ' || t[3] == '\t' || t[3] == '#'))) continue;
+        if (t.front() == '{' || t.front() == '[') {
+            res.error = "unsupported root flow YAML document in " + res.target_path +
+                        " (convert it to standard JSON or block YAML)";
+            return res;
+        }
+        break;
+    }
     const std::string begin_mark = "# >>> extensa-setup (" + opts.provider_id + ") >>>";
     const std::string end_mark = "# <<< extensa-setup (" + opts.provider_id + ") <<<";
 
@@ -1297,7 +1360,7 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
         const std::string_view t = trim_ascii_ws(lines[i]);
         if (t.empty() || t.front() == '#') continue;
         if (count_leading_spaces(lines[i]) != 0 || lines[i][0] == '\t') continue;
-        if (t == "...") {
+        if (t == "..." || (t.rfind("...", 0) == 0 && (t[3] == ' ' || t[3] == '\t' || t[3] == '#'))) {
             doc_end_line = i;
             break;
         }
