@@ -548,6 +548,9 @@ int main(int argc, char** argv) {
     test_top3_json_schema_grammar();
     test_track_a_security_and_protocols();
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_dflash2_bounds_cpu();
+#endif
 
     if (cpu_only) {
         std::printf("ALL EXTENSA CPU-ONLY UNIT TESTS PASSED!\n");
@@ -578,6 +581,7 @@ int main(int argc, char** argv) {
     test_stream_aux_overlapped_gdn_commit();
     test_phase2_kernels_parity();
     test_phase4_dflash2_kernels();
+    test_dflash2_host_fallback_d2h_gpu();
     test_phase6_kernels();
     test_phase8_elastic_paged_kv();
     test_phase9_draft_gather_and_gpu_selector();
