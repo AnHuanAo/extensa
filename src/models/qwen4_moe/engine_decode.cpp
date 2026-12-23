@@ -2445,6 +2445,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 return false;
             }
         } else {
+            if (batch > kMaxLogitsRows) {
+                err = "enqueue_verify_lm_head: full-logits fallback batch=" + std::to_string(batch) +
+                      " exceeds kMaxLogitsRows=" + std::to_string(kMaxLogitsRows);
+                return false;
+            }
             if (!ops::gemv_q6_batch(w_->lm_head, d_b_mixed_, d_logits_, batch, stream_, err)) return false;
         }
         prof_end(stats_.prof_lm_head_ms);

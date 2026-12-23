@@ -98,6 +98,8 @@ void test_phase2_kernels_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_phase4_dflash2_kernels();
+void test_dflash2_bounds_cpu();
+void test_dflash2_host_fallback_d2h_gpu();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_phase6_kernels();

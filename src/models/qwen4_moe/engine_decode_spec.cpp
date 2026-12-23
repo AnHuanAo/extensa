@@ -1049,7 +1049,15 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             win_leaf = h_verify_res_->win_leaf;
             win_path_packed = h_verify_res_->win_path_packed;
         } else {
-            // Host fallback (CPU selector, top_k > 64, or >16K unique recent tokens)
+            // Host fallback (CPU selector, top_k > 64, or >16K unique recent tokens).
+            // When the GPU stochastic selector produced q(·) on-device, pull DraftPosDist D2H
+            // so host rejection sampling remains lossless instead of reading zeroed host draft_dists.
+            if (has_stochastic_draft && gpu_stoch_used) {
+                if (!pull_gpu_draft_dists_for_host_fallback(draft_dists, drafter_->draft_dists_dev(),
+                                                            n_draft_verify, kMaxDraftRows, stream_, err)) {
+                    return false;
+                }
+            }
             std::vector<int32_t> gpu_top_ids;
             std::vector<float> gpu_top_vals;
             std::vector<float> all_logits;

@@ -969,4 +969,33 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
                                        float* out_conf = nullptr,
                                        float* out_conf_exp = nullptr);
 
+// Checked dynamic offsets for DFlash2Drafter's pinned host staging slab (256-byte aligned).
+struct DFlash2PinnedLayout {
+    uint64_t off_emb{0};
+    uint64_t off_cand_ids{0};
+    uint64_t off_cand_lp{0};
+    uint64_t off_sel_h{0};
+    uint64_t off_supp_ids{0};
+    uint64_t off_supp_cnt{0};
+    uint64_t off_out_slab{0};   // Contiguous 512-byte D2H output slab
+    uint64_t off_cand_lse{0};
+    uint64_t off_ctrl_slab{0};  // Contiguous 1024-byte H2D control slab
+    uint64_t used_bytes{0};
+    uint64_t alloc_bytes{0};
+};
+
+DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
+                                                  uint32_t hidden_size,
+                                                  uint32_t selector_rank,
+                                                  uint32_t max_supp_tokens = DFlash2Drafter::kMaxSuppTokens);
+
+// Pulls device-produced stochastic DraftPosDist rows D2H before CPU verification fallback so
+// host rejection sampling uses the true draft distribution q(·) instead of zeroed host memory.
+bool pull_gpu_draft_dists_for_host_fallback(DraftPosDist* host_out,
+                                            const DraftPosDist* dev_in,
+                                            uint32_t n_draft_verify,
+                                            uint32_t max_rows,
+                                            void* stream,
+                                            std::string& err);
+
 }  // namespace extensa::models::qwen4_moe

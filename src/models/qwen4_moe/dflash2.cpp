@@ -68,7 +68,8 @@ bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std:
             out.target_layer_ids.push_back(static_cast<uint32_t>(item.as_i64(0)));
         }
     }
-    if (out.target_layer_ids.empty() || out.block_size < 2 || out.block_size > 16 || out.selector_top_k == 0 ||
+    if (out.target_layer_ids.empty() || out.block_size < 2 || out.block_size > 16 ||
+        out.selector_top_k == 0 || out.selector_top_k > DraftPosDist::kMaxK ||
         out.head_dim != 128 || out.conv_kernel_size != 2 || out.conv_group_size == 0 ||
         (out.hidden_size % out.conv_group_size) != 0) {
         err = "dflash2: unsupported drafter config parameters";
@@ -1105,26 +1106,31 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_out_conf_exp_ = d_out_probs_ + 32;
     d_out_tree_ = reinterpret_cast<TreeSpecDesc*>(d_out_slab + 256);
 
-    if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
+    const DFlash2PinnedLayout lay = compute_dflash2_pinned_layout(B, H, cfg_.selector_rank, kMaxSuppTokens);
+    if (lay.used_bytes > lay.alloc_bytes) {
+        err = "dflash2: pinned staging layout overflow";
+        return false;
+    }
+    if (!cuda_alloc_pinned_small(h_pinned_, lay.alloc_bytes, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_);
-    h_emb_ = reinterpret_cast<uint16_t*>(hb);                  // 32 KB (8 * 2048 * 2)
-    h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);      // up to 4 KB (16 * 64 * 4)
-    h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);         // up to 4 KB (16 * 64 * 4)
-    h_sel_h_ = reinterpret_cast<float*>(hb + 73728);           // 8 KB (8 * 256 * 4)
-    h_supp_ids_ = reinterpret_cast<int32_t*>(hb + 82176);      // 4352 B (1088 * 4; 5120 B reserved -> 87296)
-    h_supp_count_ = reinterpret_cast<uint32_t*>(hb + 87296);   // 4 bytes
+    h_emb_ = reinterpret_cast<uint16_t*>(hb + lay.off_emb);
+    h_cand_ids_ = reinterpret_cast<int32_t*>(hb + lay.off_cand_ids);
+    h_cand_lp_ = reinterpret_cast<float*>(hb + lay.off_cand_lp);
+    h_sel_h_ = reinterpret_cast<float*>(hb + lay.off_sel_h);
+    h_supp_ids_ = reinterpret_cast<int32_t*>(hb + lay.off_supp_ids);
+    h_supp_count_ = reinterpret_cast<uint32_t*>(hb + lay.off_supp_cnt);
     // Contiguous 512-byte D2H output slab (matches d_out_slab)
-    h_out_draft_ = reinterpret_cast<int32_t*>(hb + 87552);     // 64 bytes
-    h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);// 64 bytes
-    h_out_conf_ = h_out_probs_ + 16;                           // 64 bytes
-    h_out_conf_exp_ = h_out_probs_ + 32;                       // 64 bytes
-    h_out_tree_ = reinterpret_cast<TreeSpecDesc*>(hb + 87552 + 256); // 64 bytes (contiguous with h_out_draft_!)
-    h_cand_lse_ = reinterpret_cast<float*>(hb + 88064);        // 64 bytes
+    h_out_draft_ = reinterpret_cast<int32_t*>(hb + lay.off_out_slab);      // 64 bytes
+    h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);            // 64 bytes
+    h_out_conf_ = h_out_probs_ + 16;                                       // 64 bytes
+    h_out_conf_exp_ = h_out_probs_ + 32;                                   // 64 bytes
+    h_out_tree_ = reinterpret_cast<TreeSpecDesc*>(hb + lay.off_out_slab + 256); // 64 bytes (contiguous with h_out_draft_!)
+    h_cand_lse_ = reinterpret_cast<float*>(hb + lay.off_cand_lse);
     // Contiguous 1024-byte H2D control slab (matches d_ctrl_slab)
-    h_anchor_pos_ = reinterpret_cast<int32_t*>(hb + 88320);            // +0
-    h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + 88576);  // +256
-    h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + 88832); // +512
-    h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + 89088);      // +768
+    h_anchor_pos_ = reinterpret_cast<int32_t*>(hb + lay.off_ctrl_slab + 0);            // +0
+    h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + lay.off_ctrl_slab + 256);// +256
+    h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + lay.off_ctrl_slab + 512);// +512
+    h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + lay.off_ctrl_slab + 768);    // +768
     pending_commit_ = {};
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
@@ -1907,6 +1913,43 @@ bool DFlash2Drafter::restore_ring_checkpoint(const std::vector<uint8_t>& bytes, 
     }
     if (!cuda_copy_h2d_async(d_ring_base_, bytes.data(), ring_total_bytes_, stream, err)) return false;
     return cuda_stream_sync(stream, err);
+}
+
+DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
+                                                  uint32_t hidden_size,
+                                                  uint32_t selector_rank,
+                                                  uint32_t max_supp_tokens) {
+    DFlash2PinnedLayout lay{};
+    uint64_t off = 0ull;
+    auto reserve = [&](uint64_t bytes) -> uint64_t {
+        off = align_up(off, 256ull);
+        const uint64_t cur = off;
+        off += bytes;
+        return cur;
+    };
+    lay.off_emb = reserve(static_cast<uint64_t>(block_size) * hidden_size * sizeof(uint16_t));
+    lay.off_cand_ids = reserve(static_cast<uint64_t>(block_size) * DraftPosDist::kMaxK * sizeof(int32_t));
+    lay.off_cand_lp = reserve(static_cast<uint64_t>(block_size) * DraftPosDist::kMaxK * sizeof(float));
+    lay.off_sel_h = reserve(static_cast<uint64_t>(block_size) * selector_rank * sizeof(float));
+    lay.off_supp_ids = reserve(static_cast<uint64_t>(max_supp_tokens) * sizeof(int32_t));
+    lay.off_supp_cnt = reserve(sizeof(uint32_t));
+    lay.off_out_slab = reserve(512ull);
+    lay.off_cand_lse = reserve(std::max<uint64_t>(64ull, static_cast<uint64_t>(block_size) * sizeof(float)));
+    lay.off_ctrl_slab = reserve(1024ull);
+    lay.used_bytes = off;
+    lay.alloc_bytes = std::max<uint64_t>(128ull << 10, align_up(off, 4096ull));
+    return lay;
+}
+
+bool pull_gpu_draft_dists_for_host_fallback(DraftPosDist* host_out,
+                                            const DraftPosDist* dev_in,
+                                            uint32_t n_draft_verify,
+                                            uint32_t max_rows,
+                                            void* stream,
+                                            std::string& err) {
+    if (host_out == nullptr || dev_in == nullptr || n_draft_verify == 0u || max_rows == 0u) return true;
+    const uint32_t n_copy = std::min<uint32_t>(n_draft_verify, max_rows);
+    return cuda_copy_d2h_async(host_out, dev_in, static_cast<size_t>(n_copy) * sizeof(DraftPosDist), stream, err);
 }
 
 }  // namespace extensa::models::qwen4_moe
