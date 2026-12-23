@@ -73,6 +73,7 @@ jobs:
           mkdir "$PACKAGE"
           install -m 755 build/extensa "$PACKAGE/extensa"
           install -m 644 LICENSE "$PACKAGE/LICENSE"
+          install -m 644 NOTICE "$PACKAGE/NOTICE"
           readme="$PACKAGE/README-RELEASE.txt"
           cat > "$readme" <<EOF
           Extensa $GITHUB_REF_NAME for Linux x86_64, sm_${{ matrix.arch }} ($GITHUB_SHA)

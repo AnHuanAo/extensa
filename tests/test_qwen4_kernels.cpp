@@ -939,9 +939,48 @@ void test_phase6_kernels() {
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fus.data(), d_mix_fused, B * H * 4, err), err.c_str());
         std::vector<uint16_t> h_f16(B * H);
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_f16.data(), d_mix_f16, B * H * 2, err), err.c_str());
+        // Exact CPU BF16 reference (h_ref above used quantized Q6 m_down_q6 + FP8 m_up).
+        auto bf16_to_f32 = [](uint16_t bits) {
+            uint32_t u = static_cast<uint32_t>(bits) << 16;
+            float v = 0.0f;
+            std::memcpy(&v, &u, sizeof(v));
+            return v;
+        };
+        std::vector<float> h_bf16_ref(B * H, 0.0f);
+        std::vector<float> lo_cpu(LR), gate_cpu(SD);
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t r = 0; r < LR; ++r) {
+                double acc = 0.0;
+                for (uint32_t c = 0; c < SD; ++c) {
+                    acc += static_cast<double>(bf16_to_f32(h_down_bf16[static_cast<size_t>(r) * SD + c])) *
+                           static_cast<double>(h_xn[static_cast<size_t>(b) * SD + c]);
+                }
+                const float x = static_cast<float>(acc) / static_cast<float>(HC);
+                lo_cpu[r] = x / (1.0f + std::exp(-x));
+            }
+            for (uint32_t d = 0; d < SD; ++d) {
+                double acc = 0.0;
+                for (uint32_t r = 0; r < LR; ++r) {
+                    acc += static_cast<double>(bf16_to_f32(h_up_bf16[static_cast<size_t>(d) * LR + r])) *
+                           static_cast<double>(lo_cpu[r]);
+                }
+                gate_cpu[d] = static_cast<float>(acc);
+            }
+            for (uint32_t h = 0; h < H; ++h) {
+                float acc = 0.0f;
+                for (uint32_t c = 0; c < HC; ++c) {
+                    const size_t idx = static_cast<size_t>(c) * H + h;
+                    const float g = 1.0f / (1.0f + std::exp(-gate_cpu[idx]));
+                    acc += h_xn[static_cast<size_t>(b) * SD + idx] * g;
+                }
+                h_bf16_ref[static_cast<size_t>(b) * H + h] = acc / static_cast<float>(HC);
+            }
+        }
         float bf16_hc_diff = 0.0f;
-        for (size_t i = 0; i < h_ref.size(); ++i) bf16_hc_diff = std::max(bf16_hc_diff, std::fabs(h_ref[i] - h_fus[i]));
-        EXTENSA_ASSERT(bf16_hc_diff < 5e-3f);
+        for (size_t i = 0; i < h_bf16_ref.size(); ++i) {
+            bf16_hc_diff = std::max(bf16_hc_diff, std::fabs(h_bf16_ref[i] - h_fus[i]));
+        }
+        EXTENSA_ASSERT(bf16_hc_diff < 1e-3f);
         EXTENSA_ASSERT(h_f16[0] == ops::detail::f32_to_f16_scalar_rn(h_fus[0]));
         std::printf("[PASS] dense_bf16 HC fallback + null guards + convert_f32_to_f16 (B=%u, max_diff=%.2e)\n", B, bf16_hc_diff);
     }

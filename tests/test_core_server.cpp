@@ -4406,6 +4406,7 @@ void test_mxfp8_shared_expert_gpu() {
         EXTENSA_ASSERT(rmse_mx_bg * 3.0 < rmse_fp8_bg);
     }
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
     // 2. Shared Expert Fused Block-32 MXFP8 vs BF16 vs per-row FP8 for B=1, 8, 16 (normal & outlier-heavy)
     //    plus prefill dequant_mxfp8_to_bf16 + gemm_mxfp8_batch parity and dense_bf16 fallback!
     auto prng_f = [](uint32_t seed) -> float {
@@ -4610,7 +4611,6 @@ void test_mxfp8_shared_expert_gpu() {
         }
     }
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
     // 3. Verify exact +3.75 MiB VRAM calculation in compute_memory_plan
     {
         using S = models::qwen4_moe::Qwen4A3BShape;

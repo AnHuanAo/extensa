@@ -288,7 +288,217 @@ static void test_agent_setup() {
         EXTENSA_ASSERT(run_agent_setup(o).ok);
     }
 
-    // 2. Codex TOML managed block: preserves existing TOML, idempotent apply, check, uninstall.
+    // 1c. B4e (Claude Code): protect pre-existing ANTHROPIC_MODEL and ANTHROPIC_AUTH_TOKEN without --force,
+    //     never echo secrets in errors, and preserve non-matching user values on --uninstall.
+    {
+        const fs::path cfg = tmp_dir / "claude-b4e.json";
+        {
+            std::ofstream out(cfg);
+            out << "{\"env\":{\"ANTHROPIC_MODEL\":\"opus\"}}\n";
+        }
+        SetupOptions o;
+        o.agent = "claude-code";
+        o.base_url = "http://127.0.0.1:8087";
+        o.model_id = "qwen4-35b-a3b";
+        o.api_key = "local-extensa";
+        o.config_path_override = cfg.string();
+        o.mode = Mode::Apply;
+        auto r1 = run_agent_setup(o);
+        EXTENSA_ASSERT(!r1.ok && r1.error.find("ANTHROPIC_MODEL") != std::string::npos);
+        auto p1 = extensa::json::parse_file(cfg.string());
+        EXTENSA_ASSERT(p1.ok && p1.value.get("env")->get("ANTHROPIC_MODEL")->as_string_or("") == "opus");
+
+        // Pre-existing ANTHROPIC_AUTH_TOKEN without ANTHROPIC_BASE_URL must also be refused without leaking secret.
+        {
+            std::ofstream out(cfg);
+            out << "{\"env\":{\"ANTHROPIC_AUTH_TOKEN\":\"sk-ant-top-secret\"}}\n";
+        }
+        auto r2 = run_agent_setup(o);
+        EXTENSA_ASSERT(!r2.ok && r2.error.find("ANTHROPIC_AUTH_TOKEN") != std::string::npos);
+        EXTENSA_ASSERT(r2.error.find("sk-ant-top-secret") == std::string::npos);
+
+        // If ANTHROPIC_BASE_URL matches Extensa but user customized ANTHROPIC_MODEL/TOKEN, --uninstall preserves them.
+        {
+            std::ofstream out(cfg);
+            out << "{\"env\":{\"ANTHROPIC_BASE_URL\":\"http://127.0.0.1:8087\","
+                   "\"ANTHROPIC_MODEL\":\"opus\",\"ANTHROPIC_AUTH_TOKEN\":\"sk-ant-top-secret\"}}\n";
+        }
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);  // model mismatch must fail --check
+        o.mode = Mode::Uninstall;
+        auto r3 = run_agent_setup(o);
+        EXTENSA_ASSERT(r3.ok);
+        auto p3 = extensa::json::parse_file(cfg.string());
+        EXTENSA_ASSERT(p3.ok && p3.value.get("env")->get("ANTHROPIC_BASE_URL") == nullptr);
+        EXTENSA_ASSERT(p3.value.get("env")->get("ANTHROPIC_MODEL")->as_string_or("") == "opus");
+        EXTENSA_ASSERT(p3.value.get("env")->get("ANTHROPIC_AUTH_TOKEN")->as_string_or("") == "sk-ant-top-secret");
+    }
+
+    // 1d. Nested key & sibling model preservation for pi & opencode, plus opencode JSONC comment rejection.
+    {
+        const fs::path pi_cfg = tmp_dir / "pi-nested.json";
+        {
+            std::ofstream out(pi_cfg);
+            out << "{\"providers\":{\"extensa\":{\"baseUrl\":\"http://127.0.0.1:8087/v1\","
+                   "\"api\":\"openai-completions\",\"apiKey\":\"local-extensa\",\"customHeader\":\"keep-me\","
+                   "\"models\":[{\"id\":\"sibling-model\",\"name\":\"Sibling\"}]}}}\n";
+        }
+        SetupOptions o;
+        o.agent = "pi";
+        o.base_url = "http://127.0.0.1:8087";
+        o.model_id = "qwen4-35b-a3b";
+        o.config_path_override = pi_cfg.string();
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);  // model not present yet
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        auto p = extensa::json::parse_file(pi_cfg.string());
+        EXTENSA_ASSERT(p.ok);
+        const auto* prov = p.value.get("providers")->get("extensa");
+        EXTENSA_ASSERT(prov && prov->get("customHeader") && prov->get("customHeader")->as_string_or("") == "keep-me");
+        EXTENSA_ASSERT(prov->get("models")->as_array().size() == 2u);
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        auto p2 = extensa::json::parse_file(pi_cfg.string());
+        const auto* prov2 = p2.value.get("providers")->get("extensa");
+        EXTENSA_ASSERT(prov2 != nullptr && prov2->get("models")->as_array().size() == 1u);
+        EXTENSA_ASSERT(prov2->get("models")->as_array()[0].get("id")->as_string_or("") == "sibling-model");
+        EXTENSA_ASSERT(prov2->get("customHeader")->as_string_or("") == "keep-me");
+
+        const fs::path oc_cfg = tmp_dir / "opencode-nested.json";
+        {
+            std::ofstream out(oc_cfg);
+            out << "{\"provider\":{\"extensa\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Extensa\","
+                   "\"options\":{\"baseURL\":\"http://127.0.0.1:8087/v1\",\"timeout\":60000},"
+                   "\"models\":{\"sibling-model\":{\"name\":\"Sibling\"}}}}}\n";
+        }
+        o.agent = "opencode";
+        o.config_path_override = oc_cfg.string();
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        auto op = extensa::json::parse_file(oc_cfg.string());
+        const auto* oprov = op.value.get("provider")->get("extensa");
+        EXTENSA_ASSERT(oprov->get("options")->get("timeout")->as_i64() == 60000);
+        EXTENSA_ASSERT(oprov->get("models")->get("sibling-model") != nullptr);
+        EXTENSA_ASSERT(oprov->get("models")->get("qwen4-35b-a3b") != nullptr);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        auto op2 = extensa::json::parse_file(oc_cfg.string());
+        const auto* oprov2 = op2.value.get("provider")->get("extensa");
+        EXTENSA_ASSERT(oprov2 != nullptr && oprov2->get("models")->get("sibling-model") != nullptr);
+        EXTENSA_ASSERT(oprov2->get("models")->get("qwen4-35b-a3b") == nullptr);
+
+        // JSONC comments in opencode.json are rejected cleanly without modifying the file.
+        const fs::path jsonc = tmp_dir / "opencode-jsonc.json";
+        const std::string jsonc_body = "{\n  // user comment\n  \"provider\": {}\n}\n";
+        std::ofstream(jsonc) << jsonc_body;
+        o.config_path_override = jsonc.string();
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(!run_agent_setup(o).ok);
+        std::ifstream jin(jsonc);
+        std::string jafter((std::istreambuf_iterator<char>(jin)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(jafter == jsonc_body);
+    }
+
+    // 1e. B4c (omp YAML): manage ~/.omp/agent/models.yml cleanly while preserving sibling providers,
+    //     refusing unmanaged duplicates and URL conflicts without --force, and validating --check.
+    {
+        const fs::path yml = tmp_dir / "models.yml";
+        const std::string existing_yml =
+            "providers:\n"
+            "  inferx:\n"
+            "    baseUrl: https://model.inferx.net/endpoints/v1\n"
+            "    api: openai-completions\n"
+            "    models:\n"
+            "      - id: other-model\n"
+            "        name: Other\n";
+        std::ofstream(yml) << existing_yml;
+
+        SetupOptions o;
+        o.agent = "omp";
+        o.base_url = "http://127.0.0.1:8087";
+        o.model_id = "qwen4-35b-a3b";
+        o.api_key = "super-secret-omp";
+        o.config_path_override = yml.string();
+
+        o.mode = Mode::DryRun;
+        auto r_dry = run_agent_setup(o);
+        EXTENSA_ASSERT(r_dry.ok && r_dry.preview.find("super-secret-omp") == std::string::npos);
+        EXTENSA_ASSERT(r_dry.preview.find("<REDACTED>") != std::string::npos);
+
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
+
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        EXTENSA_ASSERT(run_agent_setup(o).ok);  // idempotent
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+
+        // Wrong model must fail --check.
+        SetupOptions o_wrong_model = o;
+        o_wrong_model.model_id = "different-model";
+        EXTENSA_ASSERT(!run_agent_setup(o_wrong_model).configured);
+
+        // URL conflict on apply & uninstall refused without --force.
+        SetupOptions o_other_url = o;
+        o_other_url.base_url = "http://127.0.0.1:9999";
+        o_other_url.mode = Mode::Apply;
+        EXTENSA_ASSERT(!run_agent_setup(o_other_url).ok);
+        o_other_url.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(!run_agent_setup(o_other_url).ok);
+        o_other_url.force = true;
+        o_other_url.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o_other_url).ok);
+        o_other_url.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o_other_url).configured);
+
+        // Uninstall removes only extensa and keeps inferx intact.
+        o_other_url.force = false;
+        o_other_url.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o_other_url).ok);
+        o_other_url.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o_other_url).configured);
+        std::ifstream yin(yml);
+        std::string ybody((std::istreambuf_iterator<char>(yin)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(ybody.find("inferx:") != std::string::npos);
+        EXTENSA_ASSERT(ybody.find("extensa-setup") == std::string::npos);
+
+        // Unmanaged `extensa:` provider in models.yml must be refused on --apply.
+        const fs::path yml_dup = tmp_dir / "models-unmanaged.yml";
+        const std::string dup_body =
+            "providers:\n"
+            "  extensa:\n"
+            "    baseUrl: http://127.0.0.1:9000/v1\n"
+            "    api: openai-completions\n";
+        std::ofstream(yml_dup) << dup_body;
+        o.config_path_override = yml_dup.string();
+        o.mode = Mode::Apply;
+        o.force = true;
+        EXTENSA_ASSERT(!run_agent_setup(o).ok);
+        std::ifstream yin2(yml_dup);
+        std::string ybody2((std::istreambuf_iterator<char>(yin2)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(ybody2 == dup_body);
+
+        // Fresh models.yml: apply -> check -> uninstall leaves valid `providers: {}`.
+        const fs::path yml_fresh = tmp_dir / "models-fresh.yml";
+        o.config_path_override = yml_fresh.string();
+        o.force = false;
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o).configured);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        std::ifstream yin3(yml_fresh);
+        std::string ybody3((std::istreambuf_iterator<char>(yin3)), std::istreambuf_iterator<char>());
+        EXTENSA_ASSERT(ybody3.find("providers: {}") != std::string::npos);
+    }
+
+    // 2. Codex TOML managed block: preserves existing TOML, idempotent apply, check, uninstall,
+    //    plus B4a (reject unmanaged [model_providers.extensa]) & B4b (--force URL guard & block-scoped check).
     {
         const fs::path cfg = tmp_dir / "codex.toml";
         {
@@ -299,20 +509,80 @@ static void test_agent_setup() {
         o.agent = "codex";
         o.base_url = "http://127.0.0.1:8087";
         o.model_id = "extensa-qwen4";
+        o.api_key = "secret-codex-key";
         o.config_path_override = cfg.string();
 
+        o.mode = Mode::DryRun;
+        auto r_dry = run_agent_setup(o);
+        EXTENSA_ASSERT(r_dry.ok && r_dry.preview.find("secret-codex-key") == std::string::npos);
+        EXTENSA_ASSERT(r_dry.preview.find("<REDACTED>") != std::string::npos);
+
         o.mode = Mode::Apply;
-        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        auto r_app = run_agent_setup(o);
+        EXTENSA_ASSERT(r_app.ok);
+        EXTENSA_ASSERT(r_app.message.find("secret-codex-key") == std::string::npos);
+        EXTENSA_ASSERT(r_app.message.find("<your-api-key>") != std::string::npos);
         EXTENSA_ASSERT(run_agent_setup(o).ok);  // idempotent
         o.mode = Mode::Check;
         EXTENSA_ASSERT(run_agent_setup(o).configured);
 
-        o.mode = Mode::Uninstall;
-        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        // B4b: conflicting URL on apply & uninstall must refuse without --force.
+        SetupOptions o_alt = o;
+        o_alt.base_url = "http://127.0.0.1:9999";
+        o_alt.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o_alt).configured);
+        o_alt.mode = Mode::Apply;
+        EXTENSA_ASSERT(!run_agent_setup(o_alt).ok);
+        o_alt.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(!run_agent_setup(o_alt).ok);
+        // With --force, apply updates the managed block cleanly.
+        o_alt.force = true;
+        o_alt.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o_alt).ok);
+        o_alt.mode = Mode::Check;
+        EXTENSA_ASSERT(run_agent_setup(o_alt).configured);
+
+        // Another provider carrying the old URL must NOT fool --check for provider 'extensa'.
+        {
+            std::ofstream out(cfg, std::ios::app);
+            out << "\n[model_providers.other]\nbase_url = \"http://127.0.0.1:8087/v1\"\n";
+        }
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
+
+        o_alt.force = false;
+        o_alt.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o_alt).ok);
         std::ifstream in(cfg);
         std::string remaining((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         EXTENSA_ASSERT(remaining.find("model = \"existing\"") != std::string::npos);
         EXTENSA_ASSERT(remaining.find("extensa-setup") == std::string::npos);
+        EXTENSA_ASSERT(remaining.find("[model_providers.other]") != std::string::npos);
+
+        // B4a: unmanaged [model_providers.extensa] (table, quoted table, or dotted key) must be refused
+        //      even with --force so we never emit invalid duplicate-table TOML.
+        for (const char* unmanaged : {
+                 "[model_providers.extensa]\nbase_url = \"http://127.0.0.1:9000/v1\"\n",
+                 "[model_providers.\"extensa\"]\nbase_url = \"http://127.0.0.1:9000/v1\"\n",
+                 "model_providers.extensa.base_url = \"http://127.0.0.1:9000/v1\"\n"}) {
+            const fs::path dup = tmp_dir / "codex-unmanaged.toml";
+            std::ofstream(dup) << unmanaged;
+            SetupOptions od;
+            od.agent = "codex";
+            od.config_path_override = dup.string();
+            od.mode = Mode::Apply;
+            od.force = false;
+            EXTENSA_ASSERT(!run_agent_setup(od).ok);
+            od.force = true;
+            EXTENSA_ASSERT(!run_agent_setup(od).ok);
+            std::ifstream din(dup);
+            std::string dafter((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(dafter == unmanaged);
+            // Using a different --provider succeeds cleanly.
+            od.provider_id = "extensa2";
+            od.force = false;
+            EXTENSA_ASSERT(run_agent_setup(od).ok);
+        }
     }
 
 #ifndef _WIN32
@@ -479,6 +749,70 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect("--version", 0, "extensa 0.8.2", nullptr);
     expect("--help", 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
     expect("--help", 0, "[--sse-keepalive-ms N]", nullptr);
+    expect("--help", 0, "[--config-path PATH]", nullptr);
+    // Unknown top-level command must exit 2 before attempting to open model_dir.
+    expect("bogus-cmd /nonexistent-extensa-cli-test", 2, "unknown command", nullptr);
+    // B4d & B4f: `extensa setup` usage errors and conflicting mode flags must exit 2 (STABILITY.md).
+    expect("setup", 2, "Usage:", nullptr);
+    expect("setup --help", 0, "Usage:", nullptr);
+    expect("setup --list", 0, ".omp/agent/models.yml", nullptr);
+    expect("setup bogus-agent", 2, "unknown agent", nullptr);
+    expect("setup pi --unknown-flag", 2, "unknown option", nullptr);
+    expect("setup pi --url", 2, "missing value", nullptr);
+    expect("setup pi --ctx 0", 2, "invalid --ctx", nullptr);
+    expect("setup pi --ctx abc", 2, "invalid --ctx", nullptr);
+    expect("setup --apply", 2, "missing <agent>", nullptr);
+    expect("setup --list pi", 2, "--list cannot be combined", nullptr);
+    {
+        const fs::path setup_tmp =
+            fs::temp_directory_path() / ("extensa_cli_setup_" + std::to_string(static_cast<int>(getpid())));
+        std::error_code ec;
+        fs::remove_all(setup_tmp, ec);
+        fs::create_directories(setup_tmp, ec);
+        const fs::path pi_cfg = setup_tmp / "pi.json";
+        expect("setup pi --apply --config-path '" + pi_cfg.string() + "'", 0, "Configured pi", nullptr);
+        expect("setup pi --check --config-path '" + pi_cfg.string() + "'", 0, "is configured", nullptr);
+        // B4f: --dry-run --uninstall (in either order) must exit 2 and NOT uninstall!
+        expect("setup pi --dry-run --uninstall --config-path '" + pi_cfg.string() + "'", 2, "conflicting mode flags", nullptr);
+        expect("setup pi --uninstall --dry-run --config-path '" + pi_cfg.string() + "'", 2, "conflicting mode flags", nullptr);
+        expect("setup pi --apply --check --config-path '" + pi_cfg.string() + "'", 2, "conflicting mode flags", nullptr);
+        expect("setup pi --check --config-path '" + pi_cfg.string() + "'", 0, "is configured", nullptr);
+        // Unconfigured --check must exit 1 (not usage error 2).
+        expect("setup pi --check --config-path '" + (setup_tmp / "missing.json").string() + "'", 1, "not configured", nullptr);
+
+        // B4c isolated HOME test: when models.yml exists alongside models.json, omp setup & --check target models.yml.
+        const fs::path fake_home = setup_tmp / "home_yml";
+        fs::create_directories(fake_home / ".omp" / "agent", ec);
+        std::ofstream(fake_home / ".omp" / "agent" / "models.yml") << "providers: {}\n";
+        std::ofstream(fake_home / ".omp" / "agent" / "models.json")
+            << "{\"providers\":{\"extensa\":{\"baseUrl\":\"http://127.0.0.1:8087/v1\",\"api\":\"openai-completions\","
+               "\"models\":[{\"id\":\"qwen4-35b-a3b\"}]}}}\n";
+        auto run_with_home = [&](const fs::path& h, const std::string& args) -> int {
+            out.clear();
+            const std::string cmd = "HOME='" + h.string() + "' '" + b + "' " + args + " 2>&1";
+            FILE* p = ::popen(cmd.c_str(), "r");
+            if (!p) return -1;
+            char buf[512];
+            while (std::fgets(buf, sizeof(buf), p) != nullptr) out += buf;
+            const int st = ::pclose(p);
+            return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        };
+        EXTENSA_ASSERT(run_with_home(fake_home, "setup omp --check") == 1);  // ignores stale models.json!
+        EXTENSA_ASSERT(run_with_home(fake_home, "setup omp --apply") == 0);
+        EXTENSA_ASSERT(run_with_home(fake_home, "setup omp --check") == 0);
+        EXTENSA_ASSERT(run_with_home(fake_home, "setup omp --uninstall") == 0);
+        EXTENSA_ASSERT(run_with_home(fake_home, "setup omp --check") == 1);
+
+        // Legacy HOME with only models.json (no models.yml) falls back to models.json cleanly.
+        const fs::path legacy_home = setup_tmp / "home_legacy";
+        fs::create_directories(legacy_home / ".omp" / "agent", ec);
+        std::ofstream(legacy_home / ".omp" / "agent" / "models.json") << "{\"providers\":{}}\n";
+        EXTENSA_ASSERT(run_with_home(legacy_home, "setup omp --apply") == 0);
+        EXTENSA_ASSERT(!fs::exists(legacy_home / ".omp" / "agent" / "models.yml"));
+        EXTENSA_ASSERT(run_with_home(legacy_home, "setup omp --check") == 0);
+
+        fs::remove_all(setup_tmp, ec);
+    }
     // --host: localhost maps to IPv4 loopback; IPv6 and malformed addresses fail before model load.
     expect(srv + "--host localhost", 1, nullptr, "WARNING: binding");
     expect(srv + "--host 127.0.0.2", 1, nullptr, "WARNING: binding");

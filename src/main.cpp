@@ -128,7 +128,7 @@ void print_usage() {
         "                      [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
-        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME])\n"
+        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
         "\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
@@ -2180,6 +2180,12 @@ int main(int argc, char** argv) {
             return 2;
         }
         return cmd_tokenize(model_dir, prompt, effort);
+    }
+    if (cmd != "inspect" && cmd != "load-test" && cmd != "generate" &&
+        cmd != "dump-logits" && cmd != "serve") {
+        std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
+        print_usage();
+        return 2;
     }
     std::string raw_type, detect_err;
     const ModelArch arch = detect_model_arch(model_dir, raw_type, detect_err);

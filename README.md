@@ -13,7 +13,7 @@
   <a href="configure.py"><img src="https://img.shields.io/badge/CUDA-sm__61%20%E2%86%92%20sm__120a%20%C2%B7%208%20GB%20VRAM-222222?style=flat-square" alt="CUDA sm_61 to sm_120a · 8 GB VRAM"></a>
 </p>
 
-**Extensa** runs **Qwen4-35B-A3B** (~36 GB of active weights) on an **8 GB laptop GPU** at **200+ tok/s**, straight from raw Hugging Face safetensors. One native C++20/CUDA binary with zero Python at runtime, serving both OpenAI and Anthropic APIs for your coding agents.
+**Extensa** runs **Qwen4-35B-A3B** (~36 GB of active weights) on an **8 GB laptop GPU** (200+ tok/s single-stream chat on an RTX 5060 Laptop 8 GB in the `v0.8.0` benchmarks below), straight from raw Hugging Face safetensors. One native C++20/CUDA binary with zero Python at runtime, serving both OpenAI and Anthropic APIs for your coding agents.
 
 <p align="center">
   <picture>
@@ -27,7 +27,7 @@
 
 ### 1. Install Extensa & download model weights
 
-Grab a prebuilt Linux binary from [Releases](https://github.com/dialectmaterial/extensa/releases/latest), or build from source in three lines:
+Grab a prebuilt Linux binary from [Releases](https://github.com/dialectmaterial/extensa/releases/latest) (unpacked as `./extensa`; ships `sm_89` for RTX 40 / Ada with CUDA 12.8 + driver 570+ and `sm_120a` for RTX 50 / consumer Blackwell with CUDA 13.1 + driver 580+, requiring glibc 2.39+ / Ubuntu 24.04+, `liburing`, PCRE2, and an installed CUDA runtime with cuBLAS — RTX 30 and older must build from source), or build from source in three lines (produces `./build/extensa`):
 
 ```bash
 git clone https://github.com/dialectmaterial/extensa.git && cd extensa
@@ -35,7 +35,7 @@ python3 configure.py --models=qwen4_moe
 ninja
 ```
 
-Pull the raw Hugging Face safetensors (no GGUF conversion or repacking needed — ~44 GB on disk for target shards/metadata + ~2 GB for the optional DFlash2 drafter):
+Pull the raw Hugging Face safetensors with the Hugging Face CLI (`hf`, from `huggingface_hub`) — no GGUF conversion or repacking needed (~44 GB on disk for target shards/metadata + ~2 GB for the optional DFlash2 drafter; omit `--dflash` below if you skip the drafter):
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir ~/.local/share/models/qwen4-35b-a3b-nvfp4
@@ -48,7 +48,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
 - **GPU:** NVIDIA Blackwell (`sm_120a`, primary target), Ada/Ampere (`sm_89`/`sm_86`), Turing (`sm_75`), or Pascal (`sm_61` via `__dp4a`, CUDA 12.x), `>= 8 GB` VRAM. Cards with `>= 24 GB` hold all experts in VRAM.
 - **CPU & RAM:** x86_64 with `AVX2` + `FMA` + `F16C` (`AVX-VNNI` auto-detected); 32 GB RAM recommended for 8–16 GB GPUs, or pass `--expert-store mmap` on 16 GB Linux hosts.
 - **Storage:** ~46 GB NVMe free (`~44 GB` target repo + `~2 GB` DFlash2 drafter). Pass `--buffered-ple` on filesystems without `O_DIRECT` (ZFS, overlayfs, tmpfs, WSL2).
-- **Linux build deps** (CUDA 13.0+ for Blackwell / 12.x for `sm_61`–`sm_89`, `g++` C++20, `python3` for `configure.py` only):
+- **Linux build deps** (CUDA 13.0+ for Blackwell source builds — 13.1+ for `sm_120a` release parity — or 12.x for `sm_61`–`sm_89`, `g++` C++20, `python3` for `configure.py` only):
   - Arch / Omarchy: `sudo pacman -S ninja liburing pcre2`
   - Ubuntu / Debian: `sudo apt install ninja-build liburing-dev libpcre2-dev`
   - Fedora: `sudo dnf install ninja-build liburing-devel pcre2-devel`
@@ -65,17 +65,19 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
 
 ### 2. Start the local server
 
+> Prebuilt release archives unpack `./extensa` in the archive directory; source builds produce `./build/extensa`.
+
 ```bash
 ./build/extensa serve ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
   --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 \
   --ctx 131072 --idle-sleep 300
 ```
 
-Listens on `http://127.0.0.1:8087` (`qwen4-35b-a3b`), auto-selects `--kv-mode int4` on `<= 10 GiB` GPUs, and releases `100%` of VRAM after 300 s idle.
+Listens on `http://127.0.0.1:8087` (`qwen4-35b-a3b`), auto-selects `--kv-mode int4` on `<= 10 GiB` GPUs at `--ctx >= 32768` (else `int8`), and releases `100%` of VRAM after 300 s idle (host expert RAM stays cached by default for fast wake; set `EXTENSA_FAST_LOAD=0` to release host RAM too).
 
 ### 3. Wire your coding agent
 
-Extensa ships a built-in zero-dependency setup helper for **Pi**, **Oh My Pi (`omp`)**, **Claude Code**, **Codex CLI**, and **OpenCode** (previews changes by default; writes atomically with `0600` permissions on POSIX; refuses to overwrite unrelated URLs unless `--force` is passed):
+Extensa ships a built-in zero-dependency setup helper for **Pi**, **Oh My Pi (`omp`)**, **Claude Code**, **Codex CLI**, and **OpenCode** (previews changes by default; writes atomically with `0600` permissions on POSIX; refuses to overwrite conflicting entries unless `--force` is passed). For `omp`, it targets `~/.omp/agent/models.yml` (falling back to legacy `models.json` only when `models.yml` does not exist). JSON configs are parsed as strict JSON — JSONC comments (for example in `opencode.json`) are rejected cleanly without modifying the file:
 
 ```bash
 ./build/extensa setup --list
@@ -83,7 +85,7 @@ Extensa ships a built-in zero-dependency setup helper for **Pi**, **Oh My Pi (`o
 ./build/extensa setup <pi|omp|claude-code|codex|opencode> --apply  # apply (--check / --uninstall supported)
 ```
 
-Or connect any OpenAI (`/v1`) or Anthropic Messages client directly:
+Or connect any OpenAI (`/v1`) or Anthropic Messages client directly (these client env vars satisfy SDK key checks; pass `--api-key-file PATH` to `extensa serve` if you want server-side authentication):
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8087" ANTHROPIC_API_KEY="local-extensa"
@@ -113,7 +115,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 - **Concurrent GPU + CPU MoE decode:** Runs VRAM-resident experts on NVFP4 Tensor Cores while AVX2/AVX-VNNI CPU cores compute cold misses in parallel and fuse results back inline, with on-GPU sampling and verification keeping PCIe overhead minimal.
 - **Lossless speculative decoding:** Pairs the NVFP4 DFlash2 drafter with an online suffix matcher and a lossless 2-branch `T>0` tree, accelerating coding and chat without distorting the target sampling distribution (`--spec-relaxed` is opt-in).
 - **Elastic 1M context & zero-idle VRAM:** Demand-pages INT4/INT8 KV in 1K-token blocks (spilling cold pages to RAM and NVMe without sacrificing VRAM expert slots), caches shared prefixes on NVMe with zero active-turn SSD writes, and frees `100%` of VRAM on `--idle-sleep`.
-- **Cross-generation NVIDIA & native OS support:** Runs from Pascal (`sm_61`) through Blackwell (`sm_120a`) on Linux and Windows MSVC, with streaming tool calls, JSON Schema grammar enforcement, and zero-overhead on-load LoRA merging (`--lora`).
+- **Cross-generation NVIDIA & native OS support:** Runs from Pascal (`sm_61`) through Blackwell (`sm_120a`) on Linux and Windows MSVC, with streaming tool calls, JSON Schema grammar enforcement, and on-load dense LoRA merging (no persistent extra VRAM or decode overhead after merge).
 
 <details>
 <summary><strong>CLI reference, HTTP endpoints, environment knobs &amp; experimental backends</strong></summary>
@@ -137,7 +139,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 | Flag | Default | Description |
 |---|---|---|
 | `--dflash <dir>` | none | Path to `RadixArk/Qwen4-35B-A3B-Dflash2` drafter checkpoint |
-| `--lora <dir>` / `--lora-scale <F>` | none / `1.0` | Merge a PEFT LoRA adapter on-load (`0 B` extra VRAM, `0%` decode overhead) |
+| `--lora <dir>` / `--lora-scale <F>` | none / `1.0` | Merge a PEFT LoRA adapter on-load (no persistent extra VRAM or decode overhead after merge; transient staging is freed during load) |
 | `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged KV + host/NVMe spill up to `1M`) |
 | `--kv-mode auto\|int8\|int4` | `auto` | Auto-selects `int4` on `<= 10 GiB` VRAM at `--ctx >= 32768`, else `int8` |
 | `--spec-window <N>` / `--spec-relaxed <TAU[/H]>` | `8` / off | Max DFlash2 verify window (suffix cache widens to `16`); opt-in non-exact relaxed accept |
@@ -146,13 +148,14 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 | `--deterministic-promotions` | off | Opt-in synchronous expert promotions drain during `generate` (removes cache-timing races; does not guarantee bit-exact text across batched GPU reductions) |
 | `--rows-from <N>` | `0` | Write logit rows `>= N` only in `dump-logits` (shrinks long-context dumps) |
 | `--temp` / `--top-p` / `--top-k` / `--rep-penalty` / `--seed` | `0.0` (`0.7` serve) / `0.95` / `40` / `1.0` / `42` | On-GPU sampling and deterministic Philox4x32-10 RNG controls |
-| `--json-object` / `--json-schema <PATH>` | off | Compiled PDA grammar enforcement with `0.00 ms` forced-token speculation (`generate`) |
+| `--json-object` / `--json-schema <PATH>` | off | Compiled PDA grammar enforcement with forced-token speculation (`generate`) |
 | `--host` / `--port` / `--model-name` | `127.0.0.1` / `8087` / `qwen4-35b-a3b` | Server bind address, port, and advertised `/v1/models` ID (`serve`) |
 | `--api-key-file <PATH>` / `--cors-origin <ORIGIN>` | none / off | Constant-time Bearer / `x-api-key` auth on `/v1/*` and `/metrics`; opt-in CORS |
-| `--idle-sleep <SEC>` | `0` (off) | Release `100%` of VRAM & host experts after `SEC` idle seconds; auto-wake on request |
+| `--idle-sleep <SEC>` | `0` (off) | Release `100%` of VRAM after `SEC` idle seconds (retains host expert RAM by default for fast wake; `EXTENSA_FAST_LOAD=0` frees host RAM too); auto-wake on request |
+| `--sse-keepalive-ms <N>` | `15000` | SSE `: keepalive` comment period during streaming prefill (`0` disables, `serve`) |
 | `--prefix-cache-disk-mib <N>` / `--prefix-cache-dir <PATH>` | auto (`2048` in `serve` if `>= 16 GiB` free) | Lazy page-deduped NVMe Radix Prefix Cache (`0` to disable; `$XDG_CACHE_HOME/extensa/prefix-cache`) |
 | `--expert-store ram\|mmap` / `--expert-store-path <PATH>` | `ram` | Linux-only `mmap` fallback for 16 GB RAM hosts (`MADV_WILLNEED` prefetched) |
-| `--vram-headroom <MiB>` / `--ple-cache-mb <N>` / `--buffered-ple` | `64` / `64` / off | VRAM desktop reserve, in-RAM PLE row cache (`1–256` MiB), buffered I/O fallback |
+| `--vram-headroom <MiB>` / `--ple-cache-mb <N>` / `--buffered-ple` | `64` / `64` (`8` on `< 24 GiB` RAM) / off | VRAM desktop reserve, in-RAM PLE row cache (`1–256` MiB), buffered I/O fallback |
 | `setup <agent> [--dry-run\|--apply\|--check\|--uninstall]` | `--dry-run` | Wire `pi`, `omp`, `claude-code`, `codex`, or `opencode` (`--force`, `--url`, `--model`, `--provider`, `--api-key`, `--ctx`, `--config-path`) |
 
 ### HTTP Endpoints (`extensa serve`)
@@ -175,9 +178,13 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 ## Documentation & License
 
+- [`docs/STABILITY.md`](docs/STABILITY.md) — frozen `v1.0.0` CLI, HTTP API, metrics, and fidelity contract
+- [`docs/ENV.md`](docs/ENV.md) — full `EXTENSA_*` environment variable reference
+- [`SECURITY.md`](SECURITY.md) — trust model, network exposure, and vulnerability reporting
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — build, test, and verification receipt requirements
 - [`llms.txt`](llms.txt) — concise machine-readable onboarding guide for agents and tools
 - [`AGENTS.md`](AGENTS.md) — architecture principles, build/test commands, and source map
-- [`docs/HISTORY.md`](docs/HISTORY.md) — release receipts (`v0.8.0` and earlier)
+- [`docs/HISTORY.md`](docs/HISTORY.md) — chronological milestone log and release receipts
 - [`docs/SM61_DP4A_REPORT.md`](docs/SM61_DP4A_REPORT.md) — independent Pascal `sm_61` (GTX 1080) report
 
 Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for architectural acknowledgments.

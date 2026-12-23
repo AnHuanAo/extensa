@@ -41,6 +41,7 @@ struct SetupOptions {
 struct SetupResult {
     bool ok{false};
     bool configured{false};  // for --check: true if expected entry is present
+    bool usage_error{false}; // true when options/arguments are invalid (CLI exits 2)
     std::string target_path;
     std::string preview;     // redacted preview or status summary
     std::string message;
