@@ -524,6 +524,58 @@ json::Value build_opencode_provider(const SetupOptions& opts, bool redact_secret
     return make_obj(std::move(provider));
 }
 
+std::string_view trim_ascii_ws(std::string_view s);
+std::string_view strip_toml_comment(std::string_view line);
+
+// Redacts saved values and comments inside preserved Codex subtables (e.g. `http_headers`)
+// so dry-run previews never disclose credentials or tokens to stdout.
+std::string redact_codex_subtable_line(std::string_view line) {
+    const std::string_view trimmed = trim_ascii_ws(line);
+    if (trimmed.empty()) return {};
+    if (trimmed.front() == '#') return "# <REDACTED>";
+    const std::string_view code = strip_toml_comment(line);
+    if (!code.empty() && code.front() == '[') {
+        return std::string(code);
+    }
+    bool in_d = false, in_s = false, esc = false;
+    size_t eq_pos = std::string_view::npos;
+    for (size_t i = 0; i < code.size(); ++i) {
+        const char c = code[i];
+        if (in_d) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_d = false;
+        } else if (in_s) {
+            if (c == '\'') in_s = false;
+        } else if (c == '"') {
+            in_d = true;
+        } else if (c == '\'') {
+            in_s = true;
+        } else if (c == '=') {
+            eq_pos = i;
+            break;
+        }
+    }
+    if (eq_pos != std::string_view::npos) {
+        return std::string(trim_ascii_ws(code.substr(0, eq_pos))) + " = \"<REDACTED>\"";
+    }
+    return "# <REDACTED>";
+}
+
+// Extracts normalized `scheme://authority` origin from a URL (lowercased, without path/query/fragment).
+std::string url_origin(std::string_view url) {
+    url = trim_ascii_ws(url);
+    const size_t sep = url.find("://");
+    if (sep == std::string_view::npos) return std::string(url);
+    size_t auth_end = url.find_first_of("/?#", sep + 3);
+    if (auth_end == std::string_view::npos) auth_end = url.size();
+    std::string out(url.substr(0, auth_end));
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
 std::string build_codex_block(const SetupOptions& opts,
                               bool redact_secret,
                               const std::vector<std::string>& extra_subtables = {}) {
@@ -543,7 +595,7 @@ std::string build_codex_block(const SetupOptions& opts,
     if (!extra_subtables.empty()) {
         ss << "\n";
         for (const auto& l : extra_subtables) {
-            ss << l << "\n";
+            ss << (redact_secret ? redact_codex_subtable_line(l) : l) << "\n";
         }
     }
     ss << "# Example usage (does not change Codex's default model/provider): "
@@ -592,6 +644,8 @@ bool parse_toml_string_value(std::string_view raw, std::string& out) {
             } else if (raw[i] == '\\') {
                 esc = true;
             } else if (raw[i] == '"') {
+                // Require complete scalar consumption (nothing left after the closing quote).
+                if (!trim_ascii_ws(raw.substr(i + 1)).empty()) return false;
                 // Convert TOML 8-hex `\U0000XXXX` escapes into JSON `\uXXXX` before passing to json::parse.
                 std::string norm;
                 norm.reserve(i + 1);
@@ -619,6 +673,7 @@ bool parse_toml_string_value(std::string_view raw, std::string& out) {
     if (raw.front() == '\'') {
         const size_t close = raw.find('\'', 1);
         if (close == std::string_view::npos) return false;
+        if (!trim_ascii_ws(raw.substr(close + 1)).empty()) return false;
         out.assign(raw.substr(1, close - 1));
         return true;
     }
@@ -1075,6 +1130,15 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
                     "' in " + res.target_path + " (pass --force to overwrite or use --provider <name>)";
         return res;
     }
+    // P1: refuse automatic transfer of saved provider subtables (e.g. `http_headers` with credentials)
+    // across a host/origin change even under `--force`.
+    if (found && !own_subtables.empty() && !fields.base_url.empty() &&
+        url_origin(fields.base_url) != url_origin(oai_url)) {
+        res.error = "refusing to carry saved [model_providers." + opts.provider_id +
+                    ".*] subtables across origin change ('" + fields.base_url + "' -> '" + oai_url +
+                    "') in " + res.target_path + " (remove the subtable or run --uninstall first)";
+        return res;
+    }
 
     std::string next_content = stripped;
     if (!next_content.empty() && next_content.back() != '\n') next_content.push_back('\n');
@@ -1242,8 +1306,25 @@ std::string parse_yaml_scalar(std::string_view raw) {
     raw = trim_ascii_ws(raw);
     if (raw.empty()) return {};
     if (raw.front() == '"') {
+        // Strip optional trailing YAML comment (` #...`) after closing quote, rejecting trailing garbage.
+        size_t close = std::string_view::npos;
+        bool esc = false;
+        for (size_t i = 1; i < raw.size(); ++i) {
+            if (esc) esc = false;
+            else if (raw[i] == '\\') esc = true;
+            else if (raw[i] == '"') {
+                close = i;
+                break;
+            }
+        }
+        if (close == std::string_view::npos) return {};
+        const std::string_view tail = raw.substr(close + 1);
+        const std::string_view ttail = trim_ascii_ws(tail);
+        if (!ttail.empty() && !(ttail.front() == '#' && !tail.empty() && (tail.front() == ' ' || tail.front() == '\t'))) {
+            return {};
+        }
         std::string val;
-        if (parse_toml_string_value(raw, val)) return val;
+        if (parse_toml_string_value(raw.substr(0, close + 1), val)) return val;
         return {};
     }
     if (raw.front() == '\'') {
@@ -1254,6 +1335,12 @@ std::string parse_yaml_scalar(std::string_view raw) {
                     val.push_back('\'');
                     ++i;
                     continue;
+                }
+                const std::string_view tail = raw.substr(i + 1);
+                const std::string_view ttail = trim_ascii_ws(tail);
+                if (!ttail.empty() &&
+                    !(ttail.front() == '#' && !tail.empty() && (tail.front() == ' ' || tail.front() == '\t'))) {
+                    return {};
                 }
                 return val;
             }
@@ -1401,6 +1488,16 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
                 break;
             }
         }
+    }
+    // P1: require any existing Extensa marker block to lie strictly inside the top-level `providers:`
+    // mapping so marker erasure can never shift `providers_line` or emit duplicate roots.
+    if (has_block && (providers_line == kNpos || begin_idx <= providers_line || end_idx >= providers_end)) {
+        res.error = "Extensa marker block for provider '" + opts.provider_id + "' in " + res.target_path +
+                    " is outside the top-level 'providers:' mapping (repair or remove the markers manually)";
+        return res;
+    }
+
+    if (providers_line != kNpos) {
         // Insert before any trailing blank lines or top-level comments preceding the next top-level key.
         providers_insert_at = providers_end;
         while (providers_insert_at > providers_line + 1) {
@@ -1726,7 +1823,14 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                                       }),
                                       arr.end());
                             removed = (arr.size() < before);
-                            if (arr.empty() && removed) {
+                            bool has_custom_fields = false;
+                            for (const auto& [k, _] : pobj) {
+                                if (k != "baseUrl" && k != "api" && k != "apiKey" && k != "models") {
+                                    has_custom_fields = true;
+                                    break;
+                                }
+                            }
+                            if (arr.empty() && removed && !has_custom_fields) {
                                 provs.erase(pit);
                             }
                         } else {
@@ -1803,7 +1907,23 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                         if (auto mit = pobj.find("models"); mit != pobj.end() && mit->second.is_object()) {
                             auto& mobj = std::get<json::Object>(mit->second.data);
                             removed = (mobj.erase(opts.model_id) > 0);
-                            if (mobj.empty() && removed) {
+                            bool has_custom_fields = false;
+                            for (const auto& [k, v] : pobj) {
+                                if (k != "npm" && k != "name" && k != "options" && k != "models") {
+                                    has_custom_fields = true;
+                                    break;
+                                }
+                                if (k == "options" && v.is_object()) {
+                                    for (const auto& [ok, _] : v.as_object()) {
+                                        if (ok != "baseURL" && ok != "apiKey") {
+                                            has_custom_fields = true;
+                                            break;
+                                        }
+                                    }
+                                    if (has_custom_fields) break;
+                                }
+                            }
+                            if (mobj.empty() && removed && !has_custom_fields) {
                                 provs.erase(pit);
                             }
                         } else {

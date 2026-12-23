@@ -10,7 +10,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-222222?style=flat-square" alt="Apache-2.0"></a>
   <a href="https://github.com/dialectmaterial/extensa/releases/latest"><img src="https://img.shields.io/github/v/release/dialectmaterial/extensa?style=flat-square&color=222222&label=release" alt="Latest Release"></a>
-  <a href="configure.py"><img src="https://img.shields.io/badge/CUDA-sm__61%20%E2%86%92%20sm__120a%20%C2%B7%208%20GB%20VRAM-222222?style=flat-square" alt="CUDA sm_61 to sm_120a · 8 GB VRAM"></a>
+  <a href="configure.py"><img src="https://img.shields.io/badge/CUDA-sm__61%20%E2%86%92%20sm__121a%20%C2%B7%208%20GB%20VRAM-222222?style=flat-square" alt="CUDA sm_61 to sm_121a · 8 GB VRAM"></a>
 </p>
 
 **Extensa** runs **Qwen4-35B-A3B** (~36 GB of active weights) on an **8 GB laptop GPU** (200+ tok/s single-stream chat on an RTX 5060 Laptop 8 GB in the `v0.8.0` benchmarks below), straight from raw Hugging Face safetensors. One native C++20/CUDA binary with zero Python at runtime, serving both OpenAI and Anthropic APIs for your coding agents.
@@ -65,7 +65,15 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
 
 ### 2. Start the local server
 
-> Prebuilt release archives unpack `./extensa` in the archive directory; source builds produce `./build/extensa`.
+From an unpacked prebuilt release archive:
+
+```bash
+./extensa serve ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
+  --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 \
+  --ctx 131072 --idle-sleep 300
+```
+
+Or from a source build (`./build/extensa`):
 
 ```bash
 ./build/extensa serve ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
@@ -115,7 +123,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 - **Concurrent GPU + CPU MoE decode:** Runs VRAM-resident experts on NVFP4 Tensor Cores while AVX2/AVX-VNNI CPU cores compute cold misses in parallel and fuse results back inline, with on-GPU sampling and verification keeping PCIe overhead minimal.
 - **Lossless speculative decoding:** Pairs the NVFP4 DFlash2 drafter with an online suffix matcher and a lossless 2-branch `T>0` tree, accelerating coding and chat without distorting the target sampling distribution (`--spec-relaxed` is opt-in).
 - **Elastic 1M context & zero-idle VRAM:** Demand-pages INT4/INT8 KV in 1K-token blocks (spilling cold pages to RAM and NVMe without sacrificing VRAM expert slots), caches shared prefixes on NVMe with zero active-turn SSD writes, and frees `100%` of VRAM on `--idle-sleep`.
-- **Cross-generation NVIDIA & native OS support:** Runs from Pascal (`sm_61`) through Blackwell (`sm_120a`) on Linux and Windows MSVC, with streaming tool calls, JSON Schema grammar enforcement, and on-load dense LoRA merging (no persistent extra VRAM or decode overhead after merge).
+- **Cross-generation NVIDIA & native OS support:** Runs from Pascal (`sm_61`) through Blackwell (`sm_120a`/`sm_121a`) on Linux and Windows MSVC, with streaming tool calls, JSON Schema grammar enforcement, and on-load dense LoRA merging (no persistent extra VRAM or decode overhead after merge).
 
 <details>
 <summary><strong>CLI reference, HTTP endpoints, environment knobs &amp; experimental backends</strong></summary>

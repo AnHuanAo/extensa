@@ -384,6 +384,24 @@ static void test_agent_setup() {
         EXTENSA_ASSERT(prov2->get("models")->as_array()[0].get("id")->as_string_or("") == "sibling-model");
         EXTENSA_ASSERT(prov2->get("customHeader")->as_string_or("") == "keep-me");
 
+        // P1: even when removing the ONLY model, preserve the provider shell if custom user fields exist.
+        const fs::path pi_shell = tmp_dir / "pi-shell.json";
+        std::ofstream(pi_shell)
+            << "{\"providers\":{\"extensa\":{\"baseUrl\":\"http://127.0.0.1:8087/v1\","
+               "\"api\":\"openai-completions\",\"apiKey\":\"local-extensa\",\"customHeader\":\"keep-me\","
+               "\"models\":[]}}}\n";
+        o.config_path_override = pi_shell.string();
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        auto psh = extensa::json::parse_file(pi_shell.string());
+        const auto* prov_sh = psh.value.get("providers")->get("extensa");
+        EXTENSA_ASSERT(prov_sh != nullptr && prov_sh->get("models")->as_array().empty());
+        EXTENSA_ASSERT(prov_sh->get("customHeader")->as_string_or("") == "keep-me");
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
+
         // P1-3 (Pi): custom apiKey and customized matching model must NOT be overwritten without --force.
         const fs::path pi_key = tmp_dir / "pi-apikey.json";
         const std::string pi_key_body =
@@ -435,6 +453,24 @@ static void test_agent_setup() {
         const auto* oprov2 = op2.value.get("provider")->get("extensa");
         EXTENSA_ASSERT(oprov2 != nullptr && oprov2->get("models")->get("sibling-model") != nullptr);
         EXTENSA_ASSERT(oprov2->get("models")->get("qwen4-35b-a3b") == nullptr);
+
+        // P1: even when removing the ONLY model in OpenCode, preserve provider shell if custom options exist.
+        const fs::path oc_shell = tmp_dir / "opencode-shell.json";
+        std::ofstream(oc_shell)
+            << "{\"provider\":{\"extensa\":{\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Extensa\","
+               "\"options\":{\"baseURL\":\"http://127.0.0.1:8087/v1\",\"apiKey\":\"local-extensa\",\"timeout\":60000},"
+               "\"models\":{}}}}\n";
+        o.config_path_override = oc_shell.string();
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(run_agent_setup(o).ok);
+        auto osh = extensa::json::parse_file(oc_shell.string());
+        const auto* oprov_sh = osh.value.get("provider")->get("extensa");
+        EXTENSA_ASSERT(oprov_sh != nullptr && oprov_sh->get("options")->get("timeout")->as_i64() == 60000);
+        EXTENSA_ASSERT(oprov_sh->get("models")->as_object().empty());
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
 
         // P1-3 (OpenCode): custom options.apiKey and customized matching model refused without --force.
         const fs::path oc_key = tmp_dir / "opencode-apikey.json";
@@ -660,6 +696,41 @@ static void test_agent_setup() {
         o.provider_id = "extensa";
         o.mode = Mode::Apply;
         EXTENSA_ASSERT(!run_agent_setup(o).ok);
+
+        // P1: OMP markers outside the top-level `providers:` mapping must be rejected (no shifted index corruption).
+        const fs::path yml_outside = tmp_dir / "models-outside-markers.yml";
+        const std::string outside_body =
+            "# >>> extensa-setup (extensa) >>>\n"
+            "  extensa:\n"
+            "    baseUrl: \"http://127.0.0.1:8087/v1\"\n"
+            "# <<< extensa-setup (extensa) <<<\n"
+            "providers:\n"
+            "  mine:\n"
+            "    baseUrl: http://127.0.0.1:7777/v1\n";
+        std::ofstream(yml_outside) << outside_body;
+        o.config_path_override = yml_outside.string();
+        o.mode = Mode::Apply;
+        EXTENSA_ASSERT(!run_agent_setup(o).ok);
+        o.mode = Mode::Uninstall;
+        EXTENSA_ASSERT(!run_agent_setup(o).ok);
+        {
+            std::ifstream in(yml_outside);
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            EXTENSA_ASSERT(body == outside_body);
+        }
+
+        // P1: YAML quoted scalar with trailing garbage must NOT pass --check.
+        const fs::path yml_garbage = tmp_dir / "models-garbage.yml";
+        std::ofstream(yml_garbage)
+            << "providers:\n"
+               "  extensa:\n"
+               "    baseUrl: \"http://127.0.0.1:8087/v1\" garbage\n"
+               "    api: openai-completions\n"
+               "    models:\n"
+               "      - id: qwen4-35b-a3b\n";
+        o.config_path_override = yml_garbage.string();
+        o.mode = Mode::Check;
+        EXTENSA_ASSERT(!run_agent_setup(o).configured);
     }
 
     // 2. Codex TOML managed block: preserves existing TOML, idempotent apply, check, uninstall,
@@ -774,8 +845,9 @@ static void test_agent_setup() {
         }
 
         // P1-1 + Codex provider subtables: preserve foreign `[mcp_servers.*]` across apply & uninstall,
-        // keep `[model_providers.extensa.http_headers]` under the parent on re-apply, and remove the
-        // subtable cleanly alongside its parent on --uninstall (no orphan subtable breaking Codex!).
+        // redact saved header values & comments in dry-run previews, refuse automatic carry-over across
+        // an origin change even under --force, keep `[model_providers.extensa.http_headers]` under the
+        // parent on same-origin re-apply, and remove the subtable cleanly alongside its parent on --uninstall.
         {
             const fs::path mcp = tmp_dir / "codex-mcp.toml";
             std::ofstream(mcp)
@@ -787,6 +859,8 @@ static void test_agent_setup() {
                    "env_key = \"EXTENSA_API_KEY\"\n"
                    "\n"
                    "[model_providers.extensa.http_headers]\n"
+                   "# secret-comment-sentinel-999\n"
+                   "Authorization = \"Bearer synthetic-header-sentinel-42\"\n"
                    "X-Custom = \"keep\"\n"
                    "\n"
                    "[mcp_servers.mytool]\n"
@@ -797,6 +871,23 @@ static void test_agent_setup() {
             SetupOptions om;
             om.agent = "codex";
             om.config_path_override = mcp.string();
+            // P1: dry-run preview MUST NOT disclose saved header values or comments!
+            om.mode = Mode::DryRun;
+            auto r_dry_sub = run_agent_setup(om);
+            EXTENSA_ASSERT(r_dry_sub.ok);
+            EXTENSA_ASSERT(r_dry_sub.preview.find("synthetic-header-sentinel-42") == std::string::npos);
+            EXTENSA_ASSERT(r_dry_sub.preview.find("secret-comment-sentinel-999") == std::string::npos);
+            EXTENSA_ASSERT(r_dry_sub.preview.find("Authorization = \"<REDACTED>\"") != std::string::npos);
+
+            // P1: changing origin with --force MUST refuse automatic carry-over of saved http_headers!
+            SetupOptions om_cross = om;
+            om_cross.base_url = "http://10.0.0.99:8087";
+            om_cross.force = true;
+            om_cross.mode = Mode::Apply;
+            auto r_cross = run_agent_setup(om_cross);
+            EXTENSA_ASSERT(!r_cross.ok && r_cross.error.find("origin change") != std::string::npos);
+
+            // Same-origin re-apply preserves both `[mcp_servers.mytool]` and `[model_providers.extensa.http_headers]`.
             om.mode = Mode::Apply;
             EXTENSA_ASSERT(run_agent_setup(om).ok);
             {
@@ -807,6 +898,7 @@ static void test_agent_setup() {
                 const size_t p_parent = body.find("[model_providers.extensa]");
                 const size_t p_sub = body.find("[model_providers.extensa.http_headers]");
                 EXTENSA_ASSERT(p_parent != std::string::npos && p_sub != std::string::npos && p_parent < p_sub);
+                EXTENSA_ASSERT(body.find("Authorization = \"Bearer synthetic-header-sentinel-42\"") != std::string::npos);
                 EXTENSA_ASSERT(body.find("X-Custom = \"keep\"") != std::string::npos);
             }
             om.mode = Mode::Uninstall;
@@ -821,6 +913,23 @@ static void test_agent_setup() {
                 EXTENSA_ASSERT(body.find("[model_providers.extensa.http_headers]") == std::string::npos);
                 EXTENSA_ASSERT(body.find("X-Custom") == std::string::npos);
             }
+        }
+
+        // P1: TOML quoted string with trailing garbage must NOT pass --check.
+        {
+            const fs::path g = tmp_dir / "codex-garbage.toml";
+            std::ofstream(g)
+                << "# >>> extensa-setup (extensa) >>>\n"
+                   "[model_providers.extensa]\n"
+                   "base_url = \"http://127.0.0.1:8087/v1\" garbage\n"
+                   "wire_api = \"responses\"\n"
+                   "env_key = \"EXTENSA_API_KEY\"\n"
+                   "# <<< extensa-setup (extensa) <<<\n";
+            SetupOptions og;
+            og.agent = "codex";
+            og.config_path_override = g.string();
+            og.mode = Mode::Check;
+            EXTENSA_ASSERT(!run_agent_setup(og).configured);
         }
 
         // Duplicate/malformed Codex markers must be rejected cleanly.
