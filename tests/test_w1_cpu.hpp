@@ -259,8 +259,10 @@ inline void run_w1_cpu_tests_and_microbench() {
             auto pool_storage = std::make_unique<CpuNvfp4Pool>();
             auto& pool = *pool_storage;
             pool.init(8);
-            EXTENSA_ASSERT(pool.num_threads() == 8u);
-            EXTENSA_ASSERT(pool.active_threads() == 8u);
+            const uint32_t explicit_n = std::min<uint32_t>(
+                8u, std::max<uint32_t>(1u, std::thread::hardware_concurrency()));
+            EXTENSA_ASSERT(pool.num_threads() == explicit_n);
+            EXTENSA_ASSERT(pool.active_threads() == explicit_n);
             EXTENSA_ASSERT(!pool.hybrid_auto_enabled());
             pool.shutdown();
         }

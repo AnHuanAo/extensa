@@ -367,6 +367,13 @@ inline bool test_sc6_gpu_parity_and_bench() {
         std::fprintf(stderr, "FAIL: query_device_info: %s\n", err.c_str());
         return false;
     }
+    // SC6 scale slots are only selected for cc >= 7 (config.cpp), so the legacy sm_61
+    // fallback kernels do not implement the SC6 layout.
+    if (dev.cc_major < 7) {
+        std::printf("[SKIP] w2_sc6 GPU parity (cc %d.%d < 7: SC6 disabled on pre-Volta)\n",
+                    dev.cc_major, dev.cc_minor);
+        return true;
+    }
 
     const uint32_t H = 2048u;
     const uint32_t I = 512u;

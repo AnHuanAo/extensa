@@ -695,6 +695,13 @@ static void run_w1_qsa_gdn_suite() {
 }  // namespace
 
 void test_prefill_qsa_gdn_v4() {
+    extensa::DeviceInfo dev{};
+    std::string err;
+    EXTENSA_ASSERT_MSG(extensa::query_device_info(0, dev, err), err.c_str());
+    if (dev.cc_major == 6 && dev.cc_minor == 1) {
+        std::printf("[SKIP] prefill_qsa_gdn_v4 (sm_61: qsa_prefill_i4_tc_fp8q_bf16_window asserts !is_sm61_qsa())\n");
+        return;
+    }
     extensa::tests::run_prefill_qsa_gdn_v4_suite();
     run_w1_qsa_gdn_suite();
 }
