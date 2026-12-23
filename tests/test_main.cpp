@@ -560,6 +560,7 @@ int main(int argc, char** argv) {
     test_stage1_fixes();
     test_phase11_auto_config();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_idle_think_compact_gpu();
     test_stage2_stochastic_gpu_and_block_verify();
     test_track_bc_stoch_tree_gpu_parity();
     test_stage3_serial_gpu_kernels();

@@ -88,6 +88,12 @@ public:
                                      std::vector<uint32_t>* out_turn_boundaries = nullptr,
                                      std::vector<uint32_t>* out_priority_boundaries = nullptr) const;
 
+    // Qwen4-only: encode the post-<think> stripped assistant tail matching encode_chat() Turn-2 format:
+    // `</think>` + trimmed content + serialized tool_calls + `<|im_end|>\n`.
+    // Concatenating Turn-1's generation prompt (ending in `<|im_start|>assistant\n<think>`) with this
+    // suffix is token-for-token identical to Turn-2's assistant message when reasoning is omitted.
+    std::vector<int32_t> encode_qwen4_stripped_assistant_suffix(const ChatMessage& assistant_msg) const;
+
     std::string decode_token(int32_t id) const;
     std::string decode(const std::vector<int32_t>& ids) const;
 
@@ -111,6 +117,9 @@ private:
     void bpe_encode_piece_chunk(std::string_view piece, std::vector<int32_t>& out) const;
     void bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const;
     void encode_ordinary(std::string_view text, std::vector<int32_t>& out) const;
+    void append_qwen4_assistant_tail(const ChatMessage& m,
+                                     bool include_reasoning,
+                                     std::vector<int32_t>& ids) const;
     std::vector<int32_t> encode_chat_qwen4(const std::vector<ChatMessage>& messages,
                                            const ChatOptions& opts,
                                            std::vector<uint32_t>* out_turn_boundaries,

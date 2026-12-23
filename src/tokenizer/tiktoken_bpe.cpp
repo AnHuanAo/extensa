@@ -651,6 +651,48 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat(const std::vector<ChatMessag
     return encode_chat_qwen4(messages, opts, out_turn_boundaries, out_priority_boundaries);
 }
 
+void TiktokenTokenizer::append_qwen4_assistant_tail(const ChatMessage& m,
+                                                    bool include_reasoning,
+                                                    std::vector<int32_t>& ids) const {
+    const int32_t im_end = special_id("<|im_end|>");
+    const int32_t think_c = special_id("</think>");
+    const int32_t tool_call_o = special_id("<tool_call>");
+    const int32_t tool_call_c = special_id("</tool_call>");
+
+    auto push_ord = [&](std::string_view s) { encode_ordinary(s, ids); };
+    auto push_ctrl = [&](int32_t id, std::string_view fallback) {
+        if (id >= 0) ids.push_back(id);
+        else push_ord(fallback);
+    };
+
+    const std::string rc = include_reasoning ? trim_ws(m.reasoning_content) : std::string{};
+    const std::string body = trim_ws(m.content);
+    push_ord(rc);
+    push_ctrl(think_c, "</think>");
+    push_ord(body);
+    for (const auto& tc : m.tool_calls) {
+        push_ctrl(tool_call_o, "<tool_call>");
+        push_ord("\n");
+        std::string call_body = "<function=" + sanitize_tool_ident(tc.name) + ">\n";
+        for (const auto& [k, v] : tc.args) {
+            call_body += "<parameter=" + sanitize_tool_ident(k) + ">\n" + v + "\n</parameter>\n";
+        }
+        call_body += "</function>\n";
+        push_ord(call_body);
+        push_ctrl(tool_call_c, "</tool_call>");
+    }
+    push_ctrl(im_end, "<|im_end|>");
+    push_ord("\n");
+}
+
+std::vector<int32_t> TiktokenTokenizer::encode_qwen4_stripped_assistant_suffix(
+    const ChatMessage& assistant_msg) const {
+    std::vector<int32_t> ids;
+    if (chat_format_ != ChatFormat::Qwen4) return ids;
+    append_qwen4_assistant_tail(assistant_msg, /*include_reasoning=*/false, ids);
+    return ids;
+}
+
 std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<ChatMessage>& messages,
                                                           const ChatOptions& opts,
                                                           std::vector<uint32_t>* out_turn_boundaries,
@@ -795,29 +837,11 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
             push_ord("\n");
             record_boundary(m.cache_breakpoint);
         } else if (role == "assistant") {
-            const std::string rc = (!opts.preserve_thinking && i < last_user)
-                                       ? std::string{}
-                                       : trim_ws(m.reasoning_content);
-            const std::string body = trim_ws(m.content);
+            const bool include_reasoning = (opts.preserve_thinking || i >= last_user);
             push_ctrl(im_start, "<|im_start|>");
             push_ord("assistant\n");
             push_ctrl(think_o, "<think>");
-            push_ord(rc);
-            push_ctrl(think_c, "</think>");
-            push_ord(body);
-            for (const auto& tc : m.tool_calls) {
-                push_ctrl(tool_call_o, "<tool_call>");
-                push_ord("\n");
-                std::string call_body = "<function=" + sanitize_tool_ident(tc.name) + ">\n";
-                for (const auto& [k, v] : tc.args) {
-                    call_body += "<parameter=" + sanitize_tool_ident(k) + ">\n" + v + "\n</parameter>\n";
-                }
-                call_body += "</function>\n";
-                push_ord(call_body);
-                push_ctrl(tool_call_c, "</tool_call>");
-            }
-            push_ctrl(im_end, "<|im_end|>");
-            push_ord("\n");
+            append_qwen4_assistant_tail(m, include_reasoning, ids);
             record_boundary(m.cache_breakpoint);
         } else if (role == "tool") {
             push_ctrl(im_start, "<|im_start|>");

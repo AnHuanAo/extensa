@@ -24,6 +24,7 @@
 #include <vector>
 
 namespace extensa::server {
+enum class CompactPrefixStatus : uint8_t;
 class JsonGrammarRunner;
 class ToolChoiceRunner;
 }
@@ -439,6 +440,15 @@ public:
     bool reset(std::string& err);
     bool salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
                               std::string& err);
+
+    // Idle <think>-strip prefix compaction: restores the pre-<think> RAM checkpoint (`base_tokens`),
+    // prefills only the Turn-2 stripped assistant tail (`suffix_tokens`) with preemptible cancellation,
+    // and checkpoints the compacted state into the Radix Prefix Cache (leaving it live in VRAM).
+    server::CompactPrefixStatus compact_prefix(const std::vector<int32_t>& base_tokens,
+                                               const std::vector<int32_t>& suffix_tokens,
+                                               CancelCheck cancel,
+                                               bool& out_engine_dirty,
+                                               std::string& err);
 
     // Run one token through all 40 layers at position `pos` (advances internal state & n-gram history).
     // When `compute_logits` is true, runs final_hc_mixer + lm_head into device logits buffer.

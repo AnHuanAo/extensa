@@ -5,6 +5,7 @@
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
+#include "extensa/server/engine_iface.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
 
@@ -919,6 +920,95 @@ bool Qwen4Engine::restore_checkpoint(std::string& err) {
         return false;
     }
     return restore_checkpoint_entry(*newest, err);
+}
+
+server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_t>& base_tokens,
+                                                        const std::vector<int32_t>& suffix_tokens,
+                                                        CancelCheck cancel,
+                                                        bool& out_engine_dirty,
+                                                        std::string& err) {
+    using Status = server::CompactPrefixStatus;
+    out_engine_dirty = false;
+    err.clear();
+
+    if (cancel.is_cancelled()) return Status::Preempted;
+    if (has_multimodal_history_ || !cuda_is_healthy() || base_tokens.empty() || suffix_tokens.empty()) {
+        return Status::Skipped;
+    }
+    if (base_tokens.size() >= max_ctx_ || suffix_tokens.size() >= max_ctx_ - base_tokens.size()) {
+        return Status::Skipped;
+    }
+
+    std::vector<int32_t> target_tokens;
+    target_tokens.reserve(base_tokens.size() + suffix_tokens.size());
+    target_tokens.insert(target_tokens.end(), base_tokens.begin(), base_tokens.end());
+    target_tokens.insert(target_tokens.end(), suffix_tokens.begin(), suffix_tokens.end());
+
+    // Already compacted in RAM radix cache or already live at the exact compacted prefix.
+    if (radix_cache_.find_exact(target_tokens) != nullptr) {
+        return Status::Skipped;
+    }
+    if (history_tokens_.size() == target_tokens.size() &&
+        static_cast<size_t>(pos_) == target_tokens.size() &&
+        std::equal(history_tokens_.begin(), history_tokens_.end(), target_tokens.begin())) {
+        return Status::Skipped;
+    }
+
+    PrefixCheckpoint* base_cp = radix_cache_.find_exact(base_tokens);
+    if (!base_cp) {
+        return Status::Skipped;
+    }
+
+    // Restore pre-<think> checkpoint without parking the superseded uncompacted live branch.
+    const bool already_at_base =
+        (history_tokens_.size() == base_tokens.size() &&
+         static_cast<size_t>(pos_) == base_tokens.size() &&
+         std::equal(history_tokens_.begin(), history_tokens_.end(), base_tokens.begin()));
+    if (!already_at_base) {
+        if (!restore_checkpoint_entry(*base_cp, err)) {
+            last_req_aborted_ = true;
+            out_engine_dirty = true;
+            return Status::Error;
+        }
+        last_req_aborted_ = false;
+    }
+
+    // If preempted right after restore, live state is 100% clean at base_tokens (ready for instant continuation!).
+    if (cancel.is_cancelled()) {
+        return Status::Preempted;
+    }
+
+    // Forward ONLY the stripped Turn-2 assistant suffix (exact GDN/QSA/DFlash2 state, no lm_head needed).
+    bool cancelled = false;
+    if (!forward_batch(suffix_tokens.data(), static_cast<uint32_t>(suffix_tokens.size()),
+                       /*compute_last_logits=*/false, err, cancel, &cancelled)) {
+        // Live state may have been partially mutated mid-layer; reset cleanly so no partial state can leak.
+        // The pre-<think> base_cp remains intact and protected in radix_cache_.
+        std::string rerr;
+        if (!reset(rerr)) {
+            last_req_aborted_ = true;
+            out_engine_dirty = true;
+            err = rerr.empty() ? "post-cancel engine reset failed" : ("post-cancel engine reset failed: " + rerr);
+            return Status::Error;
+        }
+        return cancelled ? Status::Preempted : Status::Error;
+    }
+
+    // If a new request arrived just as forward_batch finished, keep the completed live state in VRAM
+    // (Turn 2 gets instant zero-copy live continuation!) and skip D2H checkpointing to minimize latency.
+    if (cancel.is_cancelled()) {
+        return Status::Compacted;
+    }
+
+    // Store as Optional leaf so base_cp stays Role::Prompt-protected while sharing all completed KV pages!
+    if (!save_checkpoint_entry(err, /*force_streaming_flush=*/false, nullptr, RadixPrefixCache::Role::Optional)) {
+        if (!cuda_is_healthy()) {
+            last_req_aborted_ = true;
+            out_engine_dirty = true;
+        }
+        return Status::Error;
+    }
+    return Status::Compacted;
 }
 
 bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, uint32_t* out_loaded) {

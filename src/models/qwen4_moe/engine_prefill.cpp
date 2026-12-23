@@ -783,23 +783,41 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     // Guarantee borrowed tail expert slots are ALWAYS restored (or prompt-seeded!) and blas_ workspace detached!
     auto restore_borrowed_slots = [&](std::string& rerr, bool apply_prompt_seed) -> bool {
+        deferred_active_slots_ = std::min(deferred_active_slots_, active_slots);
+        auto invalidate_uncertain_tail = [&]() {
+            for (uint32_t s = active_slots; s < n_slots; ++s) {
+                const int32_t gid = slot_to_expert_[s];
+                if (gid >= 0) {
+                    expert_to_slot_[gid] = -1;
+                    slot_to_expert_[s] = -1;
+                }
+            }
+            if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            device_expert_map_dirty_ = true;
+            heap_rebuild();
+        };
         if (!sync_commit_stream(rerr)) {
             std::string berr;
             (void) blas_.set_workspace(nullptr, 0, berr);
+            invalidate_uncertain_tail();
             return false;
         }
         if (!cuda_stream_sync(stream_, rerr)) {
             std::string berr;
             (void) blas_.set_workspace(nullptr, 0, berr);
+            invalidate_uncertain_tail();
             return false;
         }
         if (!cuda_stream_sync(copy_stream_, rerr)) {
             std::string berr;
             (void) blas_.set_workspace(nullptr, 0, berr);
+            invalidate_uncertain_tail();
             return false;
         }
-        if (!blas_.set_workspace(nullptr, 0, rerr)) return false;
-        deferred_active_slots_ = 0xFFFFFFFFu;
+        if (!blas_.set_workspace(nullptr, 0, rerr)) {
+            invalidate_uncertain_tail();
+            return false;
+        }
 
         if (!apply_prompt_seed) {
             if (file_backed_experts) {
@@ -822,10 +840,17 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 }
             }
             if (!restore_copies.empty()) {
-                if (!w_->pinned_experts.copy_h2d_batch_async(restore_copies.data(), restore_copies.size(), copy_stream_, rerr))
+                if (!w_->pinned_experts.copy_h2d_batch_async(restore_copies.data(), restore_copies.size(), copy_stream_, rerr)) {
+                    invalidate_uncertain_tail();
                     return false;
+                }
             }
-            return cuda_stream_sync(copy_stream_, rerr);
+            if (!cuda_stream_sync(copy_stream_, rerr)) {
+                invalidate_uncertain_tail();
+                return false;
+            }
+            deferred_active_slots_ = 0xFFFFFFFFu;
+            return true;
         }
 
         // Normalize prompt hits and blend with normalized warm/prior LRFU scores (bounded, scale-free!)
@@ -899,8 +924,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     fill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
                 }
                 if (!fill_copies.empty()) {
-                    if (!w_->pinned_experts.copy_h2d_batch_async(fill_copies.data(), fill_copies.size(), copy_stream_, rerr))
+                    if (!w_->pinned_experts.copy_h2d_batch_async(fill_copies.data(), fill_copies.size(), copy_stream_, rerr)) {
+                        invalidate_uncertain_tail();
                         return false;
+                    }
                 }
             }
         } else {
@@ -929,8 +956,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 refill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
             }
             if (!refill_copies.empty()) {
-                if (!w_->pinned_experts.copy_h2d_batch_async(refill_copies.data(), refill_copies.size(), copy_stream_, rerr))
+                if (!w_->pinned_experts.copy_h2d_batch_async(refill_copies.data(), refill_copies.size(), copy_stream_, rerr)) {
+                    invalidate_uncertain_tail();
                     return false;
+                }
             }
             (void) borrowed_occupied;
         }
@@ -938,7 +967,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         device_expert_map_dirty_ = true;
         heap_rebuild();
         seed_promo_backlog(prompt_hits);
-        return cuda_stream_sync(copy_stream_, rerr);
+        if (!cuda_stream_sync(copy_stream_, rerr)) {
+            invalidate_uncertain_tail();
+            return false;
+        }
+        deferred_active_slots_ = 0xFFFFFFFFu;
+        return true;
     };
 
     const float eps = w_->config.rms_norm_eps;
@@ -991,7 +1025,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (bounce_pref_thread.joinable()) bounce_pref_thread.join();
         if (ple_fetch_thread.joinable()) ple_fetch_thread.join();
         std::string tmp;
-        restore_borrowed_slots(tmp, false);
+        if (!restore_borrowed_slots(tmp, false)) {
+            if (out_cancelled) *out_cancelled = false;
+            if (!tmp.empty()) {
+                err = err.empty() ? tmp : (err + "; borrowed-slot restore failed: " + tmp);
+            }
+        }
         return false;
     };
 
@@ -1409,6 +1448,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     // 2. Layer-major pass across all 40 layers (stream each missed expert ONCE per layer over PCIe!)
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+        if (cancel.is_cancelled()) {
+            if (out_cancelled) *out_cancelled = true;
+            err = "cancelled";
+            return fail();
+        }
         const auto& lw = w_->layers[l];
         const bool layer_pinned = cur_plan.layer_pinned;
         const bool layer_hybrid_cpu = cur_plan.layer_hybrid_cpu;

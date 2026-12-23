@@ -126,6 +126,45 @@ void test_real_qwen4_metadata_and_tokenizer() {
     }
     std::printf("[PASS] tokenizer_golden_qwen4 (36/36 exact IDs including <think> anti-injection)\n");
 
+    // Verify idle <think>-strip suffix matches real 248K Qwen4 Turn-2 prefix token-for-token (text + tool calls)
+    {
+        using namespace extensa::tokenizer;
+        ChatMessage a1;
+        a1.role = "assistant";
+        a1.content = "\n\nHere is the merged list function:\n```python\ndef merge(a, b): return sorted(a + b)\n```\n";
+        const auto suf1 = tok.encode_qwen4_stripped_assistant_suffix(a1);
+        EXTENSA_ASSERT(!suf1.empty() && suf1.front() == tok.special_id("</think>"));
+        std::vector<int32_t> comp1 = got;
+        comp1.insert(comp1.end(), suf1.begin(), suf1.end());
+        auto turn2_msgs = msgs;
+        turn2_msgs.push_back(a1);
+        turn2_msgs.push_back({"user", "Add type hints.", ""});
+        const auto turn2_ids = tok.encode_chat(turn2_msgs, opts);
+        EXTENSA_ASSERT(turn2_ids.size() > comp1.size());
+        EXTENSA_ASSERT(std::equal(comp1.begin(), comp1.end(), turn2_ids.begin()));
+
+        ChatMessage a_tool;
+        a_tool.role = "assistant";
+        a_tool.content = "\n";
+        ToolCall tc;
+        tc.name = "edit_file";
+        tc.args = {{"path", "src/main.cpp"}, {"line", "42"}};
+        a_tool.tool_calls.push_back(tc);
+        const auto suf2 = tok.encode_qwen4_stripped_assistant_suffix(a_tool);
+        std::vector<int32_t> comp2 = got;
+        comp2.insert(comp2.end(), suf2.begin(), suf2.end());
+        auto turn2_tool_msgs = msgs;
+        turn2_tool_msgs.push_back(a_tool);
+        ChatMessage tr;
+        tr.role = "tool";
+        tr.content = "applied";
+        turn2_tool_msgs.push_back(tr);
+        const auto turn2_tool_ids = tok.encode_chat(turn2_tool_msgs, opts);
+        EXTENSA_ASSERT(turn2_tool_ids.size() > comp2.size());
+        EXTENSA_ASSERT(std::equal(comp2.begin(), comp2.end(), turn2_tool_ids.begin()));
+        std::printf("[PASS] tokenizer_qwen4_idle_compact_turn2_parity (real 248K text + tool_calls exact)\n");
+    }
+
     // Verify SafeTensorsArchive reads all 11 shards & IoUringStore matches pread byte-for-byte
     extensa::SafeTensorsArchive ar;
     EXTENSA_ASSERT_MSG(ar.open(model_dir, err), err.c_str());

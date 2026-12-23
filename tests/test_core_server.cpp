@@ -4925,6 +4925,17 @@ struct MockServeState {
     std::atomic<int> slow_prefill_ms{0};    // simulated long prefill that polls the cancel check every 2 ms
     std::atomic<int> prefill_cancels{0};
     std::atomic<int> multimodal_calls{0};
+    // Idle <think>-strip compaction simulation & instrumentation
+    std::vector<std::vector<int32_t>> cached_prefixes;
+    std::vector<int32_t> last_compact_base;
+    std::vector<int32_t> last_compact_suffix;
+    std::atomic<int> compact_calls{0};
+    std::atomic<int> compact_started{0};
+    std::atomic<int> compact_preemptions{0};
+    std::atomic<int> reset_before_prefill_count{0};
+    std::atomic<int> slow_compact_ms{0};
+    std::atomic<bool> compact_dirty_on_preempt{false};
+    std::atomic<bool> track_prefix_cache{false};
     extensa::server::ServeEngineStats stats{};
 
     void queue_tokens(std::vector<int32_t> toks, uint32_t cached = 0, int fail_after = -1) {
@@ -4967,6 +4978,7 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
                              extensa::CancelCheck cancel,
                              bool* out_cancelled) -> bool {
         auto* s = static_cast<MockServeState*>(p);
+        s->reset_before_prefill_count.store(s->reset_calls.load(std::memory_order_acquire), std::memory_order_release);
         ++s->prefill_calls;
         while (s->pause_prefill.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const auto slow_until =
@@ -4988,8 +5000,20 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
         s->cur_pos = static_cast<int32_t>(prompt_ids.size());
         s->next_tok_idx = 0;
         s->samples_this_req = 0;
-        out_cached = std::min<uint32_t>(s->next_cached_tokens,
-                                        prompt_ids.empty() ? 0u : static_cast<uint32_t>(prompt_ids.size() - 1u));
+        if (s->track_prefix_cache.load(std::memory_order_acquire)) {
+            uint32_t best = 0u;
+            for (const auto& cp : s->cached_prefixes) {
+                if (cp.size() < prompt_ids.size() &&
+                    std::equal(cp.begin(), cp.end(), prompt_ids.begin())) {
+                    best = std::max<uint32_t>(best, static_cast<uint32_t>(cp.size()));
+                }
+            }
+            out_cached = best;
+            s->cached_prefixes.push_back(prompt_ids);
+        } else {
+            out_cached = std::min<uint32_t>(s->next_cached_tokens,
+                                            prompt_ids.empty() ? 0u : static_cast<uint32_t>(prompt_ids.size() - 1u));
+        }
         s->stats.tokens_processed += prompt_ids.size();
         return true;
     };
@@ -5040,7 +5064,334 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
         }
         return true;
     };
+    e.compact_prefix_fn = [](void* p,
+                             const std::vector<int32_t>& base_tokens,
+                             const std::vector<int32_t>& suffix_tokens,
+                             extensa::CancelCheck cancel,
+                             bool& out_dirty,
+                             std::string&) -> CompactPrefixStatus {
+        auto* s = static_cast<MockServeState*>(p);
+        out_dirty = false;
+        const int slow_ms = s->slow_compact_ms.load(std::memory_order_acquire);
+        const bool dirty_on_preempt = s->compact_dirty_on_preempt.load(std::memory_order_acquire);
+        s->compact_started.fetch_add(1, std::memory_order_release);
+        if (slow_ms > 0) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(slow_ms);
+            while (std::chrono::steady_clock::now() < until) {
+                if (cancel.is_cancelled()) {
+                    s->compact_preemptions.fetch_add(1, std::memory_order_release);
+                    out_dirty = dirty_on_preempt;
+                    return CompactPrefixStatus::Preempted;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (cancel.is_cancelled()) {
+            s->compact_preemptions.fetch_add(1, std::memory_order_release);
+            out_dirty = dirty_on_preempt;
+            return CompactPrefixStatus::Preempted;
+        }
+        s->last_compact_base = base_tokens;
+        s->last_compact_suffix = suffix_tokens;
+        if (s->track_prefix_cache.load(std::memory_order_acquire)) {
+            std::vector<int32_t> merged = base_tokens;
+            merged.insert(merged.end(), suffix_tokens.begin(), suffix_tokens.end());
+            s->cached_prefixes.push_back(std::move(merged));
+        }
+        s->cur_pos = static_cast<int32_t>(base_tokens.size() + suffix_tokens.size());
+        s->compact_calls.fetch_add(1, std::memory_order_release);
+        return CompactPrefixStatus::Compacted;
+    };
     return e;
+}
+
+// Track 1: Clean-room idle <think>-strip prefix-cache compaction (tokenizer Turn-2 parity,
+// multi-turn text + tool_calls cache hits, skip conditions, env toggle, and mid-compaction preemption).
+void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& synth_tok) {
+    using namespace extensa::server;
+    using namespace extensa::tokenizer;
+
+    // 1. Token-for-token Turn-2 parity on synthetic Qwen4 tokenizer (plain text, whitespace, tool calls).
+    {
+        ChatOptions opts;
+        opts.reasoning_effort = "high";
+        opts.add_generation_prompt = true;
+        opts.preserve_thinking = true;
+        std::vector<ChatMessage> turn1 = {
+            {"system", "Be concise.", ""},
+            {"user", "ping", ""},
+        };
+        const auto p1 = synth_tok.encode_chat(turn1, opts);
+        EXTENSA_ASSERT(!p1.empty() && p1.back() == synth_tok.special_id("<think>"));
+
+        // 1a. Plain reply with leading/trailing whitespace (as Qwen4 emits after </think>)
+        {
+            ChatMessage a1;
+            a1.role = "assistant";
+            a1.content = "\n\nHello world!\n";
+            const auto suf = synth_tok.encode_qwen4_stripped_assistant_suffix(a1);
+            EXTENSA_ASSERT(!suf.empty() && suf.front() == synth_tok.special_id("</think>"));
+            std::vector<int32_t> compacted = p1;
+            compacted.insert(compacted.end(), suf.begin(), suf.end());
+
+            std::vector<ChatMessage> turn2 = turn1;
+            turn2.push_back(a1);  // reasoning_content empty (Turn-2 client strips thinking)
+            turn2.push_back({"user", "next", ""});
+            const auto p2 = synth_tok.encode_chat(turn2, opts);
+            EXTENSA_ASSERT(p2.size() > compacted.size());
+            EXTENSA_ASSERT(std::equal(compacted.begin(), compacted.end(), p2.begin()));
+        }
+
+        // 1b. Tool-call reply with whitespace-only content + multi-param tool call
+        {
+            ChatMessage a1;
+            a1.role = "assistant";
+            a1.content = "\n";
+            ToolCall tc;
+            tc.name = "read_file";
+            tc.args = {{"path", "foo.cpp"}, {"limit", "50"}};
+            a1.tool_calls.push_back(tc);
+            const auto suf = synth_tok.encode_qwen4_stripped_assistant_suffix(a1);
+            std::vector<int32_t> compacted = p1;
+            compacted.insert(compacted.end(), suf.begin(), suf.end());
+
+            std::vector<ChatMessage> turn2 = turn1;
+            turn2.push_back(a1);
+            ChatMessage tr;
+            tr.role = "tool";
+            tr.content = "ok";
+            turn2.push_back(tr);
+            const auto p2 = synth_tok.encode_chat(turn2, opts);
+            EXTENSA_ASSERT(p2.size() > compacted.size());
+            EXTENSA_ASSERT(std::equal(compacted.begin(), compacted.end(), p2.begin()));
+        }
+    }
+
+    // 2. Compile-time binding check: Qwen4Engine supports idle compact; Inkling2Engine leaves it null.
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    {
+        extensa::models::qwen4_moe::Qwen4Engine q4;
+        const ServeEngine se = bind_serve_engine(&q4);
+        EXTENSA_ASSERT(se.supports_idle_compact());
+    }
+#endif
+#ifdef EXTENSA_MODEL_INKLING2_MINI
+    {
+        extensa::models::inkling2_mini::Inkling2Engine ink;
+        const ServeEngine se = bind_serve_engine(&ink);
+        EXTENSA_ASSERT(!se.supports_idle_compact());
+    }
+#endif
+
+    // 3. End-to-end HTTP server loop tests: Turn-1 -> idle compact -> Turn-2 full cached_tokens,
+    //    tool calls, skip cases, EXTENSA_IDLE_THINK_COMPACT=0, and mid-compaction preemption!
+    {
+        MockServeState mock;
+        mock.track_prefix_cache.store(true, std::memory_order_release);
+        ServeEngine eng = make_mock_serve_engine(&mock);
+
+        std::mutex port_mu;
+        std::condition_variable port_cv;
+        uint16_t port = 0;
+
+        ServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.max_ctx = mock.max_ctx = 4096;
+        cfg.default_effort = "high";
+
+        ServerHooks hooks;
+        hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &eng; };
+        hooks.is_awake = [] { return true; };
+        hooks.peek_engine = [&]() -> ServeEngine* { return &eng; };
+        hooks.on_listening = [&](uint16_t p) {
+            {
+                std::lock_guard<std::mutex> lk(port_mu);
+                port = p;
+            }
+            port_cv.notify_all();
+        };
+
+        std::string srv_err;
+        int srv_rc = -1;
+        std::thread srv([&] { srv_rc = run_openai_server(hooks, synth_tok, cfg, srv_err); });
+        {
+            std::unique_lock<std::mutex> lk(port_mu);
+            EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&] { return port != 0; }));
+        }
+
+        auto post_chat = [&](const std::string& body) {
+            const std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            return send_loopback_http(port, req);
+        };
+        auto wait_for_atomic = [](const std::atomic<int>& counter, int target, int timeout_ms = 3000) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+            while (counter.load(std::memory_order_acquire) < target &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return counter.load(std::memory_order_acquire) >= target;
+        };
+
+        // 3a. Turn 1 generates "\nreasoning\n</think>\n\nHello!" -> idle compaction runs -> Turn 2 caches entire reply!
+        {
+            std::vector<int32_t> t1_gen;
+            for (char c : std::string("\nstep1 step2\n")) t1_gen.push_back(static_cast<unsigned char>(c));
+            t1_gen.push_back(267);  // </think>
+            for (char c : std::string("\n\nHello!")) t1_gen.push_back(static_cast<unsigned char>(c));
+            t1_gen.push_back(261);  // <|im_end|>
+            mock.queue_tokens(t1_gen);
+
+            const std::string b1 =
+                R"({"model":"m","max_tokens":64,"messages":[{"role":"user","content":"Hi"}]})";
+            const auto r1 = post_chat(b1);
+            EXTENSA_ASSERT(http_headers_of(r1).find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 1));
+            const size_t expected_t2_cached = mock.last_compact_base.size() + mock.last_compact_suffix.size();
+            EXTENSA_ASSERT(expected_t2_cached > mock.last_compact_base.size() + 3u);
+
+            // Turn 2 sends assistant reply WITHOUT reasoning_content
+            mock.queue_tokens({'o', 'k', 267, 'B', 'y', 'e', 261});
+            const std::string b2 =
+                R"({"model":"m","max_tokens":64,"messages":[{"role":"user","content":"Hi"},)"
+                R"({"role":"assistant","content":"\n\nHello!"},{"role":"user","content":"Next"}]})";
+            const auto r2 = post_chat(b2);
+            EXTENSA_ASSERT(http_headers_of(r2).find("200 OK") != std::string::npos);
+            const auto j2 = extensa::json::parse(http_body_of(r2));
+            EXTENSA_ASSERT(j2.ok && j2.value.is_object());
+            const auto* cached_v = j2.value.get("usage")->get("prompt_tokens_details")->get("cached_tokens");
+            EXTENSA_ASSERT(cached_v && cached_v->as_i64() == static_cast<int64_t>(expected_t2_cached));
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 2));
+        }
+
+        // 3b. Tool-call Turn 1 -> idle compaction -> Turn 2 with tool_calls + tool result hits compacted prefix!
+        {
+            std::vector<int32_t> t1_gen;
+            for (char c : std::string("\nplan\n")) t1_gen.push_back(static_cast<unsigned char>(c));
+            t1_gen.push_back(267);  // </think>
+            t1_gen.push_back(268);  // <tool_call>
+            for (char c : std::string("\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n")) {
+                t1_gen.push_back(static_cast<unsigned char>(c));
+            }
+            t1_gen.push_back(269);  // </tool_call>
+            t1_gen.push_back(261);  // <|im_end|>
+            mock.queue_tokens(t1_gen);
+
+            const std::string tools =
+                R"([{"type":"function","function":{"name":"ping","description":"p","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}])";
+            const std::string b1 =
+                R"({"model":"m","max_tokens":128,"tools":)" + tools +
+                R"(,"messages":[{"role":"user","content":"run"}]})";
+            const auto r1 = post_chat(b1);
+            EXTENSA_ASSERT(http_headers_of(r1).find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 3));
+            const size_t expected_t2_cached = mock.last_compact_base.size() + mock.last_compact_suffix.size();
+
+            // Turn 2 with tool_calls (no reasoning_content) + tool result
+            mock.queue_tokens({'o', 'k', 267, 'D', 'o', 'n', 'e', 261});
+            const std::string b2 =
+                R"({"model":"m","max_tokens":64,"tools":)" + tools +
+                R"(,"messages":[{"role":"user","content":"run"},)"
+                R"({"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":"{\"x\": 1}"}}]},)"
+                R"({"role":"tool","tool_call_id":"c1","content":"pong"}]})";
+            const auto r2 = post_chat(b2);
+            EXTENSA_ASSERT(http_headers_of(r2).find("200 OK") != std::string::npos);
+            const auto j2 = extensa::json::parse(http_body_of(r2));
+            EXTENSA_ASSERT(j2.ok && j2.value.is_object());
+            const auto* cached_v = j2.value.get("usage")->get("prompt_tokens_details")->get("cached_tokens");
+            EXTENSA_ASSERT(cached_v && cached_v->as_i64() == static_cast<int64_t>(expected_t2_cached));
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 4));
+        }
+
+        // 3c. Skip cases: effort=off, unclosed <think>, prior assistant with reasoning_content, EXTENSA_IDLE_THINK_COMPACT=0
+        {
+            const int before = mock.compact_calls.load(std::memory_order_acquire);
+            // effort=off
+            mock.queue_tokens({'A', 'B', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":16,"reasoning_effort":"off","messages":[{"role":"user","content":"off"}]})"))
+                .find("200 OK") != std::string::npos);
+            // unclosed <think> (hits max_tokens before </think>)
+            mock.queue_tokens({'t', 'h', 'i', 'n', 'k', 'i', 'n', 'g'});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":"trunc"}]})"))
+                .find("200 OK") != std::string::npos);
+            // prior assistant carrying reasoning_content (client preserves thinking -> skip)
+            mock.queue_tokens({'r', 267, 'a', 'n', 's', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"u1"},)"
+                R"({"role":"assistant","reasoning_content":"kept","content":"a1"},{"role":"user","content":"u2"}]})"))
+                .find("200 OK") != std::string::npos);
+            // Anthropic /v1/messages tool-call turn (Claude Code echoes thinking in tool loops -> skip)
+            {
+                std::vector<int32_t> anth_tool;
+                for (char c : std::string("\nplan\n")) anth_tool.push_back(static_cast<unsigned char>(c));
+                anth_tool.push_back(267);  // </think>
+                anth_tool.push_back(268);  // <tool_call>
+                for (char c : std::string("\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n")) {
+                    anth_tool.push_back(static_cast<unsigned char>(c));
+                }
+                anth_tool.push_back(269);  // </tool_call>
+                anth_tool.push_back(261);  // <|im_end|>
+                mock.queue_tokens(anth_tool);
+                const std::string abody =
+                    R"({"model":"m","max_tokens":128,"tools":[{"name":"ping","description":"p","input_schema":{"type":"object","properties":{"x":{"type":"integer"}}}}],)"
+                    R"("messages":[{"role":"user","content":"run"}]})";
+                const std::string areq =
+                    "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\n"
+                    "Content-Type: application/json\r\nContent-Length: " +
+                    std::to_string(abody.size()) + "\r\nConnection: close\r\n\r\n" + abody;
+                EXTENSA_ASSERT(http_headers_of(send_loopback_http(port, areq)).find("200 OK") != std::string::npos);
+            }
+            // env toggle = 0 disables compaction
+            extensa::compat::set_env("EXTENSA_IDLE_THINK_COMPACT", "0");
+            mock.queue_tokens({'r', 267, 'a', 'n', 's', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"envoff"}]})"))
+                .find("200 OK") != std::string::npos);
+            extensa::compat::unset_env("EXTENSA_IDLE_THINK_COMPACT");
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            EXTENSA_ASSERT(mock.compact_calls.load(std::memory_order_acquire) == before);
+        }
+
+        // 3d. Mid-compaction preemption + dirty-engine reset safety!
+        {
+            const int started_before = mock.compact_started.load(std::memory_order_acquire);
+            const int resets_before = mock.reset_calls.load(std::memory_order_acquire);
+            mock.slow_compact_ms.store(2000, std::memory_order_release);
+            mock.compact_dirty_on_preempt.store(true, std::memory_order_release);
+            mock.queue_tokens({'r', 'e', 'a', 's', 267, 'O', 'K', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"preempt1"}]})"))
+                .find("200 OK") != std::string::npos);
+            // Wait until idle compaction has started blocking on slow_compact_ms
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_started, started_before + 1));
+            // Send Turn 2 while compaction is in progress -> must preempt quickly, reset dirty engine, and return 200 OK!
+            mock.queue_tokens({'x', 267, 'Y', 261});
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r_preempt = post_chat(
+                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"preempt2"}]})");
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            mock.slow_compact_ms.store(0, std::memory_order_release);
+            mock.compact_dirty_on_preempt.store(false, std::memory_order_release);
+            EXTENSA_ASSERT(http_headers_of(r_preempt).find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(mock.compact_preemptions.load(std::memory_order_acquire) >= 1);
+            EXTENSA_ASSERT(mock.reset_calls.load(std::memory_order_acquire) >= resets_before + 1);
+            // Verify the dirty reset ran BEFORE the preempting request entered prefill_cached!
+            EXTENSA_ASSERT(mock.reset_before_prefill_count.load(std::memory_order_acquire) >= resets_before + 1);
+            EXTENSA_ASSERT(elapsed_ms < 1000);  // preempted immediately, did NOT wait 2000 ms!
+        }
+
+        request_server_stop();
+        srv.join();
+        EXTENSA_ASSERT(srv_rc == 0);
+    }
+
+    std::printf("[PASS] idle_think_compaction (Turn-2 text+tool parity, skip guards, env toggle, preemption+reset OK)\n");
 }
 
 // M2: SSE keepalives during slow prefill, in-band terminal errors after the 200 is committed, and
@@ -6521,6 +6872,7 @@ void test_track_a_security_and_protocols() {
     }
 
     test_sse_prefill_keepalives(synth_tok);
+    test_idle_think_compaction(synth_tok);
 
     fs::remove_all(tmp_root);
     std::printf("[PASS] track_a_security_and_protocols (images, grammar, json, safetensors, bpe, http, disk-cache, loopback-server)\n");
@@ -6677,4 +7029,42 @@ void test_b0_a2_pcie_link_calibration() {
     std::printf("[PASS] qwen4_deterministic_promotions_toggle\n");
 #endif
 }
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+void test_idle_think_compact_gpu() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using namespace extensa::server;
+
+    std::string err;
+    Qwen4Weights synth_w;
+    constexpr uint32_t kTestSlots = 64u;
+    EXTENSA_ASSERT_MSG(
+        synth_w.expert_cache_vram.init(static_cast<uint64_t>(kTestSlots) * synth_w.expert_layout.slot_bytes, err),
+        err.c_str());
+    synth_w.expert_cache_slots = kTestSlots;
+    synth_w.q4_kv = false;
+
+    Qwen4Engine eng;
+    EXTENSA_ASSERT_MSG(eng.init(&synth_w, 4096u, err, nullptr, 64, 1, /*q4_kv=*/false), err.c_str());
+    ServeEngine se = bind_serve_engine(&eng);
+    EXTENSA_ASSERT(se.supports_idle_compact());
+
+    bool dirty = true;
+    // 1. Pre-cancelled check returns Preempted without mutating or dirtying CUDA state.
+    CancelCheck always_cancel{[](void*) { return true; }, nullptr};
+    EXTENSA_ASSERT(se.compact_prefix({1, 2, 3}, {4, 5}, always_cancel, dirty, err) == CompactPrefixStatus::Preempted);
+    EXTENSA_ASSERT(!dirty && eng.current_pos() == 0);
+
+    // 2. Empty inputs, ctx overflow, and missing base checkpoint all return Skipped cleanly.
+    EXTENSA_ASSERT(se.compact_prefix({}, {4, 5}, {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    EXTENSA_ASSERT(se.compact_prefix({1, 2, 3}, {}, {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    std::vector<int32_t> too_big(4090u, 7);
+    EXTENSA_ASSERT(se.compact_prefix(too_big, std::vector<int32_t>(16u, 8), {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    EXTENSA_ASSERT(se.compact_prefix({10, 20, 30, 40}, {50, 60}, {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    EXTENSA_ASSERT(eng.current_pos() == 0 && cuda_is_healthy());
+    EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+    std::printf("[PASS] idle_think_compact_gpu (Qwen4Engine CUDA binding, pre-cancel, guard invariants OK)\n");
+}
+#endif
 
