@@ -3856,7 +3856,10 @@ static void test_phase14a_dense_nvfp4_kernels() {
             return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
         };
         const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
+        const auto prev_hc = save_env("EXTENSA_HC_NVFP4");
+        const auto prev_hcup = save_env("EXTENSA_HC_UP_NVFP4");
         const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
+        const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
 
         models::qwen4_moe::Qwen4Config cfg{};
         DeviceInfo d120 = dev; d120.cc_major = 12; d120.cc_minor = 0;
@@ -3864,28 +3867,55 @@ static void test_phase14a_dense_nvfp4_kernels() {
         DeviceInfo d89 = d120; d89.cc_major = 8; d89.cc_minor = 9;
         DeviceInfo d61 = d120; d61.cc_major = 6; d61.cc_minor = 1;
 
-        set_env_var("EXTENSA_VRAM_RECLAIM", "0");
+        set_env_var("EXTENSA_VRAM_RECLAIM", nullptr);
+        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
         set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
+        set_env_var("EXTENSA_HC_NVFP4", nullptr);
+        set_env_var("EXTENSA_HC_UP_NVFP4", nullptr);
+
+        // Default dense policy keeps dense weights at >= 6-8 bits (no NVFP4 dense packings) for KLD <= 0.025.
         const auto p_def_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
         const auto p_def_89 = models::qwen4_moe::compute_memory_plan(cfg, d89, 131072u, true, true);
         const auto p_def_61 = models::qwen4_moe::compute_memory_plan(cfg, d61, 131072u, true, true);
         const auto p_bf16 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, false, true);
-        EXTENSA_ASSERT(p_def_120.nvfp4_policy.shared_nvfp4 && !p_def_120.nvfp4_policy.qsa_nvfp4 && !p_def_120.nvfp4_policy.hc_nvfp4);
-        EXTENSA_ASSERT(p_def_89.nvfp4_policy.shared_nvfp4 && !p_def_89.nvfp4_policy.qsa_nvfp4 && !p_def_89.nvfp4_policy.hc_nvfp4);
+        EXTENSA_ASSERT(!p_def_120.nvfp4_policy.any());
+        EXTENSA_ASSERT(!p_def_89.nvfp4_policy.any());
         EXTENSA_ASSERT(!p_def_61.nvfp4_policy.any());
         EXTENSA_ASSERT(!p_bf16.nvfp4_policy.any());
+        const uint32_t bits_def = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+        const uint32_t bits_bf16 = models::qwen4_moe::dense_packing_fingerprint_bits(d120, true);
+        EXTENSA_ASSERT(bits_def != bits_bf16);
 
-        set_env_var("EXTENSA_SHARED_NVFP4", "0");
-        const auto p_base = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
+        // Opt-in EXTENSA_SHARED_NVFP4=1 adds >= 32 slots on sm_120a and stays ignored on sm_61 / dense_bf16.
         set_env_var("EXTENSA_SHARED_NVFP4", "1");
+        const auto p_sh_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
+        const auto p_sh_61 = models::qwen4_moe::compute_memory_plan(cfg, d61, 131072u, true, true);
+        const auto p_sh_bf16 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, false, true);
+        EXTENSA_ASSERT(p_sh_120.nvfp4_policy.shared_nvfp4 && !p_sh_120.nvfp4_policy.hc_up_nvfp4 && !p_sh_120.nvfp4_policy.hc_nvfp4);
+        EXTENSA_ASSERT(!p_sh_61.nvfp4_policy.any());
+        EXTENSA_ASSERT(!p_sh_bf16.nvfp4_policy.any());
+        const uint32_t bits_sh = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+        EXTENSA_ASSERT(bits_sh != bits_def);
+
+        // Opt-in EXTENSA_HC_UP_NVFP4=1 adds >= 40 more slots and changes fingerprint bits.
+        set_env_var("EXTENSA_HC_UP_NVFP4", "1");
+        const auto p_both_120 = models::qwen4_moe::compute_memory_plan(cfg, d120, 131072u, true, true);
+        EXTENSA_ASSERT(p_both_120.nvfp4_policy.shared_nvfp4 && p_both_120.nvfp4_policy.hc_up_nvfp4);
+        const uint32_t bits_both = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+        EXTENSA_ASSERT(bits_both != bits_sh && bits_both != bits_def);
 
         set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
+        set_env_var("EXTENSA_HC_NVFP4", prev_hc.first ? prev_hc.second.c_str() : nullptr);
+        set_env_var("EXTENSA_HC_UP_NVFP4", prev_hcup.first ? prev_hcup.second.c_str() : nullptr);
         set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
+        set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);
 
-        EXTENSA_ASSERT(p_def_120.expert_cache_slots >= p_base.expert_cache_slots + 32u);
-        std::printf("[PASS] phase14a_memory_plan_slots (base=%u, +sh=%u[+%u])\n",
-                    p_base.expert_cache_slots,
-                    p_def_120.expert_cache_slots, p_def_120.expert_cache_slots - p_base.expert_cache_slots);
+        EXTENSA_ASSERT(p_sh_120.expert_cache_slots >= p_def_120.expert_cache_slots + 32u);
+        EXTENSA_ASSERT(p_both_120.expert_cache_slots >= p_sh_120.expert_cache_slots + 40u);
+        std::printf("[PASS] phase14a_memory_plan_slots (def=%u, +sh=%u[+%u], +sh+hcup=%u[+%u])\n",
+                    p_def_120.expert_cache_slots,
+                    p_sh_120.expert_cache_slots, p_sh_120.expert_cache_slots - p_def_120.expert_cache_slots,
+                    p_both_120.expert_cache_slots, p_both_120.expert_cache_slots - p_def_120.expert_cache_slots);
     }
 }
 

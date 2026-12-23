@@ -15,12 +15,12 @@ Conventions:
 
 | Key | Default | Effect | Source |
 |---|---|---|---|
-| `EXTENSA_VRAM_RECLAIM` | on | Boolean. VRAM reclaim policy with FP8 dense weights: INT8 DFlash2 drafter KV ring, NVFP4 `hc.up` by default, and the matching memory plan. Required by `EXTENSA_VRAM_RECLAIM_WEIGHTS`. | `include/extensa/models/qwen4_moe/config.hpp` |
-| `EXTENSA_VRAM_RECLAIM_WEIGHTS` | off | Boolean. Compresses dense weights (router gate BF16 to Q6_32, `hc.up` FP8 to Q6_256). Off by default because it changes routing numerics. | `include/extensa/models/qwen4_moe/config.hpp` |
+| `EXTENSA_VRAM_RECLAIM` | on | Boolean. VRAM reclaim policy with FP8 dense weights: INT8 DFlash2 drafter KV ring and the matching workspace/memory plan. Required by `EXTENSA_VRAM_RECLAIM_WEIGHTS`. | `include/extensa/models/qwen4_moe/config.hpp` |
+| `EXTENSA_VRAM_RECLAIM_WEIGHTS` | off | Boolean. When `EXTENSA_VRAM_RECLAIM` is on (and `EXTENSA_DENSE_BF16` is off), compresses router gate BF16 to Q6_32 and (if both `EXTENSA_HC_NVFP4` and `EXTENSA_HC_UP_NVFP4` are off) `hc.up` FP8 to Q6_256. Off by default because it changes routing numerics. | `include/extensa/models/qwen4_moe/config.hpp` |
 | `EXTENSA_SC6_SCALES` | on | Boolean. Lossless 6-bit packed UE4M3 scales for routed NVFP4 experts (saves 48 KiB per expert). Not used with `--expert-store mmap`. | `include/extensa/models/qwen4_moe/config.hpp` |
-| `EXTENSA_SHARED_NVFP4` | on for `sm_80`+ | Boolean. Packs the shared expert as NVFP4. Ignored on `sm_61` and with `EXTENSA_DENSE_BF16`. | `src/models/qwen4_moe/config.cpp` |
-| `EXTENSA_HC_NVFP4` | off | Boolean. Packs hyper-connection weights as NVFP4. | `src/models/qwen4_moe/config.cpp` |
-| `EXTENSA_HC_UP_NVFP4` | on when shared NVFP4 and VRAM reclaim are on | Boolean. Packs `hc.up` as NVFP4. | `src/models/qwen4_moe/config.cpp` |
+| `EXTENSA_SHARED_NVFP4` | off | Boolean. Opt-in NVFP4 packing for the shared expert (`+33` VRAM slots on 8 GB GPUs; off by default so INT8 KV stays `<= 0.025` across dense+sparse positions and INT4 KV passes the 3,321-row corpus mean). Ignored on `sm_61` and with `EXTENSA_DENSE_BF16`. | `src/models/qwen4_moe/config.cpp` |
+| `EXTENSA_HC_NVFP4` | off | Boolean. Opt-in NVFP4 packing for both `hc.down` and `hc.up` (overrides `EXTENSA_HC_UP_NVFP4=0`). Ignored on `sm_61` and with `EXTENSA_DENSE_BF16`. | `src/models/qwen4_moe/config.cpp` |
+| `EXTENSA_HC_UP_NVFP4` | off | Boolean. Opt-in NVFP4 packing for `hc.up` (`+43` VRAM slots on 8 GB GPUs; off by default so INT8 KV stays `<= 0.025` across dense+sparse positions and INT4 KV passes the 3,321-row corpus mean). Ignored on `sm_61` and with `EXTENSA_DENSE_BF16`. | `src/models/qwen4_moe/config.cpp` |
 | `EXTENSA_DENSE_BF16` | off | Boolean. Keeps dense weights in BF16 instead of on-load FP8 packing; this is the BF16 gold path for KLD. Also part of the prefix-cache model fingerprint. | `src/models/qwen4_moe/weights.cpp`, `src/main.cpp` |
 | `EXTENSA_VRAM_HEADROOM_MIB` | `--vram-headroom` (64) | VRAM left free when sizing the expert cache, 16–1024 MiB. Overrides the CLI value. | `src/models/qwen4_moe/engine_init.cpp` |
 | `EXTENSA_VRAM_KV_PAGES` | auto | Caps the number of QSA KV pages kept in VRAM (`>= 0`, capped at the context's page count). | `src/models/qwen4_moe/engine_init.cpp` |

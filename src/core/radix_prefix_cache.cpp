@@ -715,7 +715,8 @@ uint64_t compute_model_fingerprint(const std::string& arch,
                                    const std::string& lora_dir,
                                    float lora_scale,
                                    const std::string& dflash_dir,
-                                   bool dense_bf16) {
+                                   bool dense_bf16,
+                                   uint32_t dense_policy_bits) {
     FastHash64 fh(0xA0761D6478BD642Full);
     fh.update(arch.data(), arch.size());
     hash_dir_files(fh, "model:", model_dir, /*include_adapter_cfg=*/false);
@@ -728,6 +729,8 @@ uint64_t compute_model_fingerprint(const std::string& arch,
     hash_dir_files(fh, "dflash:", dflash_dir, /*include_adapter_cfg=*/false);
     const uint8_t bf16_flag = dense_bf16 ? 1u : 0u;
     fh.update_pod(bf16_flag);
+    fh.update("dpol:", 5);
+    fh.update_pod(dense_policy_bits);
     return fh.finish();
 }
 

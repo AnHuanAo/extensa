@@ -690,8 +690,9 @@ int cmd_generate_qwen4(const std::string& model_dir,
     if (prefix_cache_opts.enabled()) {
         const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
         const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
+        const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
         const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                            dflash_dir, dense_bf16);
+                                                            dflash_dir, dense_bf16, dense_pol_bits);
         std::string derr;
         if (!eng.configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
             std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
@@ -1109,6 +1110,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
         DeviceInfo dev{};
         auto w = std::make_unique<Qwen4Weights>();
         if (retain_ram || prefix_cache_opts.enabled()) {
+            // SleepingWeights guards only host experts/embeddings (dense GPU weights reload on wake),
+            // so dense_policy_bits is intentionally omitted here and included in disk_fp below.
             model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
                                                  dflash_dir, dense_bf16);
         }
@@ -1177,8 +1180,11 @@ int cmd_serve_qwen4(const std::string& model_dir,
             eng->set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
         }
         if (prefix_cache_opts.enabled()) {
+            const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
+            const uint64_t disk_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
+                                                               dflash_dir, dense_bf16, dense_pol_bits);
             std::string derr;
-            if (!eng->configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
+            if (!eng->configure_disk_prefix_cache(prefix_cache_opts, disk_fp, derr)) {
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
             }
         }
