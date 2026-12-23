@@ -1055,8 +1055,8 @@ static void test_agent_setup() {
                 EXTENSA_ASSERT(!run_agent_setup(ou).ok);
             }
 
-            // P1 (r5): TOML 4/5-quote multiline closing (`""""` / `'''''`) + subsequent inline multiline secret
-            //          must stay redacted in dry-run preview.
+            // P1 (r5+r6): TOML 4/5-quote multiline closing (`""""` / `'''''`) + subsequent inline multiline secret
+            //             inside an inline table (no outer `[...]` array brackets!) must stay redacted in dry-run preview.
             {
                 const fs::path q45 = tmp_dir / "codex-45quote.toml";
                 std::ofstream(q45)
@@ -1064,13 +1064,13 @@ static void test_agent_setup() {
                        "[model_providers.extensa]\n"
                        "base_url = \"http://127.0.0.1:8087/v1\"\n"
                        "[model_providers.extensa.auth]\n"
-                       "a = [\"\"\"x\"\"\"\", \"\"\"\n"
+                       "v = { a = \"\"\"x\"\"\"\", b = \"\"\"\n"
                        "[model_providers.extensa.leaked_secret_hdr]\n"
                        "sk-45quote-secret\n"
-                       "\"\"\"\"\"]\n"
-                       "b = ['''y''''', '''\n"
+                       "\"\"\"\"\" }\n"
+                       "w = { c = '''y''''', d = '''\n"
                        "[model_providers.extensa.leaked_lit_hdr]\n"
-                       "'''']\n"
+                       "'''' }\n"
                        "# <<< extensa-setup (extensa) <<<\n";
                 SetupOptions oq;
                 oq.agent = "codex";
@@ -1083,6 +1083,60 @@ static void test_agent_setup() {
                 EXTENSA_ASSERT(rq.preview.find("sk-45quote-secret") == std::string::npos);
                 oq.mode = Mode::Apply;
                 EXTENSA_ASSERT(run_agent_setup(oq).ok);
+            }
+
+            // P1 (r6): `[[model_providers.extensa]]` array-of-tables and duplicate `[model_providers.extensa]`
+            //          inside markers must be rejected cleanly.
+            for (const char* bad_parent : {
+                     "[[model_providers.extensa]]\nbase_url = \"https://old.example/v1\"\n"
+                     "[model_providers.extensa.http_headers]\nAuthorization = \"Bearer x\"\n"
+                     "[[model_providers.extensa]]\nbase_url = \"http://127.0.0.1:8087/v1\"\n",
+                     "[model_providers.extensa]\nbase_url = \"https://old.example/v1\"\n"
+                     "[model_providers.extensa]\nbase_url = \"http://127.0.0.1:8087/v1\"\n"}) {
+                const fs::path bp = tmp_dir / "codex-bad-parent.toml";
+                std::ofstream(bp)
+                    << "# >>> extensa-setup (extensa) >>>\n"
+                    << bad_parent
+                    << "# <<< extensa-setup (extensa) <<<\n";
+                SetupOptions ob;
+                ob.agent = "codex";
+                ob.config_path_override = bp.string();
+                ob.mode = Mode::Apply;
+                EXTENSA_ASSERT(!run_agent_setup(ob).ok);
+                ob.mode = Mode::Uninstall;
+                EXTENSA_ASSERT(!run_agent_setup(ob).ok);
+            }
+
+            // P1 (r6): `Pre` section assignment with multiline array before `[model_providers.extensa]`
+            //          must keep all continuation lines intact on apply & uninstall.
+            {
+                const fs::path pre = tmp_dir / "codex-pre-multiline.toml";
+                std::ofstream(pre)
+                    << "# >>> extensa-setup (extensa) >>>\n"
+                       "\"a=b\" = [\n"
+                       "  \"keep\",\n"
+                       "]\n"
+                       "[model_providers.extensa]\n"
+                       "base_url = \"http://127.0.0.1:8087/v1\"\n"
+                       "# <<< extensa-setup (extensa) <<<\n";
+                SetupOptions op;
+                op.agent = "codex";
+                op.config_path_override = pre.string();
+                op.mode = Mode::Apply;
+                EXTENSA_ASSERT(run_agent_setup(op).ok);
+                {
+                    std::ifstream in(pre);
+                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    EXTENSA_ASSERT(body.find("\"a=b\" = [\n  \"keep\",\n]") != std::string::npos);
+                }
+                op.mode = Mode::Uninstall;
+                EXTENSA_ASSERT(run_agent_setup(op).ok);
+                {
+                    std::ifstream in(pre);
+                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    EXTENSA_ASSERT(body.find("\"a=b\" = [\n  \"keep\",\n]") != std::string::npos);
+                    EXTENSA_ASSERT(body.find("extensa-setup") == std::string::npos);
+                }
             }
 
             // P1 (r5): `base_url = ...` inside a multiline `name = '''...'''` must NOT spoof saved origin!

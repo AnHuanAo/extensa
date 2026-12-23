@@ -614,10 +614,14 @@ void update_toml_multiline_state(std::string_view s,
     }
 }
 
-bool parse_toml_header_segments(std::string_view code, std::vector<std::string>& segs) {
+bool parse_toml_header_segments(std::string_view code,
+                                std::vector<std::string>& segs,
+                                bool* out_is_array_table = nullptr) {
+    if (out_is_array_table) *out_is_array_table = false;
     if (code.size() < 2 || code.front() != '[' || code.back() != ']') return false;
     std::string_view inner;
     if (code.size() >= 4 && code[1] == '[' && code[code.size() - 2] == ']') {
+        if (out_is_array_table) *out_is_array_table = true;
         inner = trim_ascii_ws(code.substr(2, code.size() - 4));
     } else {
         inner = trim_ascii_ws(code.substr(1, code.size() - 2));
@@ -1006,7 +1010,8 @@ CodexBlockFields extract_codex_block_fields(const std::vector<std::string>& line
         if (code.empty()) continue;
         if (code.front() == '[') {
             std::vector<std::string> segs;
-            if (parse_toml_header_segments(code, segs)) {
+            bool is_array_table = false;
+            if (parse_toml_header_segments(code, segs, &is_array_table) && !is_array_table) {
                 in_target_table = (segs.size() == 2 && segs[0] == "model_providers" && segs[1] == provider_id);
                 if (in_target_table) out.has_provider_table = true;
             } else {
@@ -1076,6 +1081,7 @@ bool parse_codex_block(const std::string& existing,
     enum class InsideSec : uint8_t { Pre, OwnParent, OwnSubtable, Foreign };
     std::vector<std::string> foreign_inside;
     InsideSec sec = InsideSec::Pre;
+    size_t own_parent_count = 0;
     bool in_triple_double = false;
     bool in_triple_single = false;
     int bracket_depth = 0;
@@ -1083,16 +1089,27 @@ bool parse_codex_block(const std::string& existing,
         const std::string_view trimmed = trim_ascii_ws(lines[i]);
         if (in_triple_double || in_triple_single || bracket_depth > 0) {
             if (sec == InsideSec::OwnSubtable) own_subtables.push_back(lines[i]);
-            else if (sec == InsideSec::Foreign) foreign_inside.push_back(lines[i]);
+            else if (sec == InsideSec::Foreign || sec == InsideSec::Pre) foreign_inside.push_back(lines[i]);
             update_toml_multiline_state(lines[i], in_triple_double, in_triple_single, bracket_depth);
             continue;
         }
         const std::string_view code = strip_toml_comment(lines[i]);
         if (!code.empty() && code.front() == '[') {
             std::vector<std::string> segs;
-            if (parse_toml_header_segments(code, segs) &&
+            bool is_array_table = false;
+            if (parse_toml_header_segments(code, segs, &is_array_table) &&
                 segs.size() >= 2 && segs[0] == "model_providers" && segs[1] == provider_id) {
                 if (segs.size() == 2) {
+                    if (is_array_table) {
+                        err = "unsupported array-of-tables [[model_providers." + provider_id +
+                              "]] inside Extensa marker block (repair or remove it manually)";
+                        return false;
+                    }
+                    if (++own_parent_count > 1) {
+                        err = "duplicate [model_providers." + provider_id +
+                              "] inside Extensa marker block (repair or remove it manually)";
+                        return false;
+                    }
                     sec = InsideSec::OwnParent;
                 } else {
                     sec = InsideSec::OwnSubtable;
