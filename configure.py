@@ -520,7 +520,7 @@ def main():
                     help="Target OS for generated Ninja rules (default: auto-detect)")
     ap.add_argument("--out", default="build.ninja", help="Output Ninja file path (default: build.ninja)")
     ap.add_argument("--cuda-arch", default=None,
-                    help="CUDA SM architecture: 86 (RTX 30xx), 89 (RTX 40xx), 120a (RTX 50xx), 121a (default: auto)")
+                    help="CUDA SM architecture: 61 (Pascal), 75 (Turing), 86 (RTX 30xx), 89 (RTX 40xx), 120a (RTX 50xx), 121a (default: auto)")
     ap.add_argument("--cuda-path", default=None, help="CUDA toolkit root (default: auto-detect)")
     ap.add_argument("--pcre2-dir", default=None,
                     help="PCRE2 prefix containing include/ and lib/ on Windows (e.g. C:\\vcpkg\\installed\\x64-windows)")

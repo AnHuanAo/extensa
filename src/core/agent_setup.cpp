@@ -199,6 +199,45 @@ json::Object& ensure_object_field(json::Object& parent, const std::string& key) 
     return std::get<json::Object>(parent[key].data);
 }
 
+bool json_values_equal(const json::Value& a, const json::Value& b) {
+    if (a.is_null() && b.is_null()) return true;
+    if (a.is_bool() && b.is_bool()) return a.as_bool() == b.as_bool();
+    if (a.is_int() && b.is_int()) return a.as_i64() == b.as_i64();
+    if ((a.is_int() || a.is_double()) && (b.is_int() || b.is_double())) {
+        const double da = a.is_int() ? static_cast<double>(a.as_i64()) : a.as_f64();
+        const double db = b.is_int() ? static_cast<double>(b.as_i64()) : b.as_f64();
+        return da == db;
+    }
+    if (a.is_string() && b.is_string()) return a.as_string() == b.as_string();
+    if (a.is_array() && b.is_array()) {
+        const auto& aa = a.as_array();
+        const auto& ba = b.as_array();
+        if (aa.size() != ba.size()) return false;
+        for (size_t i = 0; i < aa.size(); ++i) {
+            if (!json_values_equal(aa[i], ba[i])) return false;
+        }
+        return true;
+    }
+    if (a.is_object() && b.is_object()) {
+        const auto& ao = a.as_object();
+        const auto& bo = b.as_object();
+        if (ao.size() != bo.size()) return false;
+        for (const auto& [k, v] : ao) {
+            const auto it = bo.find(k);
+            if (it == bo.end() || !json_values_equal(v, it->second)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool has_control_chars(std::string_view s) {
+    for (unsigned char c : s) {
+        if (c < 0x20u || c == 0x7fu) return true;
+    }
+    return false;
+}
+
 bool read_file_text(const fs::path& p, std::string& out, bool& existed, std::string& err) {
     std::error_code ec;
     existed = fs::exists(p, ec);
@@ -545,7 +584,20 @@ bool parse_toml_string_value(std::string_view raw, std::string& out) {
             } else if (raw[i] == '\\') {
                 esc = true;
             } else if (raw[i] == '"') {
-                const auto pr = json::parse(std::string(raw.substr(0, i + 1)));
+                // Convert TOML 8-hex `\U0000XXXX` escapes into JSON `\uXXXX` before passing to json::parse.
+                std::string norm;
+                norm.reserve(i + 1);
+                for (size_t k = 0; k <= i; ++k) {
+                    if (k + 9 <= i && raw[k] == '\\' && raw[k + 1] == 'U' &&
+                        raw[k + 2] == '0' && raw[k + 3] == '0' && raw[k + 4] == '0' && raw[k + 5] == '0') {
+                        norm += "\\u";
+                        norm.append(raw.substr(k + 6, 4));
+                        k += 9;
+                    } else {
+                        norm.push_back(raw[k]);
+                    }
+                }
+                const auto pr = json::parse(norm);
                 if (pr.ok && pr.value.is_string()) {
                     out = pr.value.as_string();
                     return true;
@@ -635,29 +687,70 @@ std::string_view strip_toml_comment(std::string_view line) {
     return trim_ascii_ws(line);
 }
 
-// Returns true if TOML content already declares [model_providers.<provider_id>] (table, subtable,
-// dotted key, or inline entry under [model_providers]). Prevents emitting invalid duplicate TOML.
-bool toml_declares_model_provider(const std::string& content, const std::string& provider_id) {
+enum class TomlProviderConflict : uint8_t {
+    None = 0,
+    DuplicateProvider,
+    InlineModelProviders,
+};
+
+void update_toml_bracket_depth(std::string_view code, int& depth) {
+    bool in_d = false, in_s = false, esc = false;
+    for (char c : code) {
+        if (in_d) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_d = false;
+        } else if (in_s) {
+            if (c == '\'') in_s = false;
+        } else if (c == '"') {
+            in_d = true;
+        } else if (c == '\'') {
+            in_s = true;
+        } else if (c == '[') {
+            ++depth;
+        } else if (c == ']' && depth > 0) {
+            --depth;
+        }
+    }
+}
+
+// Checks whether TOML content already declares [model_providers.<provider_id>] (table, subtable,
+// dotted key) OR a root-level inline `model_providers = { ... }` (which TOML forbids extending
+// with any `[model_providers.<name>]` table). Prevents emitting invalid TOML.
+TomlProviderConflict check_toml_model_provider_conflict(const std::string& content,
+                                                        const std::string& provider_id) {
     std::vector<std::string> current_table;
     bool in_triple_double = false;
     bool in_triple_single = false;
+    int bracket_depth = 0;
 
-    for (const std::string& raw_line : split_lines(content)) {
+    std::vector<std::string> lines = split_lines(content);
+    if (!lines.empty() && lines[0].size() >= 3 &&
+        static_cast<unsigned char>(lines[0][0]) == 0xefu &&
+        static_cast<unsigned char>(lines[0][1]) == 0xbbu &&
+        static_cast<unsigned char>(lines[0][2]) == 0xbfu) {
+        lines[0].erase(0, 3);
+    }
+
+    for (const std::string& raw_line : lines) {
         std::string_view line = trim_ascii_ws(raw_line);
         if (in_triple_double) {
-            const size_t end = line.find("\"\"\"");
-            if (end != std::string_view::npos) in_triple_double = false;
+            if (line.find("\"\"\"") != std::string_view::npos) in_triple_double = false;
             continue;
         }
         if (in_triple_single) {
-            const size_t end = line.find("'''");
-            if (end != std::string_view::npos) in_triple_single = false;
+            if (line.find("'''") != std::string_view::npos) in_triple_single = false;
             continue;
         }
         if (line.empty() || line.front() == '#') continue;
 
         const std::string_view code = strip_toml_comment(line);
         if (code.empty()) continue;
+
+        if (bracket_depth > 0) {
+            update_toml_bracket_depth(code, bracket_depth);
+            continue;
+        }
 
         if (code.front() == '[') {
             std::string_view inner;
@@ -672,7 +765,7 @@ bool toml_declares_model_provider(const std::string& content, const std::string&
             if (parse_toml_dotted_keys(inner, segs)) {
                 current_table = segs;
                 if (segs.size() >= 2 && segs[0] == "model_providers" && segs[1] == provider_id) {
-                    return true;
+                    return TomlProviderConflict::DuplicateProvider;
                 }
             }
             continue;
@@ -704,28 +797,25 @@ bool toml_declares_model_provider(const std::string& content, const std::string&
                 std::vector<std::string> full = current_table;
                 full.insert(full.end(), ksegs.begin(), ksegs.end());
                 if (full.size() >= 2 && full[0] == "model_providers" && full[1] == provider_id) {
-                    return true;
+                    return TomlProviderConflict::DuplicateProvider;
                 }
                 const std::string_view rhs = trim_ascii_ws(code.substr(eq_pos + 1));
-                if (full.size() == 1 && full[0] == "model_providers" && rhs.size() >= 2 && rhs.front() == '{') {
-                    // Check inline table `{ extensa = ... }` or `{ "extensa" = ... }`.
-                    const size_t p1 = rhs.find(provider_id);
-                    if (p1 != std::string_view::npos) {
-                        size_t after = p1 + provider_id.size();
-                        if (after < rhs.size() && (rhs[after] == '"' || rhs[after] == '\'')) ++after;
-                        while (after < rhs.size() && (rhs[after] == ' ' || rhs[after] == '\t')) ++after;
-                        if (after < rhs.size() && (rhs[after] == '=' || rhs[after] == '.')) return true;
-                    }
+                // P1-2: in TOML, a root-level inline `model_providers = { ... }` (or any non-table
+                // assignment to `model_providers`) cannot be extended by `[model_providers.<name>]`.
+                if (full.size() == 1 && full[0] == "model_providers") {
+                    return TomlProviderConflict::InlineModelProviders;
                 }
                 if (rhs.rfind("\"\"\"", 0) == 0 && rhs.find("\"\"\"", 3) == std::string_view::npos) {
                     in_triple_double = true;
                 } else if (rhs.rfind("'''", 0) == 0 && rhs.find("'''", 3) == std::string_view::npos) {
                     in_triple_single = true;
+                } else {
+                    update_toml_bracket_depth(rhs, bracket_depth);
                 }
             }
         }
     }
-    return false;
+    return TomlProviderConflict::None;
 }
 
 struct CodexBlockFields {
@@ -805,14 +895,69 @@ bool parse_codex_block(const std::string& existing,
     found = true;
     fields = extract_codex_block_fields(lines, begin_idx, end_idx, provider_id);
 
+    // P1-1: preserve any foreign tables (e.g. `[mcp_servers.*]` or `[projects.*]`) that Codex
+    // itself inserted before our EOF end marker, removing only the markers, our usage comment,
+    // and `[model_providers.<provider_id>]`.
+    std::vector<std::string> foreign_inside;
+    bool in_own_table = false;
+    int bracket_depth = 0;
+    for (size_t i = begin_idx + 1; i < end_idx; ++i) {
+        const std::string_view trimmed = trim_ascii_ws(lines[i]);
+        const std::string_view code = strip_toml_comment(lines[i]);
+        if (bracket_depth > 0) {
+            if (!in_own_table) foreign_inside.push_back(lines[i]);
+            update_toml_bracket_depth(code, bracket_depth);
+            continue;
+        }
+        if (!code.empty() && code.front() == '[') {
+            std::string_view inner;
+            if (code.size() >= 4 && code[1] == '[' && code[code.size() - 1] == ']' && code[code.size() - 2] == ']') {
+                inner = trim_ascii_ws(code.substr(2, code.size() - 4));
+            } else if (code.size() >= 2 && code.back() == ']') {
+                inner = trim_ascii_ws(code.substr(1, code.size() - 2));
+            }
+            std::vector<std::string> segs;
+            if (!inner.empty() && parse_toml_dotted_keys(inner, segs) &&
+                segs.size() == 2 && segs[0] == "model_providers" && segs[1] == provider_id) {
+                in_own_table = true;
+                continue;
+            }
+            in_own_table = false;
+            foreign_inside.push_back(lines[i]);
+            continue;
+        }
+        if (in_own_table) {
+            const size_t eq = code.find('=');
+            if (eq != std::string_view::npos) {
+                update_toml_bracket_depth(trim_ascii_ws(code.substr(eq + 1)), bracket_depth);
+            }
+            continue;
+        }
+        if (trimmed.rfind("# Example usage", 0) == 0 || trimmed.rfind("# Default model:", 0) == 0) {
+            continue;
+        }
+        if (!trimmed.empty() || !foreign_inside.empty()) {
+            foreign_inside.push_back(lines[i]);
+            const size_t eq = code.find('=');
+            if (eq != std::string_view::npos) {
+                update_toml_bracket_depth(trim_ascii_ws(code.substr(eq + 1)), bracket_depth);
+            }
+        }
+    }
+    while (!foreign_inside.empty() && trim_ascii_ws(foreign_inside.back()).empty()) {
+        foreign_inside.pop_back();
+    }
+
     std::vector<std::string> kept;
     kept.reserve(lines.size());
     size_t cut_start = begin_idx;
-    if (cut_start > 0 && trim_ascii_ws(lines[cut_start - 1]).empty()) {
-        // Drop one separator blank line immediately before the managed block.
+    if (foreign_inside.empty() && cut_start > 0 && trim_ascii_ws(lines[cut_start - 1]).empty()) {
         --cut_start;
     }
     for (size_t i = 0; i < lines.size(); ++i) {
+        if (i == cut_start && !foreign_inside.empty()) {
+            kept.insert(kept.end(), foreign_inside.begin(), foreign_inside.end());
+        }
         if (i >= cut_start && i <= end_idx) continue;
         kept.push_back(lines[i]);
     }
@@ -878,8 +1023,15 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
         return res;
     }
 
-    // B4a: refuse to append a duplicate [model_providers.<provider>] table when an unmanaged one exists.
-    if (toml_declares_model_provider(stripped, opts.provider_id)) {
+    // B4a + P1-2: refuse unmanaged [model_providers.<provider>] or root-level inline `model_providers = { ... }`.
+    const TomlProviderConflict conflict = check_toml_model_provider_conflict(stripped, opts.provider_id);
+    if (conflict == TomlProviderConflict::InlineModelProviders) {
+        res.error = "existing inline 'model_providers = { ... }' table in " + res.target_path +
+                    " cannot be extended by [model_providers." + opts.provider_id +
+                    "] in TOML (convert it to [model_providers.<name>] tables first)";
+        return res;
+    }
+    if (conflict == TomlProviderConflict::DuplicateProvider) {
         res.error = "existing unmanaged [model_providers." + opts.provider_id + "] found in " + res.target_path +
                     " (remove it manually or use --provider <name> to avoid invalid duplicate TOML)";
         return res;
@@ -912,6 +1064,18 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
     return res;
 }
 
+std::string format_yaml_key(std::string_view key) {
+    std::string lower(key);
+    for (char& c : lower) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (lower == "true" || lower == "false" || lower == "yes" || lower == "no" ||
+        lower == "on" || lower == "off" || lower == "null" || lower == "~") {
+        return json_escape(key);
+    }
+    return std::string(key);
+}
+
 std::string build_omp_yaml_block(const SetupOptions& opts, bool redact_secret, size_t base_indent) {
     const std::string ind(base_indent, ' ');
     const std::string i1 = ind + "  ";
@@ -922,7 +1086,7 @@ std::string build_omp_yaml_block(const SetupOptions& opts, bool redact_secret, s
     const std::string key_val = redact_secret ? redact_key_for_preview(opts.api_key) : opts.api_key;
     std::ostringstream ss;
     ss << ind << "# >>> extensa-setup (" << opts.provider_id << ") >>>\n"
-       << ind << opts.provider_id << ":\n"
+       << ind << format_yaml_key(opts.provider_id) << ":\n"
        << i1 << "baseUrl: " << json_escape(ensure_v1_url(opts.base_url)) << "\n"
        << i1 << "api: \"openai-completions\"\n"
        << i1 << "apiKey: " << json_escape(key_val) << "\n"
@@ -1090,42 +1254,56 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
         if (pr.ok && pr.value.is_object()) {
             return run_json_agent_setup(opts, target);
         }
+        res.error = "unsupported root flow mapping in " + res.target_path +
+                    " (convert it to standard JSON or block YAML)";
+        return res;
     }
 
     std::vector<std::string> lines = split_lines(raw);
     const std::string begin_mark = "# >>> extensa-setup (" + opts.provider_id + ") >>>";
     const std::string end_mark = "# <<< extensa-setup (" + opts.provider_id + ") <<<";
 
+    // P2-1: enforce unique whole-line markers (matching Codex) so orphaned or duplicate markers
+    // cannot delete user providers sitting between them.
     constexpr size_t kNpos = static_cast<size_t>(-1);
     size_t begin_idx = kNpos;
     size_t end_idx = kNpos;
+    size_t begin_count = 0;
+    size_t end_count = 0;
     for (size_t i = 0; i < lines.size(); ++i) {
         const std::string_view t = trim_ascii_ws(lines[i]);
-        if (begin_idx == kNpos && t == begin_mark) {
-            begin_idx = i;
-        } else if (begin_idx != kNpos && t == end_mark) {
-            end_idx = i;
-            break;
+        if (t == begin_mark) {
+            if (begin_idx == kNpos) begin_idx = i;
+            ++begin_count;
+        } else if (t == end_mark) {
+            if (end_idx == kNpos && begin_idx != kNpos) end_idx = i;
+            ++end_count;
         }
     }
-    if (begin_idx != kNpos && end_idx == kNpos) {
-        res.error = "unterminated Extensa block for provider '" + opts.provider_id + "' in " + res.target_path +
-                    " (repair or remove the marker block manually)";
+    if ((begin_count > 0 || end_count > 0) &&
+        (begin_count != 1 || end_count != 1 || end_idx == kNpos || end_idx <= begin_idx)) {
+        res.error = "malformed or duplicate Extensa marker block for provider '" + opts.provider_id +
+                    "' in " + res.target_path + " (repair or remove the marker block manually)";
         return res;
     }
-    const bool has_block = (begin_idx != kNpos && end_idx != kNpos);
+    const bool has_block = (begin_count == 1 && end_count == 1);
 
-    // Locate top-level `providers:` mapping.
+    // Locate top-level `providers:` mapping and any trailing YAML document-end marker (`...`).
     size_t providers_line = kNpos;
+    size_t doc_end_line = kNpos;
     bool providers_inline_empty = false;
     bool providers_inline_unsupported = false;
     for (size_t i = 0; i < lines.size(); ++i) {
         const std::string_view t = trim_ascii_ws(lines[i]);
         if (t.empty() || t.front() == '#') continue;
         if (count_leading_spaces(lines[i]) != 0 || lines[i][0] == '\t') continue;
+        if (t == "...") {
+            doc_end_line = i;
+            break;
+        }
         std::string key;
         std::string_view rest;
-        if (parse_yaml_mapping_line(t, key, rest) && key == "providers") {
+        if (providers_line == kNpos && parse_yaml_mapping_line(t, key, rest) && key == "providers") {
             providers_line = i;
             const std::string scalar = parse_yaml_scalar(rest);
             if (scalar.empty()) {
@@ -1135,23 +1313,24 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
             } else {
                 providers_inline_unsupported = true;
             }
-            break;
         }
     }
 
-    size_t providers_end = lines.size();
-    size_t providers_insert_at = lines.size();
+    size_t providers_end = (doc_end_line != kNpos) ? doc_end_line : lines.size();
+    size_t providers_insert_at = providers_end;
     size_t provider_indent = 2;
     bool unmanaged_provider_found = false;
     std::string managed_url;
+    std::string managed_api_key;
     std::string last_provider_url;
     std::string last_provider_api;
     bool last_provider_has_model = false;
     bool provider_seen = false;
 
     if (providers_line != kNpos) {
-        providers_end = lines.size();
-        for (size_t i = providers_line + 1; i < lines.size(); ++i) {
+        const size_t scan_limit = (doc_end_line != kNpos) ? doc_end_line : lines.size();
+        providers_end = scan_limit;
+        for (size_t i = providers_line + 1; i < scan_limit; ++i) {
             const std::string_view t = trim_ascii_ws(lines[i]);
             if (t.empty() || t.front() == '#') continue;
             if (count_leading_spaces(lines[i]) == 0 && lines[i][0] != '\t') {
@@ -1214,13 +1393,30 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
                         if (cur_in_block) managed_url = u;
                     } else if (key == "api") {
                         last_provider_api = parse_yaml_scalar(rest);
+                    } else if (key == "apiKey") {
+                        if (cur_in_block) managed_api_key = parse_yaml_scalar(rest);
                     }
-                } else if (in_models_list && ind > cur_field_indent) {
+                } else if (in_models_list && ind >= cur_field_indent) {
                     std::string_view item = t;
                     if (item.size() >= 2 && item[0] == '-' && (item[1] == ' ' || item[1] == '\t')) {
                         item = trim_ascii_ws(item.substr(1));
                     }
-                    if (parse_yaml_mapping_line(item, key, rest) && key == "id") {
+                    // Handle block `- id: foo` and inline flow `- { id: foo, ... }`.
+                    if (!item.empty() && item.front() == '{' && item.back() == '}') {
+                        const std::string_view inner = trim_ascii_ws(item.substr(1, item.size() - 2));
+                        size_t p = 0;
+                        while (p < inner.size()) {
+                            size_t comma = inner.find(',', p);
+                            const std::string_view pair = trim_ascii_ws(
+                                comma == std::string_view::npos ? inner.substr(p) : inner.substr(p, comma - p));
+                            if (parse_yaml_mapping_line(pair, key, rest) && key == "id" &&
+                                parse_yaml_scalar(rest) == opts.model_id) {
+                                last_provider_has_model = true;
+                            }
+                            if (comma == std::string_view::npos) break;
+                            p = comma + 1;
+                        }
+                    } else if (parse_yaml_mapping_line(item, key, rest) && key == "id") {
                         if (parse_yaml_scalar(rest) == opts.model_id) {
                             last_provider_has_model = true;
                         }
@@ -1229,6 +1425,31 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
             }
         }
     }
+
+    // P2-1: extract any foreign provider entries accidentally placed inside Extensa's markers.
+    auto extract_foreign_inside_omp_block = [&]() -> std::vector<std::string> {
+        std::vector<std::string> foreign;
+        if (!has_block) return foreign;
+        bool in_own_provider = false;
+        for (size_t i = begin_idx + 1; i < end_idx; ++i) {
+            const std::string_view t = trim_ascii_ws(lines[i]);
+            if (t.empty() || t.front() == '#') {
+                if (!in_own_provider && !foreign.empty()) foreign.push_back(lines[i]);
+                continue;
+            }
+            const size_t ind = count_leading_spaces(lines[i]);
+            std::string key;
+            std::string_view rest;
+            if (ind == provider_indent && parse_yaml_mapping_line(t, key, rest)) {
+                in_own_provider = (key == opts.provider_id);
+                if (!in_own_provider) foreign.push_back(lines[i]);
+            } else if (!in_own_provider) {
+                foreign.push_back(lines[i]);
+            }
+        }
+        while (!foreign.empty() && trim_ascii_ws(foreign.back()).empty()) foreign.pop_back();
+        return foreign;
+    };
 
     const std::string oai_url = ensure_v1_url(opts.base_url);
 
@@ -1253,8 +1474,12 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
                         "' instead of '" + oai_url + "' in " + res.target_path + " (pass --force to remove)";
             return res;
         }
+        const std::vector<std::string> foreign = extract_foreign_inside_omp_block();
         lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(begin_idx),
                     lines.begin() + static_cast<std::ptrdiff_t>(end_idx + 1));
+        if (!foreign.empty()) {
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(begin_idx), foreign.begin(), foreign.end());
+        }
         // If `providers:` now has no entries under it, keep valid YAML (`providers: {}`).
         if (providers_line != kNpos && providers_line < lines.size()) {
             bool any_child = false;
@@ -1297,13 +1522,21 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
                     "' in " + res.target_path + " (pass --force to overwrite or use --provider <name>)";
         return res;
     }
+    if (has_block && !opts.force && !managed_api_key.empty() && managed_api_key != opts.api_key) {
+        res.error = "provider '" + opts.provider_id + "' already sets apiKey in " + res.target_path +
+                    " (pass --api-key matching it, or --force to overwrite)";
+        return res;
+    }
 
     const std::vector<std::string> block_lines =
         split_lines(build_omp_yaml_block(opts, /*redact_secret=*/false, provider_indent));
     if (has_block) {
+        const std::vector<std::string> foreign = extract_foreign_inside_omp_block();
         lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(begin_idx),
                     lines.begin() + static_cast<std::ptrdiff_t>(end_idx + 1));
-        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(begin_idx), block_lines.begin(), block_lines.end());
+        std::vector<std::string> replacement = foreign;
+        replacement.insert(replacement.end(), block_lines.begin(), block_lines.end());
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(begin_idx), replacement.begin(), replacement.end());
     } else if (providers_line != kNpos) {
         if (providers_inline_empty) {
             lines[providers_line] = "providers:";
@@ -1311,10 +1544,14 @@ SetupResult run_omp_yaml_setup(const SetupOptions& opts, const fs::path& target)
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(providers_insert_at),
                      block_lines.begin(), block_lines.end());
     } else {
-        while (!lines.empty() && trim_ascii_ws(lines.back()).empty()) lines.pop_back();
-        if (!lines.empty()) lines.push_back("");
-        lines.push_back("providers:");
-        lines.insert(lines.end(), block_lines.begin(), block_lines.end());
+        const size_t insert_pos = (doc_end_line != kNpos) ? doc_end_line : lines.size();
+        std::vector<std::string> section;
+        if (insert_pos > 0 && !trim_ascii_ws(lines[insert_pos - 1]).empty()) {
+            section.push_back("");
+        }
+        section.push_back("providers:");
+        section.insert(section.end(), block_lines.begin(), block_lines.end());
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insert_pos), section.begin(), section.end());
     }
 
     if (!write_file_atomic(target, join_lines(lines), res.error)) return res;
@@ -1370,8 +1607,9 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                     env->get("ANTHROPIC_BASE_URL") && env->get("ANTHROPIC_BASE_URL")->as_string_or("") == anth_url;
                 const bool model_ok =
                     env->get("ANTHROPIC_MODEL") && env->get("ANTHROPIC_MODEL")->as_string_or("") == opts.model_id;
-                const bool token_ok =
-                    env->get("ANTHROPIC_AUTH_TOKEN") && !env->get("ANTHROPIC_AUTH_TOKEN")->as_string_or("").empty();
+                const std::string cur_tok =
+                    env->get("ANTHROPIC_AUTH_TOKEN") ? env->get("ANTHROPIC_AUTH_TOKEN")->as_string_or("") : "";
+                const bool token_ok = opts.api_key_explicit ? (cur_tok == opts.api_key) : !cur_tok.empty();
                 ok = url_ok && model_ok && token_ok;
             }
         } else if (opts.agent == "opencode") {
@@ -1399,6 +1637,7 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
 
     if (opts.mode == Mode::Uninstall) {
         bool removed = false;
+        std::string extra_note;
         if (opts.agent == "pi" || opts.agent == "omp") {
             if (auto it = root_obj.find("providers"); it != root_obj.end() && it->second.is_object()) {
                 auto& provs = std::get<json::Object>(it->second.data);
@@ -1453,13 +1692,16 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                     return res;
                 }
                 removed = (env.erase("ANTHROPIC_BASE_URL") > 0) || removed;
-                // B4e: only remove ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL if they match Extensa's values
-                // (or --force is passed), so pre-existing/customized user values are preserved.
+                // B4e + P2-6: only remove ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL if they match Extensa's values
+                // (or --force is passed), so pre-existing/customized user values are preserved, and warn when kept.
+                std::string preserved;
                 if (const auto tok_it = env.find("ANTHROPIC_AUTH_TOKEN"); tok_it != env.end()) {
                     const std::string cur_tok = tok_it->second.as_string_or("");
                     if (opts.force || cur_tok == opts.api_key) {
                         env.erase(tok_it);
                         removed = true;
+                    } else if (!cur_tok.empty()) {
+                        preserved += "ANTHROPIC_AUTH_TOKEN";
                     }
                 }
                 if (const auto mod_it = env.find("ANTHROPIC_MODEL"); mod_it != env.end()) {
@@ -1467,7 +1709,14 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                     if (opts.force || cur_mod == opts.model_id) {
                         env.erase(mod_it);
                         removed = true;
+                    } else if (!cur_mod.empty()) {
+                        if (!preserved.empty()) preserved += ", ";
+                        preserved += "ANTHROPIC_MODEL";
                     }
+                }
+                if (!preserved.empty()) {
+                    extra_note = " (WARNING: preserved non-matching " + preserved +
+                                 "; pass --api-key/--model or --force to remove them too)";
                 }
             }
         } else if (opts.agent == "opencode") {
@@ -1510,20 +1759,107 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
         }
         if (!write_file_atomic(target, dump_json(root), res.error)) return res;
         res.ok = true;
-        res.message = "Removed Extensa entry from " + res.target_path;
+        res.message = "Removed Extensa entry from " + res.target_path + extra_note;
         return res;
     }
 
-    // Conflict protection on Apply: refuse to silently overwrite an unrelated non-Extensa URL unless --force.
+    // P2-2: refuse to silently overwrite wrong-typed JSON containers (e.g. `"providers": [...]`, `"env": "x"`).
+    if (opts.mode == Mode::Apply) {
+        if (opts.agent == "pi" || opts.agent == "omp") {
+            if (const auto* provs = root.get("providers")) {
+                if (!provs->is_object()) {
+                    res.error = "'providers' in " + res.target_path + " is not a JSON object (refusing to overwrite)";
+                    return res;
+                }
+                if (const auto* p = provs->get(opts.provider_id)) {
+                    if (!p->is_object()) {
+                        res.error = "provider '" + opts.provider_id + "' in " + res.target_path +
+                                    " is not a JSON object (refusing to overwrite)";
+                        return res;
+                    }
+                    if (const auto* mods = p->get("models"); mods && !mods->is_array()) {
+                        res.error = "provider '" + opts.provider_id + ".models' in " + res.target_path +
+                                    " is not a JSON array (refusing to overwrite)";
+                        return res;
+                    }
+                }
+            }
+        } else if (opts.agent == "claude-code") {
+            if (const auto* env = root.get("env"); env && !env->is_object()) {
+                res.error = "'env' in " + res.target_path + " is not a JSON object (refusing to overwrite)";
+                return res;
+            }
+        } else if (opts.agent == "opencode") {
+            if (const auto* provs = root.get("provider")) {
+                if (!provs->is_object()) {
+                    res.error = "'provider' in " + res.target_path + " is not a JSON object (refusing to overwrite)";
+                    return res;
+                }
+                if (const auto* p = provs->get(opts.provider_id)) {
+                    if (!p->is_object()) {
+                        res.error = "provider '" + opts.provider_id + "' in " + res.target_path +
+                                    " is not a JSON object (refusing to overwrite)";
+                        return res;
+                    }
+                    if (const auto* o = p->get("options"); o && !o->is_object()) {
+                        res.error = "provider '" + opts.provider_id + ".options' in " + res.target_path +
+                                    " is not a JSON object (refusing to overwrite)";
+                        return res;
+                    }
+                    if (const auto* m = p->get("models"); m && !m->is_object()) {
+                        res.error = "provider '" + opts.provider_id + ".models' in " + res.target_path +
+                                    " is not a JSON object (refusing to overwrite)";
+                        return res;
+                    }
+                }
+            }
+        }
+    }
+
+    // Conflict protection on Apply: refuse to silently overwrite conflicting URLs, API keys,
+    // or customized model entries unless --force is given (P1-3, B4e).
     if (opts.mode == Mode::Apply && !opts.force) {
         if (opts.agent == "pi" || opts.agent == "omp") {
             if (const auto* provs = root.get("providers"); provs && provs->is_object()) {
-                if (const auto* p = provs->get(opts.provider_id); p && p->is_object() && p->get("baseUrl")) {
-                    const std::string cur = p->get("baseUrl")->as_string_or("");
-                    if (!cur.empty() && cur != oai_url) {
-                        res.error = "provider '" + opts.provider_id + "' already points to '" + cur +
-                                    "' (pass --force to overwrite or use --provider <name>)";
-                        return res;
+                if (const auto* p = provs->get(opts.provider_id); p && p->is_object()) {
+                    if (const auto* u = p->get("baseUrl")) {
+                        const std::string cur = u->as_string_or("");
+                        if (!cur.empty() && cur != oai_url) {
+                            res.error = "provider '" + opts.provider_id + "' already points to '" + cur +
+                                        "' (pass --force to overwrite or use --provider <name>)";
+                            return res;
+                        }
+                    }
+                    if (const auto* a = p->get("api")) {
+                        const std::string cur = a->as_string_or("");
+                        if (!cur.empty() && cur != "openai-completions") {
+                            res.error = "provider '" + opts.provider_id + "' already sets api='" + cur +
+                                        "' in " + res.target_path + " (pass --force to overwrite)";
+                            return res;
+                        }
+                    }
+                    if (const auto* k = p->get("apiKey")) {
+                        const std::string cur = k->as_string_or("");
+                        if (!cur.empty() && cur != opts.api_key) {
+                            res.error = "provider '" + opts.provider_id + "' already sets apiKey in " +
+                                        res.target_path + " (pass --api-key matching it, or --force to overwrite)";
+                            return res;
+                        }
+                    }
+                    if (const auto* mods = p->get("models"); mods && mods->is_array()) {
+                        const json::Value fresh_prov = build_pi_provider(opts, /*redact_secret=*/false);
+                        const json::Value& expected_model = fresh_prov.get("models")->as_array()[0];
+                        for (const auto& m : mods->as_array()) {
+                            if (m.is_object() && m.get("id") && m.get("id")->as_string_or("") == opts.model_id) {
+                                if (!json_values_equal(m, expected_model)) {
+                                    res.error = "model '" + opts.model_id + "' under provider '" + opts.provider_id +
+                                                "' already has custom settings in " + res.target_path +
+                                                " (pass --force to overwrite)";
+                                    return res;
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1558,12 +1894,42 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
         } else if (opts.agent == "opencode") {
             if (const auto* provs = root.get("provider"); provs && provs->is_object()) {
                 if (const auto* p = provs->get(opts.provider_id); p && p->is_object()) {
-                    if (const auto* o = p->get("options"); o && o->is_object() && o->get("baseURL")) {
-                        const std::string cur = o->get("baseURL")->as_string_or("");
-                        if (!cur.empty() && cur != oai_url) {
-                            res.error = "provider '" + opts.provider_id + "' already points to '" + cur +
-                                        "' (pass --force to overwrite or use --provider <name>)";
+                    if (const auto* npm = p->get("npm")) {
+                        const std::string cur = npm->as_string_or("");
+                        if (!cur.empty() && cur != "@ai-sdk/openai-compatible") {
+                            res.error = "provider '" + opts.provider_id + "' already sets npm='" + cur +
+                                        "' in " + res.target_path + " (pass --force to overwrite)";
                             return res;
+                        }
+                    }
+                    if (const auto* o = p->get("options"); o && o->is_object()) {
+                        if (const auto* u = o->get("baseURL")) {
+                            const std::string cur = u->as_string_or("");
+                            if (!cur.empty() && cur != oai_url) {
+                                res.error = "provider '" + opts.provider_id + "' already points to '" + cur +
+                                            "' (pass --force to overwrite or use --provider <name>)";
+                                return res;
+                            }
+                        }
+                        if (const auto* k = o->get("apiKey")) {
+                            const std::string cur = k->as_string_or("");
+                            if (!cur.empty() && cur != opts.api_key) {
+                                res.error = "provider '" + opts.provider_id + "' already sets options.apiKey in " +
+                                            res.target_path + " (pass --api-key matching it, or --force to overwrite)";
+                                return res;
+                            }
+                        }
+                    }
+                    if (const auto* mods = p->get("models"); mods && mods->is_object()) {
+                        if (const auto* existing_m = mods->get(opts.model_id)) {
+                            const json::Value fresh_prov = build_opencode_provider(opts, /*redact_secret=*/false);
+                            const json::Value* expected_m = fresh_prov.get("models")->get(opts.model_id);
+                            if (expected_m && !json_values_equal(*existing_m, *expected_m)) {
+                                res.error = "model '" + opts.model_id + "' under provider '" + opts.provider_id +
+                                            "' already has custom settings in " + res.target_path +
+                                            " (pass --force to overwrite)";
+                                return res;
+                            }
                         }
                     }
                 }
@@ -1733,14 +2099,24 @@ SetupResult run_agent_setup(const SetupOptions& opts) {
         res.error = "invalid --provider name '" + opts.provider_id + "' (allowed: [A-Za-z0-9_-])";
         return res;
     }
-    if (opts.base_url.empty()) {
+    if (opts.base_url.empty() || has_control_chars(opts.base_url)) {
         res.usage_error = true;
-        res.error = "--url must not be empty";
+        res.error = "--url must be non-empty and must not contain control characters";
         return res;
     }
-    if (opts.model_id.empty()) {
+    if (opts.model_id.empty() || has_control_chars(opts.model_id)) {
         res.usage_error = true;
-        res.error = "--model must not be empty";
+        res.error = "--model must be non-empty and must not contain control characters";
+        return res;
+    }
+    if (has_control_chars(opts.api_key)) {
+        res.usage_error = true;
+        res.error = "--api-key must not contain control characters";
+        return res;
+    }
+    if (has_control_chars(opts.config_path_override)) {
+        res.usage_error = true;
+        res.error = "--config-path must not contain control characters";
         return res;
     }
 
@@ -1813,9 +2189,16 @@ int run_setup_cli(int argc, char** argv) {
         return true;
     };
 
+    auto is_known_flag = [](std::string_view a) {
+        return a == "-h" || a == "--help" || a == "--list" || a == "--dry-run" || a == "--apply" ||
+               a == "--check" || a == "--uninstall" || a == "--force" || a == "--url" || a == "--model" ||
+               a == "--provider" || a == "--api-key" || a == "--ctx" || a == "--config-path";
+    };
+
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (needs_value(arg) && i + 1 >= argc) {
+        if (needs_value(arg) &&
+            (i + 1 >= argc || (arg != "--api-key" && is_known_flag(argv[i + 1])))) {
             std::fprintf(stderr, "extensa setup: missing value for '%s'\n", arg.c_str());
             print_setup_usage();
             return 2;
@@ -1843,6 +2226,7 @@ int run_setup_cli(int argc, char** argv) {
             saw_value_opt = true;
         } else if (arg == "--api-key") {
             opts.api_key = argv[++i];
+            opts.api_key_explicit = true;
             saw_value_opt = true;
         } else if (arg == "--ctx") {
             const char* raw = argv[++i];
@@ -1855,6 +2239,10 @@ int run_setup_cli(int argc, char** argv) {
             saw_value_opt = true;
         } else if (arg == "--config-path") {
             opts.config_path_override = argv[++i];
+            if (opts.config_path_override.empty()) {
+                std::fprintf(stderr, "extensa setup: --config-path must not be empty\n");
+                return 2;
+            }
             saw_value_opt = true;
         } else if (!arg.empty() && arg[0] != '-' && opts.agent.empty()) {
             opts.agent = arg;
