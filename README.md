@@ -166,6 +166,10 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 **Retry after a disconnect.** With disk prefix caching disabled and the prefix logit cache enabled, Qwen4 can retain the last complete text prompt even when the full KV checkpoint exceeds the RAM budget. It keeps the recurrent state, draft ring and at most one partial KV page while decoding. A matching retry on the same live server can reuse that boundary. This is best effort and does not cover interrupted prefill, image prompts, restarts or server shutdown. A failed restore still requires an engine reset. Use [the disconnect probe](tools/check_disconnect_retry.py) on an isolated server to check reuse.
 
+**Switching requests during prefill.** Qwen4 checks for disconnects between GPU prefill layers. In-flight work must drain before the next request can run. A serial gateway should drop disconnected clients before restoring their session or dispatching queued work. While waiting for response headers or the first streamed token, monitor the downstream connection and cancel the corresponding upstream request on disconnect. Closing a tab without cancelling a background job leaves that job active.
+
+On a fresh, isolated server with room for 33K tokens, run `python tools/check_disconnect_retry.py --port 8087 --words 16000 --cancel-prefill-ms 900`. Repeat through the gateway with a cold prompt. Check for `cancelled during prefill` in the server log and compare the follow-up with the control. Adjust the delay to land inside prefill on your hardware.
+
 ### Key Environment Overrides & Experimental Backends
 
 - Runtime tuning: `EXTENSA_CPU_THREADS`, `EXTENSA_DENSE_BF16=1` (gold KLD reference), `EXTENSA_VRAM_HEADROOM_MIB`, `EXTENSA_MAX_VRAM_SLOTS`, `EXTENSA_KV_NVME_SPILL`, `EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager`, `EXTENSA_IOURING_WORKERS`.

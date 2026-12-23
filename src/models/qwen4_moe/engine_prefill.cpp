@@ -1409,6 +1409,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     // 2. Layer-major pass across all 40 layers (stream each missed expert ONCE per layer over PCIe!)
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+        // One batch can cover an entire long conversation. Check at a layer
+        // boundary, before scheduling more work, and unwind borrowed slots.
+        if (cancel.is_cancelled()) {
+            if (out_cancelled) *out_cancelled = true;
+            err = "cancelled";
+            return fail();
+        }
         const auto& lw = w_->layers[l];
         const bool layer_pinned = cur_plan.layer_pinned;
         const bool layer_hybrid_cpu = cur_plan.layer_hybrid_cpu;
