@@ -723,7 +723,8 @@ private:
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
-                               RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional);
+                               RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional,
+                               bool skip_disk_save = false);
     bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
     bool try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                  bool allow_exact,

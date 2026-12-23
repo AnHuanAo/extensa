@@ -424,9 +424,21 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
         deferred_active_slots_ = 0xFFFFFFFFu;
         return true;
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    auto invalidate_deferred_tail = [&]() {
+        for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
+            const int32_t gid = slot_to_expert_[s];
+            if (gid >= 0) {
+                expert_to_slot_[gid] = -1;
+                slot_to_expert_[s] = -1;
+            }
+        }
+        if (free_slot_cursor_ > deferred_active_slots_) free_slot_cursor_ = deferred_active_slots_;
+        device_expert_map_dirty_ = true;
+        heap_rebuild();
+    };
+    if (!cuda_stream_sync(stream_, err)) { invalidate_deferred_tail(); return false; }
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!cuda_stream_sync(copy_stream_, err)) { invalidate_deferred_tail(); return false; }
     for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
         const int32_t gid = slot_to_expert_[s];
         if (gid < 0) continue;
@@ -435,11 +447,18 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
             w_->pinned_experts.advise_willneed(exp_off, slot_bytes);
         }
         uint8_t* dst = cache_base + static_cast<uint64_t>(s) * slot_bytes;
-        if (!w_->pinned_experts.copy_h2d_async(dst, exp_off, slot_bytes, copy_stream_, err)) return false;
+        if (!w_->pinned_experts.copy_h2d_async(dst, exp_off, slot_bytes, copy_stream_, err)) {
+            invalidate_deferred_tail();
+            return false;
+        }
     }
     device_expert_map_dirty_ = true;
+    if (!cuda_stream_sync(copy_stream_, err)) {
+        invalidate_deferred_tail();
+        return false;
+    }
     deferred_active_slots_ = 0xFFFFFFFFu;
-    return cuda_stream_sync(copy_stream_, err);
+    return true;
 }
 
 bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
@@ -467,9 +486,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     if (out_cancelled) *out_cancelled = false;
     if (batch == 0) return true;
     if (cancel.is_cancelled()) {
+        std::string ferr;
+        if (!flush_deferred_borrowed_slots(ferr)) {
+            if (out_cancelled) *out_cancelled = false;
+            err = "cancelled, and deferred borrowed-slot flush failed: " + ferr;
+            return false;
+        }
         if (out_cancelled) *out_cancelled = true;
         err = "cancelled";
-        flush_ignore();
         return false;
     }
     if (batch > kMaxMegaBatch) {
@@ -3312,7 +3336,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 push_slot_copy(active_slots + i, cand_nonres[i]);
             }
         }
-        deferred_active_slots_ = 0xFFFFFFFFu;
+        deferred_active_slots_ = std::min(deferred_active_slots_, active_slots);
         device_expert_map_dirty_ = true;
 
         bool ok_ov = true;
@@ -3359,16 +3383,24 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         heap_rebuild();
         seed_promo_backlog(prompt_hits);
 
-        // Always finish late_copies & drain both streams so VRAM cache stays 100% consistent even on error.
-        if (!ok_ov && !late_copies.empty()) {
-            std::string lerr;
-            (void) cuda_stream_sync(stream_, lerr);
-            (void) w_->pinned_experts.copy_h2d_batch_async(late_copies.data(), late_copies.size(), copy_stream_, lerr);
-        }
+        // Always drain both streams so no DMA or compute remains in flight on error.
         std::string serr;
         if (!cuda_stream_sync(stream_, serr) && ok_ov) { err = serr; ok_ov = false; }
         if (!cuda_stream_sync(copy_stream_, serr) && ok_ov) { err = serr; ok_ov = false; }
-        if (!ok_ov) return false;
+        if (!ok_ov) {
+            for (uint32_t s = active_slots; s < n_slots; ++s) {
+                const int32_t gid = slot_to_expert_[s];
+                if (gid >= 0) {
+                    expert_to_slot_[gid] = -1;
+                    slot_to_expert_[s] = -1;
+                }
+            }
+            if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            device_expert_map_dirty_ = true;
+            heap_rebuild();
+            return false;
+        }
+        deferred_active_slots_ = 0xFFFFFFFFu;
         pf_add(tr0, pf_rest_ms);
     } else {
         // 3. Commit DFlash2 taps in 32-token slices (100% bit-exact sliding-window KV ring!)

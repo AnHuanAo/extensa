@@ -968,7 +968,8 @@ bool idle_think_compact_enabled() {
 
 struct PendingThinkCompact {
     std::vector<int32_t> base_tokens;
-    std::vector<int32_t> suffix_tokens;
+    std::string raw_content;
+    std::vector<ParsedToolCall> raw_tool_calls;
     uint32_t think_tokens{0};
 };
 
@@ -1603,32 +1604,13 @@ void run_generation(socket_t fd,
             }
         }
         if (!client_preserves_thinking) {
-            tokenizer::ChatMessage assistant_msg;
-            assistant_msg.role = "assistant";
-            assistant_msg.content = res.full_content;
-            bool tools_ok = true;
-            assistant_msg.tool_calls.reserve(res.tool_calls.size());
-            for (const auto& tc : res.tool_calls) {
-                tokenizer::ToolCall call;
-                call.name = tc.name;
-                if (!tool_call_prompt_args(tc.arguments_json, call.args)) {
-                    tools_ok = false;
-                    break;
-                }
-                assistant_msg.tool_calls.push_back(std::move(call));
-            }
-            if (tools_ok) {
-                auto suffix_ids = tok.encode_qwen4_stripped_assistant_suffix(assistant_msg);
-                if (!suffix_ids.empty() &&
-                    prompt_ids.size() < engine.max_ctx() &&
-                    suffix_ids.size() < engine.max_ctx() - prompt_ids.size()) {
-                    PendingThinkCompact job;
-                    job.base_tokens = prompt_ids;
-                    job.suffix_tokens = std::move(suffix_ids);
-                    job.think_tokens = think_span_tokens;
-                    res.pending_compact = std::move(job);
-                }
-            }
+            // Defer tool-arg parsing and suffix BPE encoding until after the HTTP response socket closes.
+            PendingThinkCompact job;
+            job.base_tokens = prompt_ids;
+            job.raw_content = res.full_content;
+            job.raw_tool_calls = res.tool_calls;
+            job.think_tokens = think_span_tokens;
+            res.pending_compact = std::move(job);
         }
     }
 
@@ -3627,31 +3609,54 @@ int run_openai_server(const ServerHooks& hooks,
             if (!engine_dirty && gpu_queue.empty_approx() && !g_stop.load(std::memory_order_acquire)) {
                 ServeEngine* eng = hooks.peek_engine ? hooks.peek_engine() : nullptr;
                 if (eng && eng->valid() && eng->is_cuda_healthy() && eng->supports_idle_compact()) {
-                    CancelCheck compact_cancel{
-                        [](void* p) -> bool {
-                            if (g_stop.load(std::memory_order_acquire)) return true;
-                            const auto* q = static_cast<const BoundedQueue<ParsedWorkItem>*>(p);
-                            return !q->empty_approx();
-                        },
-                        &gpu_queue,
-                    };
-                    const auto tc0 = Clock::now();
-                    bool compact_dirty = false;
-                    std::string cerr;
-                    const CompactPrefixStatus cst =
-                        eng->compact_prefix(job.base_tokens, job.suffix_tokens, compact_cancel, compact_dirty, cerr);
-                    if (compact_dirty) engine_dirty = true;
-                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
-                    if (cst == CompactPrefixStatus::Compacted) {
-                        metrics.publish();
-                        std::fprintf(stderr,
-                                     "[extensa-srv] idle-compact: base=%zu +suffix=%zu (dropped %u think tok) in %.1f ms\n",
-                                     job.base_tokens.size(), job.suffix_tokens.size(), job.think_tokens, ms);
-                    } else if (cst == CompactPrefixStatus::Preempted) {
-                        std::fprintf(stderr,
-                                     "[extensa-srv] idle-compact: preempted by incoming request after %.1f ms\n", ms);
-                    } else if (cst == CompactPrefixStatus::Error) {
-                        std::fprintf(stderr, "[extensa-srv] idle-compact warning: %s\n", cerr.c_str());
+                    tokenizer::ChatMessage assistant_msg;
+                    assistant_msg.role = "assistant";
+                    assistant_msg.content = std::move(job.raw_content);
+                    bool tools_ok = true;
+                    assistant_msg.tool_calls.reserve(job.raw_tool_calls.size());
+                    for (const auto& tc : job.raw_tool_calls) {
+                        tokenizer::ToolCall call;
+                        call.name = tc.name;
+                        if (!tool_call_prompt_args(tc.arguments_json, call.args)) {
+                            tools_ok = false;
+                            break;
+                        }
+                        assistant_msg.tool_calls.push_back(std::move(call));
+                    }
+                    std::vector<int32_t> suffix_ids;
+                    if (tools_ok) {
+                        suffix_ids = tokenizer.encode_qwen4_stripped_assistant_suffix(assistant_msg);
+                    }
+                    if (!suffix_ids.empty() &&
+                        job.base_tokens.size() < eng->max_ctx() &&
+                        suffix_ids.size() < eng->max_ctx() - job.base_tokens.size() &&
+                        gpu_queue.empty_approx() && !g_stop.load(std::memory_order_acquire)) {
+                        CancelCheck compact_cancel{
+                            [](void* p) -> bool {
+                                if (g_stop.load(std::memory_order_acquire)) return true;
+                                const auto* q = static_cast<const BoundedQueue<ParsedWorkItem>*>(p);
+                                return !q->empty_approx();
+                            },
+                            &gpu_queue,
+                        };
+                        const auto tc0 = Clock::now();
+                        bool compact_dirty = false;
+                        std::string cerr;
+                        const CompactPrefixStatus cst =
+                            eng->compact_prefix(job.base_tokens, suffix_ids, compact_cancel, compact_dirty, cerr);
+                        if (compact_dirty) engine_dirty = true;
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
+                        if (cst == CompactPrefixStatus::Compacted) {
+                            metrics.publish();
+                            std::fprintf(stderr,
+                                         "[extensa-srv] idle-compact: base=%zu +suffix=%zu (dropped %u think tok) in %.1f ms\n",
+                                         job.base_tokens.size(), suffix_ids.size(), job.think_tokens, ms);
+                        } else if (cst == CompactPrefixStatus::Preempted) {
+                            std::fprintf(stderr,
+                                         "[extensa-srv] idle-compact: preempted by incoming request after %.1f ms\n", ms);
+                        } else if (cst == CompactPrefixStatus::Error) {
+                            std::fprintf(stderr, "[extensa-srv] idle-compact warning: %s\n", cerr.c_str());
+                        }
                     }
                 }
             }

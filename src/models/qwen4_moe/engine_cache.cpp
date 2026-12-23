@@ -330,7 +330,7 @@ uint32_t Qwen4Engine::kv_spill_pages() const {
 }
 
 bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_flush, bool* out_stream_saved,
-                                        RadixPrefixCache::Role role) {
+                                        RadixPrefixCache::Role role, bool skip_disk_save) {
     using KV = kernels::QsaKvView;
     if (out_stream_saved) *out_stream_saved = false;
     if (has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0) return true;
@@ -374,7 +374,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         if (prompt) disk_cache_.commit_prompt(history_tokens_);
         radix_cache_.protect(role, existing);
         existing->last_used_seq = radix_cache_.next_lru();
-        if (disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
+        if (!skip_disk_save && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
             existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
             if (!disk_cache_.touch_if_present(existing->tokens)) {
                 std::string derr;
@@ -407,6 +407,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         (new_bytes <= ram_cap) &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
     auto stream_live = [&]() -> bool {
+        if (skip_disk_save) return true;
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
         // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
@@ -535,7 +536,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     radix_cache_.protect(role, stored);
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
-    if (stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
+    if (!skip_disk_save && stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
         stored->tokens.size() >= disk_cache_.min_persist_tokens()) {
         std::string derr;
         if (!disk_cache_.save(*stored, derr)) {
@@ -959,12 +960,32 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
         return Status::Skipped;
     }
 
-    // Restore pre-<think> checkpoint without parking the superseded uncompacted live branch.
+    // Park the uncompacted live branch in RAM (deduped against base_cp, ~3 ms, 0 disk writes)
+    // before restoring base_cp so clients that resend reasoning on Turn 2 keep fast radix restore
+    // instead of replaying Turn 1 from base_cp!
     const bool already_at_base =
         (history_tokens_.size() == base_tokens.size() &&
          static_cast<size_t>(pos_) == base_tokens.size() &&
          std::equal(history_tokens_.begin(), history_tokens_.end(), base_tokens.begin()));
     if (!already_at_base) {
+        if (!last_req_aborted_ && history_tokens_.size() > base_tokens.size() &&
+            static_cast<size_t>(pos_) == history_tokens_.size()) {
+            std::string perr;
+            if (!save_checkpoint_entry(perr, /*force_streaming_flush=*/false, nullptr,
+                                       RadixPrefixCache::Role::Optional, /*skip_disk_save=*/true)) {
+                err = perr.empty() ? "failed to park live branch before compaction" : perr;
+                last_req_aborted_ = true;
+                out_engine_dirty = true;
+                return Status::Error;
+            }
+            if (cancel.is_cancelled()) {
+                return Status::Preempted;
+            }
+            base_cp = radix_cache_.find_exact(base_tokens);
+            if (!base_cp) {
+                return Status::Skipped;
+            }
+        }
         if (!restore_checkpoint_entry(*base_cp, err)) {
             last_req_aborted_ = true;
             out_engine_dirty = true;
@@ -1002,10 +1023,8 @@ server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_
 
     // Store as Optional leaf so base_cp stays Role::Prompt-protected while sharing all completed KV pages!
     if (!save_checkpoint_entry(err, /*force_streaming_flush=*/false, nullptr, RadixPrefixCache::Role::Optional)) {
-        if (!cuda_is_healthy()) {
-            last_req_aborted_ = true;
-            out_engine_dirty = true;
-        }
+        last_req_aborted_ = true;
+        out_engine_dirty = true;
         return Status::Error;
     }
     return Status::Compacted;

@@ -5851,4 +5851,426 @@ void test_blackwell_graph_d3_d5_parity() {
     extensa::test_prefill_moe::run_all_prefill_moe_tests();
 }
 
+void test_real_qwen4_idle_think_compact() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using namespace extensa::server;
+    using namespace extensa::tokenizer;
+
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("EXTENSA_TEST_MODEL_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    } else if (const char* home = compat::user_home_dir(); home && home[0] != '\0') {
+        model_dir = std::string(home) + "/.local/share/models/qwen4-35b-a3b-nvfp4";
+    }
+    if (model_dir.empty() || !std::filesystem::exists(model_dir + "/tiktoken.model")) {
+        std::printf("[SKIP] real_qwen4_idle_think_compact (model_dir not found)\n");
+        return;
+    }
+    std::string dflash_dir;
+    if (const char* home = compat::user_home_dir(); home && home[0] != '\0') {
+        const std::string cand = std::string(home) + "/.local/share/models/qwen4-35b-a3b-dflash2";
+        if (std::filesystem::exists(cand + "/model.safetensors")) dflash_dir = cand;
+    }
+
+    std::string err;
+    Qwen4Tokenizer tok;
+    EXTENSA_ASSERT_MSG(tok.load(model_dir, err), err.c_str());
+
+    // Build a real 1,000-token Qwen4 base prompt ending in `<|im_start|>assistant\n<think>`
+    // so adding a 95- or 96-token suffix crosses the 1,024-token KV page boundary!
+    ChatOptions opts;
+    opts.reasoning_effort = "low";
+    opts.add_generation_prompt = true;
+    opts.preserve_thinking = true;
+    std::string sys_text = "You are a concise coding assistant.\n";
+    for (int i = 0; i < 48; ++i) {
+        sys_text += "# Context line " + std::to_string(i) + ": validate invariants and keep functions pure.\n";
+    }
+    std::vector<ChatMessage> base_msgs = {
+        {"system", sys_text, ""},
+        {"user", "Explain how a ring buffer works in Python and show a short class.", ""},
+    };
+    std::vector<int32_t> base_tokens = tok.encode_chat(base_msgs, opts);
+    // Adjust user prompt length cleanly so base_tokens is in [990, 1010] -> crosses 1,024 with 95/96 suffix!
+    while (base_tokens.size() < 995u) {
+        base_msgs[1].content += " Include clear O(1) push and pop complexity notes.";
+        base_tokens = tok.encode_chat(base_msgs, opts);
+    }
+    while (base_tokens.size() > 1010u && base_msgs[0].content.size() > 128u) {
+        base_msgs[0].content.resize(base_msgs[0].content.size() - 64u);
+        base_tokens = tok.encode_chat(base_msgs, opts);
+    }
+    EXTENSA_ASSERT(base_tokens.size() >= 960u && base_tokens.size() <= 1020u);
+    EXTENSA_ASSERT(base_tokens.back() == tok.special_id("<think>"));
+
+    // Build exact 95-token (forward_chunk) and 96-token (forward_prefill_gpu) stripped Turn-2 suffixes
+    // plus a 128-token suffix for mid-layer cancel testing.
+    auto make_exact_suffix = [&](size_t target_len) -> std::pair<ChatMessage, std::vector<int32_t>> {
+        ChatMessage m;
+        m.role = "assistant";
+        m.content = "A ring buffer stores items in a fixed-size array with head and tail indices.";
+        std::vector<int32_t> suf = tok.encode_qwen4_stripped_assistant_suffix(m);
+        while (suf.size() < target_len) {
+            m.content += " Wrap indices modulo capacity.";
+            suf = tok.encode_qwen4_stripped_assistant_suffix(m);
+        }
+        // Trim character-by-character / pad with single tokens to hit exact target_len.
+        while (suf.size() > target_len && !m.content.empty()) {
+            m.content.pop_back();
+            suf = tok.encode_qwen4_stripped_assistant_suffix(m);
+        }
+        static const char* kFillers[] = {" ok", " a", " 1", " x", "."};
+        size_t fi = 0;
+        while (suf.size() < target_len) {
+            m.content += kFillers[fi++ % 5u];
+            suf = tok.encode_qwen4_stripped_assistant_suffix(m);
+            while (suf.size() > target_len && !m.content.empty()) {
+                m.content.pop_back();
+                suf = tok.encode_qwen4_stripped_assistant_suffix(m);
+            }
+        }
+        EXTENSA_ASSERT(suf.size() == target_len);
+        return {m, suf};
+    };
+    const auto [msg_95, suf_95] = make_exact_suffix(95u);
+    const auto [msg_96, suf_96] = make_exact_suffix(96u);
+    const auto [msg_128, suf_128] = make_exact_suffix(128u);
+    EXTENSA_ASSERT(base_tokens.size() + suf_95.size() > 1024u);
+    EXTENSA_ASSERT(base_tokens.size() + suf_96.size() > 1024u);
+
+    // Build exact Turn-2 user continuation tokens `u2` (verify base + suf + u2 == encode_chat(Turn 2))
+    auto make_turn2_full = [&](const ChatMessage& asst_msg) {
+        auto msgs2 = base_msgs;
+        msgs2.push_back(asst_msg);
+        msgs2.push_back({"user", "Now add a peek() method and explain empty-buffer handling.", ""});
+        return tok.encode_chat(msgs2, opts);
+    };
+    const auto turn2_95 = make_turn2_full(msg_95);
+    const auto turn2_96 = make_turn2_full(msg_96);
+    EXTENSA_ASSERT(turn2_95.size() > base_tokens.size() + suf_95.size());
+    EXTENSA_ASSERT(std::equal(base_tokens.begin(), base_tokens.end(), turn2_95.begin()));
+    EXTENSA_ASSERT(std::equal(suf_95.begin(), suf_95.end(), turn2_95.begin() + static_cast<ptrdiff_t>(base_tokens.size())));
+    EXTENSA_ASSERT(std::equal(base_tokens.begin(), base_tokens.end(), turn2_96.begin()));
+    EXTENSA_ASSERT(std::equal(suf_96.begin(), suf_96.end(), turn2_96.begin() + static_cast<ptrdiff_t>(base_tokens.size())));
+
+    // Simulated Turn-1 uncompacted generation (`reasoning + </think> + visible`, no leading ws like real Qwen4)
+    const std::string think_text = "The user wants a concise Python ring buffer explanation and class implementation.";
+    std::vector<int32_t> think_and_vis = tok.encode(think_text, false);
+    think_and_vis.insert(think_and_vis.end(), suf_96.begin(), suf_96.end() - 2);  // up to before <|im_end|>\n
+
+    // Helper: KL(ref || cand), max abs diff, argmax match over full 248,320 vocab logits
+    auto compare_logits = [](const std::vector<float>& ref, const std::vector<float>& cand,
+                             float& out_max_diff, double& out_kld, int32_t& out_arg_ref, int32_t& out_arg_cand) {
+        EXTENSA_ASSERT(ref.size() == cand.size() && !ref.empty());
+        out_max_diff = 0.0f;
+        float max_r = -1e30f, max_c = -1e30f;
+        out_arg_ref = 0;
+        out_arg_cand = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float d = std::fabs(ref[i] - cand[i]);
+            if (d > out_max_diff) out_max_diff = d;
+            if (ref[i] > max_r) { max_r = ref[i]; out_arg_ref = static_cast<int32_t>(i); }
+            if (cand[i] > max_c) { max_c = cand[i]; out_arg_cand = static_cast<int32_t>(i); }
+        }
+        double sum_r = 0.0, sum_c = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            sum_r += std::exp(static_cast<double>(ref[i] - max_r));
+            sum_c += std::exp(static_cast<double>(cand[i] - max_c));
+        }
+        const double lse_r = static_cast<double>(max_r) + std::log(sum_r);
+        const double lse_c = static_cast<double>(max_c) + std::log(sum_c);
+        double kl = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double log_p = static_cast<double>(ref[i]) - lse_r;
+            const double log_q = static_cast<double>(cand[i]) - lse_c;
+            const double p = std::exp(log_p);
+            if (p > 1e-12) kl += p * (log_p - log_q);
+        }
+        out_kld = std::max(0.0, kl);
+    };
+
+    DeviceInfo dev{};
+    EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
+    Qwen4Weights w;
+    w.q4_kv = false;
+    EXTENSA_ASSERT_MSG(w.load(model_dir, dev, 4096u, /*direct_ple=*/false, err, 0ull, /*defer_expert_cache=*/true), err.c_str());
+
+    DFlash2Drafter drafter;
+    bool has_df = false;
+    if (!dflash_dir.empty()) {
+        EXTENSA_ASSERT_MSG(drafter.load(dflash_dir, err), err.c_str());
+        drafter.set_shadow_tokenizer(&tok);
+        has_df = true;
+    }
+
+    auto run_mode = [&](bool use_dflash) {
+        const char* tag = use_dflash ? "dflash=ON" : "dflash=OFF";
+        Qwen4Engine eng;
+        EXTENSA_ASSERT_MSG(eng.init(&w, 4096u, err, use_dflash ? &drafter : nullptr, 64, 16, /*q4_kv=*/false), err.c_str());
+        eng.set_deterministic_promotions(true);
+
+        struct Case { const char* name; const std::vector<int32_t>* suf; const std::vector<int32_t>* turn2; };
+        const Case cases[] = {
+            {"suf95_chunk_pagecross", &suf_95, &turn2_95},
+            {"suf96_gpupf_pagecross", &suf_96, &turn2_96},
+        };
+
+        for (const auto& cs : cases) {
+            const size_t base_n = base_tokens.size();
+            const size_t suf_n = cs.suf->size();
+            const size_t u2_n = cs.turn2->size() - base_n - suf_n;
+            const int32_t* u2_ptr = cs.turn2->data() + base_n + suf_n;
+
+            // A. Compacted path: prefill base -> simulate <think>+vis -> compact_prefix -> Turn-2 prefill_cached
+            uint32_t cached = 0;
+            EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.prefill_cached(base_tokens, cached, err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(think_and_vis.data(), static_cast<uint32_t>(think_and_vis.size()), false, err), err.c_str());
+            bool dirty = true;
+            const auto cst = eng.compact_prefix(base_tokens, *cs.suf, {}, dirty, err);
+            EXTENSA_ASSERT_MSG(cst == CompactPrefixStatus::Compacted && !dirty, err.c_str());
+            EXTENSA_ASSERT(eng.current_pos() == static_cast<int32_t>(base_n + suf_n));
+
+            cached = 0;
+            EXTENSA_ASSERT_MSG(eng.prefill_cached(*cs.turn2, cached, err), err.c_str());
+            EXTENSA_ASSERT(cached == static_cast<uint32_t>(base_n + suf_n));
+            std::vector<float> logits_compact;
+            EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(logits_compact, err), err.c_str());
+
+            std::vector<int32_t> spec_compact;
+            SamplingParams greedy{};
+            greedy.temperature = 0.0f;
+            greedy.seed = 42;
+            if (use_dflash) {
+                int32_t first_tok = -1;
+                EXTENSA_ASSERT_MSG(eng.sample_next(greedy, {}, first_tok, err), err.c_str());
+                std::vector<int32_t> gen{first_tok};
+                EXTENSA_ASSERT_MSG(eng.speculative_step(first_tok, 8u, greedy, gen, spec_compact, err), err.c_str());
+                spec_compact.insert(spec_compact.begin(), first_tok);
+            }
+
+            // B. Clean same-chunk replay: reset -> forward_batch(base) -> forward_batch(suf) -> forward_batch(u2)
+            EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(base_tokens.data(), static_cast<uint32_t>(base_n), false, err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(cs.suf->data(), static_cast<uint32_t>(suf_n), false, err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(u2_ptr, static_cast<uint32_t>(u2_n), true, err), err.c_str());
+            std::vector<float> logits_replay;
+            EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(logits_replay, err), err.c_str());
+
+            std::vector<int32_t> spec_replay;
+            if (use_dflash) {
+                int32_t first_tok = -1;
+                EXTENSA_ASSERT_MSG(eng.sample_next(greedy, {}, first_tok, err), err.c_str());
+                std::vector<int32_t> gen{first_tok};
+                EXTENSA_ASSERT_MSG(eng.speculative_step(first_tok, 8u, greedy, gen, spec_replay, err), err.c_str());
+                spec_replay.insert(spec_replay.begin(), first_tok);
+            }
+
+            float diff_rep = 0.0f;
+            double kld_rep = 0.0;
+            int32_t arg_r = -1, arg_c = -1;
+            compare_logits(logits_replay, logits_compact, diff_rep, kld_rep, arg_r, arg_c);
+
+            // B2. Repeat clean same-chunk replay (no compact_prefix) to measure intrinsic GPU/CPU-MoE + atomicAdd noise floor.
+            EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(base_tokens.data(), static_cast<uint32_t>(base_n), false, err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(cs.suf->data(), static_cast<uint32_t>(suf_n), false, err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(u2_ptr, static_cast<uint32_t>(u2_n), true, err), err.c_str());
+            std::vector<float> logits_replay2;
+            EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(logits_replay2, err), err.c_str());
+            std::vector<int32_t> spec_replay2;
+            if (use_dflash) {
+                int32_t first_tok = -1;
+                EXTENSA_ASSERT_MSG(eng.sample_next(greedy, {}, first_tok, err), err.c_str());
+                std::vector<int32_t> gen{first_tok};
+                EXTENSA_ASSERT_MSG(eng.speculative_step(first_tok, 8u, greedy, gen, spec_replay2, err), err.c_str());
+                spec_replay2.insert(spec_replay2.begin(), first_tok);
+            }
+            float diff_r2 = 0.0f;
+            double kld_r2 = 0.0;
+            int32_t arg_r2 = -1, arg_r_chk = -1;
+            compare_logits(logits_replay, logits_replay2, diff_r2, kld_r2, arg_r_chk, arg_r2);
+
+            // C. Single cold prefill: reset -> forward_batch(turn2_full)
+            EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(cs.turn2->data(), static_cast<uint32_t>(cs.turn2->size()), true, err), err.c_str());
+            std::vector<float> logits_cold;
+            EXTENSA_ASSERT_MSG(eng.copy_logits_to_host(logits_cold, err), err.c_str());
+            float diff_cold = 0.0f;
+            double kld_cold = 0.0;
+            int32_t arg_cold = -1;
+            compare_logits(logits_cold, logits_compact, diff_cold, kld_cold, arg_cold, arg_c);
+            float diff_cold_rep = 0.0f;
+            double kld_cold_rep = 0.0;
+            int32_t arg_cold2 = -1, arg_r2_chk = -1;
+            compare_logits(logits_cold, logits_replay, diff_cold_rep, kld_cold_rep, arg_cold2, arg_r2_chk);
+
+            auto fmt_vec = [](const std::vector<int32_t>& v) {
+                std::string s = "[";
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (i) s += ",";
+                    s += std::to_string(v[i]);
+                }
+                s += "]";
+                return s;
+            };
+            const size_t spec_min = std::min(spec_compact.size(), spec_replay.size());
+            bool spec_prefix_ok = true;
+            for (size_t i = 0; i < spec_min; ++i) {
+                if (spec_compact[i] != spec_replay[i]) { spec_prefix_ok = false; break; }
+            }
+            const bool spec_exact = (!use_dflash) || (spec_compact == spec_replay);
+            std::printf("[INFO] real_compact (%s %s base=%zu+suf=%zu+u2=%zu): vs_replay max_diff=%.3e kld=%.3e (arg %d/%d) | replay_noise max_diff=%.3e kld=%.3e (arg %d/%d) | vs_cold kld=%.3e (replay_vs_cold=%.3e, arg %d/%d)\n",
+                        tag, cs.name, base_n, suf_n, u2_n,
+                        diff_rep, kld_rep, arg_r, arg_c,
+                        diff_r2, kld_r2, arg_r_chk, arg_r2,
+                        kld_cold, kld_cold_rep, arg_cold, arg_c);
+            if (use_dflash) {
+                std::printf("[INFO]   dflash_spec: compact=%s replay=%s replay2=%s (%s)\n",
+                            fmt_vec(spec_compact).c_str(), fmt_vec(spec_replay).c_str(), fmt_vec(spec_replay2).c_str(),
+                            spec_exact ? "EXACT" : (spec_prefix_ok ? "PREFIX_EXACT" : "DIFF"));
+            }
+            std::fflush(stdout);
+            EXTENSA_ASSERT_MSG(kld_rep <= 0.005 && arg_r == arg_c,
+                               "compact_prefix diverged from clean same-chunk replay");
+            EXTENSA_ASSERT_MSG(kld_cold <= 0.02 && kld_cold <= kld_cold_rep + 0.003,
+                               "compact_prefix KLD vs cold prefill exceeded replay-vs-cold tolerance");
+            if (use_dflash) {
+                EXTENSA_ASSERT_MSG(!spec_compact.empty() && spec_compact[0] == spec_replay[0],
+                                   "DFlash2 greedy first token diverged after compact_prefix");
+                EXTENSA_ASSERT_MSG(spec_compact.size() >= 2u,
+                                   "DFlash2 ring failed to accept any draft tokens after compact_prefix");
+                EXTENSA_ASSERT_MSG(spec_prefix_ok,
+                                   "DFlash2 speculative_step prefix tokens diverged after compact_prefix");
+            }
+            std::printf("[PASS] real_compact (%s %s)\n", tag, cs.name);
+            std::fflush(stdout);
+        }
+
+        // D. Parked uncompacted branch check (P1-2): reasoning-preserving Turn 2 restores parked live branch!
+        {
+            // Use a fresh suffix not yet present in radix_cache_ (suf_95/suf_96 were already compacted above).
+            std::vector<int32_t> suf_park = suf_96;
+            suf_park[suf_park.size() / 2] = tok.encode(" alt_branch")[0];
+            uint32_t cached = 0;
+            EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.prefill_cached(base_tokens, cached, err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(think_and_vis.data(), static_cast<uint32_t>(think_and_vis.size()), false, err), err.c_str());
+            bool dirty = false;
+            EXTENSA_ASSERT(eng.compact_prefix(base_tokens, suf_park, {}, dirty, err) == CompactPrefixStatus::Compacted);
+            EXTENSA_ASSERT(!dirty);
+            // Send reasoning-preserving Turn 2 extending base_tokens + think_and_vis
+            std::vector<int32_t> preserved_t2 = base_tokens;
+            preserved_t2.insert(preserved_t2.end(), think_and_vis.begin(), think_and_vis.end());
+            preserved_t2.push_back(tok.special_id("<|im_end|>"));
+            preserved_t2.push_back(198);
+            cached = 0;
+            EXTENSA_ASSERT_MSG(eng.prefill_cached(preserved_t2, cached, err), err.c_str());
+            EXTENSA_ASSERT(cached == static_cast<uint32_t>(base_tokens.size() + think_and_vis.size()));
+            std::printf("[PASS] real_compact_parked_branch (%s reasoning-preserving Turn-2 restored %u/%zu tokens from RAM radix)\n",
+                        tag, cached, preserved_t2.size());
+            std::fflush(stdout);
+        }
+
+        // E. Mid-layer cancel inside forward_prefill_gpu (suffix_len = 128): clean restore, reset, base_cp intact!
+        {
+            uint32_t cached = 0;
+            EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.prefill_cached(base_tokens, cached, err), err.c_str());
+            EXTENSA_ASSERT_MSG(eng.forward_batch(think_and_vis.data(), static_cast<uint32_t>(think_and_vis.size()), false, err), err.c_str());
+            // Poll sequence inside compact_prefix:
+            //   1: entry, 2: post-park, 3: post-restore, 4: forward_batch entry, 5: chunk entry,
+            //   6: forward_prefill_gpu entry, 7+: layer loop l=0,1,2... -> cancel at poll 9 (layer l=2)!
+            struct MidLayerCancel { int polls{0}; int fire_at{9}; } mlc;
+            CancelCheck mid_cancel{
+                [](void* p) -> bool {
+                    auto* c = static_cast<MidLayerCancel*>(p);
+                    return (++c->polls) >= c->fire_at;
+                },
+                &mlc,
+            };
+            bool dirty = true;
+            const auto st = eng.compact_prefix(base_tokens, suf_128, mid_cancel, dirty, err);
+            EXTENSA_ASSERT(st == CompactPrefixStatus::Preempted && !dirty);
+            EXTENSA_ASSERT(eng.current_pos() == 0 && cuda_is_healthy());
+            // Verify base_cp itself is still intact in radix_cache_ (fresh unseen tail restores exact base_tokens.size()).
+            std::vector<int32_t> probe_base = base_tokens;
+            const auto fresh_tail = tok.encode(" fresh_post_cancel_probe");
+            probe_base.insert(probe_base.end(), fresh_tail.begin(), fresh_tail.end());
+            cached = 0;
+            EXTENSA_ASSERT_MSG(eng.prefill_cached(probe_base, cached, err), err.c_str());
+            EXTENSA_ASSERT(cached == static_cast<uint32_t>(base_tokens.size()));
+            std::printf("[PASS] real_compact_midlayer_cancel (%s cancelled at poll %d, clean reset, base_cp intact cached=%u/%zu)\n",
+                        tag, mlc.polls, cached, probe_base.size());
+            std::fflush(stdout);
+        }
+    };
+
+    run_mode(false);
+    if (has_df) run_mode(true);
+
+    // F. Real slot-restore failure injection on a 100% healthy CUDA device (last subtest before tearing down `w`).
+    {
+        Qwen4Engine eng;
+        EXTENSA_ASSERT_MSG(eng.init(&w, 4096u, err, nullptr, 64, 16, /*q4_kv=*/false), err.c_str());
+        // Preload all VRAM expert cache slots via a temporary warm profile so borrowed tail slots [active_slots..n_slots)
+        // are occupied (slot_to_expert_[s] >= 0) and restore_borrowed_slots actually dispatches H2D restores.
+        const std::string prof_path = "/tmp/extensa_real_compact_warm_test.bin";
+        {
+            std::ofstream ofs(prof_path, std::ios::binary | std::ios::trunc);
+            EXTENSA_ASSERT(ofs.is_open());
+            const char magic[8] = {'E','X','W','P','0','0','0','1'};
+            const uint32_t n_exp = Qwen4A3BShape::kTotalExperts;
+            const uint64_t total_samples = 100000ull;
+            std::vector<float> scores(n_exp);
+            for (uint32_t g = 0; g < n_exp; ++g) scores[g] = static_cast<float>(n_exp - g);
+            ofs.write(magic, 8);
+            ofs.write(reinterpret_cast<const char*>(&n_exp), sizeof(n_exp));
+            ofs.write(reinterpret_cast<const char*>(&total_samples), sizeof(total_samples));
+            ofs.write(reinterpret_cast<const char*>(scores.data()),
+                      static_cast<std::streamsize>(scores.size() * sizeof(float)));
+        }
+        uint32_t warm_loaded = 0;
+        EXTENSA_ASSERT_MSG(eng.load_warm_profile(prof_path, err, &warm_loaded), err.c_str());
+        std::remove(prof_path.c_str());
+        EXTENSA_ASSERT(warm_loaded > 512u);
+
+        uint32_t cached = 0;
+        EXTENSA_ASSERT_MSG(eng.prefill_cached(base_tokens, cached, err), err.c_str());
+        EXTENSA_ASSERT_MSG(eng.forward_batch(think_and_vis.data(), static_cast<uint32_t>(think_and_vis.size()), false, err), err.c_str());
+
+        struct RestoreFailCtx {
+            Qwen4Weights* weights;
+            int polls{0};
+            bool injected{false};
+        } rfc{&w, 0, false};
+        CancelCheck inject_cancel{
+            [](void* p) -> bool {
+                auto* c = static_cast<RestoreFailCtx*>(p);
+                ++c->polls;
+                // Poll 7 lands at layer l=0 top inside forward_prefill_gpu (after embed/PLE, before layer 0 MoE).
+                if (c->polls >= 7) {
+                    if (!c->injected) {
+                        c->injected = true;
+                        std::string ierr;
+                        c->weights->pinned_experts.release();
+                        (void) c->weights->pinned_experts.init(c->weights->expert_layout.slot_bytes, false, ierr);
+                    }
+                    return true;
+                }
+                return false;
+            },
+            &rfc,
+        };
+        bool dirty = false;
+        const auto st = eng.compact_prefix(base_tokens, suf_128, inject_cancel, dirty, err);
+        EXTENSA_ASSERT(rfc.injected);
+        EXTENSA_ASSERT_MSG(st == CompactPrefixStatus::Error, "slot-restore failure must return Error, not Preempted");
+        EXTENSA_ASSERT_MSG(err.find("borrowed-slot restore failed") != std::string::npos, err.c_str());
+        EXTENSA_ASSERT(cuda_is_healthy() && eng.current_pos() == 0);
+        std::printf("[PASS] real_compact_slot_restore_failure_injection (healthy CUDA device returned Error: %s)\n", err.c_str());
+    }
+}
+
 #endif  // EXTENSA_MODEL_QWEN4_MOE
