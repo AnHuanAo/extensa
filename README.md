@@ -88,6 +88,7 @@ Listens on `http://127.0.0.1:8087` (`qwen4-35b-a3b`), auto-selects `--kv-mode in
 Extensa ships a built-in zero-dependency setup helper for **Pi**, **Oh My Pi (`omp`)**, **Claude Code**, **Codex CLI**, and **OpenCode** (previews changes by default; writes atomically with `0600` permissions on POSIX; refuses to overwrite conflicting entries unless `--force` is passed). For `omp`, it targets `~/.omp/agent/models.yml` (falling back to legacy `models.json` only when `models.yml` does not exist). JSON configs are parsed as strict JSON — JSONC comments (for example in `opencode.json`) are rejected cleanly without modifying the file:
 
 ```bash
+# Use ./extensa instead of ./build/extensa when running from a prebuilt release archive.
 ./build/extensa setup --list
 ./build/extensa setup <pi|omp|claude-code|codex|opencode>          # dry-run preview
 ./build/extensa setup <pi|omp|claude-code|codex|opencode> --apply  # apply (--check / --uninstall supported)

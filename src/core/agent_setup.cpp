@@ -526,49 +526,84 @@ json::Value build_opencode_provider(const SetupOptions& opts, bool redact_secret
 
 std::string_view trim_ascii_ws(std::string_view s);
 std::string_view strip_toml_comment(std::string_view line);
+bool parse_toml_dotted_keys(std::string_view s, std::vector<std::string>& out);
 
-// Redacts saved values and comments inside preserved Codex subtables (e.g. `http_headers`)
-// so dry-run previews never disclose credentials or tokens to stdout.
-std::string redact_codex_subtable_line(std::string_view line) {
-    const std::string_view trimmed = trim_ascii_ws(line);
-    if (trimmed.empty()) return {};
-    if (trimmed.front() == '#') return "# <REDACTED>";
-    const std::string_view code = strip_toml_comment(line);
-    if (!code.empty() && code.front() == '[') {
-        return std::string(code);
-    }
-    bool in_d = false, in_s = false, esc = false;
-    size_t eq_pos = std::string_view::npos;
-    for (size_t i = 0; i < code.size(); ++i) {
-        const char c = code[i];
+// Updates TOML multiline string (`"""` / `'''`) and array bracket depth state across a raw line
+// (or RHS slice). Respects quoted strings and comments outside multiline literals.
+void update_toml_multiline_state(std::string_view s,
+                                 bool& in_triple_double,
+                                 bool& in_triple_single,
+                                 int& bracket_depth) {
+    bool in_d = false;
+    bool in_s = false;
+    bool esc = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (in_triple_double) {
+            if (s[i] == '\\') {
+                ++i;
+                continue;
+            }
+            if (i + 2 < s.size() && s[i] == '"' && s[i + 1] == '"' && s[i + 2] == '"') {
+                in_triple_double = false;
+                i += 2;
+            }
+            continue;
+        }
+        if (in_triple_single) {
+            if (i + 2 < s.size() && s[i] == '\'' && s[i + 1] == '\'' && s[i + 2] == '\'') {
+                in_triple_single = false;
+                i += 2;
+            }
+            continue;
+        }
+        const char c = s[i];
         if (in_d) {
             if (esc) esc = false;
             else if (c == '\\') esc = true;
             else if (c == '"') in_d = false;
         } else if (in_s) {
             if (c == '\'') in_s = false;
-        } else if (c == '"') {
-            in_d = true;
-        } else if (c == '\'') {
-            in_s = true;
-        } else if (c == '=') {
-            eq_pos = i;
-            break;
+        } else {
+            if (c == '#') break;
+            if (i + 2 < s.size() && c == '"' && s[i + 1] == '"' && s[i + 2] == '"') {
+                in_triple_double = true;
+                i += 2;
+            } else if (i + 2 < s.size() && c == '\'' && s[i + 1] == '\'' && s[i + 2] == '\'') {
+                in_triple_single = true;
+                i += 2;
+            } else if (c == '"') {
+                in_d = true;
+            } else if (c == '\'') {
+                in_s = true;
+            } else if (c == '[') {
+                ++bracket_depth;
+            } else if (c == ']' && bracket_depth > 0) {
+                --bracket_depth;
+            }
         }
     }
-    if (eq_pos != std::string_view::npos) {
-        return std::string(trim_ascii_ws(code.substr(0, eq_pos))) + " = \"<REDACTED>\"";
+}
+
+bool parse_toml_header_segments(std::string_view code, std::vector<std::string>& segs) {
+    if (code.size() < 2 || code.front() != '[' || code.back() != ']') return false;
+    std::string_view inner;
+    if (code.size() >= 4 && code[1] == '[' && code[code.size() - 2] == ']') {
+        inner = trim_ascii_ws(code.substr(2, code.size() - 4));
+    } else {
+        inner = trim_ascii_ws(code.substr(1, code.size() - 2));
     }
-    return "# <REDACTED>";
+    return !inner.empty() && parse_toml_dotted_keys(inner, segs);
 }
 
 // Extracts normalized `scheme://authority` origin from a URL (lowercased, without path/query/fragment).
+// Returns empty string when URL has no scheme://authority.
 std::string url_origin(std::string_view url) {
     url = trim_ascii_ws(url);
     const size_t sep = url.find("://");
-    if (sep == std::string_view::npos) return std::string(url);
+    if (sep == std::string_view::npos || sep == 0) return {};
     size_t auth_end = url.find_first_of("/?#", sep + 3);
     if (auth_end == std::string_view::npos) auth_end = url.size();
+    if (auth_end <= sep + 3) return {};
     std::string out(url.substr(0, auth_end));
     for (char& c : out) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -594,8 +629,36 @@ std::string build_codex_block(const SetupOptions& opts,
        << "env_key = \"EXTENSA_API_KEY\"\n";
     if (!extra_subtables.empty()) {
         ss << "\n";
-        for (const auto& l : extra_subtables) {
-            ss << (redact_secret ? redact_codex_subtable_line(l) : l) << "\n";
+        if (!redact_secret) {
+            for (const auto& l : extra_subtables) {
+                ss << l << "\n";
+            }
+        } else {
+            // Dry-run preview: emit ONLY validated `[model_providers.<id>.*]` headers and
+            // redact all body lines (keys, nested arrays, multiline strings, comments) to `# <REDACTED>`.
+            bool in_td = false;
+            bool in_ts = false;
+            int bdepth = 0;
+            bool emitted_body_placeholder = false;
+            for (const auto& l : extra_subtables) {
+                const std::string_view trimmed = trim_ascii_ws(l);
+                if (!in_td && !in_ts && bdepth == 0) {
+                    const std::string_view code = strip_toml_comment(l);
+                    std::vector<std::string> segs;
+                    if (parse_toml_header_segments(code, segs) &&
+                        segs.size() > 2 && segs[0] == "model_providers" && segs[1] == opts.provider_id) {
+                        if (emitted_body_placeholder) ss << "\n";
+                        ss << code << "\n";
+                        emitted_body_placeholder = false;
+                        continue;
+                    }
+                }
+                if (!trimmed.empty() && !emitted_body_placeholder) {
+                    ss << "# <REDACTED>\n";
+                    emitted_body_placeholder = true;
+                }
+                update_toml_multiline_state(l, in_td, in_ts, bdepth);
+            }
         }
     }
     ss << "# Example usage (does not change Codex's default model/provider): "
@@ -967,25 +1030,21 @@ bool parse_codex_block(const std::string& existing,
     enum class InsideSec : uint8_t { Pre, OwnParent, OwnSubtable, Foreign };
     std::vector<std::string> foreign_inside;
     InsideSec sec = InsideSec::Pre;
+    bool in_triple_double = false;
+    bool in_triple_single = false;
     int bracket_depth = 0;
     for (size_t i = begin_idx + 1; i < end_idx; ++i) {
         const std::string_view trimmed = trim_ascii_ws(lines[i]);
-        const std::string_view code = strip_toml_comment(lines[i]);
-        if (bracket_depth > 0) {
+        if (in_triple_double || in_triple_single || bracket_depth > 0) {
             if (sec == InsideSec::OwnSubtable) own_subtables.push_back(lines[i]);
             else if (sec == InsideSec::Foreign) foreign_inside.push_back(lines[i]);
-            update_toml_bracket_depth(code, bracket_depth);
+            update_toml_multiline_state(lines[i], in_triple_double, in_triple_single, bracket_depth);
             continue;
         }
+        const std::string_view code = strip_toml_comment(lines[i]);
         if (!code.empty() && code.front() == '[') {
-            std::string_view inner;
-            if (code.size() >= 4 && code[1] == '[' && code[code.size() - 1] == ']' && code[code.size() - 2] == ']') {
-                inner = trim_ascii_ws(code.substr(2, code.size() - 4));
-            } else if (code.size() >= 2 && code.back() == ']') {
-                inner = trim_ascii_ws(code.substr(1, code.size() - 2));
-            }
             std::vector<std::string> segs;
-            if (!inner.empty() && parse_toml_dotted_keys(inner, segs) &&
+            if (parse_toml_header_segments(code, segs) &&
                 segs.size() >= 2 && segs[0] == "model_providers" && segs[1] == provider_id) {
                 if (segs.size() == 2) {
                     sec = InsideSec::OwnParent;
@@ -1006,25 +1065,28 @@ bool parse_codex_block(const std::string& existing,
             continue;
         }
         if (sec == InsideSec::OwnParent) {
-            const size_t eq = code.find('=');
-            if (eq != std::string_view::npos) {
-                update_toml_bracket_depth(trim_ascii_ws(code.substr(eq + 1)), bracket_depth);
+            const size_t eq = lines[i].find('=');
+            if (eq != std::string::npos) {
+                update_toml_multiline_state(std::string_view(lines[i]).substr(eq + 1),
+                                            in_triple_double, in_triple_single, bracket_depth);
             }
             continue;
         }
         if (sec == InsideSec::OwnSubtable) {
             own_subtables.push_back(lines[i]);
-            const size_t eq = code.find('=');
-            if (eq != std::string_view::npos) {
-                update_toml_bracket_depth(trim_ascii_ws(code.substr(eq + 1)), bracket_depth);
+            const size_t eq = lines[i].find('=');
+            if (eq != std::string::npos) {
+                update_toml_multiline_state(std::string_view(lines[i]).substr(eq + 1),
+                                            in_triple_double, in_triple_single, bracket_depth);
             }
             continue;
         }
         if (!trimmed.empty() || !foreign_inside.empty()) {
             foreign_inside.push_back(lines[i]);
-            const size_t eq = code.find('=');
-            if (eq != std::string_view::npos) {
-                update_toml_bracket_depth(trim_ascii_ws(code.substr(eq + 1)), bracket_depth);
+            const size_t eq = lines[i].find('=');
+            if (eq != std::string::npos) {
+                update_toml_multiline_state(std::string_view(lines[i]).substr(eq + 1),
+                                            in_triple_double, in_triple_single, bracket_depth);
             }
         }
     }
@@ -1131,13 +1193,18 @@ SetupResult run_codex_setup(const SetupOptions& opts, const fs::path& target) {
         return res;
     }
     // P1: refuse automatic transfer of saved provider subtables (e.g. `http_headers` with credentials)
-    // across a host/origin change even under `--force`.
-    if (found && !own_subtables.empty() && !fields.base_url.empty() &&
-        url_origin(fields.base_url) != url_origin(oai_url)) {
-        res.error = "refusing to carry saved [model_providers." + opts.provider_id +
-                    ".*] subtables across origin change ('" + fields.base_url + "' -> '" + oai_url +
-                    "') in " + res.target_path + " (remove the subtable or run --uninstall first)";
-        return res;
+    // whenever the saved `base_url` is missing/unparseable or changes origin (even under `--force`).
+    if (found && !own_subtables.empty()) {
+        const std::string saved_orig = url_origin(fields.base_url);
+        const std::string target_orig = url_origin(oai_url);
+        if (saved_orig.empty() || target_orig.empty() || saved_orig != target_orig) {
+            res.error = "refusing to carry saved [model_providers." + opts.provider_id +
+                        ".*] subtables across missing, unparseable, or changed origin ('" +
+                        (fields.base_url.empty() ? std::string("<unknown>") : fields.base_url) + "' -> '" +
+                        oai_url + "') in " + res.target_path +
+                        " (remove the subtable or run --uninstall first)";
+            return res;
+        }
     }
 
     std::string next_content = stripped;
@@ -1811,9 +1878,16 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                                     "' instead of '" + oai_url + "' (pass --force to remove)";
                         return res;
                     }
-                    // Preserve sibling models under the same provider unless --force is passed.
+                    // Preserve sibling models and custom user fields under the same provider unless --force.
                     if (!opts.force && pit->second.is_object()) {
                         auto& pobj = std::get<json::Object>(pit->second.data);
+                        bool has_custom_fields = false;
+                        for (const auto& [k, _] : pobj) {
+                            if (k != "baseUrl" && k != "api" && k != "apiKey" && k != "models") {
+                                has_custom_fields = true;
+                                break;
+                            }
+                        }
                         if (auto mit = pobj.find("models"); mit != pobj.end() && mit->second.is_array()) {
                             auto& arr = std::get<json::Array>(mit->second.data);
                             const size_t before = arr.size();
@@ -1823,18 +1897,25 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                                       }),
                                       arr.end());
                             removed = (arr.size() < before);
-                            bool has_custom_fields = false;
-                            for (const auto& [k, _] : pobj) {
-                                if (k != "baseUrl" && k != "api" && k != "apiKey" && k != "models") {
-                                    has_custom_fields = true;
-                                    break;
-                                }
-                            }
                             if (arr.empty() && removed && !has_custom_fields) {
                                 provs.erase(pit);
                             }
-                        } else {
+                        } else if (!has_custom_fields) {
                             removed = (provs.erase(opts.provider_id) > 0);
+                        } else {
+                            // No `models` array, but custom user fields exist: remove only Extensa's
+                            // matching fields and preserve the provider shell.
+                            removed = (pobj.erase("baseUrl") > 0) || removed;
+                            if (const auto ait = pobj.find("api");
+                                ait != pobj.end() && ait->second.as_string_or("") == "openai-completions") {
+                                pobj.erase(ait);
+                                removed = true;
+                            }
+                            if (const auto kit = pobj.find("apiKey");
+                                kit != pobj.end() && kit->second.as_string_or("") == opts.api_key) {
+                                pobj.erase(kit);
+                                removed = true;
+                            }
                         }
                     } else {
                         removed = (provs.erase(opts.provider_id) > 0);
@@ -1901,33 +1982,55 @@ SetupResult run_json_agent_setup(const SetupOptions& opts, const fs::path& targe
                                     "' instead of '" + oai_url + "' (pass --force to remove)";
                         return res;
                     }
-                    // Preserve sibling models under the same provider unless --force is passed.
+                    // Preserve sibling models and custom user fields/options under the same provider unless --force.
                     if (!opts.force && pit->second.is_object()) {
                         auto& pobj = std::get<json::Object>(pit->second.data);
+                        bool has_custom_fields = false;
+                        for (const auto& [k, v] : pobj) {
+                            if (k != "npm" && k != "name" && k != "options" && k != "models") {
+                                has_custom_fields = true;
+                                break;
+                            }
+                            if (k == "options" && v.is_object()) {
+                                for (const auto& [ok, _] : v.as_object()) {
+                                    if (ok != "baseURL" && ok != "apiKey") {
+                                        has_custom_fields = true;
+                                        break;
+                                    }
+                                }
+                                if (has_custom_fields) break;
+                            }
+                        }
                         if (auto mit = pobj.find("models"); mit != pobj.end() && mit->second.is_object()) {
                             auto& mobj = std::get<json::Object>(mit->second.data);
                             removed = (mobj.erase(opts.model_id) > 0);
-                            bool has_custom_fields = false;
-                            for (const auto& [k, v] : pobj) {
-                                if (k != "npm" && k != "name" && k != "options" && k != "models") {
-                                    has_custom_fields = true;
-                                    break;
-                                }
-                                if (k == "options" && v.is_object()) {
-                                    for (const auto& [ok, _] : v.as_object()) {
-                                        if (ok != "baseURL" && ok != "apiKey") {
-                                            has_custom_fields = true;
-                                            break;
-                                        }
-                                    }
-                                    if (has_custom_fields) break;
-                                }
-                            }
                             if (mobj.empty() && removed && !has_custom_fields) {
                                 provs.erase(pit);
                             }
-                        } else {
+                        } else if (!has_custom_fields) {
                             removed = (provs.erase(opts.provider_id) > 0);
+                        } else {
+                            // No `models` object, but custom user fields/options exist: remove only Extensa's
+                            // matching fields and preserve the provider shell.
+                            if (auto oit = pobj.find("options"); oit != pobj.end() && oit->second.is_object()) {
+                                auto& oobj = std::get<json::Object>(oit->second.data);
+                                removed = (oobj.erase("baseURL") > 0) || removed;
+                                if (const auto kit = oobj.find("apiKey");
+                                    kit != oobj.end() && kit->second.as_string_or("") == opts.api_key) {
+                                    oobj.erase(kit);
+                                    removed = true;
+                                }
+                            }
+                            if (const auto nit = pobj.find("npm");
+                                nit != pobj.end() && nit->second.as_string_or("") == "@ai-sdk/openai-compatible") {
+                                pobj.erase(nit);
+                                removed = true;
+                            }
+                            if (const auto namit = pobj.find("name");
+                                namit != pobj.end() && namit->second.as_string_or("") == "Extensa (local)") {
+                                pobj.erase(namit);
+                                removed = true;
+                            }
                         }
                     } else {
                         removed = (provs.erase(opts.provider_id) > 0);
