@@ -385,12 +385,14 @@ public:
                       const std::vector<int32_t>& tokens,
                       const float* logits,
                       size_t vocab_size,
-                      std::string& err) const;
+                      std::string& err,
+                      uint32_t kv_mode = 0u) const;
     bool load_from_disk(const std::string& dir,
                         uint64_t fingerprint,
                         const std::vector<int32_t>& tokens,
                         size_t expected_vocab,
-                        std::vector<float>& out_logits) const;
+                        std::vector<float>& out_logits,
+                        uint32_t kv_mode = 0u) const;
 
     size_t size() const { return entries_.size(); }
     uint64_t ram_bytes() const;
@@ -752,6 +754,7 @@ private:
     PrefixLogitCache prefix_logit_cache_{kMaxCheckpoints};
     std::string disk_cache_dir_;
     uint64_t disk_cache_fingerprint_{0ull};
+    uint32_t disk_cache_kv_mode_{0u};
     bool has_stream_saved_{false};
     uint32_t last_stream_save_tokens_{0u};
     std::chrono::steady_clock::time_point last_stream_save_time_{};

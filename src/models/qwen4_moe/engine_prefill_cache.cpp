@@ -215,7 +215,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             !disk_cache_dir_.empty() && prompt_ids.size() >= disk_cache_.min_persist_tokens()) {
             std::string lerr;
             if (!prefix_logit_cache_.save_to_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                  prompt_ids, h_logits_.data(), vocab, lerr)) {
+                                                  prompt_ids, h_logits_.data(), vocab, lerr,
+                                                  disk_cache_kv_mode_)) {
                 std::fprintf(stderr, "[extensa] prefix-cache logit sidecar save warning: %s\n", lerr.c_str());
             }
         }
@@ -278,7 +279,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         if (disk_cache_.enabled() && !disk_cache_dir_.empty()) {
             std::vector<float> disk_logits;
             if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits,
+                                                   disk_cache_kv_mode_)) {
                 prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
                 if (!upload_cached_logits(disk_logits.data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
@@ -310,7 +312,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             std::vector<float> disk_logits;
             if (cached_logits == nullptr && disk_cache_.enabled() && !disk_cache_dir_.empty()) {
                 if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                       prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                                                       prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits,
+                                                       disk_cache_kv_mode_)) {
                     prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
                     cached_logits = &disk_logits;
                 }
@@ -328,7 +331,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                    disk_cache_.find_longest_prefix_len(prompt_ids, /*allow_exact=*/true) == prompt_ids.size()) {
             std::vector<float> disk_logits;
             if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits,
+                                                   disk_cache_kv_mode_)) {
                 uint32_t disk_toks = 0u;
                 err.clear();
                 const uint32_t min_excl = (prompt_ids.size() > 0u) ? static_cast<uint32_t>(prompt_ids.size() - 1u) : 0u;

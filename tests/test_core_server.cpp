@@ -783,9 +783,16 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT(!saved && disk.saves_count() == 2);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
             models::qwen4_moe::PrefixLogitCache logits;
+            const uint32_t kv_int8 = 0x100u;
+            const uint32_t kv_int4 = 0x101u;
+            const uint32_t kv_gdn_fp32 = 0x000u;
             const std::vector<float> boundary{1.25f, -2.0f, 3.75f};
+            const std::vector<float> boundary_int4{-9.5f, 4.25f, 0.5f};
             EXTENSA_ASSERT_MSG(logits.save_to_disk(opts.dir, ctx.model_fingerprint, prompt,
-                                                   boundary.data(), boundary.size(), err), err.c_str());
+                                                   boundary.data(), boundary.size(), err, kv_int8), err.c_str());
+            // Saving INT4 logits for the same prompt & fingerprint in the same cache dir must not clobber INT8!
+            EXTENSA_ASSERT_MSG(logits.save_to_disk(opts.dir, ctx.model_fingerprint, prompt,
+                                                   boundary_int4.data(), boundary_int4.size(), err, kv_int4), err.c_str());
 #endif
             open_cache(name);
             std::unique_ptr<PrefixCheckpoint> restored;
@@ -799,9 +806,29 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT(restored->tokens == prompt);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
             std::vector<float> retry;
-            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry));
+            // INT8 -> INT4 -> INT8 isolation in a shared cache directory.
+            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int8));
             EXTENSA_ASSERT(retry == boundary);
-            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, other, boundary.size(), retry));
+            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int4));
+            EXTENSA_ASSERT(retry == boundary_int4);
+            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_gdn_fp32));
+            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, other, boundary.size(), retry, kv_int8));
+            // Swapping an INT4 sidecar file onto the INT8 path must still be rejected by header kv_mode + checksum.
+            {
+                const uint64_t th = hash_token_prefix(prompt.data(), prompt.size());
+                char f_int8[96], f_int4[96];
+                std::snprintf(f_int8, sizeof(f_int8), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                              static_cast<unsigned long long>(ctx.model_fingerprint), kv_int8,
+                              static_cast<unsigned long long>(th), prompt.size());
+                std::snprintf(f_int4, sizeof(f_int4), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                              static_cast<unsigned long long>(ctx.model_fingerprint), kv_int4,
+                              static_cast<unsigned long long>(th), prompt.size());
+                const fs::path p_int8 = fs::path(opts.dir) / f_int8;
+                const fs::path p_int4 = fs::path(opts.dir) / f_int4;
+                EXTENSA_ASSERT(fs::exists(p_int8) && fs::exists(p_int4));
+                fs::copy_file(p_int4, p_int8, fs::copy_options::overwrite_existing);
+                EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int8));
+            }
 #endif
             // Equal length does not imply identity. Rotation releases the old prompt.
             track_disk_prompt(disk, prompt);
