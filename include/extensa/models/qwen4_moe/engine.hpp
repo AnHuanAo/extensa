@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "extensa/core/memory.hpp"
 #include "extensa/core/radix_prefix_cache.hpp"
 #include "extensa/core/sampling.hpp"
@@ -437,6 +439,7 @@ public:
 
     // Reset all recurrent states (GDN states, conv histories, PLE history, KV cache position, n-gram predecessors).
     bool reset(std::string& err);
+    std::optional<bool> finish_prompt_undo(const std::vector<int32_t>& prompt, bool cancelled, std::string& err);
     bool salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
                               std::string& err);
 
@@ -676,6 +679,15 @@ private:
     int32_t prev_tok1_{-1};
     int32_t prev_tok2_{-1};
     bool last_req_aborted_{false};
+    // A single-use undo record, never admitted to the radix tree or written to disk.
+    // Full prompt pages stay live; only an incomplete page needs a private copy.
+    struct PromptUndo {
+        PrefixCheckpoint boundary;
+        std::vector<uint8_t> tail;
+    };
+    std::unique_ptr<PromptUndo> prompt_undo_;
+    bool capture_prompt_undo(std::string& err);
+    bool restore_checkpoint_state(PrefixCheckpoint& cp, std::string& err);
     std::vector<int32_t> history_tokens_;
 
     // Stage 6A: Zero-VRAM O(1) Online Suffix Automaton (SAM) over full committed history (up to 256K tokens!)

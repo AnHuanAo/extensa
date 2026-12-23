@@ -60,6 +60,8 @@ struct ServeEngine {
                               const std::vector<uint32_t>&,
                               CancelCheck,
                               bool*){nullptr};
+    // No value means no undo record. Failed restoration must override a previous live salvage.
+    std::optional<bool> (*finish_undo_fn)(void*, const std::vector<int32_t>&, bool, std::string&){nullptr};
     bool (*salvage_fn)(void*, const std::vector<int32_t>&, const std::vector<int32_t>&, std::string&){nullptr};
     bool (*reset_fn)(void*, std::string&){nullptr};
     bool (*is_cuda_healthy_fn)(const void*){nullptr};
@@ -181,6 +183,13 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
     }) {
         se.salvage_fn = [](void* p, const auto& prompt, const auto& generated, std::string& err) {
             return static_cast<EngineT*>(p)->salvage_decode_abort(prompt, generated, err);
+        };
+    }
+    if constexpr (requires(EngineT& e, const std::vector<int32_t>& ids, std::string& err) {
+        e.finish_prompt_undo(ids, false, err);
+    }) {
+        se.finish_undo_fn = [](void* p, const auto& prompt, bool cancelled, std::string& err) {
+            return static_cast<EngineT*>(p)->finish_prompt_undo(prompt, cancelled, err);
         };
     }
     se.is_cuda_healthy_fn = [](const void*) { return extensa::cuda_is_healthy(); };

@@ -164,6 +164,8 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 - `GET /metrics` — Live JSON telemetry (VRAM slots, hit rates, speculation stats, prefix-cache dedup, `capabilities`).
 - `GET /health` · `GET /` — Non-blocking liveness and sleep-state probe.
 
+**Retry after a disconnect.** With disk prefix caching disabled and the prefix logit cache enabled, Qwen4 can retain the last complete text prompt even when the full KV checkpoint exceeds the RAM budget. It keeps the recurrent state, draft ring and at most one partial KV page while decoding. A matching retry on the same live server can reuse that boundary. This is best effort and does not cover interrupted prefill, image prompts, restarts or server shutdown. A failed restore still requires an engine reset. Use [the disconnect probe](tools/check_disconnect_retry.py) on an isolated server to check reuse.
+
 ### Key Environment Overrides & Experimental Backends
 
 - Runtime tuning: `EXTENSA_CPU_THREADS`, `EXTENSA_DENSE_BF16=1` (gold KLD reference), `EXTENSA_VRAM_HEADROOM_MIB`, `EXTENSA_MAX_VRAM_SLOTS`, `EXTENSA_KV_NVME_SPILL`, `EXTENSA_PREFIX_CACHE_WRITE_MODE=lazy|eager`, `EXTENSA_IOURING_WORKERS`.

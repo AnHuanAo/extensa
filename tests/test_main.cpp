@@ -44,6 +44,29 @@ static void test_decode_abort_and_restore() {
 
     result.cancel_decode(engine, false, prompt, generated, err);
     EXTENSA_ASSERT(is_result_dirty(result));
+    // Failed SSE sends can interrupt a partially emitted speculative step.
+    // A successful prompt undo does not require the last generated token.
+    engine.finish_undo_fn = [](void* ctx, const auto& ids, bool cancel, std::string&) -> std::optional<bool> {
+        if (!cancel) return std::nullopt;
+        auto& history = *static_cast<std::vector<int32_t>*>(ctx);
+        if (ids.size() > history.size() || !std::equal(ids.begin(), ids.end(), history.begin())) return false;
+        history.resize(ids.size());
+        return true;
+    };
+    result.finish_prompt(engine, prompt, true, err);
+    EXTENSA_ASSERT(is_result_dirty(result) && live.size() > prompt.size());
+    result.finish_prompt(engine, prompt, false, err);
+    EXTENSA_ASSERT(!is_result_dirty(result) && live == prompt);
+    auto mismatch = prompt;
+    mismatch[0]++;
+    result.finish_prompt(engine, mismatch, false, err);
+    EXTENSA_ASSERT(is_result_dirty(result));
+    live.insert(live.end(), generated.begin(), generated.end() - 1);
+    result.prefill_cancelled = true;
+    result.finish_prompt(engine, prompt, false, err);
+    EXTENSA_ASSERT(is_result_dirty(result) && live.size() > prompt.size());
+    result = {};
+    engine.finish_undo_fn = nullptr;
     live.back() = 9;
     result.cancel_decode(engine, true, prompt, generated, err);
     EXTENSA_ASSERT(is_result_dirty(result));
