@@ -1358,7 +1358,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     h_anchor_pos_[1] = anchor_tok;
 
     const bool use_pruned = (draft_vocab_limit_ > 0u && draft_vocab_limit_ < target_w.lm_head.rows &&
-                             target_w.lm_head.rows >= 248108u);
+                             target_w.lm_head.rows >= 248108u &&
+                             target_w.lm_head.bf16_ref == nullptr);
     const uint32_t eff_vocab = use_pruned ? draft_vocab_limit_ : target_w.lm_head.rows;
 
     if (use_pruned && supp_dirty_) {

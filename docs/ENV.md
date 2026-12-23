@@ -21,10 +21,10 @@ Conventions:
 | `EXTENSA_SHARED_NVFP4` | on for `sm_80`+ | Boolean. Packs the shared expert as NVFP4. Ignored on `sm_61` and with `EXTENSA_DENSE_BF16`. | `src/models/qwen4_moe/config.cpp` |
 | `EXTENSA_HC_NVFP4` | off | Boolean. Packs hyper-connection weights as NVFP4. | `src/models/qwen4_moe/config.cpp` |
 | `EXTENSA_HC_UP_NVFP4` | on when shared NVFP4 and VRAM reclaim are on | Boolean. Packs `hc.up` as NVFP4. | `src/models/qwen4_moe/config.cpp` |
-| `EXTENSA_DENSE_BF16` | off | Boolean. Keeps dense weights in BF16 instead of on-load FP8 packing; this is the BF16 gold path for KLD. Also part of the prefix-cache model fingerprint (`main.cpp` checks for a leading `1`). | `src/models/qwen4_moe/weights.cpp`, `src/main.cpp` |
+| `EXTENSA_DENSE_BF16` | off | Boolean. Keeps dense weights in BF16 instead of on-load FP8 packing; this is the BF16 gold path for KLD. Also part of the prefix-cache model fingerprint. | `src/models/qwen4_moe/weights.cpp`, `src/main.cpp` |
 | `EXTENSA_VRAM_HEADROOM_MIB` | `--vram-headroom` (64) | VRAM left free when sizing the expert cache, 16–1024 MiB. Overrides the CLI value. | `src/models/qwen4_moe/engine_init.cpp` |
 | `EXTENSA_VRAM_KV_PAGES` | auto | Caps the number of QSA KV pages kept in VRAM (`>= 0`, capped at the context's page count). | `src/models/qwen4_moe/engine_init.cpp` |
-| `EXTENSA_KV_HOST_CAP_PAGES` | auto (spill when host `MemAvailable` drops below 4 GiB) | Caps KV pages held in host RAM before NVMe spill (`>= 0`). | `src/models/qwen4_moe/engine_init.cpp` |
+| `EXTENSA_KV_HOST_CAP_PAGES` | auto (spill when host `MemAvailable` drops below 2.5 GiB + 1 page) | Caps KV pages held in host RAM before NVMe spill (`>= 0`). | `src/models/qwen4_moe/engine_init.cpp` |
 | `EXTENSA_MAX_VRAM_SLOTS` | auto | Caps the number of VRAM expert-cache slots (`>= 0`). | `src/models/qwen4_moe/weights.cpp` |
 | `EXTENSA_PIN_HEADROOM_MIB` | about 2.5 GiB | Host RAM left unpinned when pinning the expert arena, 256–16384 MiB. | `src/core/memory.cu` |
 | `EXTENSA_PIN_SLAB_MIB` | 512 | Size of each pinned slab, 2–4096 MiB. | `src/core/memory.cu` |
@@ -49,7 +49,7 @@ Conventions:
 | `EXTENSA_PLE_FUSED` | on | `=0` disables the fused PLE prefill path. | `src/models/qwen4_moe/engine_prefill.cpp` |
 | `EXTENSA_DECODE_GRAPH` | off | Boolean. Captures and replays per-layer CUDA graphs for decode. | `src/models/qwen4_moe/decode_graph.cpp` |
 | `EXTENSA_PDL` | on (only effective on `sm_90`+) | Boolean. Programmatic dependent launch between kernels. | `src/core/memory.cu` |
-| `EXTENSA_MOE_STREAM8` | on for Blackwell | Boolean. Streams decode MoE experts in groups of eight. | `src/ops/gemv_moe_nvfp4_decode.cu` |
+| `EXTENSA_MOE_STREAM8` | on for `sm_89`+ | Boolean. Streams decode MoE experts in groups of eight. | `src/ops/gemv_moe_nvfp4_decode.cu` |
 | `EXTENSA_LMHEAD_TOPK_PIPE` | on | Boolean. Pipelined `lm_head` top-k. | `src/ops/gemv_q6_lmhead.cu` |
 | `EXTENSA_CPU_THREADS` | physical-core count from topology discovery | Worker threads for CPU-side MoE experts. `qwen4_moe`: at least 1, clamped to the hardware thread count. `inkling2_mini`: 1–64. Setting it also turns off the hybrid thread-count auto-probe. | `src/models/qwen4_moe/engine_init.cpp`, `src/models/inkling2_mini/engine.cpp` |
 | `EXTENSA_CPU_SPIN_MODE` | `auto` | How CPU workers wait: `auto`, `hybrid`, `short`, `tpause` (also `umwait`, `waitpkg`) or `legacy`. Unknown values mean `auto`. | `src/ops/cpu_nvfp4.cpp`, `src/ops/cpu_nvfp4_kernels.cpp` |

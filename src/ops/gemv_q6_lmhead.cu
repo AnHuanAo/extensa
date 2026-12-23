@@ -2307,6 +2307,10 @@ bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
                                  void* stream,
                                  std::string& err) {
     if (batch == 0) return true;
+    if (w.bf16_ref != nullptr || w.blocks == nullptr || w.row_scales == nullptr) {
+        err = "gemv_q6_lmhead_argmax_batch requires packed Q6_32 weights (not BF16 reference)";
+        return false;
+    }
     if (batch > 8u || (w.cols & 1023u) != 0 || !scratch_dev) {
         err = "gemv_q6_lmhead_argmax_batch invalid args";
         return false;
@@ -2358,6 +2362,10 @@ bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                void* stream,
                                std::string& err) {
     if (batch == 0) return true;
+    if (w.bf16_ref != nullptr || w.blocks == nullptr || w.row_scales == nullptr) {
+        err = "gemv_q6_lmhead_topk_batch requires packed Q6_32 weights (not BF16 reference)";
+        return false;
+    }
     if (batch > 8u || top_k == 0u || top_k > 64u || (w.cols & 1023u) != 0 || !scratch_dev) {
         err = "gemv_q6_lmhead_topk_batch invalid args";
         return false;

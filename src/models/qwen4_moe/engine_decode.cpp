@@ -836,6 +836,26 @@ bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t
         }
     }
     const bool do_inject = has_inject && !inject_ready;
+    if (hc.down.bf16_ref != nullptr || hc.up.bf16_ref != nullptr) {
+        if (!ops::gemv_q6_batch(hc.down, d_b_xn_, d_b_hc_lo_, batch, stream_, err)) return false;
+        if (!kernels::gr_down_silu(d_b_hc_lo_, batch * S::kHcLowRank, S::kHcCount, stream_, err)) return false;
+        if (!ops::gemv_fp8_batch(hc.up, d_b_hc_lo_, d_b_hc_gate_, batch, stream_, err)) return false;
+        if (!kernels::gr_pre_gated_mix(d_b_xn_, d_b_hc_gate_, d_b_mixed_, S::kHiddenSize, S::kHcCount, stream_, err, batch)) {
+            return false;
+        }
+        if (do_inject) {
+            if (!ops::gemv_bf16_batch(hc.block_inject, d_b_xn_, d_b_hc_inject_, batch, S::kHcCount, S::kHcStreamDim,
+                                      stream_, err)) {
+                return false;
+            }
+        }
+        if (mixed_f16_out != nullptr) {
+            if (!ops::convert_f32_to_f16(d_b_mixed_, mixed_f16_out, batch * S::kHiddenSize, stream_, err)) {
+                return false;
+            }
+        }
+        return true;
+    }
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = std::min<uint32_t>(8u, batch - off);
         // Fused 4-way Split-K Q6 hc.down + block_inject (68 blocks) + 2-tile 64/52-block hc.up + silu + pre_gated_mix -> 2 kernels!
@@ -2390,7 +2410,20 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         const bool can_screen = (ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
                                  w_->lm_head.bf16_ref == nullptr && d_logits_ != nullptr && drafter_ != nullptr);
         if (verify_argmax_out_dev != nullptr && batch <= kMaxVerifyWindow) {
-            if (can_screen) {
+            if (w_->lm_head.bf16_ref != nullptr) {
+                for (uint32_t off = 0u; off < batch; off += kMaxLogitsRows) {
+                    const uint32_t b = std::min<uint32_t>(kMaxLogitsRows, batch - off);
+                    if (!ops::gemv_q6_batch(w_->lm_head,
+                                            d_b_mixed_ + static_cast<size_t>(off) * S::kHiddenSize,
+                                            d_logits_, b, stream_, err)) {
+                        return false;
+                    }
+                    if (!kernels::argmax_batch_f32(d_logits_, b, w_->lm_head.rows, d_b_tmp8192_,
+                                                   verify_argmax_out_dev + off, stream_, err)) {
+                        return false;
+                    }
+                }
+            } else if (can_screen) {
                 if (!ops::gemv_q6_lmhead_screened_argmax_batch(w_->lm_head, d_b_mixed_, batch,
                                                                d_logits_, verify_argmax_out_dev, stream_, err)) {
                     return false;

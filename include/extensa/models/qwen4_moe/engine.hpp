@@ -239,7 +239,7 @@ inline bool matches_decode_history(const std::vector<int32_t>& history, const st
 }
 
 // Phase 13A: Decide whether allocating another pinned host KV page should spill the oldest
-// cold host KV page to NVMe to preserve OS RAM headroom (>= 4 GiB by default).
+// cold host KV page to NVMe to preserve OS RAM headroom (>= 2.5 GiB + 1 page by default).
 // Never triggers below 512K on 32 GB hosts unless EXTENSA_KV_HOST_CAP_PAGES forces a tighter cap.
 inline bool should_spill_kv_page_to_nvme(uint32_t current_host_pages,
                                          uint32_t explicit_host_cap,

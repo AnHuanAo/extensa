@@ -1983,8 +1983,8 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
 namespace {
 std::atomic<int> g_moe_stream8_override{-1};
 
-bool is_blackwell_gpu_cached() {
-    return detail::current_device_cc() >= 100;
+bool is_ada_or_newer_gpu_cached() {
+    return detail::current_device_cc() >= 89;
 }
 }  // namespace
 
@@ -1999,7 +1999,7 @@ bool moe_stream8_enabled() {
     if (env_v != nullptr && env_v[0] != '\0') {
         return std::atoi(env_v) != 0;
     }
-    return is_blackwell_gpu_cached();
+    return is_ada_or_newer_gpu_cached();
 }
 
 bool moe_router_top8_fast(const float* logits_dev,

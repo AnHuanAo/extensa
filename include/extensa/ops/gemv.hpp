@@ -193,6 +193,13 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 float* inject_out_dev = nullptr,
                                 uint16_t* mixed_f16_dev = nullptr);
 
+// Convert `n` contiguous FP32 values to IEEE FP16 on device.
+bool convert_f32_to_f16(const float* src_dev,
+                        uint16_t* dst_dev,
+                        uint32_t n,
+                        void* stream,
+                        std::string& err);
+
 // Fused Split-K Hyper-Connection Read (2 kernels total instead of 5: eliminates gr_down_silu, gr_pre_gated_mix,
 // and fixes hc.down's 16-block SM under-utilization -> 128 blocks!):
 //   1. hc_down_splitk_fp8_batch: computes 8-way Split-K partial of down[256, 8192] @ xn[B, 8192] into `partial_dev` (size >= 8*B*256 floats).

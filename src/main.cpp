@@ -689,7 +689,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     }
     if (prefix_cache_opts.enabled()) {
         const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
-        const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
+        const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
         const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
                                                             dflash_dir, dense_bf16);
         std::string derr;
@@ -1096,7 +1096,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     server::ServeEngine facade;
 
     const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
-    const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
+    const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
     SleepingWeights sleeping;
     uint64_t model_fp = 0;
     const bool retain_ram = idle_sleep_sec && use_fast_load && expert_store.mode != ExpertStoreMode::Mmap;

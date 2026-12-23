@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
+#include "extensa/ops/detail/fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_prefill_moe.hpp"
 #endif
@@ -910,6 +911,39 @@ void test_phase6_kernels() {
         for (size_t i = 0; i < h_ref.size(); ++i) q6_hc_diff = std::max(q6_hc_diff, std::fabs(h_ref[i] - h_fus[i]));
         std::printf("[PASS] hc_read_fused_q6_fp8_batch 4-SK Q6 + 2-tile up (B=%u, max_diff=%.2e)\n", B, q6_hc_diff);
         EXTENSA_ASSERT(q6_hc_diff < 5e-3f);
+
+        // Regression test (#22): BF16-ref matrices (packed pointers null) must work via fallback and never fault in packed-only kernels.
+        ops::Q6Matrix m_down_bf16{};
+        m_down_bf16.rows = LR;
+        m_down_bf16.cols = SD;
+        m_down_bf16.bf16_ref = d_tmp_bf16;
+        ops::Fp8Matrix m_up_bf16{};
+        m_up_bf16.rows = SD;
+        m_up_bf16.cols = LR;
+        m_up_bf16.bf16_ref = static_cast<uint16_t*>(arena.alloc(SD * LR * 2));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(m_up_bf16.bf16_ref, h_up_bf16.data(), SD * LR * 2, err), err.c_str());
+
+        std::string guard_err;
+        EXTENSA_ASSERT(!ops::hc_read_fused_q6_fp8_batch(m_down_bf16, m_up_bf16, d_xn, d_splitk, d_mix_fused, B, nullptr, guard_err));
+        EXTENSA_ASSERT(!ops::gemv_q6_gather_batch(m_down_bf16, nullptr, nullptr, 1u, d_xn, d_lo, B, nullptr, guard_err));
+        EXTENSA_ASSERT(!ops::gemv_q6_lmhead_argmax_batch(m_down_bf16, d_xn, B, d_splitk, nullptr, nullptr, guard_err));
+        EXTENSA_ASSERT(!ops::gemv_q6_lmhead_topk_batch(m_down_bf16, d_xn, B, 4u, d_splitk, nullptr, nullptr, nullptr, guard_err));
+
+        EXTENSA_ASSERT_MSG(ops::gemv_q6_batch(m_down_bf16, d_xn, d_lo, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gr_down_silu(d_lo, B * LR, HC, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::gemv_fp8_batch(m_up_bf16, d_lo, d_gate, B, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(models::qwen4_moe::kernels::gr_pre_gated_mix(d_xn, d_gate, d_mix_fused, H, HC, nullptr, err, B), err.c_str());
+        auto* d_mix_f16 = static_cast<uint16_t*>(arena.alloc(B * H * 2));
+        EXTENSA_ASSERT_MSG(ops::convert_f32_to_f16(d_mix_fused, d_mix_f16, B * H, nullptr, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_fus.data(), d_mix_fused, B * H * 4, err), err.c_str());
+        std::vector<uint16_t> h_f16(B * H);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(h_f16.data(), d_mix_f16, B * H * 2, err), err.c_str());
+        float bf16_hc_diff = 0.0f;
+        for (size_t i = 0; i < h_ref.size(); ++i) bf16_hc_diff = std::max(bf16_hc_diff, std::fabs(h_ref[i] - h_fus[i]));
+        EXTENSA_ASSERT(bf16_hc_diff < 5e-3f);
+        EXTENSA_ASSERT(h_f16[0] == ops::detail::f32_to_f16_scalar_rn(h_fus[0]));
+        std::printf("[PASS] dense_bf16 HC fallback + null guards + convert_f32_to_f16 (B=%u, max_diff=%.2e)\n", B, bf16_hc_diff);
     }
 
     // 3. Fused Shared Expert FP8 TC (shared_expert_fused_fp8_batch vs 5-kernel reference)

@@ -1287,6 +1287,10 @@ bool gemv_q6_gather_batch(const Q6Matrix& w,
                           void* stream,
                           std::string& err) {
     if (batch == 0 || max_rows == 0) return true;
+    if (w.bf16_ref != nullptr || w.blocks == nullptr || w.row_scales == nullptr) {
+        err = "gemv_q6_gather_batch requires packed Q6_32 weights (not BF16 reference)";
+        return false;
+    }
     if ((w.cols & 1023u) != 0) {
         err = "gemv_q6_gather_batch requires cols % 1024 == 0";
         return false;
@@ -1354,6 +1358,12 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         err = "hc_read_fused_q6_fp8_batch: invalid dimensions or batch";
         return false;
     }
+    if (down.bf16_ref != nullptr || up.bf16_ref != nullptr ||
+        (!down.is_nvfp4() && (down.blocks == nullptr || down.row_scales == nullptr)) ||
+        (!up.is_nvfp4() && !up.is_q6_256() && (up.data == nullptr || up.row_scales == nullptr))) {
+        err = "hc_read_fused_q6_fp8_batch requires packed weights (not BF16 reference)";
+        return false;
+    }
     auto cs = static_cast<cudaStream_t>(stream);
     if (detail::sm61_device() && !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256()) {
         if (!detail::hc_read_fused_q6_fp8_batch_sm61(
@@ -1414,5 +1424,23 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     return true;
 }
 
+bool convert_f32_to_f16(const float* src_dev,
+                        uint16_t* dst_dev,
+                        uint32_t n,
+                        void* stream,
+                        std::string& err) {
+    if (n == 0u) return true;
+    if (src_dev == nullptr || dst_dev == nullptr) {
+        err = "convert_f32_to_f16: null pointer";
+        return false;
+    }
+    detail::launch_f32_to_f16_vec(src_dev, dst_dev, n, static_cast<cudaStream_t>(stream));
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        err = std::string("convert_f32_to_f16 launch: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
 
 }  // namespace extensa::ops
