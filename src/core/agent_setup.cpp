@@ -528,8 +528,34 @@ std::string_view trim_ascii_ws(std::string_view s);
 std::string_view strip_toml_comment(std::string_view line);
 bool parse_toml_dotted_keys(std::string_view s, std::vector<std::string>& out);
 
+// Returns index of the first unquoted `=` before any `#` comment on a TOML line, or `npos`.
+size_t find_toml_assignment_eq(std::string_view line) {
+    bool in_d = false;
+    bool in_s = false;
+    bool esc = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (in_d) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_d = false;
+        } else if (in_s) {
+            if (c == '\'') in_s = false;
+        } else if (c == '"') {
+            in_d = true;
+        } else if (c == '\'') {
+            in_s = true;
+        } else if (c == '#') {
+            return std::string_view::npos;
+        } else if (c == '=') {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
 // Updates TOML multiline string (`"""` / `'''`) and array bracket depth state across a raw line
-// (or RHS slice). Respects quoted strings and comments outside multiline literals.
+// (or RHS slice). Respects quoted strings, comments, and TOML 1.0 4/5-quote multiline closings.
 void update_toml_multiline_state(std::string_view s,
                                  bool& in_triple_double,
                                  bool& in_triple_single,
@@ -544,15 +570,19 @@ void update_toml_multiline_state(std::string_view s,
                 continue;
             }
             if (i + 2 < s.size() && s[i] == '"' && s[i + 1] == '"' && s[i + 2] == '"') {
+                size_t run = 3;
+                while (run < 5 && i + run < s.size() && s[i + run] == '"') ++run;
                 in_triple_double = false;
-                i += 2;
+                i += run - 1;
             }
             continue;
         }
         if (in_triple_single) {
             if (i + 2 < s.size() && s[i] == '\'' && s[i + 1] == '\'' && s[i + 2] == '\'') {
+                size_t run = 3;
+                while (run < 5 && i + run < s.size() && s[i + run] == '\'') ++run;
                 in_triple_single = false;
-                i += 2;
+                i += run - 1;
             }
             continue;
         }
@@ -657,7 +687,14 @@ std::string build_codex_block(const SetupOptions& opts,
                     ss << "# <REDACTED>\n";
                     emitted_body_placeholder = true;
                 }
-                update_toml_multiline_state(l, in_td, in_ts, bdepth);
+                if (in_td || in_ts || bdepth > 0) {
+                    update_toml_multiline_state(l, in_td, in_ts, bdepth);
+                } else {
+                    const size_t eq = find_toml_assignment_eq(l);
+                    if (eq != std::string_view::npos) {
+                        update_toml_multiline_state(std::string_view(l).substr(eq + 1), in_td, in_ts, bdepth);
+                    }
+                }
             }
         }
     }
@@ -957,12 +994,19 @@ CodexBlockFields extract_codex_block_fields(const std::vector<std::string>& line
                                             const std::string& provider_id) {
     CodexBlockFields out;
     bool in_target_table = false;
+    bool in_td = false;
+    bool in_ts = false;
+    int bdepth = 0;
     for (size_t i = begin_idx + 1; i < end_idx; ++i) {
+        if (in_td || in_ts || bdepth > 0) {
+            update_toml_multiline_state(lines[i], in_td, in_ts, bdepth);
+            continue;
+        }
         const std::string_view code = strip_toml_comment(lines[i]);
         if (code.empty()) continue;
-        if (code.front() == '[' && code.back() == ']') {
+        if (code.front() == '[') {
             std::vector<std::string> segs;
-            if (parse_toml_dotted_keys(trim_ascii_ws(code.substr(1, code.size() - 2)), segs)) {
+            if (parse_toml_header_segments(code, segs)) {
                 in_target_table = (segs.size() == 2 && segs[0] == "model_providers" && segs[1] == provider_id);
                 if (in_target_table) out.has_provider_table = true;
             } else {
@@ -970,12 +1014,14 @@ CodexBlockFields extract_codex_block_fields(const std::vector<std::string>& line
             }
             continue;
         }
-        if (!in_target_table) continue;
-        const size_t eq = code.find('=');
+        const size_t eq = find_toml_assignment_eq(lines[i]);
         if (eq == std::string_view::npos) continue;
-        const std::string_view k = trim_ascii_ws(code.substr(0, eq));
+        const std::string_view rhs_raw = std::string_view(lines[i]).substr(eq + 1);
+        update_toml_multiline_state(rhs_raw, in_td, in_ts, bdepth);
+        if (!in_target_table || in_td || in_ts || bdepth > 0) continue;
+        const std::string_view k = trim_ascii_ws(std::string_view(lines[i]).substr(0, eq));
         std::string val;
-        if (!parse_toml_string_value(code.substr(eq + 1), val)) continue;
+        if (!parse_toml_string_value(strip_toml_comment(rhs_raw), val)) continue;
         if (k == "base_url" || k == "\"base_url\"" || k == "'base_url'") out.base_url = std::move(val);
         else if (k == "wire_api" || k == "\"wire_api\"" || k == "'wire_api'") out.wire_api = std::move(val);
         else if (k == "env_key" || k == "\"env_key\"" || k == "'env_key'") out.env_key = std::move(val);
@@ -1065,8 +1111,8 @@ bool parse_codex_block(const std::string& existing,
             continue;
         }
         if (sec == InsideSec::OwnParent) {
-            const size_t eq = lines[i].find('=');
-            if (eq != std::string::npos) {
+            const size_t eq = find_toml_assignment_eq(lines[i]);
+            if (eq != std::string_view::npos) {
                 update_toml_multiline_state(std::string_view(lines[i]).substr(eq + 1),
                                             in_triple_double, in_triple_single, bracket_depth);
             }
@@ -1074,8 +1120,8 @@ bool parse_codex_block(const std::string& existing,
         }
         if (sec == InsideSec::OwnSubtable) {
             own_subtables.push_back(lines[i]);
-            const size_t eq = lines[i].find('=');
-            if (eq != std::string::npos) {
+            const size_t eq = find_toml_assignment_eq(lines[i]);
+            if (eq != std::string_view::npos) {
                 update_toml_multiline_state(std::string_view(lines[i]).substr(eq + 1),
                                             in_triple_double, in_triple_single, bracket_depth);
             }
@@ -1083,12 +1129,17 @@ bool parse_codex_block(const std::string& existing,
         }
         if (!trimmed.empty() || !foreign_inside.empty()) {
             foreign_inside.push_back(lines[i]);
-            const size_t eq = lines[i].find('=');
-            if (eq != std::string::npos) {
+            const size_t eq = find_toml_assignment_eq(lines[i]);
+            if (eq != std::string_view::npos) {
                 update_toml_multiline_state(std::string_view(lines[i]).substr(eq + 1),
                                             in_triple_double, in_triple_single, bracket_depth);
             }
         }
+    }
+    if (in_triple_double || in_triple_single || bracket_depth > 0) {
+        err = "unclosed multiline string or array inside Extensa marker block for provider '" + provider_id +
+              "' (repair the TOML block manually)";
+        return false;
     }
     while (!foreign_inside.empty() && trim_ascii_ws(foreign_inside.back()).empty()) {
         foreign_inside.pop_back();

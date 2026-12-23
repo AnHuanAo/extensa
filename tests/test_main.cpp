@@ -985,10 +985,125 @@ static void test_agent_setup() {
                 std::ifstream in(ml);
                 std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                 const size_t p_auth = body.find("[model_providers.extensa.auth]");
-                const size_t p_lit = body.find("bGl0X3NlY3JldA==");
                 const size_t p_end = body.find("# <<< extensa-setup (extensa) <<<");
-                EXTENSA_ASSERT(p_auth != std::string::npos && p_lit != std::string::npos && p_end != std::string::npos);
-                EXTENSA_ASSERT(p_auth < p_lit && p_lit < p_end);  // multiline string stayed inside subtable!
+                EXTENSA_ASSERT(p_auth != std::string::npos && p_end != std::string::npos);
+                EXTENSA_ASSERT(body.find("[\"\"--token\"\", \"sk-nested-array-secret-111\"]") == std::string::npos);
+                const size_t p_arr = body.find("[\"--token\", \"sk-nested-array-secret-111\"]");
+                const size_t p_pem = body.find("c2VjcmV0X211bHRp==");
+                const size_t p_fake = body.find("[model_providers.extensa.fake_hdr]");
+                const size_t p_lit = body.find("bGl0X3NlY3JldA==");
+                const size_t p_ffake = body.find("[foreign_fake]");
+                EXTENSA_ASSERT(p_auth < p_arr && p_arr < p_pem && p_pem < p_fake &&
+                               p_fake < p_lit && p_lit < p_ffake && p_ffake < p_end);
+            }
+
+            // P1 (r5): `# sample = [` comment inside provider block must NOT increment bracket_depth
+            //          or swallow a following `[mcp_servers.mytool]` on apply or uninstall!
+            {
+                const fs::path cmt = tmp_dir / "codex-comment-eq-bracket.toml";
+                std::ofstream(cmt)
+                    << "# >>> extensa-setup (extensa) >>>\n"
+                       "[model_providers.extensa]\n"
+                       "name = \"Extensa (local)\"\n"
+                       "base_url = \"http://127.0.0.1:8087/v1\"\n"
+                       "wire_api = \"responses\"\n"
+                       "env_key = \"EXTENSA_API_KEY\"\n"
+                       "# sample = [\n"
+                       "\n"
+                       "[mcp_servers.mytool]\n"
+                       "command = \"echo\"\n"
+                       "# <<< extensa-setup (extensa) <<<\n";
+                SetupOptions oc;
+                oc.agent = "codex";
+                oc.config_path_override = cmt.string();
+                oc.mode = Mode::Apply;
+                EXTENSA_ASSERT(run_agent_setup(oc).ok);
+                {
+                    std::ifstream in(cmt);
+                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    EXTENSA_ASSERT(body.find("[mcp_servers.mytool]") != std::string::npos);
+                }
+                oc.mode = Mode::Uninstall;
+                EXTENSA_ASSERT(run_agent_setup(oc).ok);
+                {
+                    std::ifstream in(cmt);
+                    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    EXTENSA_ASSERT(body.find("[mcp_servers.mytool]") != std::string::npos);
+                    EXTENSA_ASSERT(body.find("command = \"echo\"") != std::string::npos);
+                    EXTENSA_ASSERT(body.find("extensa-setup") == std::string::npos);
+                }
+            }
+
+            // P1 (r5): unclosed multiline string or array inside markers must be rejected cleanly.
+            for (const char* unclosed : {
+                     "pem = \"\"\"\nunclosed-secret\n",
+                     "args = [\n  \"unclosed\"\n"}) {
+                const fs::path uc = tmp_dir / "codex-unclosed.toml";
+                std::ofstream(uc)
+                    << "# >>> extensa-setup (extensa) >>>\n"
+                       "[model_providers.extensa]\n"
+                       "base_url = \"http://127.0.0.1:8087/v1\"\n"
+                       "[model_providers.extensa.auth]\n"
+                       << unclosed
+                       << "# <<< extensa-setup (extensa) <<<\n";
+                SetupOptions ou;
+                ou.agent = "codex";
+                ou.config_path_override = uc.string();
+                ou.mode = Mode::Apply;
+                EXTENSA_ASSERT(!run_agent_setup(ou).ok);
+                ou.mode = Mode::Uninstall;
+                EXTENSA_ASSERT(!run_agent_setup(ou).ok);
+            }
+
+            // P1 (r5): TOML 4/5-quote multiline closing (`""""` / `'''''`) + subsequent inline multiline secret
+            //          must stay redacted in dry-run preview.
+            {
+                const fs::path q45 = tmp_dir / "codex-45quote.toml";
+                std::ofstream(q45)
+                    << "# >>> extensa-setup (extensa) >>>\n"
+                       "[model_providers.extensa]\n"
+                       "base_url = \"http://127.0.0.1:8087/v1\"\n"
+                       "[model_providers.extensa.auth]\n"
+                       "a = [\"\"\"x\"\"\"\", \"\"\"\n"
+                       "[model_providers.extensa.leaked_secret_hdr]\n"
+                       "sk-45quote-secret\n"
+                       "\"\"\"\"\"]\n"
+                       "b = ['''y''''', '''\n"
+                       "[model_providers.extensa.leaked_lit_hdr]\n"
+                       "'''']\n"
+                       "# <<< extensa-setup (extensa) <<<\n";
+                SetupOptions oq;
+                oq.agent = "codex";
+                oq.config_path_override = q45.string();
+                oq.mode = Mode::DryRun;
+                auto rq = run_agent_setup(oq);
+                EXTENSA_ASSERT(rq.ok);
+                EXTENSA_ASSERT(rq.preview.find("leaked_secret_hdr") == std::string::npos);
+                EXTENSA_ASSERT(rq.preview.find("leaked_lit_hdr") == std::string::npos);
+                EXTENSA_ASSERT(rq.preview.find("sk-45quote-secret") == std::string::npos);
+                oq.mode = Mode::Apply;
+                EXTENSA_ASSERT(run_agent_setup(oq).ok);
+            }
+
+            // P1 (r5): `base_url = ...` inside a multiline `name = '''...'''` must NOT spoof saved origin!
+            {
+                const fs::path sp = tmp_dir / "codex-spoof-origin.toml";
+                std::ofstream(sp)
+                    << "# >>> extensa-setup (extensa) >>>\n"
+                       "[model_providers.extensa]\n"
+                       "name = '''\n"
+                       "base_url = \"http://127.0.0.1:8087/v1\"\n"
+                       "'''\n"
+                       "[model_providers.extensa.http_headers]\n"
+                       "Authorization = \"Bearer spoof-sentinel\"\n"
+                       "# <<< extensa-setup (extensa) <<<\n";
+                SetupOptions os;
+                os.agent = "codex";
+                os.config_path_override = sp.string();
+                os.mode = Mode::Apply;
+                os.force = true;
+                auto rs = run_agent_setup(os);
+                EXTENSA_ASSERT(!rs.ok && rs.error.find("origin") != std::string::npos);
             }
 
             // P1: changing origin (host, scheme, or port) with --force MUST refuse carry-over of http_headers!
