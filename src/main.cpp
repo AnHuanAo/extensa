@@ -49,6 +49,15 @@
 #include <unistd.h>
 #endif
 
+namespace extensa::server {
+// Defined in http_server.cpp: per-engine fused forward + sample decode step for the non-speculative loop
+// (ServeEngine has no slot for it). Register after binding an engine; clear before tearing it down.
+using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
+                              const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,
+                              const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
+void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
+}  // namespace extensa::server
+
 namespace {
 
 enum class ModelArch : uint8_t {
@@ -830,12 +839,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
                     }
                     if (hit_eos) break;
                 } else {
-                    if (!eng.forward_token(cur_tok, /*compute_logits=*/true, err)) {
+                    if (!eng.forward_token_and_sample(cur_tok, sp, generated, cur_tok, err, grammar_runner.get())) {
                         std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
-                        return 1;
-                    }
-                    if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-                        std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
                         return 1;
                     }
                     if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
@@ -1213,6 +1218,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
+        server::set_decode_step_hook(engine.get(),
+                                     [](void* p, int32_t token, const SamplingParams& sp,
+                                        const std::vector<int32_t>& recent, int32_t& out, std::string& derr,
+                                        const server::JsonGrammarRunner* grammar,
+                                        server::ToolChoiceRunner* tool_choice) -> bool {
+                                         return static_cast<Qwen4Engine*>(p)->forward_token_and_sample(
+                                             token, sp, recent, out, derr, grammar, tool_choice);
+                                     });
         const auto& store = weights->pinned_experts;
         if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
         facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
@@ -1303,6 +1316,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         if (engine || weights || drafter) {
             flush_before_teardown();
             std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM...\n");
+            server::set_decode_step_hook(nullptr, nullptr);
             facade = server::ServeEngine{};
             engine.reset();
             drafter.reset();
@@ -1359,6 +1373,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
     flush_before_teardown();
+    server::set_decode_step_hook(nullptr, nullptr);
     facade = server::ServeEngine{};
     engine.reset();
     drafter.reset();

@@ -1239,6 +1239,186 @@ __device__ __forceinline__ void compute_aligned_f4_bounds(const float* base_ptr,
     a_end = (end_p >= a_start + tail_rem) ? (end_p - tail_rem) : a_start;
 }
 
+// Exclusive CTA scan. Each half-word can also carry a separate count: a row
+// has at most 32768 blocks, so neither the warp nor CTA sum can carry across.
+__device__ __forceinline__ uint32_t wide_scan(uint32_t value, uint32_t* warp_totals) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t warp = threadIdx.x >> 5;
+    uint32_t sum = value;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const uint32_t prev = __shfl_up_sync(0xffffffffu, sum, d);
+        if (lane >= static_cast<uint32_t>(d)) sum += prev;
+    }
+    if (lane == 31u) warp_totals[warp] = sum;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t w = 0; w < 8; ++w) {
+        if (w < warp) sum += warp_totals[w];
+    }
+    return sum - value;
+}
+
+struct WidePivot {
+    uint32_t key, need, count;
+};
+
+template <int Shift, int Bins>
+__device__ __forceinline__ void wide_refine(const uint32_t* hist, WidePivot& pivot, uint32_t* totals) {
+    __syncthreads();
+    constexpr uint32_t group = Bins / 256;
+    const uint32_t end = Bins - threadIdx.x * group;
+    uint32_t count = 0;
+#pragma unroll
+    for (uint32_t i = 1; i <= group; ++i) count += hist[end - i];
+    const uint32_t before = wide_scan(count, totals);
+    const uint32_t rank = pivot.need;
+    __syncthreads();
+    if (before < rank && rank <= before + count) {
+        uint32_t left = rank - before;
+        for (uint32_t b = end - 1; ; --b) {
+            if (left <= hist[b]) {
+                pivot.key |= b << Shift;
+                pivot.need = left;
+                pivot.count = hist[b];
+                break;
+            }
+            left -= hist[b];
+        }
+    }
+    __syncthreads();
+}
+
+// Even an odd score pitch has only two scalar fringes per row.
+template <class Visit>
+__device__ __forceinline__ void wide_scores(const float* scores, uint32_t n, Visit visit) {
+    uint32_t begin, end;
+    compute_aligned_f4_bounds(scores, 0u, n, begin, end);
+    const uint32_t t = threadIdx.x;
+    if (t < begin) visit(t, f32_to_order_key(scores[t]));
+    for (uint32_t i = begin + 4u * t; i < end; i += 1024u) {
+        const float4 v = *reinterpret_cast<const float4*>(scores + i);
+        visit(i, f32_to_order_key(v.x));
+        visit(i + 1, f32_to_order_key(v.y));
+        visit(i + 2, f32_to_order_key(v.z));
+        visit(i + 3, f32_to_order_key(v.w));
+    }
+    if (end + t < n) visit(end + t, f32_to_order_key(scores[end + t]));
+}
+
+template <bool CompactBlocks>
+__global__ void __launch_bounds__(256, 2)
+qsa_indexer_radix12_wide_prefill_kernel(const float* __restrict__ scores_batch, uint32_t pitch,
+                                         int32_t* __restrict__ output, int32_t base, int32_t budget) {
+    const uint32_t row = blockIdx.x, t = threadIdx.x;
+    const uint32_t len = static_cast<uint32_t>(base) + row + 1u;
+    const uint32_t tail = len & 3u, n = len >> 2;
+    if (budget < static_cast<int32_t>(tail) || static_cast<int32_t>(len) <= budget) return;
+    const uint32_t k = (static_cast<uint32_t>(budget) - tail) >> 2;
+    int32_t* out = output + static_cast<size_t>(row) * (CompactBlocks ? budget >> 2 : budget);
+    if constexpr (!CompactBlocks) {
+        if (t < tail) out[4 * k + t] = static_cast<int32_t>(4 * n + t);
+    }
+    if (!k) return;
+
+    static_assert(kRadixParMinBlocks == 1024u * 32u);
+    __shared__ uint32_t hist[4096], totals[8], used;
+    __shared__ WidePivot pivot;
+    const float* scores = scores_batch + static_cast<size_t>(row) * pitch;
+    for (uint32_t i = t; i < 4096; i += 256) hist[i] = 0;
+    if (!t) {
+        pivot = {0u, k, 0u};
+        used = 0;
+    }
+    __syncthreads();
+    wide_scores(scores, n, [&](uint32_t, uint32_t key) { atomicAdd(hist + (key >> 20), 1u); });
+    wide_refine<20, 4096>(hist, pivot, totals);
+
+    // Recycle the coarse histogram: fine histogram (later equality bitmap),
+    // winners bitmap, and up to 1024 unordered key/index pairs.
+    uint32_t* gt = hist + 1024;
+    uint32_t* keys = hist + 2048;
+    uint32_t* ids = hist + 3072;
+    for (uint32_t i = t; i < 2048; i += 256) hist[i] = 0;
+    __syncthreads();
+    const uint32_t coarse = pivot.key;
+    const uint32_t candidates = pivot.count;
+    const bool cached = candidates <= 1024;
+    const bool take_bin = candidates == pivot.need;
+    wide_scores(scores, n, [&](uint32_t i, uint32_t key) {
+        const uint32_t bin = key & 0xfff00000u;
+        if (bin > coarse || (take_bin && bin == coarse)) {
+            atomicOr(gt + (i >> 5), 1u << (i & 31));
+        } else if (bin == coarse) {
+            if (cached) {
+                const uint32_t slot = atomicAdd(&used, 1u);
+                keys[slot] = key;
+                ids[slot] = i;
+            } else {
+                atomicAdd(hist + ((key >> 10) & 1023u), 1u);
+            }
+        }
+    });
+    __syncthreads();
+    if (!take_bin) {
+        auto visit_candidates = [&](auto visit) {
+            if (cached) {
+                for (uint32_t j = t; j < candidates; j += 256) visit(ids[j], keys[j]);
+            } else {
+                wide_scores(scores, n, [&](uint32_t i, uint32_t key) {
+                    if ((key & 0xfff00000u) == coarse) visit(i, key);
+                });
+            }
+        };
+        if (cached) {
+            for (uint32_t j = t; j < candidates; j += 256)
+                atomicAdd(hist + ((keys[j] >> 10) & 1023u), 1u);
+        }
+        wide_refine<10, 1024>(hist, pivot, totals);
+        for (uint32_t i = t; i < 1024; i += 256) hist[i] = 0;
+        __syncthreads();
+        visit_candidates([&](uint32_t, uint32_t key) {
+            if ((key & ~1023u) == pivot.key) atomicAdd(hist + (key & 1023u), 1u);
+        });
+        wide_refine<0, 1024>(hist, pivot, totals);
+        for (uint32_t i = t; i < 1024; i += 256) hist[i] = 0;
+        __syncthreads();
+        visit_candidates([&](uint32_t i, uint32_t key) {
+            if (key >= pivot.key) atomicOr((key == pivot.key ? hist : gt) + (i >> 5), 1u << (i & 31));
+        });
+        __syncthreads();
+    }
+
+    // One contiguous 128-block segment per thread. Scan strict and equal
+    // populations together; only the earliest pivot.need equal bits survive.
+    uint32_t counts = 0;
+#pragma unroll
+    for (uint32_t j = 4 * t; j < 4 * t + 4; ++j)
+        counts += __popc(gt[j]) + (static_cast<uint32_t>(__popc(hist[j])) << 16);
+    const uint32_t before = wide_scan(counts, totals);
+    const uint32_t earlier = min(before >> 16, pivot.need);
+    uint32_t quota = pivot.need - earlier;
+    uint32_t dst = (before & 65535u) + earlier;
+    for (uint32_t j = 4 * t; j < 4 * t + 4 && j * 32 < n; ++j) {
+        uint32_t bits = gt[j], eq = hist[j];
+        while (eq && quota) {
+            bits |= eq & -eq;
+            eq &= eq - 1;
+            --quota;
+        }
+        while (bits) {
+            const int32_t cell = static_cast<int32_t>((32 * j + __ffs(bits) - 1) * 4);
+            if constexpr (CompactBlocks) out[dst] = cell;
+            else {
+#pragma unroll
+                for (int a = 0; a < 4; ++a) out[4 * dst + a] = cell + a;
+            }
+            ++dst;
+            bits &= bits - 1;
+        }
+    }
+}
+
 __global__ void qsa_radix_par_init_kernel(QsaRadixParRowState* __restrict__ states) {
     QsaRadixParRowState* st = states + blockIdx.x;
     const uint32_t tid = threadIdx.x;
@@ -2786,9 +2966,9 @@ bool qsa_indexer_score_fp8_prefill(const float* idx_qk_batch_dev,
     auto cs = static_cast<cudaStream_t>(stream);
     const bool qmma_sf = use_qsa_qmma_sf();
     if (batch >= 16u) {
-        const uint32_t n_groups = (batch + 15u) >> 4;
+        const uint32_t n_groups = (batch + 31u) >> 5;
         const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(batch)) >> 2;
-        const uint32_t target_splits = (n_groups >= 32u) ? 2u : ((n_groups >= 16u) ? 4u : 8u);
+        const uint32_t target_splits = (n_groups >= 32u) ? 4u : ((n_groups >= 16u) ? 8u : 16u);
         const uint32_t n_splits =
             std::max<uint32_t>(1u, std::min<uint32_t>(target_splits, (max_blocks + 63u) >> 6));
         return launch_indexer_score_fp8tc_prefill(
@@ -2897,10 +3077,20 @@ bool qsa_indexer_topk_prefill(const float* block_scores_batch_dev,
                                              /*force_parallel=*/true, par_radix_scratch_dev, stream, err);
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    if (use_qsa_prefill_v2() && max_blocks <= kRadix12MaxBlocks) {
-        return launch_indexer_radix12_prefill(
-            compact_blocks, block_scores_batch_dev, scores_stride, out_batch_dev,
-            base_pos, batch, budget, cs, err);
+    if (use_qsa_prefill_v2()) {
+        if (max_blocks <= kRadix12MaxBlocks) {
+            return launch_indexer_radix12_prefill(
+                compact_blocks, block_scores_batch_dev, scores_stride, out_batch_dev,
+                base_pos, batch, budget, cs, err);
+        }
+        if (compact_blocks) {
+            qsa_indexer_radix12_wide_prefill_kernel<true><<<batch, 256u, 0, cs>>>(
+                block_scores_batch_dev, scores_stride, out_batch_dev, base_pos, budget);
+        } else {
+            qsa_indexer_radix12_wide_prefill_kernel<false><<<batch, 256u, 0, cs>>>(
+                block_scores_batch_dev, scores_stride, out_batch_dev, base_pos, budget);
+        }
+        return check_launch("qsa_indexer_radix12_wide_prefill", err);
     }
     if (compact_blocks) {
         qsa_indexer_radix_compact_blocks_kernel<<<batch, 256u, 0, cs>>>(

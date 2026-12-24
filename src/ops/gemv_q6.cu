@@ -1,7 +1,7 @@
 // Module: Dense, GDN, QSA, and Hyper-Connection Q6_32 GEMV kernels and launchers.
 // Siblings: gemv_q6_lmhead.cu (bitplane registry + lm_head); shared header: gemv_q6_internal.cuh.
-// Entry points: gemv_q6, gemv_q6_batch, gemv_q6_{gdn,qsa}_inputs_fused, gemv_q6_gather_batch,
-//   hc_read_fused_q6_fp8_batch, q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}.
+// Entry points: gemv_q6, gemv_q6_batch (B=1 large-Blackwell PDL-v2 row/warp kernels), gemv_q6_{gdn,qsa}_inputs_fused,
+//   gemv_q6_gather_batch, hc_read_fused_q6_fp8_batch (B=1 hc.up mix kernel), q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}.
 // Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
 
 #include "gemv_q6_internal.cuh"
@@ -1217,6 +1217,110 @@ hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
 }
 
 
+// Large-Blackwell B=1 hc.up + silu(x/4) + pre_gated_mix (replaces the 128-CTA m16n8k16 tile kernel, which
+// wastes 7 of 8 MMA N columns at batch 1). 256 CTAs x 8 hidden dims; warp w = HC stream w, lane = (dim, k-quarter).
+// Same math as hc_up_silu_mix_fp8_tc_kernel at batch 1: Split-K partial reduce in the same order, SiLU rounded to
+// FP16, exact FP8 x FP16 products accumulated in FP32, identical sigmoid / 0.25-mix epilogue and FP16 emission.
+// Only the K summation order of the 256-term dot product differs (FP32 FMA tree instead of MMA).
+template <uint32_t SplitK>
+__global__ void __launch_bounds__(128)
+hc_up_mix_fp8_b1_kernel(const uint8_t* __restrict__ up_data,
+                        const float* __restrict__ up_scales,
+                        const float* __restrict__ partial,
+                        const float* __restrict__ xn,
+                        float* __restrict__ mixed,
+                        uint16_t* __restrict__ mixed_f16) {
+    static_assert(SplitK == 4u || SplitK == 8u);
+    constexpr uint32_t kLo = 256u;
+    constexpr uint32_t kHidden = 2048u;
+    constexpr uint32_t kDimsPerCta = 8u;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;  // HC stream
+    const uint32_t lane = tid & 31u;
+    const uint32_t dl = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t d = blockIdx.x * kDimsPerCta + dl;
+    const uint32_t r = warp * kHidden + d;
+
+    // Constant weights + row scale before pdl_wait(): 4 x 16 B per lane (byte k = c*16 + i*64 + b).
+    const uint8_t* wr = up_data + static_cast<size_t>(r) * kLo + c * 16u;
+    uint4 wv[4];
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) wv[i] = *reinterpret_cast<const uint4*>(wr + i * 64u);
+    const float sc = up_scales[r];
+
+    ::extensa::pdl_wait();
+    const float* partial_coh = pdl_coherent(partial);
+    const float* xn_coh = pdl_coherent(xn);
+
+    __shared__ float s_lo[kLo];
+    if (tid < (kLo >> 2)) {
+        const uint32_t k4 = tid << 2;
+        const auto load = [&](uint32_t sk) {
+            const uint32_t off = sk * kLo + k4;
+            if constexpr (SplitK == 8u) {
+                const uint64_t bits = ld_coherent_u64(reinterpret_cast<const uint64_t*>(partial_coh) + off / 4u);
+                const auto* h = reinterpret_cast<const __half*>(&bits);
+                return make_float4(__half2float(h[0]), __half2float(h[1]), __half2float(h[2]), __half2float(h[3]));
+            } else {
+                return ld_coherent_f4(partial_coh + off);
+            }
+        };
+        const auto add = [](float4 a, float4 v) { return make_float4(a.x + v.x, a.y + v.y, a.z + v.z, a.w + v.w); };
+        float4 sum;
+        if constexpr (SplitK == 8u) {
+            sum = add(add(add(load(0), load(1)), add(load(2), load(3))),
+                      add(add(load(4), load(5)), add(load(6), load(7))));
+        } else {
+            sum = add(add(add(load(0), load(1)), load(2)), load(3));
+        }
+        auto silu_h = [](float s) -> float {
+            const float v = s * 0.25f;
+            const float y = v / (1.0f + __expf(-v));
+            return __half2float(__float2half_rn(fminf(fmaxf(y, -65504.0f), 65504.0f)));
+        };
+        s_lo[k4 + 0u] = silu_h(sum.x);
+        s_lo[k4 + 1u] = silu_h(sum.y);
+        s_lo[k4 + 2u] = silu_h(sum.z);
+        s_lo[k4 + 3u] = silu_h(sum.w);
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const uint32_t words[4] = {wv[i].x, wv[i].y, wv[i].z, wv[i].w};
+        const float* sx = s_lo + c * 16u + i * 64u;
+#pragma unroll
+        for (uint32_t wi = 0; wi < 4u; ++wi) {
+            const uint32_t h01 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(words[wi] & 0xFFFFu));
+            const uint32_t h23 = fp8x2_to_f16x2_u32(static_cast<uint16_t>(words[wi] >> 16));
+            const float2 w01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
+            const float2 w23 = __half22float2(*reinterpret_cast<const __half2*>(&h23));
+            acc = fmaf(w01.x, sx[wi * 4u + 0u], acc);
+            acc = fmaf(w01.y, sx[wi * 4u + 1u], acc);
+            acc = fmaf(w23.x, sx[wi * 4u + 2u], acc);
+            acc = fmaf(w23.y, sx[wi * 4u + 3u], acc);
+        }
+    }
+    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+    ::extensa::pdl_trigger();
+
+    __shared__ float s_mix[4][kDimsPerCta];
+    if (c == 0u) {
+        const float x0 = ld_coherent_f32(&xn_coh[static_cast<size_t>(warp) * kHidden + d]);
+        s_mix[warp][dl] = x0 * (1.0f / (1.0f + __expf(-(acc * sc))));
+    }
+    __syncthreads();
+    if (tid < kDimsPerCta) {
+        const uint32_t dd = blockIdx.x * kDimsPerCta + tid;
+        const float m = 0.25f * (s_mix[0][tid] + s_mix[1][tid] + s_mix[2][tid] + s_mix[3][tid]);
+        mixed[dd] = m;
+        if (mixed_f16 != nullptr) mixed_f16[dd] = f32_to_f16_clamped(m);
+    }
+}
+
 std::atomic<int> g_q6_fuse_inputs_override{-1};
 std::atomic<int> g_pdl_v2_override{-1};
 
@@ -1644,6 +1748,13 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         if (!detail::launch_hc_up_silu_mix_4sk_q6_256(up, partial_dev, xn_dev, mixed_dev, batch, cs, err)) return false;
         if (mixed_f16_dev != nullptr) launch_f32_to_f16_vec(mixed_dev, mixed_f16_dev, batch * 2048u, cs);
         return true;
+    }
+    // Large Blackwell B=1: 256 CTAs x 8 hidden dims, FP32 FMA dot (no 7/8-idle MMA N columns).
+    if (batch == 1u && large_bw && use_pdl_v2) {
+        const auto kernel = split8 ? hc_up_mix_fp8_b1_kernel<8u> : hc_up_mix_fp8_b1_kernel<4u>;
+        return ::extensa::pdl_launch("hc_up_mix_fp8_b1", err, kernel, dim3(256u), dim3(128u), 0, cs,
+                                     up.data, up.row_scales, static_cast<const float*>(partial_dev),
+                                     static_cast<const float*>(xn_dev), mixed_dev, mixed_f16_dev);
     }
     // Large Blackwell: one full 16-dim tile per CTA (128 CTAs over 170 SMs); otherwise 2 x 16-dim tiles (64 CTAs).
     const uint32_t grid_up = large_bw ? 128u : 64u;

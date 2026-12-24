@@ -347,6 +347,10 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     EXTENSA_ASSERT(cbs.record_pre_qsa && cbs.record_qsa_body && cbs.record_post_qsa);
     // Legacy dense-only keys never contain the sparse QSA body; callers must route their sparse rounds eager.
     EXTENSA_ASSERT(!(key.dense_only && is_sparse_now));
+    // The B=1 lm_head tail is part of the bucket key, so a cached graph always matches its tail callback.
+    const bool with_tail = (layer_end == kNumLayers && key.b1_lmhead_mode != 0u);
+    EXTENSA_ASSERT(key.b1_lmhead_mode <= 2u && (key.b1_lmhead_mode == 0u || !key.verify_mode));
+    EXTENSA_ASSERT(!with_tail || static_cast<bool>(cbs.record_tail));
 
     GraphBucket* bucket = find_or_create_bucket(key, stream, err);
     if (bucket == nullptr) return false;
@@ -405,6 +409,10 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
                     return false;
                 }
             }
+            if (with_tail && !cap(graph, [&](std::string& e) { return cbs.record_tail(e); })) {
+                cleanup();
+                return false;
+            }
             const bool iok = cuda_graph_instantiate(graph, target_exec, err);
             cleanup();
             if (!iok) return false;
@@ -417,6 +425,7 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
                 if (ok && qsa) ok = cbs.record_qsa_body(l, is_sparse_now, err);
                 if (ok) ok = cbs.record_post_qsa(l, err);
             }
+            if (ok && with_tail) ok = cbs.record_tail(err);
             std::string ee;
             void* exec = nullptr;
             const bool eok = cuda_stream_end_capture_instantiate(stream, exec, ee);

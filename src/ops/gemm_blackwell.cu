@@ -925,7 +925,7 @@ wgemm_nvfp4_1term_down_accum_kernel(const uint8_t* const* __restrict__ unique_sl
 }
 
 // -----------------------------------------------------------------------------
-// 3. Full-Rate QMMA.SF Dense Prefill GEMM (BM=128, BN=128, BK=64, 2-stage)
+// 3. Full-Rate QMMA.SF Dense Prefill GEMM (BM=128, BN=128, BK=64, 3-stage)
 //    Y[batch, rows] = alpha * (X_fp8[batch, cols] @ W_fp8[rows, cols]^T) * w_sc[rows] * x_sc[batch]
 // -----------------------------------------------------------------------------
 template <bool OutBf16>
@@ -943,24 +943,32 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
     constexpr int kBM = 128;
     constexpr int kBN = 128;
     constexpr int kBK = 64;
-    constexpr int kStages = 2;
+    constexpr int kStages = 3;
 
-    const uint32_t m0 = blockIdx.y * static_cast<uint32_t>(kBM);
-    const uint32_t n0 = blockIdx.x * static_cast<uint32_t>(kBN);
+    // Traverse groups of eight M tiles for each N tile, including the final short group.
+    const uint64_t linear = static_cast<uint64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
+    const uint64_t group_size = static_cast<uint64_t>(8) * gridDim.x;
+    const uint32_t group_m = static_cast<uint32_t>(linear / group_size) * 8u;
+    const uint32_t group_rows = min(8u, gridDim.y - group_m);
+    const uint64_t in_group = linear % group_size;
+    const uint32_t m0 = (group_m + static_cast<uint32_t>(in_group % group_rows)) * static_cast<uint32_t>(kBM);
+    const uint32_t n0 = static_cast<uint32_t>(in_group / group_rows) * static_cast<uint32_t>(kBN);
     if (m0 >= batch || n0 >= rows) return;
     const uint32_t mc_lim = (batch - m0 < static_cast<uint32_t>(kBM)) ? (batch - m0) : static_cast<uint32_t>(kBM);
     const uint32_t nc_lim = (rows - n0 < static_cast<uint32_t>(kBN)) ? (rows - n0) : static_cast<uint32_t>(kBN);
 
     struct PipeSmem {
-        alignas(128) uint8_t a[kStages][kBM * kBK];  // 16384 B
-        alignas(128) uint8_t b[kStages][kBN * kBK];  // 16384 B -> 32768 B (32 KiB -> 2-3 CTAs/SM!)
+        alignas(128) uint8_t a[kStages][kBM * kBK];
+        alignas(128) uint8_t b[kStages][kBN * kBK];
     };
     __shared__ union {
         PipeSmem pipe;
-        float epi_tile[32][132];                     // 16896 B <= 32768 B!
+        struct {
+            float tile[32][132];
+            float xsc[kBM];
+            float wsc[kBN];
+        } epi;
     } smem;
-    __shared__ float s_xsc[kBM];
-    __shared__ float s_wsc[kBN];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -969,14 +977,6 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
     const int mc = lane & 3;
     const int wm = warp >> 2;  // 0..1 -> 64 M-rows/warp (4 x m16)
     const int wn = warp & 3;   // 0..3 -> 32 N-cols/warp (4 x n8)
-
-    if (tid < kBM) {
-        const float xs = (static_cast<uint32_t>(tid) < mc_lim) ? (x_scales ? __ldg(x_scales + m0 + tid) : 1.0f) : 0.0f;
-        s_xsc[tid] = xs * alpha;
-    } else {
-        const int ni = tid - kBM;
-        s_wsc[ni] = (static_cast<uint32_t>(ni) < nc_lim) ? (w_scales ? __ldg(w_scales + n0 + ni) : 1.0f) : 0.0f;
-    }
 
     const int lr = tid >> 2;  // 0..63
     const int lc = tid & 3;   // 0..3 (4 x 16B = 64B = BK!)
@@ -991,7 +991,6 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
     const uint32_t b_r1 = n0 + (bb1 ? static_cast<uint32_t>(lr1) : 0u);
     const uint32_t k_stride = opaque_u32(cols);
     const int ks_total = static_cast<int>(cols >> 6);
-    const uint64_t pol_first = l2::policy<l2::Evict::first>();
     const uint64_t pol_none = 0ull;
 
     auto stage_tile = [&](int stage, int ks) {
@@ -1000,13 +999,14 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
         const size_t koff = static_cast<size_t>(ks) * 64u + static_cast<size_t>(lc) * 16u;
         l2::cp_async16_z<l2::Evict::none>(as_p + w2_swz64(lr, lc), x_fp8 + static_cast<size_t>(a_r0) * k_stride + koff, ab0, pol_none);
         l2::cp_async16_z<l2::Evict::none>(as_p + w2_swz64(lr1, lc), x_fp8 + static_cast<size_t>(a_r1) * k_stride + koff, ab1, pol_none);
-        l2::cp_async16_z<l2::Evict::first>(bs_p + w2_swz64(lr, lc), w_fp8 + static_cast<size_t>(b_r0) * k_stride + koff, bb0, pol_first);
-        l2::cp_async16_z<l2::Evict::first>(bs_p + w2_swz64(lr1, lc), w_fp8 + static_cast<size_t>(b_r1) * k_stride + koff, bb1, pol_first);
+        l2::cp_async16_z<l2::Evict::none>(bs_p + w2_swz64(lr, lc), w_fp8 + static_cast<size_t>(b_r0) * k_stride + koff, bb0, pol_none);
+        l2::cp_async16_z<l2::Evict::none>(bs_p + w2_swz64(lr1, lc), w_fp8 + static_cast<size_t>(b_r1) * k_stride + koff, bb1, pol_none);
         w2_cp_commit();
     };
 
     stage_tile(0, 0);
     if (ks_total > 1) stage_tile(1, 1);
+    if (ks_total > 2) stage_tile(2, 2);
 
     const unsigned unit_sc = opaque_u32(0x7f7f7f7fu);
     float acc[4][4][4] = {};
@@ -1016,8 +1016,9 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
 
 #pragma unroll 1
     for (int ks = 0; ks < ks_total; ++ks) {
-        const int stage = ks & 1;
-        if (ks + 1 < ks_total) w2_cp_wait<1>();
+        const int stage = ks % kStages;
+        if (ks + 2 < ks_total) w2_cp_wait<2>();
+        else if (ks + 1 < ks_total) w2_cp_wait<1>();
         else w2_cp_wait<0>();
         __syncthreads();
 
@@ -1053,7 +1054,16 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
         }
     }
 
-    // 4-slice coalesced epilogue (32 rows x 128 cols per slice fits inside 32 KiB PipeSmem!)
+    if (tid < kBM) {
+        const float xs = (static_cast<uint32_t>(tid) < mc_lim) ? (x_scales ? __ldg(x_scales + m0 + tid) : 1.0f) : 0.0f;
+        smem.epi.xsc[tid] = xs * alpha;
+    } else {
+        const int ni = tid - kBM;
+        smem.epi.wsc[ni] = (static_cast<uint32_t>(ni) < nc_lim) ? (w_scales ? __ldg(w_scales + n0 + ni) : 1.0f) : 0.0f;
+    }
+    __syncthreads();
+
+    // Four coalesced 32-row epilogue slices reuse the retired pipeline storage.
     const uint32_t out_r = static_cast<uint32_t>(tid) >> 5;   // 0..7
     const uint32_t out_v4 = static_cast<uint32_t>(tid) & 31u; // 0..31 (32 x float4 = 128 floats = exact kBN!)
 #pragma unroll
@@ -1071,12 +1081,12 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
                 for (int rhalf = 0; rhalf < 2; ++rhalf) {
                     const int loc_r = mti * 16 + mg + rhalf * 8;
                     if (static_cast<uint32_t>(loc_r) >= s_rows) continue;
-                    const float xs = s_xsc[s_off + loc_r];
+                    const float xs = smem.epi.xsc[s_off + loc_r];
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {
                         const int cl = wn_base + nt * 8 + mc * 2;
-                        smem.epi_tile[loc_r][cl] = acc[mt][nt][2 * rhalf] * xs * s_wsc[cl];
-                        smem.epi_tile[loc_r][cl + 1] = acc[mt][nt][2 * rhalf + 1] * xs * s_wsc[cl + 1];
+                        smem.epi.tile[loc_r][cl] = acc[mt][nt][2 * rhalf] * xs * smem.epi.wsc[cl];
+                        smem.epi.tile[loc_r][cl + 1] = acc[mt][nt][2 * rhalf + 1] * xs * smem.epi.wsc[cl + 1];
                     }
                 }
             }
@@ -1084,9 +1094,9 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
         __syncthreads();
 
         const uint32_t c_idx = out_v4 * 4u;
-        if (c_idx + 3u < nc_lim) {
+        if ((rows & 3u) == 0u && c_idx + 3u < nc_lim) {
             for (uint32_t lr_o = out_r; lr_o < s_rows; lr_o += 8u) {
-                const float4 v = *reinterpret_cast<const float4*>(&smem.epi_tile[lr_o][c_idx]);
+                const float4 v = *reinterpret_cast<const float4*>(&smem.epi.tile[lr_o][c_idx]);
                 const size_t goff = static_cast<size_t>(m0 + static_cast<uint32_t>(s_off) + lr_o) * rows + n0 + c_idx;
                 if constexpr (OutBf16) {
                     const __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
@@ -1101,7 +1111,7 @@ gemm_fp8_qmma_sf_dense_kernel(const uint8_t* __restrict__ w_fp8,
             for (uint32_t lr_o = out_r; lr_o < s_rows; lr_o += 8u) {
                 const size_t goff = static_cast<size_t>(m0 + static_cast<uint32_t>(s_off) + lr_o) * rows + n0 + c_idx;
                 for (uint32_t k = 0u; c_idx + k < nc_lim && k < 4u; ++k) {
-                    const float fv = smem.epi_tile[lr_o][c_idx + k];
+                    const float fv = smem.epi.tile[lr_o][c_idx + k];
                     if constexpr (OutBf16) {
                         const __nv_bfloat16 bv = __float2bfloat16(fv);
                         static_cast<uint16_t*>(y_out)[goff + k] = *reinterpret_cast<const uint16_t*>(&bv);

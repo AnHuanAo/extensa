@@ -112,10 +112,8 @@ __global__ void qsa_indexer_update_tail_prefill_kernel(const float* __restrict__
     }
 }
 
-// Phase 8A: 16-query x 64-block FP8-TC Batched Prefill QSA Indexer Scorer (q4x/qfnx pattern).
-// Shares each decoded 64-block FP8 K_idx tile across 16 queries x 4 heads = 64 rows (2x less K_idx traffic,
-// 4x MMAs/tile vs 8x32 kernel, 17.9 KiB SMEM -> up to 5 CTAs/SM, early-exits dense groups!).
-// Grid: (n_splits, (batch + 15) / 16), Block: 256 (8 warps = 2 M-groups x 4 N-warps).
+// 32 queries x 64 blocks. Four M-groups reuse the same K tile; two N-warps
+// each iterate four N=8 fragments, keeping the register-resident Q tile unchanged.
 template <bool UseQmmaSf = true>
 __global__ void __launch_bounds__(256, 2)
 qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
@@ -134,20 +132,20 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
                                        QsaKvView kv,
                                        int32_t rope_delta,
                                        const int32_t* __restrict__ mrope_pos_3d_all) {
-    struct IdxFp8Tc16x64Smem {
-        alignas(16) uint8_t s_q[16][4][128];  //  8,192 B
-        alignas(16) float s_qsc[16][4];       //    256 B
+    struct IdxFp8Tc32x64Smem {
+        alignas(16) uint8_t s_q[32][4][128];  // 16,384 B
+        alignas(16) float s_qsc[32][4];       //    512 B
         alignas(16) uint8_t s_k[64][144];     //  9,216 B (36 words/row -> 0 bank conflicts on LDS.32!)
         alignas(16) float s_ksc[64];          //    256 B
     };
-    static_assert(sizeof(IdxFp8Tc16x64Smem) <= 18432u, "IdxFp8Tc16x64Smem must fit <= 18 KiB");
-    __shared__ IdxFp8Tc16x64Smem sm;
+    static_assert(sizeof(IdxFp8Tc32x64Smem) <= 26u * 1024u);
+    __shared__ IdxFp8Tc32x64Smem sm;
 
-    const uint32_t y_off = blockIdx.y * 16u;
+    const uint32_t y_off = blockIdx.y * 32u;
     if (y_off >= batch || idx_heads == 0u || idx_heads > 4u || idx_dim != 128u) return;
-    const uint32_t local_batch = min(16u, batch - y_off);
+    const uint32_t local_batch = min(32u, batch - y_off);
     const int32_t max_seq_signed = orig_base_pos + static_cast<int32_t>(y_off + local_batch);
-    if (max_seq_signed <= budget) return;  // Entire 16-token group is dense -> zero work!
+    if (max_seq_signed <= budget) return;
 
     const uint32_t max_blocks = static_cast<uint32_t>(max_seq_signed) >> 2;
     const uint32_t n_tiles = (max_blocks + 63u) >> 6;
@@ -164,7 +162,7 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
     const uint32_t half_rot = n_rot >> 1;
 
     // Only missing heads need zero fragments; active heads are written by Q prep.
-    for (uint32_t i = tid; i < 16u * (4u - idx_heads) * 32u; i += 256u) {
+    for (uint32_t i = tid; i < local_batch * (4u - idx_heads) * 32u; i += 256u) {
         const uint32_t word = i & 31u;
         const uint32_t row = i >> 5;
         const uint32_t step = row / (4u - idx_heads);
@@ -176,7 +174,7 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
     const float qln2 = q_ln[lane + 64u];
     const float qln3 = q_ln[lane + 96u];
 
-    // 1. 8-warp-parallel in-register RMSNorm + RoPE + FP8-E4M3 Q-prep for 16 tokens x 4 heads.
+    // 1. Warp-parallel RMSNorm + RoPE + FP8-E4M3 Q preparation.
     const uint32_t total_qh = local_batch * idx_heads;
     for (uint32_t q_idx = wid; q_idx < total_qh; q_idx += 8u) {
         const uint32_t step = q_idx / idx_heads;
@@ -248,9 +246,9 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
     }
     __syncthreads();
 
-    // 2. 8 warps = 2 M-groups (8 tokens = 2 M=16 tiles each) x 4 N-warps (16 K-blocks = 2 N=8 tiles each -> 64/tile).
-    const uint32_t m_grp = wid >> 2;
-    const uint32_t nw = wid & 3u;
+    // 2. Each M-group owns eight queries (two M=16 tiles).
+    const uint32_t m_grp = wid >> 1;
+    const uint32_t nw = wid & 1u;
     const uint32_t h_loc = grp & 3u;
 
     uint32_t bl_lo[2], bl_hi[2];
@@ -295,7 +293,7 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
     }
 #endif
 
-    // 3. Tile-strided loop over 64-block FP8 K_idx tiles (shared across all 16 queries x 4 heads!).
+    // 3. Tile-strided loop over shared 64-block FP8 K_idx tiles.
     for (uint32_t tile = blockIdx.x; tile < n_tiles; tile += gridDim.x) {
         const uint32_t gb = tile * 64u;
 #pragma unroll
@@ -317,10 +315,10 @@ qsa_indexer_score_fp8tc_prefill_kernel(const float* __restrict__ idx_qk_batch,
         }
         __syncthreads();
 
-#pragma unroll
-        for (uint32_t nt = 0u; nt < 2u; ++nt) {
-            const uint32_t kr = nw * 16u + nt * 8u + grp;
-            const uint32_t c0 = nw * 16u + nt * 8u + t4 * 2u;
+#pragma unroll 2
+        for (uint32_t nt = 0u; nt < 4u; ++nt) {
+            const uint32_t kr = nw * 32u + nt * 8u + grp;
+            const uint32_t c0 = nw * 32u + nt * 8u + t4 * 2u;
             const uint32_t c1 = c0 + 1u;
             const float ksc0 = sm.s_ksc[c0];
             const float ksc1 = sm.s_ksc[c1];

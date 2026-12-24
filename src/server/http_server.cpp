@@ -42,6 +42,35 @@ static_assert(sizeof(extensa::server::socket_t) == sizeof(SOCKET), "socket_t mus
 #endif
 
 namespace extensa::server {
+
+// Fused non-speculative decode step: forward `token` + sample the next token in one engine call (Qwen4:
+// forward_token_and_sample, which keeps greedy lm_head argmax inside the B=1 CUDA graph). ServeEngine has no
+// slot for it, so main.cpp registers it per bound engine ctx; run_generation() falls back to
+// forward_token() + sample_next() for any other engine.
+using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
+                              const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,
+                              const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
+void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
+
+namespace {
+
+std::mutex g_decode_step_mu;
+const void* g_decode_step_ctx = nullptr;
+DecodeStepFn g_decode_step_fn = nullptr;
+
+DecodeStepFn decode_step_hook_for(const void* ctx) {
+    std::lock_guard<std::mutex> lk(g_decode_step_mu);
+    return (ctx != nullptr && ctx == g_decode_step_ctx) ? g_decode_step_fn : nullptr;
+}
+
+}  // namespace
+
+void set_decode_step_hook(const void* ctx, DecodeStepFn fn) {
+    std::lock_guard<std::mutex> lk(g_decode_step_mu);
+    g_decode_step_ctx = (fn != nullptr) ? ctx : nullptr;
+    g_decode_step_fn = (ctx != nullptr) ? fn : nullptr;
+}
+
 namespace {
 
 std::atomic<bool> g_stop{false};
@@ -1488,6 +1517,7 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Eos;
         } else if (emit_generated_tok(cur_tok)) {
             std::vector<int32_t> step_toks;
+            const DecodeStepFn decode_step = decode_step_hook_for(engine.ctx);
             while (generated.size() < max_tokens && res.client_alive) {
                 if (std::chrono::steady_clock::now() >= metrics.next_update) metrics.publish();
                 if (cancel_check.is_cancelled()) {
@@ -1519,6 +1549,17 @@ void run_generation(socket_t fd,
                         if (generated.size() >= max_tokens) break;
                     }
                     if (stop_now) break;
+                } else if (decode_step != nullptr) {
+                    if (!decode_step(engine.ctx, cur_tok, params.sampling, generated, cur_tok, res.err,
+                                     params.grammar_runner.get(), params.tool_choice_runner.get())) {
+                        res.stop_reason = StopReasonKind::Error;
+                        break;
+                    }
+                    if (cur_tok == eos_id || cur_tok == eot_id) {
+                        res.stop_reason = StopReasonKind::Eos;
+                        break;
+                    }
+                    if (!emit_generated_tok(cur_tok)) break;
                 } else {
                     if (!engine.forward_token(cur_tok, /*compute_logits=*/true, res.err)) {
                         res.stop_reason = StopReasonKind::Error;

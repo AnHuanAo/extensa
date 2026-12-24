@@ -693,21 +693,22 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
         kv.idx_fp8 = true;
         kv.q4_kv = true;
 
-        // Compare the 16-query split grid with the independent 8-query scorer.
-        // Leave the final query group and the final K tile partially filled.
-        constexpr uint32_t rows = 33u, pitch = 8224u;
+        // Compare complete and partial 32-query tiles against the independent 8-query scorer.
+        constexpr uint32_t max_rows = 64u, pitch = 8224u;
         constexpr int32_t base = 32769;
-        float *queries = nullptr, *scores16 = nullptr, *scores8 = nullptr;
-        constexpr size_t bytes = rows * pitch * sizeof(float);
-        EXTENSA_ASSERT(cudaMalloc(&queries, rows * kIdxStride * sizeof(float)) == cudaSuccess);
-        EXTENSA_ASSERT(cudaMalloc(&scores16, bytes) == cudaSuccess);
+        float *queries = nullptr, *scores32 = nullptr, *scores8 = nullptr;
+        constexpr size_t bytes = max_rows * pitch * sizeof(float);
+        EXTENSA_ASSERT(cudaMalloc(&queries, max_rows * kIdxStride * sizeof(float)) == cudaSuccess);
+        EXTENSA_ASSERT(cudaMalloc(&scores32, bytes) == cudaSuccess);
         EXTENSA_ASSERT(cudaMalloc(&scores8, bytes) == cudaSuccess);
-        h_qk.resize(rows * kIdxStride);
+        h_qk.resize(max_rows * kIdxStride);
         for (auto& x : h_qk) x = rng.uniform(-1.5f, 1.5f);
         EXTENSA_ASSERT(cudaMemcpy(queries, h_qk.data(), h_qk.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
-        for (uint32_t heads : {3u, 4u}) {
+        for (uint32_t rows : {33u, 37u, max_rows}) for (uint32_t heads : {3u, 4u}) {
+            EXTENSA_ASSERT(cudaMemsetAsync(scores32, 0xff, bytes, stream) == cudaSuccess);
+            EXTENSA_ASSERT(cudaMemsetAsync(scores8, 0xff, bytes, stream) == cudaSuccess);
             EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(
-                queries, kIdxStride, d_q_ln, scores16, pitch, base, rows, kBudget,
+                queries, kIdxStride, d_q_ln, scores32, pitch, base, rows, kBudget,
                 heads, kIdxDim, 64u, 1e-6f, 1e7, stream, err, kv, 0, nullptr), err.c_str());
             for (uint32_t off = 0; off < rows; off += kBatch) {
                 EXTENSA_ASSERT_MSG(K::qsa_indexer_score_fp8_prefill(
@@ -716,16 +717,17 @@ static void test_w1_gvr_topk_and_52cta_indexer(cudaStream_t stream) {
                     heads, kIdxDim, 64u, 1e-6f, 1e7, stream, err, kv, 0, nullptr), err.c_str());
             }
             EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
-            std::vector<float> a(rows * pitch), b(rows * pitch);
-            EXTENSA_ASSERT(cudaMemcpy(a.data(), scores16, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            std::vector<float> a(max_rows * pitch), b(max_rows * pitch);
+            EXTENSA_ASSERT(cudaMemcpy(a.data(), scores32, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
             EXTENSA_ASSERT(cudaMemcpy(b.data(), scores8, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            EXTENSA_ASSERT(std::memcmp(a.data(), b.data(), bytes) == 0);
             for (uint32_t r = 0; r < rows; ++r) {
                 const uint32_t valid = (base + r + 1u) / 4u;
-                EXTENSA_ASSERT(std::memcmp(a.data() + r * pitch, b.data() + r * pitch, valid * sizeof(float)) == 0);
+                EXTENSA_ASSERT(std::isfinite(a[r * pitch + valid - 1]));
             }
         }
         (void) cudaFree(queries);
-        (void) cudaFree(scores16);
+        (void) cudaFree(scores32);
         (void) cudaFree(scores8);
 
         for (int32_t ctx_pos : {65528, 134000}) {
@@ -789,6 +791,73 @@ static T* upload_prefill(extensa::VramArena& arena, const std::vector<T>& data) 
     auto* dst = static_cast<T*>(arena.alloc(bytes));
     EXTENSA_ASSERT(cudaMemcpy(dst, data.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess);
     return dst;
+}
+
+static void test_wide_prefill_topk(cudaStream_t stream) {
+    constexpr uint32_t rows = 8, pitch = 32769;
+    std::string err;
+    extensa::VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(4ull << 20, err), err.c_str());
+    Rng rng(0x4a13b8ull);
+    std::vector<float> scores(rows * pitch);
+    for (uint32_t i = 0; i < pitch; ++i) {
+        scores[i] = -std::log(std::max(1e-7f, rng.uniform(0, 1)));
+        scores[pitch + i] = -3.25f;
+        scores[2 * pitch + i] = i < 5000 ? 1.0f + (rng.next_u32() & 0xfffffu) * 0x1p-23f : -1.0f;
+        scores[3 * pitch + i] = i < 1024 ? 1.0f + (i % 7) * 0x1p-23f : 0.0f;
+        scores[4 * pitch + i] = i % 3 == 0 ? -0.0f : (i % 3 == 1 ? 0.0f : -1.0f);
+        scores[5 * pitch + i] = i < 257 ? -std::numeric_limits<float>::infinity()
+                                        : std::numeric_limits<float>::quiet_NaN();
+        // Row 6: tail 3, budget 2048 -> k=511. Take the entire scattered high bin.
+        scores[6 * pitch + i] = i < 511 * 5 && i % 5 == 0 ? 8.0f : 2.0f;
+        scores[7 * pitch + i] = rng.uniform(-5, 5);
+    }
+    auto* ds = upload_prefill(arena, scores);
+    auto* out = static_cast<int32_t*>(arena.alloc(rows * 16384 * sizeof(int32_t)));
+    for (uint32_t len : {12292u, 16384u, 32768u, 98304u, 131072u}) {
+        const uint32_t base = len - rows;
+        for (uint32_t budget : {2048u, 2051u, 16380u}) {
+            for (bool compact : {false, true}) {
+                const uint32_t stride = compact ? budget / 4 : budget;
+                std::vector<int32_t> expected(rows * stride, -1), got(expected.size());
+                const size_t bytes = got.size() * sizeof(int32_t);
+                EXTENSA_ASSERT(cudaMemsetAsync(out, 0xff, bytes, stream) == cudaSuccess);
+                EXTENSA_ASSERT_MSG(K::qsa_indexer_topk_prefill(ds, pitch, out, base, rows, budget,
+                                                               compact, stream, err, nullptr), err.c_str());
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t seq = base + r + 1;
+                    if (seq <= budget) continue;
+                    const uint32_t tail = seq % 4, k = (budget - tail) / 4;
+                    std::vector<uint32_t> ids(seq / 4);
+                    for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i;
+                    const float* s = scores.data() + r * pitch;
+                    std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [&](uint32_t a, uint32_t b) {
+                        if (std::isnan(s[a]) != std::isnan(s[b])) return !std::isnan(s[a]);
+                        return s[a] > s[b] || (!(s[a] < s[b]) && a < b);
+                    });
+                    std::sort(ids.begin(), ids.begin() + k);
+                    uint32_t dst = r * stride;
+                    for (uint32_t j = 0; j < k; ++j)
+                        for (uint32_t a = 0; a < (compact ? 1u : 4u); ++a)
+                            expected[dst++] = static_cast<int32_t>(4 * ids[j] + a);
+                    if (!compact)
+                        for (uint32_t a = seq - tail; a < seq; ++a) expected[dst++] = static_cast<int32_t>(a);
+                }
+                EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+                EXTENSA_ASSERT(cudaMemcpy(got.data(), out, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+                EXTENSA_ASSERT(got == expected);
+            }
+        }
+    }
+    // Exactly 32768 blocks, no tail, and budget below one block: leave both cells untouched.
+    int32_t cells[2] = {17, 23};
+    EXTENSA_ASSERT(cudaMemcpy(out, cells, sizeof(cells), cudaMemcpyHostToDevice) == cudaSuccess);
+    EXTENSA_ASSERT_MSG(K::qsa_indexer_topk_prefill(ds, pitch, out, 131071, 1, 2, false,
+                                                   stream, err, nullptr), err.c_str());
+    EXTENSA_ASSERT(cudaStreamSynchronize(stream) == cudaSuccess);
+    EXTENSA_ASSERT(cudaMemcpy(cells, out, sizeof(cells), cudaMemcpyDeviceToHost) == cudaSuccess);
+    EXTENSA_ASSERT(cells[0] == 17 && cells[1] == 23);
+    std::printf("[PASS] wide prefill top-k vs CPU (block bases and cells)\n");
 }
 
 static void test_i8_compact_prefill(cudaStream_t stream) {
@@ -950,6 +1019,7 @@ static void run_w1_qsa_gdn_suite() {
     test_w1_dense_2tok_and_orescale(stream);
     test_w1_gdn_norm_v2(stream);
     test_w1_gvr_topk_and_52cta_indexer(stream);
+    test_wide_prefill_topk(stream);
     test_i8_compact_prefill(stream);
     test_gdn_scan_tiles<true>(stream);
     test_gdn_scan_tiles<false>(stream);

@@ -538,6 +538,19 @@ public:
                      const server::JsonGrammarRunner* grammar = nullptr,
                      server::ToolChoiceRunner* tool_choice = nullptr);
 
+    // forward_token(token_id, true) + sample_next(...) in one call (non-speculative B=1 decode loops).
+    // Plain greedy requests (T <= 0, repetition_penalty == 1, no active grammar / constraining tool_choice) on the
+    // all_vram B=1 graph run final_hc_mixer + a fused (screened) lm_head argmax inside the flat 40-layer graph and
+    // copy back only the 4-byte token id; d_logits_ is then scratch, NOT logits. Everything else is exactly
+    // forward_token() + sample_next(). Callers that read d_logits_ (dump-logits) must use forward_token().
+    bool forward_token_and_sample(int32_t token_id,
+                                  const SamplingParams& params,
+                                  const std::vector<int32_t>& recent_tokens,
+                                  int32_t& out_token,
+                                  std::string& err,
+                                  const server::JsonGrammarRunner* grammar = nullptr,
+                                  server::ToolChoiceRunner* tool_choice = nullptr);
+
     // Run one lossless DFlash2 draft + target verify + fast GPU rollback + commit round.
     // `anchor_tok` is the already-sampled token sitting at `pos_` (not yet forwarded through target).
     // Appends 1..min(block_size, max_new_tokens) newly emitted tokens to `out_tokens` (stopping at EOS/EOT).
@@ -999,6 +1012,9 @@ private:
     uint8_t* d_miss_staging_{nullptr};  // fallback if cache_slots < 8
 
     float* d_logits_{nullptr};
+    // Bytes actually reserved for d_logits_ (>= rows * kVocabSize * 4). Large-Blackwell all_vram no-drafter builds
+    // widen the 1-row buffer to the B=1 screened lm_head scratch; every other configuration keeps the exact size.
+    size_t logits_alloc_bytes_{0};
     int32_t* d_argmax_id_{nullptr};
 
     // DFlash2 + Stage 6A SAM verify rollback buffers (Stage 4 R4 immutable GDN state/conv/PLE -> V=16 fits cleanly!)

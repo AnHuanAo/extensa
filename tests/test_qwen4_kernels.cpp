@@ -3,6 +3,7 @@
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_prefill_moe.hpp"
+#include "test_w2_prefill.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
@@ -3351,6 +3352,245 @@ void test_top3_vk_igpu_nvfp4_parity() {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 static void test_phase14a_dense_nvfp4_kernels();
 
+static void test_all_vram_prefill_routing() {
+    using namespace extensa;
+    using namespace extensa::ops;
+    using namespace extensa::tests::w2_detail;
+    constexpr uint32_t E = 256, B = 129, K = 8, P = B * K, H = 128, I = 128;
+    std::string err;
+    void* stream = nullptr;
+    EXTENSA_ASSERT(cuda_stream_create(stream, err));
+    VramArena arena;
+    EXTENSA_ASSERT(arena.init(16ull << 20, err));
+    uint64_t off = 0;
+    auto alloc = [&](uint64_t bytes) {
+        off = align_up(off, 256ull);
+        auto* p = arena.base() + off;
+        off += bytes;
+        EXTENSA_ASSERT(off <= arena.capacity());
+        return p;
+    };
+    auto* ids = reinterpret_cast<int32_t*>(alloc(P * sizeof(int32_t)));
+    auto* weights = reinterpret_cast<float*>(alloc(P * sizeof(float)));
+    auto* offsets = reinterpret_cast<uint32_t*>(alloc(E * sizeof(uint32_t)));
+    auto* counts = reinterpret_cast<uint32_t*>(alloc(E * sizeof(uint32_t)));
+    auto* tokens = reinterpret_cast<uint32_t*>(alloc(P * sizeof(uint32_t)));
+    auto* sorted_weights = reinterpret_cast<float*>(alloc(P * sizeof(float)));
+    auto* scratch = reinterpret_cast<uint32_t*>(alloc(((P + 255) / 256) * E * sizeof(uint32_t)));
+    auto* cpu_offsets = reinterpret_cast<uint32_t*>(alloc(E * sizeof(uint32_t)));
+    auto* cpu_counts = reinterpret_cast<uint32_t*>(alloc(E * sizeof(uint32_t)));
+    auto* cpu_tokens = reinterpret_cast<uint32_t*>(alloc(P * sizeof(uint32_t)));
+    auto* cpu_weights = reinterpret_cast<float*>(alloc(P * sizeof(float)));
+    auto* layer_hits = reinterpret_cast<float*>(alloc(E * sizeof(float)));
+
+    std::vector<int32_t> hi(P);
+    std::vector<float> hw(P);
+    std::vector<uint32_t> hc(E, 0), ho(E), ht(P);
+    std::vector<float> hs(P);
+    const int32_t active[] = {0, 3, 17, 127, 254, 255};
+    for (uint32_t p = 0; p < P; ++p) {
+        hi[p] = active[(p * 7 + p / 13) % 6];
+        hw[p] = static_cast<float>((p % 31) + 1) / 32.0f;
+        ++hc[hi[p]];
+    }
+    uint32_t sum = 0;
+    for (uint32_t e = 0; e < E; ++e) { ho[e] = sum; sum += hc[e]; }
+    auto cursor = ho;
+    for (uint32_t p = 0; p < P; ++p) {
+        const uint32_t dst = cursor[hi[p]]++;
+        ht[dst] = p / K;
+        hs[dst] = hw[p];
+    }
+    EXTENSA_ASSERT(cuda_copy_h2d_async(ids, hi.data(), P * sizeof(int32_t), stream, err));
+    EXTENSA_ASSERT(cuda_copy_h2d_async(weights, hw.data(), P * sizeof(float), stream, err));
+    EXTENSA_ASSERT(cuda_copy_h2d_async(cpu_offsets, ho.data(), E * sizeof(uint32_t), stream, err));
+    EXTENSA_ASSERT(cuda_copy_h2d_async(cpu_counts, hc.data(), E * sizeof(uint32_t), stream, err));
+    EXTENSA_ASSERT(cuda_copy_h2d_async(cpu_tokens, ht.data(), P * sizeof(uint32_t), stream, err));
+    EXTENSA_ASSERT(cuda_copy_h2d_async(cpu_weights, hs.data(), P * sizeof(float), stream, err));
+    std::vector<uint32_t> got_off(E), got_cnt(E), got_tok(P);
+    std::vector<float> got_weights(P);
+    // Split inside a token: routes are wave-local, token IDs and hits are not.
+    std::vector<float> hits(E, -1.0f);
+    EXTENSA_ASSERT(cuda_copy_h2d_async(layer_hits, hits.data(), E * sizeof(float), stream, err));
+    constexpr uint32_t split = 513;
+    for (uint32_t base : {0u, split}) {
+        const uint32_t end = base == 0 ? split : P;
+        const uint32_t size = end - base;
+        EXTENSA_ASSERT(moe_build_all_vram_prefill_routing(
+            ids + base, weights + base, size, K, offsets, counts, tokens, sorted_weights,
+            scratch, stream, err, base, nullptr, nullptr, 0, nullptr, layer_hits));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(got_off.data(), offsets, E * sizeof(uint32_t), stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(got_tok.data(), tokens, size * sizeof(uint32_t), stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(got_weights.data(), sorted_weights, size * sizeof(float), stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        for (uint32_t p = base; p < end; ++p) {
+            const uint32_t dst = got_off[hi[p]]++;
+            EXTENSA_ASSERT(dst < size && got_tok[dst] == p / K && got_weights[dst] == hw[p]);
+        }
+    }
+    EXTENSA_ASSERT(cuda_copy_d2h_async(hits.data(), layer_hits, E * sizeof(float), stream, err));
+    EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+    for (uint32_t e = 0; e < E; ++e) EXTENSA_ASSERT(hits[e] == static_cast<float>(hc[e]));
+
+    // Repeat to catch nondeterministic ordering and stale scratch contents.
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        EXTENSA_ASSERT(moe_build_all_vram_prefill_routing(ids, weights, P, K, offsets, counts,
+                                                         tokens, sorted_weights, scratch, stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(got_off.data(), offsets, E * sizeof(uint32_t), stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(got_cnt.data(), counts, E * sizeof(uint32_t), stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(got_tok.data(), tokens, P * sizeof(uint32_t), stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(got_weights.data(), sorted_weights, P * sizeof(float), stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        EXTENSA_ASSERT(got_off == ho && got_cnt == hc && got_tok == ht && got_weights == hs);
+    }
+
+    if (prefill_moe_opt_enabled()) {
+        const auto layout = W2ExpertLayout::make(H, I);
+        std::mt19937 rng(991);
+        std::vector<uint8_t> blob(6 * layout.slot_bytes);
+        auto* slots_blob = alloc(blob.size());
+        std::vector<const uint8_t*> ptrs(E, nullptr);
+        for (uint32_t i = 0; i < 6; ++i) {
+            fill_synth_nvfp4_slot(blob.data() + i * layout.slot_bytes, layout, rng);
+            ptrs[active[i]] = slots_blob + i * layout.slot_bytes;
+        }
+        auto* slots = reinterpret_cast<const uint8_t**>(alloc(E * sizeof(uint8_t*)));
+        auto* x = reinterpret_cast<float*>(alloc(B * H * sizeof(float)));
+        auto* y_cpu = reinterpret_cast<float*>(alloc(B * H * sizeof(float)));
+        auto* y_gpu = reinterpret_cast<float*>(alloc(B * H * sizeof(float)));
+        auto* xs = alloc(nvfp4_opt_act_scratch_bytes(B, H));
+        auto* is = alloc(nvfp4_opt_inter_scratch_bytes(P, I));
+        std::vector<float> hx(B * H);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = static_cast<float>(static_cast<int>(i % 41) - 20) / 32.0f;
+        EXTENSA_ASSERT(cuda_copy_h2d_async(slots_blob, blob.data(), blob.size(), stream, err));
+        EXTENSA_ASSERT(cuda_copy_h2d_async(slots, ptrs.data(), E * sizeof(uint8_t*), stream, err));
+        EXTENSA_ASSERT(cuda_copy_h2d_async(x, hx.data(), hx.size() * sizeof(float), stream, err));
+        auto run = [&](const uint32_t* o, const uint32_t* c, const uint32_t* t, const float* w, float* y) {
+            EXTENSA_ASSERT(nvfp4_experts_batch_grouped_opt(
+                slots, o, c, E, t, w, x, y, B, H, I,
+                layout.gate_data_off, layout.gate_scale_off, layout.up_data_off, layout.up_scale_off,
+                layout.down_data_off, layout.down_scale_off, layout.meta_off, stream, err,
+                true, 0.0f, 0.0f, xs, false, is, P));
+        };
+        run(cpu_offsets, cpu_counts, cpu_tokens, cpu_weights, y_cpu);
+        run(offsets, counts, tokens, sorted_weights, y_gpu);
+        std::vector<float> a(B * H), b(B * H);
+        EXTENSA_ASSERT(cuda_copy_d2h_async(a.data(), y_cpu, a.size() * sizeof(float), stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(b.data(), y_gpu, b.size() * sizeof(float), stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        for (size_t i = 0; i < a.size(); ++i)
+            EXTENSA_ASSERT(std::fabs(a[i] - b[i]) <= 1e-5f + 1e-4f * std::fabs(a[i]));
+    }
+    cuda_stream_destroy(stream);
+}
+
+static void test_w2_long_prefill_dense_bench() {
+    using namespace extensa;
+    using namespace extensa::ops;
+    using extensa::tests::w2_detail::bf16_to_f32_host;
+    if (!prefill_moe_opt_enabled()) {
+        std::printf("[w2-bench] long dense SKIP (requires sm_120a)\n");
+        return;
+    }
+    std::string err;
+    void* stream = nullptr;
+    EXTENSA_ASSERT(cuda_stream_create(stream, err));
+    BlasContext blas;
+    EXTENSA_ASSERT(blas.init(stream, err));
+    void *ev0 = nullptr, *ev1 = nullptr;
+    EXTENSA_ASSERT(cuda_event_create(ev0, err));
+    EXTENSA_ASSERT(cuda_event_create(ev1, err));
+    struct Shape { const char* name; uint32_t n, k; bool bf16; };
+    const Shape shapes[] = {
+        {"gdn_qkv", 8192, 2048, true}, {"gdn_z", 4096, 2048, true},
+        {"gdn_out", 2048, 4096, false}, {"qsa_q", 8192, 2048, true},
+        {"qsa_o", 2048, 4096, false}, {"shared_gate", 512, 2048, false},
+        {"shared_down", 2048, 512, false}, {"hc_up", 8192, 256, true}
+    };
+    auto run_case = [&](uint32_t m, const Shape& s, float alpha, bool benchmark) {
+        const size_t wn = static_cast<size_t>(s.n) * s.k, xn = static_cast<size_t>(m) * s.k;
+        const size_t yn = static_cast<size_t>(m) * s.n, ybytes = yn * (s.bf16 ? 2 : 4);
+        VramArena arena;
+        EXTENSA_ASSERT(arena.init(wn + xn + 2 * ybytes + (16ull << 20) + (1ull << 20), err));
+        uint64_t off = 0;
+        auto alloc = [&](uint64_t bytes) {
+            off = align_up(off, 256ull);
+            auto* p = arena.base() + off;
+            off += bytes;
+            EXTENSA_ASSERT(off <= arena.capacity());
+            return p;
+        };
+        auto* w = alloc(wn); auto* x = alloc(xn);
+        auto* ws = reinterpret_cast<float*>(alloc(s.n * sizeof(float)));
+        auto* xs = reinterpret_cast<float*>(alloc(m * sizeof(float)));
+        auto* ref = alloc(ybytes); auto* opt = alloc(ybytes);
+        auto* workspace = alloc(16ull << 20);
+        EXTENSA_ASSERT(blas.set_workspace(workspace, 16ull << 20, err));
+        std::vector<uint8_t> hw(wn), hx(xn);
+        for (size_t i = 0; i < wn; ++i) hw[i] = static_cast<uint8_t>(0x28 + (i * 13 + i / s.k) % 24) | ((i & 1) ? 0x80 : 0);
+        for (size_t i = 0; i < xn; ++i) hx[i] = static_cast<uint8_t>(0x28 + (i * 7 + i / s.k) % 24) | ((i & 2) ? 0x80 : 0);
+        std::vector<float> hws(s.n), hxs(m);
+        for (uint32_t i = 0; i < s.n; ++i) hws[i] = 0.01f + (i % 7) * 0.001f;
+        for (uint32_t i = 0; i < m; ++i) hxs[i] = 0.02f + (i % 11) * 0.001f;
+        EXTENSA_ASSERT(cuda_copy_h2d_async(w, hw.data(), wn, stream, err));
+        EXTENSA_ASSERT(cuda_copy_h2d_async(x, hx.data(), xn, stream, err));
+        EXTENSA_ASSERT(cuda_copy_h2d_async(ws, hws.data(), hws.size() * sizeof(float), stream, err));
+        EXTENSA_ASSERT(cuda_copy_h2d_async(xs, hxs.data(), hxs.size() * sizeof(float), stream, err));
+        auto baseline = [&] {
+            if (s.bf16) EXTENSA_ASSERT(blas.gemm_fp8_raw_to_bf16(w, ws, x, xs, reinterpret_cast<uint16_t*>(ref), m, s.n, s.k, alpha, stream, err));
+            else EXTENSA_ASSERT(blas.gemm_fp8_raw(w, ws, x, xs, reinterpret_cast<float*>(ref), m, s.n, s.k, alpha, stream, err));
+        };
+        auto qmma = [&] {
+            EXTENSA_ASSERT(gemm_fp8_qmma_sf_dense(w, ws, x, xs, opt, s.bf16, m, s.n, s.k, alpha, stream, err));
+        };
+        baseline(); qmma();
+        std::vector<uint8_t> a(ybytes), b(ybytes);
+        EXTENSA_ASSERT(cuda_copy_d2h_async(a.data(), ref, ybytes, stream, err));
+        EXTENSA_ASSERT(cuda_copy_d2h_async(b.data(), opt, ybytes, stream, err));
+        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+        double dot = 0, aa = 0, bb = 0, maxerr = 0, maxref = 0;
+        for (size_t i = 0; i < yn; ++i) {
+            float av, bv;
+            if (s.bf16) {
+                uint16_t ar, br;
+                std::memcpy(&ar, a.data() + i * 2, 2); std::memcpy(&br, b.data() + i * 2, 2);
+                av = bf16_to_f32_host(ar); bv = bf16_to_f32_host(br);
+            } else {
+                std::memcpy(&av, a.data() + i * 4, 4); std::memcpy(&bv, b.data() + i * 4, 4);
+            }
+            dot += static_cast<double>(av) * bv; aa += static_cast<double>(av) * av; bb += static_cast<double>(bv) * bv;
+            maxerr = std::max(maxerr, static_cast<double>(std::fabs(av - bv)));
+            maxref = std::max(maxref, static_cast<double>(std::fabs(av)));
+        }
+        const double cosine = dot / std::sqrt(aa * bb);
+        EXTENSA_ASSERT(cosine >= 0.9999);
+        EXTENSA_ASSERT(maxerr <= 1e-5 + (s.bf16 ? 0.02 : 0.002) * maxref);
+        auto time = [&](auto&& fn) {
+            fn();
+            EXTENSA_ASSERT(cuda_event_record(ev0, stream, err));
+            for (int i = 0; i < 3; ++i) fn();
+            EXTENSA_ASSERT(cuda_event_record(ev1, stream, err));
+            EXTENSA_ASSERT(cuda_event_sync(ev1, err));
+            return cuda_event_elapsed_ms(ev0, ev1) / 3.0;
+        };
+        if (benchmark) {
+            const double lt = time(baseline), sf = time(qmma);
+            std::printf("[w2-bench] %s M=%u N=%u K=%u %s: cublasLt=%.3fms QMMA.SF=%.3fms max_abs=%.3g cosine=%.7f\n",
+                        s.name, m, s.n, s.k, s.bf16 ? "BF16" : "F32", lt, sf, maxerr, cosine);
+        }
+        EXTENSA_ASSERT(blas.set_workspace(nullptr, 0, err));
+    };
+    for (bool bf16 : {false, true}) {
+        run_case(1152, {"short_swizzle", 512, 256, bf16}, BlasContext::kQ6Fp8Alpha, false);
+        run_case(300, {"unaligned_tail", 259, 256, bf16}, 1.0f, false);
+    }
+    for (uint32_t m : {2048u, 8192u})
+        for (const auto& s : shapes) run_case(m, s, 1.0f, true);
+    cuda_event_destroy(ev0);
+    cuda_event_destroy(ev1);
+    cuda_stream_destroy(stream);
+}
+
 void test_top3_branching_tree_verify() {
     using namespace extensa;
     namespace K = models::qwen4_moe::kernels;
@@ -3600,6 +3840,8 @@ void test_top3_branching_tree_verify() {
 
     std::printf("[PASS] top3_branching_tree_verify (PLE=0.00e+00, GDN_4CTA<1e-5, QSA_split2+compact=exact)\n");
     test_phase14a_dense_nvfp4_kernels();
+    test_all_vram_prefill_routing();
+    test_w2_long_prefill_dense_bench();
 }
 
 static void test_phase14a_dense_nvfp4_kernels() {

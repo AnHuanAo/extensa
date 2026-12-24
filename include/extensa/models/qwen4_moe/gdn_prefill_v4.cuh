@@ -8,7 +8,7 @@
 //      - Packs only lower-triangular T and P (align4: 4,352 B each, eliminating upper-tri zeros).
 //      - Total scratch for T=1024, h_v=32, h_k=16 is 4.81 MiB <= 5.00 MiB (fits existing
 //        engine_prefill d_wy_scratch_super buffer in ONE single launch with ZERO striping /
-//        ZERO state reload! For T > 1024, loops in 1024-token stripes capping scratch at 4.81 MiB).
+//        ZERO state reload! Large-L2 devices can use 2048-token stripes in the retired FP32 mix).
 //   2. Pass 1 (`gdn_wy_prep_v4_kernel`, Grid (chunks, h_k), Block 256, 46.3 KiB SMEM -> 2 CTAs/SM):
 //      - Fuses Q/K L2-norm + warp-parallel G/beta prefix sums for both value heads simultaneously.
 //      - Computes lower-tri QK and KK ONCE per key head via FP16 TC MMA (FP32 acc).
@@ -16,8 +16,7 @@
 //      - Solves 64x64 T = (I + L)^-1 via 4-warp parallel Block-2x2 Schur complement:
 //        warps 0..3 solve all four 32x32 diagonal blocks (gh=0/1 T00 & T11) concurrently in pure FP32,
 //        then all 8 warps compute off-diagonal T10 = -T11 @ (A10 @ T00) via FP16 TC MMA (FP32 acc)!
-//   3. Pass 2 (`gdn_wy_scan_v4_kernel`): 32-value tiles on smaller GPUs;
-//      16-value tiles on devices with at least 128 SMs.
+//   3. Pass 2 (`gdn_wy_scan_v4_kernel`): 32-value tiles on all devices.
 //      - EXACT 5 barriers per 64 tokens (HALF of Chunk-32 V3's 10 barriers/64 tokens!).
 //      - HALF of V3's S FP32->FP16 SMEM staging and state decays; S[4][4] = only 16 FP32 regs/thread!
 //      - 128-reg budget -> ZERO register spills; 100% coalesced LDG.64 for Q, K, and prefetched T, P!
@@ -32,12 +31,15 @@
 #include <atomic>
 #include <string>
 
+namespace extensa::models::qwen4_moe {
+bool has_large_prefill_l2();
+}
+
 namespace extensa::models::qwen4_moe::kernels::gdn_v4 {
 
 static constexpr uint32_t kChunk = 64u;
 static constexpr uint32_t kHeadDim = 128u;
-static constexpr uint32_t kMaxChunksPerStripe = 16u;  // 1024 tokens -> 4.81 MiB <= 5.00 MiB (single launch!)
-static constexpr uint32_t kMaxTokensPerStripe = kMaxChunksPerStripe * kChunk;
+static constexpr uint32_t kMaxTokensPerStripe = 2048u;
 static constexpr uint32_t kTri4Elems = 2176u;         // sum_{r=0..63} ((r + 4) & ~3)
 
 __device__ __host__ __forceinline__ int folded4_off(int r, int col) {
@@ -82,7 +84,8 @@ struct GdnWyV4ScratchLayout {
         if (batch == 0u || h_v == 0u) return L;
         const uint32_t hk_eff = (h_k > 0u) ? h_k : ((h_v >= 2u) ? (h_v >> 1) : 1u);
         const uint32_t total_chunks = (batch + kChunk - 1u) / kChunk;
-        L.max_chunks = (total_chunks < kMaxChunksPerStripe) ? total_chunks : kMaxChunksPerStripe;
+        const uint32_t stripe = batch > 1024u && has_large_prefill_l2() ? kMaxTokensPerStripe : 1024u;
+        L.max_chunks = std::min(total_chunks, stripe / kChunk);
         const uint64_t rec_bytes = static_cast<uint64_t>(h_v) * L.max_chunks * sizeof(GdnWyV4ChunkRec);
         const uint64_t qk_bytes = static_cast<uint64_t>(hk_eff) * L.max_chunks * sizeof(GdnWyV4QkNorm);
         L.off_recs = 0ull;
@@ -1373,7 +1376,7 @@ inline bool gdn_wy_use_v4() {
     return detail::device_sm() >= 120;
 }
 
-// Constant <= 4.81 MiB for any batch size (single launch for batch <= 1024).
+// One stripe of scratch, shared by successive launches.
 inline uint64_t gdn_wy_v4_scratch_bytes(uint32_t batch, uint32_t h_v, uint32_t h_k = 0u) {
     return GdnWyV4ScratchLayout::compute(batch, h_k, h_v).total_bytes;
 }
@@ -1430,8 +1433,9 @@ inline bool gdn_wy_v4_prefill_impl(void* state_dev,
     // Benchmark on RTX 5090 pp32K showed 32-value tiles (128 CTAs) beat 16-value tiles by 60-80 ms
     // due to 2x higher arithmetic intensity per state load.
     const bool narrow_scan = false;
-    for (uint32_t off = 0u; off < batch; off += kMaxTokensPerStripe) {
-        const uint32_t st_tok = std::min<uint32_t>(kMaxTokensPerStripe, batch - off);
+    const uint32_t stripe = L.max_chunks * kChunk;
+    for (uint32_t off = 0u; off < batch; off += stripe) {
+        const uint32_t st_tok = std::min<uint32_t>(stripe, batch - off);
         const uint32_t n_ch = (st_tok + kChunk - 1u) / kChunk;
         const bool is_last = (off + st_tok >= batch);
         detail::gdn_wy_prep_v4_kernel<kF16Qkv><<<dim3(n_ch, h_k), 256u, 0, cs>>>(

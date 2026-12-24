@@ -331,6 +331,7 @@ void Qwen4Engine::release() {
     d_cpu_moe_out_ = nullptr;
     d_miss_staging_ = nullptr;
     d_logits_ = nullptr;
+    logits_alloc_bytes_ = 0;
     d_argmax_id_ = nullptr;
     d_verify_idx_tail_snaps_.fill(nullptr);
     d_verify_gdn_conv_in_ = nullptr;
@@ -509,8 +510,19 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             if (free_b >= need_all) will_all_vram = true;
         }
     }
-    const uint64_t logits_bytes =
-        align_up(static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize * sizeof(float), 256);
+    // d_logits_ doubles as the screened greedy lm_head scratch. Drafter builds (8 rows, 7.58 MiB) always fit it;
+    // the 1-row no-drafter buffer (993 KB) is widened to the B=1 screen scratch (~1.5 MiB) ONLY on large-Blackwell
+    // all_vram GPUs, so hybrid / 8 GB plans (RTX 5060 Laptop) allocate exactly the same bytes as before.
+    const uint64_t base_logits_bytes =
+        static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize * sizeof(float);
+    const bool widen_logits_for_b1_screen = (ops::large_blackwell_decode() && drafter_ == nullptr &&
+                                             will_all_vram && ops::screened_lmhead_enabled() && !blas_.is_sm61());
+    logits_alloc_bytes_ = static_cast<size_t>(
+        widen_logits_for_b1_screen
+            ? std::max<uint64_t>(base_logits_bytes,
+                                 ops::gemv_q6_lmhead_screen_scratch_bytes(S::kVocabSize, S::kHiddenSize, 1u))
+            : base_logits_bytes);
+    const uint64_t logits_bytes = align_up(static_cast<uint64_t>(logits_alloc_bytes_), 256);
     const bool want_decode_pcie_stage = (drafter_ != nullptr && decode_pcie_min_cnt_ > 0u && !will_all_vram);
     const uint32_t max_aliased_stage_slots = static_cast<uint32_t>(logits_bytes / slot_bytes);
     // Reclaim V2: alias d_decode_pcie_stage_ inside lifetime-disjoint d_logits_ (7.58 MiB when drafter active).
@@ -695,7 +707,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_cpu_moe_out_ = alloc_f32(S::kHiddenSize);
     d_miss_staging_ = nullptr;
 
-    d_logits_ = alloc_f32(static_cast<uint64_t>(drafter_ ? kMaxLogitsRows : 1u) * S::kVocabSize);
+    d_logits_ = static_cast<float*>(runtime_vram_.alloc(static_cast<uint64_t>(logits_alloc_bytes_), 256));
     d_argmax_id_ = static_cast<int32_t*>(runtime_vram_.alloc(sizeof(int32_t), 256));
 
     // Grouped GPU MoE scratch (B <= 16, topk=8 -> max 128 pairs).

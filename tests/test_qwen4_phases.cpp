@@ -3009,6 +3009,532 @@ static void test_large_blackwell_hc_router() {
     std::printf("[PASS] large Blackwell HC scratch, router and dual residual RMSNorm (B=1,2,3,4,5,7,8; five exact repeats)\n");
 }
 
+// =============================================================================
+// Wave 4 B1: dedicated batch == 1 NVFP4 MoE down kernel and PDL MXFP8 shared expert (B=1 vector / B=8 TC).
+// =============================================================================
+namespace extensa::ops {
+bool moe_stream8_enabled();  // defined in gemv_moe_nvfp4_decode.cu (internal; test-only declaration)
+}
+
+namespace w4b1 {
+inline float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu;
+    float v;
+    if (exp == 0u) v = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31u) v = man ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    else v = std::ldexp(1.0f + static_cast<float>(man) / 1024.0f, static_cast<int>(exp) - 15);
+    return sign ? -v : v;
+}
+inline float round_f16(float v) { return f16_to_f32(extensa::ops::detail::f32_to_f16_scalar_rn(v)); }
+inline float e4m3_to_f32(uint8_t b) {
+    const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    const uint32_t exp = (b >> 3) & 0xFu, man = b & 0x7u;
+    if (exp == 0u) return sign * std::ldexp(static_cast<float>(man), -9);
+    return sign * std::ldexp(1.0f + static_cast<float>(man) / 8.0f, static_cast<int>(exp) - 7);
+}
+inline float ue8m0_to_f32(uint8_t e) { return e == 0u ? 0.0f : std::ldexp(1.0f, static_cast<int>(e) - 127); }
+inline uint16_t f32_to_bf16_rn(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    bits += 0x7FFFu + ((bits >> 16) & 1u);
+    return static_cast<uint16_t>(bits >> 16);
+}
+inline float bf16_to_f32(uint16_t b) {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+constexpr float kFp4Lut[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                               -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+struct Cmp {
+    double max_abs = 0.0;
+    double cos = 1.0;
+};
+inline Cmp compare(const float* ref, const float* got, size_t n) {
+    Cmp c;
+    double dot = 0.0, nr = 0.0, ng = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        c.max_abs = std::max(c.max_abs, static_cast<double>(std::fabs(ref[i] - got[i])));
+        dot += static_cast<double>(ref[i]) * got[i];
+        nr += static_cast<double>(ref[i]) * ref[i];
+        ng += static_cast<double>(got[i]) * got[i];
+    }
+    c.cos = (nr > 0.0 && ng > 0.0) ? dot / std::sqrt(nr * ng) : ((nr == 0.0 && ng == 0.0) ? 1.0 : 0.0);
+    return c;
+}
+}  // namespace w4b1
+
+// nvfp4_b1_down_kernel (via nvfp4_experts_batch_grouped batch == 1) vs exact CPU reference and vs the
+// stream8 down kernel (batch == 2 with a duplicated token): raw E4M3 + SC6 scales, overwrite + accumulate,
+// direct num_unique + device num_unique (eager and CUDA-graph replay with U = 8 / 5 / 0), PDL v2 on/off,
+// permuted unique_off.
+// I = 512 is the Qwen4 shape (single K chunk); I = 1024 exercises the multi-chunk k0 != 0 __syncthreads() path.
+static void run_w4_b1_moe_down_parity(uint32_t I) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    ops::cache_decode_grid_hint();
+    struct OverrideGuard {
+        ~OverrideGuard() {
+            ops::set_moe_stream8_override(-1);
+            ops::pdl_v2_set_override(-1);
+        }
+    } guard;
+    ops::set_moe_stream8_override(1);
+
+    constexpr uint32_t H = 2048u, U = 8u;
+    EXTENSA_ASSERT(I != 0u && (I & 511u) == 0u);
+    const uint32_t kData = H * I / 2u, kScales = H * I / 16u;  // identical for gate/up [I,H] and down [H,I]
+    std::string err;
+    std::mt19937 rng(0xB1D0Bu ^ I);
+
+    // Expert content: FP4 bytes and raw UE4M3 scales (span <= 12 so SC6 packing never needs outliers).
+    std::vector<uint8_t> wdat(static_cast<size_t>(U) * 3u * kData), wsc(static_cast<size_t>(U) * 3u * kScales);
+    for (auto& b : wdat) b = static_cast<uint8_t>(rng() & 0xFFu);
+    for (auto& b : wsc) b = static_cast<uint8_t>(0x30u + rng() % 13u);
+    float sc2[U][3];
+    for (uint32_t u = 0; u < U; ++u) {
+        sc2[u][0] = 0.020f + 0.001f * static_cast<float>(u);
+        sc2[u][1] = 0.021f + 0.001f * static_cast<float>(u);
+        sc2[u][2] = 0.030f + 0.001f * static_cast<float>(u);
+    }
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    std::vector<float> h_x(H);
+    for (float& v : h_x) v = ud(rng);
+    float pw[U];
+    uint32_t perm[U];
+    for (uint32_t u = 0; u < U; ++u) {
+        pw[u] = 0.05f + 0.02f * static_cast<float>(u);
+        perm[u] = (u * 5u + 3u) % U;  // permuted pair slots: unique_off[u] != u
+    }
+
+    // Exact CPU reference per expert (FP16 x and FP16 inter rounding exactly as the GPU pipeline).
+    std::vector<double> contrib(static_cast<size_t>(U) * H);
+    {
+        std::vector<float> xh(H), inter(I);
+        for (uint32_t k = 0; k < H; ++k) xh[k] = w4b1::round_f16(h_x[k]);
+        for (uint32_t u = 0; u < U; ++u) {
+            const uint8_t* gd = wdat.data() + (u * 3u + 0u) * static_cast<size_t>(kData);
+            const uint8_t* updat = wdat.data() + (u * 3u + 1u) * static_cast<size_t>(kData);
+            const uint8_t* dd = wdat.data() + (u * 3u + 2u) * static_cast<size_t>(kData);
+            const uint8_t* gs = wsc.data() + (u * 3u + 0u) * static_cast<size_t>(kScales);
+            const uint8_t* us = wsc.data() + (u * 3u + 1u) * static_cast<size_t>(kScales);
+            const uint8_t* ds = wsc.data() + (u * 3u + 2u) * static_cast<size_t>(kScales);
+            for (uint32_t r = 0; r < I; ++r) {
+                double ga = 0.0, ua = 0.0;
+                for (uint32_t grp = 0; grp < H / 16u; ++grp) {
+                    double gg = 0.0, uu = 0.0;
+                    for (uint32_t j = 0; j < 8u; ++j) {
+                        const size_t bi = static_cast<size_t>(r) * (H / 2u) + grp * 8u + j;
+                        const double x0 = xh[grp * 16u + 2u * j], x1 = xh[grp * 16u + 2u * j + 1u];
+                        gg += w4b1::kFp4Lut[gd[bi] & 0xFu] * x0 + w4b1::kFp4Lut[gd[bi] >> 4] * x1;
+                        uu += w4b1::kFp4Lut[updat[bi] & 0xFu] * x0 + w4b1::kFp4Lut[updat[bi] >> 4] * x1;
+                    }
+                    ga += gg * w4b1::e4m3_to_f32(gs[static_cast<size_t>(r) * (H / 16u) + grp]);
+                    ua += uu * w4b1::e4m3_to_f32(us[static_cast<size_t>(r) * (H / 16u) + grp]);
+                }
+                const float gv = static_cast<float>(ga) * sc2[u][0];
+                const float uv = static_cast<float>(ua) * sc2[u][1];
+                inter[r] = w4b1::round_f16((gv / (1.0f + std::exp(-gv))) * uv);
+            }
+            for (uint32_t r = 0; r < H; ++r) {
+                double acc = 0.0;
+                for (uint32_t grp = 0; grp < I / 16u; ++grp) {
+                    double dg = 0.0;
+                    for (uint32_t j = 0; j < 8u; ++j) {
+                        const uint8_t b = dd[static_cast<size_t>(r) * (I / 2u) + grp * 8u + j];
+                        dg += w4b1::kFp4Lut[b & 0xFu] * inter[grp * 16u + 2u * j] +
+                              w4b1::kFp4Lut[b >> 4] * inter[grp * 16u + 2u * j + 1u];
+                    }
+                    acc += dg * w4b1::e4m3_to_f32(ds[static_cast<size_t>(r) * (I / 16u) + grp]);
+                }
+                contrib[static_cast<size_t>(u) * H + r] = acc * sc2[u][2] * pw[u];
+            }
+        }
+    }
+    auto ref_for = [&](uint32_t u_eff) {
+        std::vector<float> ref(H, 0.0f);
+        for (uint32_t r = 0; r < H; ++r) {
+            double s = 0.0;
+            for (uint32_t u = 0; u < u_eff; ++u) s += contrib[static_cast<size_t>(u) * H + r];
+            ref[r] = static_cast<float>(s);
+        }
+        return ref;
+    };
+    const std::vector<float> ref8 = ref_for(8u), ref5 = ref_for(5u), ref0(H, 0.0f);
+
+    // Slot images: tensor m at m * stride (data then scales), ExpertMeta at 3 * stride.
+    const uint64_t stride_raw = kData + kScales, stride_sc6 = kData + kScales * 3u / 4u;
+    const uint64_t slot_raw = 3u * stride_raw + 256u, slot_sc6 = 3u * stride_sc6 + 256u;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(U * (slot_raw + slot_sc6) + (8ull << 20), err), err.c_str());
+    auto upload = [&](const void* src, size_t bytes) {
+        void* dst = arena.alloc(bytes, 256);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(dst, src, bytes, err), err.c_str());
+        return dst;
+    };
+    auto build_slots = [&](bool sc6) {
+        const uint64_t stride = sc6 ? stride_sc6 : stride_raw;
+        const uint64_t slot_bytes = sc6 ? slot_sc6 : slot_raw;
+        const uint64_t meta_off = 3u * stride;
+        std::vector<uint8_t> img(U * slot_bytes, 0u);
+        for (uint32_t u = 0; u < U; ++u) {
+            uint8_t* sl = img.data() + u * slot_bytes;
+            for (uint32_t m = 0; m < 3u; ++m) {
+                std::memcpy(sl + m * stride, wdat.data() + (u * 3u + m) * static_cast<size_t>(kData), kData);
+                if (!sc6) std::memcpy(sl + m * stride + kData, wsc.data() + (u * 3u + m) * static_cast<size_t>(kScales), kScales);
+            }
+            ExpertMeta meta{};
+            meta.gate_weight_scale2 = sc2[u][0];
+            meta.up_weight_scale2 = sc2[u][1];
+            meta.down_weight_scale2 = sc2[u][2];
+            std::memcpy(sl + meta_off, &meta, sizeof(meta));
+            if (sc6) {
+                const uint8_t* s0 = wsc.data() + (u * 3u + 0u) * static_cast<size_t>(kScales);
+                EXTENSA_ASSERT(ops::pack_expert_slot_sc6(sl, s0, kScales, kData, s0 + kScales, kScales, stride + kData,
+                                                         s0 + 2u * kScales, kScales, 2u * stride + kData, meta_off));
+            }
+        }
+        auto* base = static_cast<const uint8_t*>(upload(img.data(), img.size()));
+        std::vector<const uint8_t*> ptrs(U);
+        for (uint32_t u = 0; u < U; ++u) ptrs[u] = base + u * slot_bytes;
+        return static_cast<const uint8_t* const*>(upload(ptrs.data(), U * sizeof(const uint8_t*)));
+    };
+    const uint8_t* const* d_slots[2] = {build_slots(false), build_slots(true)};
+
+    // batch == 1 routing (permuted) and batch == 2 routing (token 1 duplicates token 0: stream8 path).
+    std::vector<uint32_t> off1(U), cnt1(U, 1u), tok1(U, 0u), off2(U), cnt2(U, 2u), tok2(2u * U);
+    std::vector<float> pw1(U), pw2(2u * U);
+    for (uint32_t u = 0; u < U; ++u) {
+        off1[u] = perm[u];
+        pw1[perm[u]] = pw[u];
+        off2[u] = 2u * u;
+        tok2[2u * u] = 0u;
+        tok2[2u * u + 1u] = 1u;
+        pw2[2u * u] = pw2[2u * u + 1u] = pw[u];
+    }
+    auto* d_off1 = static_cast<uint32_t*>(upload(off1.data(), U * 4u));
+    auto* d_cnt1 = static_cast<uint32_t*>(upload(cnt1.data(), U * 4u));
+    auto* d_tok1 = static_cast<uint32_t*>(upload(tok1.data(), U * 4u));
+    auto* d_pw1 = static_cast<float*>(upload(pw1.data(), U * 4u));
+    auto* d_off2 = static_cast<uint32_t*>(upload(off2.data(), U * 4u));
+    auto* d_cnt2 = static_cast<uint32_t*>(upload(cnt2.data(), U * 4u));
+    auto* d_tok2 = static_cast<uint32_t*>(upload(tok2.data(), 2u * U * 4u));
+    auto* d_pw2 = static_cast<float*>(upload(pw2.data(), 2u * U * 4u));
+    std::vector<float> h_x2(2u * H);
+    std::copy(h_x.begin(), h_x.end(), h_x2.begin());
+    std::copy(h_x.begin(), h_x.end(), h_x2.begin() + H);
+    auto* d_x = static_cast<float*>(upload(h_x2.data(), 2u * H * 4u));
+    auto* d_xf16 = static_cast<uint16_t*>(arena.alloc(2u * H * 2u, 256));
+    auto* d_inter = static_cast<float*>(arena.alloc(2u * U * I * 4u, 256));
+    auto* d_out = static_cast<float*>(arena.alloc(2u * H * 4u, 256));
+    auto* d_u = static_cast<uint32_t*>(arena.alloc(256u, 256));
+    std::vector<float> seed(2u * H), got(2u * H), got_b2(2u * H);
+    for (uint32_t i = 0; i < 2u * H; ++i) seed[i] = 0.25f * std::sin(0.37f * static_cast<float>(i));
+
+    void* st = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(st, err), err.c_str());
+    const uint64_t g_do = 0u;
+    auto launch = [&](bool sc6, bool zero, uint32_t batch, const uint32_t* d_nu) {
+        const uint64_t s = sc6 ? stride_sc6 : stride_raw;
+        const bool b1 = (batch == 1u);
+        EXTENSA_ASSERT_MSG(ops::nvfp4_experts_batch_grouped(
+                               d_slots[sc6 ? 1 : 0], b1 ? d_off1 : d_off2, b1 ? d_cnt1 : d_cnt2, U,
+                               b1 ? d_tok1 : d_tok2, b1 ? d_pw1 : d_pw2, d_x, d_inter, d_out, batch, H, I,
+                               g_do, kData, s, s + kData, 2u * s, 2u * s + kData, 3u * s,
+                               st, err, zero, d_xf16, /*x_f16_ready=*/false, d_nu),
+                           err.c_str());
+    };
+    auto set_u = [&](uint32_t v) { EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_u, &v, 4u, err), err.c_str()); };
+    auto seed_out = [&]() { EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_out, seed.data(), 2u * H * 4u, err), err.c_str()); };
+    auto fetch = [&](std::vector<float>& dst) {
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(dst.data(), d_out, 2u * H * 4u, err), err.c_str());
+    };
+    w4b1::Cmp worst{0.0, 1.0};
+    double worst_s8 = 0.0;
+    uint32_t n_checks = 0u;
+    auto check = [&](const std::vector<float>& ref, bool zero, const char* tag) {
+        std::vector<float> exp(H);
+        for (uint32_t r = 0; r < H; ++r) exp[r] = ref[r] + (zero ? 0.0f : seed[r]);
+        const w4b1::Cmp c = w4b1::compare(exp.data(), got.data(), H);
+        // Rows past batch 1 must never be touched.
+        for (uint32_t r = H; r < 2u * H; ++r) EXTENSA_ASSERT_MSG(got[r] == seed[r], tag);
+        if (!(c.max_abs <= 1e-2 && c.cos >= 0.9999)) {
+            std::printf("  w4_b1_moe_down %s: max_abs=%.3e cos=%.7f\n", tag, c.max_abs, c.cos);
+            EXTENSA_ASSERT_MSG(false, "nvfp4_b1_down parity vs FP32 reference failed");
+        }
+        worst.max_abs = std::max(worst.max_abs, c.max_abs);
+        worst.cos = std::min(worst.cos, c.cos);
+        ++n_checks;
+    };
+
+    for (int pdl : {0, 1}) {
+        ops::pdl_v2_set_override(pdl);
+        for (bool sc6 : {false, true}) {
+            for (bool zero : {true, false}) {
+                seed_out();
+                launch(sc6, zero, 1u, nullptr);
+                fetch(got);
+                check(ref8, zero, "direct U=8");
+                // uv = 12 > max_unique = 8: the kernel must clamp *num_unique_dev to 8 (never read past s_x/s_slot).
+                for (uint32_t uv : {8u, 5u, 0u, 12u}) {
+                    set_u(uv);
+                    seed_out();
+                    launch(sc6, zero, 1u, d_u);
+                    fetch(got);
+                    check(uv >= 8u ? ref8 : (uv == 5u ? ref5 : ref0), zero, "device U");
+                }
+            }
+            // CUDA graph: capture once with num_unique_dev, replay with U changed on device (no recapture).
+            void* gexec = nullptr;
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(st, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_stream_begin_capture(st, err), err.c_str());
+            launch(sc6, /*zero=*/true, 1u, d_u);
+            EXTENSA_ASSERT_MSG(cuda_stream_end_capture_instantiate(st, gexec, err), err.c_str());
+            for (uint32_t uv : {5u, 8u, 0u, 12u, 8u}) {
+                set_u(uv);
+                seed_out();
+                EXTENSA_ASSERT_MSG(cuda_graph_launch(gexec, st, err), err.c_str());
+                fetch(got);
+                check(uv >= 8u ? ref8 : (uv == 5u ? ref5 : ref0), true, "graph U");
+            }
+            cuda_graph_exec_destroy(gexec);
+
+            // Cross-check vs the stream8 down kernel (batch == 2, both tokens == token 0 of batch 1).
+            seed_out();
+            launch(sc6, true, 1u, nullptr);
+            fetch(got);
+            seed_out();
+            launch(sc6, true, 2u, nullptr);
+            fetch(got_b2);
+            for (uint32_t r = 0; r < H; ++r) {
+                worst_s8 = std::max(worst_s8, static_cast<double>(std::fabs(got[r] - got_b2[r])));
+                worst_s8 = std::max(worst_s8, static_cast<double>(std::fabs(got[r] - got_b2[H + r])));
+            }
+            EXTENSA_ASSERT_MSG(worst_s8 <= 2e-3, "nvfp4_b1_down vs nvfp4_grouped_down_stream8 mismatch");
+        }
+    }
+    ops::pdl_v2_set_override(-1);
+    cuda_stream_destroy(st);
+    std::printf("[PASS] w4_b1_moe_down I=%u (%s path, %u checks: raw/SC6 x zero/acc x direct/device/graph "
+                "U=8,5,0,12(clamp) x PDL0/1, permuted off) max_abs=%.3e cos=%.7f | vs stream8 max_abs=%.3e\n",
+                I, ops::large_blackwell_decode() ? "nvfp4_b1_down" : "stream8", n_checks, worst.max_abs, worst.cos,
+                worst_s8);
+}
+
+static void test_w4_b1_moe_down_parity() {
+    if (!extensa::ops::moe_stream8_enabled()) {
+        std::printf("[SKIP] w4_b1_moe_down (stream8 decode unavailable on this GPU)\n");
+        return;
+    }
+    run_w4_b1_moe_down_parity(512u);
+    run_w4_b1_moe_down_parity(1024u);
+}
+
+// shared_expert_fused_mxfp8_batch: batch == 1 (vector + PDL path on large Blackwell) and batch == 8
+// (m16n8k16 TC + PDL path) vs exact CPU reference, PDL0 vs PDL1 bit-exactness, B=1 vs B=8 row-0 agreement,
+// x_f16_ready=true reuse, and a PDL CUDA-graph replay.
+static void test_w4_shared_expert_mxfp8_b1_b8() {
+    using namespace extensa;
+    ops::cache_decode_grid_hint();
+    std::string err;
+    DeviceInfo dev{};
+    EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
+    if (dev.cc_major * 10 + dev.cc_minor < 75) {
+        std::printf("[SKIP] w4_shared_expert_mxfp8 (needs sm_75+ TC path)\n");
+        return;
+    }
+    struct OverrideGuard {
+        ~OverrideGuard() { ops::pdl_v2_set_override(-1); }
+    } guard;
+    constexpr uint32_t Hd = 2048u, Ii = 512u, Bmax = 8u;
+    std::mt19937 rng(0x5E8B1u);
+    auto rand_fp8 = [&]() -> uint8_t {
+        const uint32_t sign = rng() & 1u, exp = 5u + rng() % 5u, man = rng() & 7u;  // |w| in [2^-2, 2^2)
+        return static_cast<uint8_t>((sign << 7) | (exp << 3) | man);
+    };
+    std::vector<uint8_t> gw(static_cast<size_t>(Ii) * Hd), uw(gw.size()), dw(static_cast<size_t>(Hd) * Ii);
+    std::vector<uint8_t> gs(Ii * (Hd / 32u)), us(gs.size()), ds(Hd * (Ii / 32u));
+    for (auto& b : gw) b = rand_fp8();
+    for (auto& b : uw) b = rand_fp8();
+    for (auto& b : dw) b = rand_fp8();
+    for (auto& b : gs) b = static_cast<uint8_t>(121u + rng() % 3u);  // 2^-6 .. 2^-4
+    for (auto& b : us) b = static_cast<uint8_t>(121u + rng() % 3u);
+    for (auto& b : ds) b = static_cast<uint8_t>(121u + rng() % 3u);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    std::vector<uint16_t> eg(Hd);
+    for (auto& v : eg) v = w4b1::f32_to_bf16_rn(0.05f * ud(rng));
+    std::vector<float> h_x(Bmax * Hd);
+    for (float& v : h_x) v = ud(rng);
+
+    // Exact CPU reference.
+    std::vector<float> ref_out(Bmax * Hd), ref_gs(Bmax);
+    for (uint32_t b = 0; b < Bmax; ++b) {
+        std::vector<float> xh(Hd), inter(Ii);
+        double gsum = 0.0;
+        for (uint32_t k = 0; k < Hd; ++k) {
+            xh[k] = w4b1::round_f16(h_x[b * Hd + k]);
+            gsum += static_cast<double>(w4b1::bf16_to_f32(eg[k])) * h_x[b * Hd + k];
+        }
+        ref_gs[b] = static_cast<float>(gsum);
+        for (uint32_t r = 0; r < Ii; ++r) {
+            double ga = 0.0, ua = 0.0;
+            for (uint32_t k = 0; k < Hd; ++k) {
+                const size_t wi = static_cast<size_t>(r) * Hd + k, si = static_cast<size_t>(r) * (Hd / 32u) + k / 32u;
+                ga += static_cast<double>(w4b1::e4m3_to_f32(gw[wi])) * w4b1::ue8m0_to_f32(gs[si]) * xh[k];
+                ua += static_cast<double>(w4b1::e4m3_to_f32(uw[wi])) * w4b1::ue8m0_to_f32(us[si]) * xh[k];
+            }
+            const float gv = static_cast<float>(ga), uv = static_cast<float>(ua);
+            inter[r] = w4b1::round_f16((gv / (1.0f + std::exp(-gv))) * uv);
+        }
+        for (uint32_t r = 0; r < Hd; ++r) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < Ii; ++k) {
+                acc += static_cast<double>(w4b1::e4m3_to_f32(dw[static_cast<size_t>(r) * Ii + k])) *
+                       w4b1::ue8m0_to_f32(ds[static_cast<size_t>(r) * (Ii / 32u) + k / 32u]) * inter[k];
+            }
+            ref_out[b * Hd + r] = static_cast<float>(acc);
+        }
+    }
+
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
+    auto upload = [&](const void* src, size_t bytes) {
+        void* dst = arena.alloc(bytes, 256);
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(dst, src, bytes, err), err.c_str());
+        return dst;
+    };
+    ops::MxFp8Matrix mg{}, mu{}, md{};
+    mg.rows = mu.rows = Ii;
+    mg.cols = mu.cols = Hd;
+    md.rows = Hd;
+    md.cols = Ii;
+    mg.data = static_cast<uint8_t*>(upload(gw.data(), gw.size()));
+    mu.data = static_cast<uint8_t*>(upload(uw.data(), uw.size()));
+    md.data = static_cast<uint8_t*>(upload(dw.data(), dw.size()));
+    mg.scales = static_cast<uint8_t*>(upload(gs.data(), gs.size()));
+    mu.scales = static_cast<uint8_t*>(upload(us.data(), us.size()));
+    md.scales = static_cast<uint8_t*>(upload(ds.data(), ds.size()));
+    auto* d_eg = static_cast<uint16_t*>(upload(eg.data(), eg.size() * 2u));
+    auto* d_x = static_cast<float*>(upload(h_x.data(), h_x.size() * 4u));
+    auto* d_xf16 = static_cast<uint16_t*>(arena.alloc(Bmax * Hd * 2u, 256));
+    auto* d_inter = static_cast<uint16_t*>(arena.alloc(Bmax * Ii * 2u, 256));
+    auto* d_out = static_cast<float*>(arena.alloc(Bmax * Hd * 4u, 256));
+    auto* d_gs = static_cast<float*>(arena.alloc(256u, 256));
+    void* st = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(st, err), err.c_str());
+
+    auto run = [&](uint32_t batch, int pdl, bool ready, std::vector<float>& out, std::vector<float>& gsc) {
+        ops::pdl_v2_set_override(pdl);
+        EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_out, Bmax * Hd * 4u, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::shared_expert_fused_mxfp8_batch(mg, mu, md, d_eg, d_x, d_xf16, d_inter, d_out, d_gs,
+                                                                batch, st, err, ready),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(st, err), err.c_str());
+        out.assign(batch * Hd, 0.0f);
+        gsc.assign(batch, 0.0f);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(out.data(), d_out, batch * Hd * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(gsc.data(), d_gs, batch * 4u, err), err.c_str());
+    };
+    auto verify = [&](uint32_t batch, const std::vector<float>& out, const std::vector<float>& gsc, const char* tag) {
+        const w4b1::Cmp c = w4b1::compare(ref_out.data(), out.data(), batch * Hd);
+        double gerr = 0.0;
+        for (uint32_t b = 0; b < batch; ++b) gerr = std::max(gerr, static_cast<double>(std::fabs(gsc[b] - ref_gs[b])));
+        if (!(c.max_abs <= 1e-2 && c.cos >= 0.99999 && gerr <= 1e-4)) {
+            std::printf("  w4_shared_mxfp8 %s: max_abs=%.3e cos=%.7f gate_err=%.3e\n", tag, c.max_abs, c.cos, gerr);
+            EXTENSA_ASSERT_MSG(false, "shared_expert_fused_mxfp8_batch parity vs FP32 reference failed");
+        }
+        return c;
+    };
+
+    std::vector<float> o1p0, g1p0, o1p1, g1p1, o8p0, g8p0, o8p1, g8p1, o1r, g1r;
+    run(1u, 0, false, o1p0, g1p0);
+    run(1u, 1, false, o1p1, g1p1);
+    run(8u, 0, false, o8p0, g8p0);
+    run(8u, 1, false, o8p1, g8p1);
+    run(1u, 1, true, o1r, g1r);  // x_f16 already populated by the previous launch
+    const w4b1::Cmp c1 = verify(1u, o1p1, g1p1, "B=1 PDL1");
+    verify(1u, o1p0, g1p0, "B=1 PDL0");
+    const w4b1::Cmp c8 = verify(8u, o8p1, g8p1, "B=8 PDL1");
+    verify(8u, o8p0, g8p0, "B=8 PDL0");
+    verify(1u, o1r, g1r, "B=1 x_f16_ready");
+    EXTENSA_ASSERT_MSG(o1p0 == o1p1 && g1p0 == g1p1, "B=1 shared expert PDL0 vs PDL1 not bit-exact");
+    EXTENSA_ASSERT_MSG(o8p0 == o8p1 && g8p0 == g8p1, "B=8 shared expert PDL0 vs PDL1 not bit-exact");
+    EXTENSA_ASSERT_MSG(o1r == o1p1, "B=1 x_f16_ready=true result differs");
+    double cross = 0.0;
+    for (uint32_t r = 0; r < Hd; ++r) cross = std::max(cross, static_cast<double>(std::fabs(o1p1[r] - o8p1[r])));
+    EXTENSA_ASSERT_MSG(cross <= 2e-3, "B=1 vector path vs B=8 TC path row 0 mismatch");
+
+    // Fresh second input (h_x row 1 uploaded into d_x row 0): eager B=1 PDL1 reference for the graph replays.
+    auto set_x_row0 = [&](uint32_t src_row) {
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data() + static_cast<size_t>(src_row) * Hd, Hd * 4u, err),
+                           err.c_str());
+    };
+    std::vector<float> o1b, g1b;
+    set_x_row0(1u);
+    run(1u, 1, false, o1b, g1b);
+    {
+        const w4b1::Cmp cb = w4b1::compare(ref_out.data() + Hd, o1b.data(), Hd);
+        const double gerr_b = std::fabs(static_cast<double>(g1b[0]) - ref_gs[1]);
+        if (!(cb.max_abs <= 1e-2 && cb.cos >= 0.99999 && gerr_b <= 1e-4)) {
+            std::printf("  w4_shared_mxfp8 B=1 x2: max_abs=%.3e cos=%.7f gate_err=%.3e\n", cb.max_abs, cb.cos, gerr_b);
+            EXTENSA_ASSERT_MSG(false, "shared_expert_fused_mxfp8_batch second-input parity failed");
+        }
+    }
+    EXTENSA_ASSERT_MSG(o1b != o1p1, "second shared-expert input must produce a distinct output");
+    set_x_row0(0u);
+
+    // PDL CUDA graph: f32->f16 + gate_up + down captured with programmatic edges. Every intermediate starts
+    // zeroed and replays 2/3 run on a fresh x, so stale d_xf16 / d_inter / d_gs / d_out can never mask a
+    // broken PDL edge.
+    std::vector<float> og, gg;
+    {
+        ops::pdl_v2_set_override(1);
+        void* gexec = nullptr;
+        auto zero_all = [&]() {
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_out, Bmax * Hd * 4u, st, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_xf16, Bmax * Hd * 2u, st, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_inter, Bmax * Ii * 2u, st, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_gs, 256u, st, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(st, err), err.c_str());
+        };
+        auto read_back = [&]() {
+            og.assign(Hd, 0.0f);
+            gg.assign(1u, 0.0f);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(og.data(), d_out, Hd * 4u, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(gg.data(), d_gs, 4u, err), err.c_str());
+        };
+        zero_all();
+        EXTENSA_ASSERT_MSG(cuda_stream_begin_capture(st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(ops::shared_expert_fused_mxfp8_batch(mg, mu, md, d_eg, d_x, d_xf16, d_inter, d_out, d_gs,
+                                                                1u, st, err, false),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_end_capture_instantiate(st, gexec, err), err.c_str());
+        // Replay 1: original x.
+        EXTENSA_ASSERT_MSG(cuda_graph_launch(gexec, st, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(st, err), err.c_str());
+        read_back();
+        EXTENSA_ASSERT_MSG(og == o1p1 && gg == g1p1, "B=1 shared expert PDL graph replay 1 not bit-exact");
+        // Replays 2/3: fresh x, intermediates re-zeroed before replay 2.
+        set_x_row0(1u);
+        zero_all();
+        for (int it = 0; it < 2; ++it) {
+            EXTENSA_ASSERT_MSG(cuda_graph_launch(gexec, st, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(st, err), err.c_str());
+            read_back();
+            EXTENSA_ASSERT_MSG(og == o1b && gg == g1b, "B=1 shared expert PDL graph replay on fresh x not bit-exact");
+        }
+        cuda_graph_exec_destroy(gexec);
+        set_x_row0(0u);
+    }
+    ops::pdl_v2_set_override(-1);
+    cuda_stream_destroy(st);
+    std::printf("[PASS] w4_shared_expert_mxfp8 (B=1 %s, B=8 tc; PDL0==PDL1 bit-exact, graph replay) "
+                "B1 max_abs=%.3e cos=%.7f | B8 max_abs=%.3e cos=%.7f | B1 vs B8 row0=%.3e\n",
+                ops::large_blackwell_decode() ? "vector b1" : "tc", c1.max_abs, c1.cos, c8.max_abs, c8.cos, cross);
+}
+
 void test_phase5_kernel_floor_and_pdl() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
@@ -3031,6 +3557,8 @@ void test_phase5_kernel_floor_and_pdl() {
     EXTENSA_ASSERT(pdl_enabled() == expect_hw_pdl);
     pdl_set_override(-1);
     test_large_blackwell_hc_router();
+    test_w4_b1_moe_down_parity();
+    test_w4_shared_expert_mxfp8_b1_b8();
 
     // 3. Verify fused DFlash2 kernels (bf16_to_f32_rmsnorm, dyn_conv2_add_rmsnorm, interleaved qk_rope_ring_write,
     //    6-split sliding_window_gqa) match unfused references AND verify PDL=1 vs PDL=0 parity inside CUDA Graph!

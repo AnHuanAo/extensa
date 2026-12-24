@@ -5,6 +5,7 @@
 //   decode batches and fallbacks to moe_internal::launch_grouped_* in gemv_moe_nvfp4_decode.cu.
 
 #include "gemv_moe_nvfp4_internal.cuh"
+#include "extensa/ops/gemm.hpp"
 
 namespace extensa::ops {
 using namespace detail;
@@ -2354,7 +2355,101 @@ nvfp4_grouped_down_accum_fp4_tc_n32_kernel(const uint8_t* const* __restrict__ un
     }
 }
 
+// One histogram row per CTA. No global atomics, even for a single hot expert.
+__global__ void moe_route_hist_kernel(const int32_t* ids, uint32_t pairs, uint32_t* hist) {
+    __shared__ uint32_t bins[256];
+    const uint32_t t = threadIdx.x, p = blockIdx.x * 256u + t;
+    bins[t] = 0;
+    __syncthreads();
+    if (p < pairs) atomicAdd(bins + ids[p], 1u);
+    __syncthreads();
+    hist[p] = bins[t];
+}
+
+__global__ void moe_route_prefix_kernel(uint32_t* hist, uint32_t blocks, uint32_t* offsets,
+                                        uint32_t* counts, const int32_t* map, const uint8_t* cache,
+                                        uint64_t stride, const uint8_t** slots, float* hits, bool first) {
+    __shared__ uint32_t warp_totals[8];
+    const uint32_t e = threadIdx.x, lane = e & 31u, warp = e >> 5;
+    uint32_t sum = 0;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        uint32_t& bin = hist[b * 256u + e];
+        const uint32_t n = bin;
+        bin = sum;
+        sum += n;
+    }
+    counts[e] = sum;
+    if (hits) hits[e] = (first ? 0.0f : hits[e]) + static_cast<float>(sum);
+    if (slots) slots[e] = cache + static_cast<uint64_t>(map[e]) * stride;
+    uint32_t scan = sum;
+#pragma unroll
+    for (uint32_t d = 1; d < 32; d <<= 1) {
+        const uint32_t prev = __shfl_up_sync(0xffffffffu, scan, d);
+        if (lane >= d) scan += prev;
+    }
+    if (lane == 31) warp_totals[warp] = scan;
+    __syncthreads();
+    for (uint32_t w = 0; w < warp; ++w) scan += warp_totals[w];
+    offsets[e] = scan - sum;
+}
+
+__global__ void moe_route_scatter_kernel(const int32_t* ids, const float* weights, uint32_t pairs,
+                                         uint32_t top_k, uint32_t base, const uint32_t* offsets,
+                                         const uint32_t* hist, uint32_t* tokens, float* sorted_weights) {
+    __shared__ uint32_t bins[8][256];
+    const uint32_t t = threadIdx.x, warp = t >> 5, lane = t & 31u;
+    const uint32_t p = blockIdx.x * 256u + t;
+    const uint32_t e = p < pairs ? ids[p] : 0u;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) bins[w][t] = 0;
+    __syncthreads();
+#if __CUDA_ARCH__ >= 700
+    const uint32_t peers = __match_any_sync(0xffffffffu, e);
+#else
+    uint32_t peers = 0xffffffffu;
+#pragma unroll
+    for (unsigned bit = 1; bit < 256; bit <<= 1) {
+        const uint32_t mask = __ballot_sync(0xffffffffu, (e & bit) != 0);
+        peers &= (e & bit) ? mask : ~mask;
+    }
+#endif
+    uint32_t rank = __popc(peers & ((1u << lane) - 1u));
+    if (rank == 0) bins[warp][e] = __popc(peers);
+    __syncthreads();
+    // Padding lanes follow all valid pairs, so cannot contribute to their rank.
+    if (p >= pairs) return;
+    for (uint32_t w = 0; w < warp; ++w) rank += bins[w][e];
+    const uint32_t pos = offsets[e] + hist[blockIdx.x * 256u + e] + rank;
+    tokens[pos] = (base + p) / top_k;
+    sorted_weights[pos] = weights[p];
+}
+
 }  // namespace
+
+bool moe_build_all_vram_prefill_routing(const int32_t* ids, const float* weights,
+                                        uint32_t pairs, uint32_t top_k,
+                                        uint32_t* offsets, uint32_t* counts,
+                                        uint32_t* tokens, float* sorted_weights,
+                                        uint32_t* scratch, void* stream, std::string& err,
+                                        uint32_t pair_base, const int32_t* layer_map,
+                                        const uint8_t* cache, uint64_t slot_bytes,
+                                        const uint8_t** slots, float* layer_hits) {
+    if (!top_k || (slots && (!layer_map || !cache || !slot_bytes))) {
+        err = "invalid all-VRAM MoE routing arguments";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const uint32_t blocks = (pairs + 255u) >> 8;
+    if (blocks) moe_route_hist_kernel<<<blocks, 256, 0, cs>>>(ids, pairs, scratch);
+    moe_route_prefix_kernel<<<1, 256, 0, cs>>>(scratch, blocks, offsets, counts, layer_map, cache,
+                                               slot_bytes, slots, layer_hits, pair_base == 0);
+    if (blocks) moe_route_scatter_kernel<<<blocks, 256, 0, cs>>>(
+        ids, weights, pairs, top_k, pair_base, offsets, scratch, tokens, sorted_weights);
+    const cudaError_t ce = cudaGetLastError();
+    if (ce == cudaSuccess) return true;
+    err = std::string("all-VRAM MoE routing: ") + cudaGetErrorString(ce);
+    return false;
+}
 
 uint32_t prefill_fp4_tc_min_cnt() {
     return 8u;

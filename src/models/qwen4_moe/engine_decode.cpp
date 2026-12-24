@@ -254,6 +254,27 @@ struct ScopedB1GraphRedirect {
     ScopedB1GraphRedirect& operator=(const ScopedB1GraphRedirect&) = delete;
 };
 
+// forward_token_and_sample() greedy request: the redirected all_vram B=1 graph may replace the full lm_head with a
+// fused (screened) argmax into d_argmax_id_ (b1_lmhead_mode = 2). forward_chunk() sets `done` only when it actually
+// did so; otherwise d_logits_ holds the exact full logits and the caller falls back to sample_next().
+// Plain forward_token() never sets `requested`, so dump-logits & friends always get full d_logits_.
+struct B1GreedyArgmaxRequest {
+    bool requested{false};
+    bool done{false};
+};
+thread_local B1GreedyArgmaxRequest tl_b1_greedy{};
+
+struct ScopedB1GreedyArgmaxRequest {
+    ScopedB1GreedyArgmaxRequest() {
+        EXTENSA_ASSERT(!tl_b1_greedy.requested);
+        tl_b1_greedy = B1GreedyArgmaxRequest{true, false};
+    }
+    ~ScopedB1GreedyArgmaxRequest() { tl_b1_greedy = B1GreedyArgmaxRequest{}; }
+    bool done() const { return tl_b1_greedy.done; }
+    ScopedB1GreedyArgmaxRequest(const ScopedB1GreedyArgmaxRequest&) = delete;
+    ScopedB1GreedyArgmaxRequest& operator=(const ScopedB1GreedyArgmaxRequest&) = delete;
+};
+
 }  // namespace
 
 bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
@@ -858,6 +879,36 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
     ngram_index_range(old_hist, history_tokens_.size());
     ++stats_.tokens_processed;
     return true;
+}
+
+bool Qwen4Engine::forward_token_and_sample(int32_t token_id,
+                                           const SamplingParams& params,
+                                           const std::vector<int32_t>& recent_tokens,
+                                           int32_t& out_token,
+                                           std::string& err,
+                                           const server::JsonGrammarRunner* grammar,
+                                           server::ToolChoiceRunner* tool_choice) {
+    // Mirrors sample_next()'s plain greedy branch: no active grammar / constraining tool_choice, T <= 0, no
+    // repetition penalty. Only then may the all_vram B=1 graph skip the full logits write (b1_lmhead_mode = 2).
+    const bool grammar_active = (grammar != nullptr && grammar->is_active());
+    const bool tc_active = (!grammar_active && tool_choice != nullptr && tool_choice->is_active() &&
+                            tool_choice->is_constraining());
+    const bool greedy = (!grammar_active && !tc_active && params.temperature <= 0.0f &&
+                         params.repetition_penalty == 1.0f && !profile_);
+    if (greedy) {
+        ScopedB1GreedyArgmaxRequest req;
+        if (!forward_token(token_id, /*compute_logits=*/true, err)) return false;
+        if (req.done()) {
+            if (!cuda_copy_d2h_async(h_argmax_id_, d_argmax_id_, sizeof(int32_t), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+            out_token = *h_argmax_id_;
+            return true;
+        }
+        // Graph not taken this step (hybrid GPU, NVMe KV spill, ...): d_logits_ holds the exact full logits.
+    } else if (!forward_token(token_id, /*compute_logits=*/true, err)) {
+        return false;
+    }
+    return sample_next(params, recent_tokens, out_token, err, grammar, tool_choice);
 }
 
 bool Qwen4Engine::run_hyper_conn_read_batch(const HyperConnWeights& hc, uint32_t batch, bool has_inject, std::string& err, bool xn_ready,
@@ -2468,6 +2519,62 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             /*num_unique_dev=*/d_num_unique_hits_);
     };
 
+    // Non-verify last-row logits: final_hc_mixer (fused Q6 hc.down + FP8 hc.up/mix, 2 launches) + lm_head.
+    // all_vram B=1 decode captures this tail at the end of the flat 40-layer graph (DecodeGraphKey::b1_lmhead_mode):
+    //   1 = exact full lm_head into d_logits_ (forward_token(), dump-logits),
+    //   2 = greedy fused argmax into d_argmax_id_ (forward_token_and_sample() only), using d_logits_ as scratch.
+    const auto& lmh = w_->lm_head;
+    // Actual d_logits_ reservation: widened to the B=1 screen scratch on large-Blackwell all_vram no-drafter runs.
+    const uint64_t logits_bytes_g = static_cast<uint64_t>(logits_alloc_bytes_);
+    const bool lmh_packed_g = (lmh.bf16_ref == nullptr && !lmh.is_nvfp4() && lmh.blocks != nullptr &&
+                               lmh.row_scales != nullptr && (lmh.cols & 1023u) == 0u && !blas_.is_sm61() &&
+                               d_logits_ != nullptr && d_argmax_id_ != nullptr);
+    // Screened argmax (reads only the 68% hi4+gs plane for most rows) needs ~1.5 MiB scratch at batch 1: it fits the
+    // 8-row d_logits_ of drafter builds and the widened large-Blackwell no-drafter buffer; any other 1-row (993 KB)
+    // buffer takes the bit-identical full-read fused argmax.
+    const bool b1_screen_g = (lmh_packed_g && ops::screened_lmhead_enabled() && ops::q6_is_bitplane(lmh) &&
+                              ops::gemv_q6_lmhead_screen_scratch_bytes(lmh.rows, lmh.cols, 1u) <= logits_bytes_g);
+    const bool b1_argmax_ok_g = (lmh_packed_g &&
+                                 static_cast<uint64_t>((lmh.rows + 15u) / 16u) * sizeof(uint64_t) <= logits_bytes_g);
+    uint8_t b1_lmhead_mode = 0u;
+    if (b1_decode_g && use_decode_graph && compute_last_logits) {
+        b1_lmhead_mode = (tl_b1_greedy.requested && (b1_screen_g || b1_argmax_ok_g)) ? 2u : 1u;
+    }
+    bool last_logits_in_graph = false;
+    auto enqueue_last_logits = [&](uint8_t mode, bool final_xn_ready, std::string& rerr) -> bool {
+        EXTENSA_ASSERT(mode == 1u || mode == 2u);
+        const auto& hc = w_->final_hc_mixer;
+        const float* last_xn = d_xn_;
+        if (final_xn_ready) {
+            // final_hc_mixer.hc_norm was fused into layer 39's combine (d_b_xn_, per-row 8192-float stride).
+            last_xn = d_b_xn_ + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
+        } else {
+            const float* last_R = d_b_R_ + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
+            if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, rerr))
+                return false;
+        }
+        if (hc.down.bf16_ref == nullptr && hc.up.bf16_ref == nullptr && !blas_.is_sm61()) {
+            // d_hc_gate_ (8192 floats) holds the <= 4 KB batch-1 Split-K partial; mixed row -> d_mixed_.
+            if (!ops::hc_read_fused_q6_fp8_batch(hc.down, hc.up, last_xn, d_hc_gate_, d_mixed_, 1u, stream_, rerr))
+                return false;
+        } else {
+            if (!ops::gemv_q6(hc.down, last_xn, d_hc_lo_, stream_, rerr)) return false;
+            if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, rerr)) return false;
+            if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, rerr)) return false;
+            if (!kernels::gr_pre_gated_mix(last_xn, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, rerr))
+                return false;
+        }
+        if (mode == 2u) {
+            if (b1_screen_g) {
+                return ops::gemv_q6_lmhead_screened_argmax_batch(lmh, d_mixed_, 1u, d_logits_, d_argmax_id_,
+                                                                 stream_, rerr);
+            }
+            EXTENSA_ASSERT(b1_argmax_ok_g);
+            return ops::gemv_q6_lmhead_argmax_batch(lmh, d_mixed_, 1u, d_logits_, d_argmax_id_, stream_, rerr);
+        }
+        return ops::gemv_q6(lmh, d_mixed_, d_logits_, stream_, rerr);
+    };
+
     if (use_decode_graph) {
         uint32_t gi = 0u, qi = 0u;
         for (uint32_t l = 0u; l < S::kNumLayers; ++l) {
@@ -2509,6 +2616,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.verify_mode = verify_mode;
         gkey.branch_split = branch_split;
         gkey.single_segment = all_vram_g && ple_ram_round;
+        gkey.b1_lmhead_mode = b1_lmhead_mode;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
         // det_mask only steers the GPU stochastic acceptance pass (verify_accept_stochastic_kernel), which runs outside
@@ -2557,6 +2665,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 }
                 return true;
             };
+            if (b1_lmhead_mode != 0u) {
+                // Layer 39's combine already wrote final_hc_mixer.hc_norm(R) into d_b_xn_ (next_gamma above).
+                av_cbs.record_tail = [&](std::string& rerr) -> bool {
+                    return enqueue_last_logits(b1_lmhead_mode, /*final_xn_ready=*/true, rerr);
+                };
+            }
             if (gkey.single_segment) {
                 // RAM-resident PLE: the rows were already copied into h_b_ple_fp8_ at round entry, so queue their
                 // H2D behind the embedding H2D and replay ONE flat 40-layer graph (no host wait mid-round).
@@ -2586,6 +2700,10 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             stats_.decode_expert_hits += static_cast<uint64_t>(S::kNumLayers) * batch * S::kTopK;
             attn_xn_ready = true;
             run_layers_loop = false;
+            if (b1_lmhead_mode != 0u) {
+                last_logits_in_graph = true;
+                if (b1_lmhead_mode == 2u) tl_b1_greedy.done = true;
+            }
         }
     }
 
@@ -2984,7 +3102,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 next_gamma = w_->layers[l + 1u].attn_hc.hc_norm;
                 next_block_inject = w_->layers[l + 1u].attn_hc.block_inject;
                 attn_xn_ready = true;
-            } else if (l + 1u == S::kNumLayers && verify_mode) {
+            } else if (l + 1u == S::kNumLayers && (verify_mode || compute_last_logits)) {
                 next_gamma = w_->final_hc_mixer.hc_norm;
                 attn_xn_ready = true;
             } else {
@@ -3020,7 +3138,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 return false;
             attn_xn_ready = true;
             attn_inject_ready = false;
-        } else if (l + 1u == S::kNumLayers && verify_mode) {
+        } else if (l + 1u == S::kNumLayers && (verify_mode || compute_last_logits)) {
             if (!kernels::gr_post_residual_rmsnorm(d_b_R_, d_b_block_out_, d_b_hc_inject_,
                                                    w_->final_hc_mixer.hc_norm, d_b_xn_,
                                                    S::kHiddenSize, S::kHcCount, eps, stream_, err, batch))
@@ -3055,22 +3173,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (drafter_) {
             if (!drafter_->commit(batch, base_pos, stream_, err)) return false;
         }
-        if (compute_last_logits) {
-            const auto& hc = w_->final_hc_mixer;
-            // The all_vram graph already fused final_hc_mixer.hc_norm into layer 39's combine (d_b_xn_, per-row
-            // 8192-float stride), so reuse that row instead of running the final RMSNorm a second time.
-            const float* last_xn = d_xn_;
-            if (attn_xn_ready) {
-                last_xn = d_b_xn_ + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
-            } else {
-                const float* last_R = d_b_R_ + (batch - 1u) * S::kHcStreamDim;
-                if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
-            }
-            if (!ops::gemv_q6(hc.down, last_xn, d_hc_lo_, stream_, err)) return false;
-            if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
-            if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
-            if (!kernels::gr_pre_gated_mix(last_xn, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
-            if (!ops::gemv_q6(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
+        if (compute_last_logits && !last_logits_in_graph) {
+            if (!enqueue_last_logits(/*mode=*/1u, attn_xn_ready, err)) return false;
         }
     }
 
