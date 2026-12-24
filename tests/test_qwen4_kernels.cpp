@@ -4902,7 +4902,7 @@ void test_blackwell_graph_d3_d5_parity() {
             return k;
         };
 
-        auto run_round_and_verify = [&](int32_t base_pos, bool is_sparse, uint32_t n_hits) {
+        auto run_round_and_verify = [&](int32_t base_pos, bool is_sparse, uint32_t n_hits, bool all_vram = false) {
             DecodeGraphParams p{};
             p.base_pos = base_pos;
             p.n_tok = B;
@@ -4955,8 +4955,27 @@ void test_blackwell_graph_d3_d5_parity() {
                 return cuda_memset_zero_async(d_moe_g, B * H * sizeof(float), stream, rerr);
             };
 
-            EXTENSA_ASSERT_MSG(graphs.run_or_capture_layer_pre_moe(make_key(), 3u, is_sparse, cbs, stream, err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_event_sync(ev_router, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_attn_g, B * HQ * HD * sizeof(float), stream, err), err.c_str());
+            auto key = make_key();
+            if (all_vram) {
+                key.all_vram = true;
+                EXTENSA_ASSERT(!(key == make_key()));
+                DecodeGraphManager::AllVramLayerCallbacks av{};
+                av.is_qsa_layer = [](uint32_t l) { return l == 3u; };
+                av.record_pre_qsa = [&](uint32_t l, std::string& e) {
+                    return l != 3u || cbs.record_pre_branch(e);
+                };
+                av.record_qsa_body = [&](uint32_t l, bool sparse, std::string& e) {
+                    return l != 3u || (sparse ? cbs.record_qsa_sparse(e) : cbs.record_qsa_dense(e));
+                };
+                av.record_post_qsa = [&](uint32_t l, std::string& e) {
+                    return l != 39u || cbs.record_moe_hits(e);
+                };
+                EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_verify(key, is_sparse, av, stream, err), err.c_str());
+            } else {
+                EXTENSA_ASSERT_MSG(graphs.run_or_capture_layer_pre_moe(key, 3u, is_sparse, cbs, stream, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_event_sync(ev_router, err), err.c_str());
+            }
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
 
             // Eager reference using exact same kernels & device base_pos
@@ -4992,6 +5011,8 @@ void test_blackwell_graph_d3_d5_parity() {
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(ae.data(), d_attn_e, ae.size() * sizeof(float), err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(mg.data(), d_moe_g, mg.size() * sizeof(float), err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(me.data(), d_moe_e, me.size() * sizeof(float), err), err.c_str());
+            for (float v : ag) EXTENSA_ASSERT(std::isfinite(v));
+            for (float v : mg) EXTENSA_ASSERT(std::isfinite(v));
             EXTENSA_ASSERT_MSG(std::memcmp(ag.data(), ae.data(), ag.size() * sizeof(float)) == 0,
                                "D3 CUDA Graph QSA output not 0.00e+00 bit-exact vs eager");
             if (graphs.uses_conditional_nodes() || n_hits > 0u) {
@@ -5012,52 +5033,15 @@ void test_blackwell_graph_d3_d5_parity() {
             EXTENSA_ASSERT_MSG(graphs.total_replays() == 3u, "Expected 3 graph replays");
         }
 
-        // Exercise all_vram 40-layer verify graph hook (dense -> sparse)
-        {
-            DecodeGraphKey av_key = make_key();
-            av_key.all_vram = true;
-            DecodeGraphManager::AllVramLayerCallbacks av_cbs{};
-            av_cbs.is_qsa_layer = [](uint32_t l) { return l == 3u; };
-            av_cbs.record_pre_qsa = [&](uint32_t l, std::string& rerr) {
-                if (l != 3u) return true;
-                const int32_t* d_bp = graphs.device_base_pos_ptr();
-                if (!kernels::qsa_prep_qkv_rope_i8_window(
-                        d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out,
-                        nullptr, nullptr, nullptr, nullptr, 16, B, HQ, HKV, HD, NROT, EPS, THETA,
-                        stream, rerr, kv, 0u, 0, nullptr, TreeSpecDesc{}, d_bp)) return false;
-                return kernels::qsa_indexer_append_k_window(
-                    d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail, nullptr,
-                    16, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv, 0u, nullptr, 0, nullptr, TreeSpecDesc{}, 0ull, d_bp);
-            };
-            av_cbs.record_qsa_body = [&](uint32_t l, bool sparse, std::string& rerr) {
-                if (l != 3u) return true;
-                const int32_t* d_bp = graphs.device_base_pos_ptr();
-                if (!sparse) {
-                    return kernels::qsa_gqa_decode_i8_gated_window(
-                        d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                        16, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
-                }
-                if (!kernels::qsa_indexer_select_window(
-                        d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
-                        d_idx_scores, 512u, d_idx_cells, 128, B, BUDGET, IH, ID, NROT, EPS, THETA,
-                        stream, rerr, kv, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_bp)) return false;
-                return kernels::qsa_gqa_decode_i8_gated_window(
-                    d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                    128, B, HQ, HKV, HD, stream, rerr, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
-            };
-            av_cbs.record_post_qsa = [&](uint32_t l, std::string& rerr) {
-                if (l != 39u) return true;
-                return kernels::rmsnorm_per_stream(d_moe_in, d_moe_gamma, d_moe_g, H, 1u, EPS, stream, rerr, B);
-            };
-            DecodeGraphParams p{};
-            p.base_pos = 128;
-            p.n_tok = B;
-            p.is_sparse = 1u;
-            p.has_hits = 1u;
-            EXTENSA_ASSERT_MSG(graphs.update_round_params(p, stream, err), err.c_str());
-            EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_verify(av_key, true, av_cbs, stream, err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
-        }
+        // Reuse the eager oracle for full-graph capture AND replay with changed positions.
+        const auto replays = graphs.total_replays();
+        run_round_and_verify(16, false, 4u, true);
+        run_round_and_verify(128, true, 4u, true);
+        const auto captures = graphs.total_captures();
+        run_round_and_verify(32, false, 4u, true);
+        run_round_and_verify(136, true, 4u, true);
+        EXTENSA_ASSERT(graphs.total_captures() == captures && graphs.total_replays() == replays + 4u);
+        std::printf("[PASS] all_vram_graph_dense_sparse_replay (QSA and RMSNorm bit-exact vs eager)\n");
 
         // Simulate --idle-sleep teardown & wake cycle: destroy all graphs, re-init, and verify 0.00e+00 parity!
         graphs.release();
