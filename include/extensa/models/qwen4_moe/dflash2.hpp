@@ -340,7 +340,7 @@ public:
         pending_commit_.branch_b_start = branch_b_start;
         pending_commit_.path_packed = path_packed;
     }
-    // Engine-owned mapped host copy of the BF16 embedding table (device-readable rows for the
+    // Engine-managed host mapping of the BF16 embedding table (device-readable rows for the
     // anchor-embed reseed kernel). nullptr = keep the legacy host upload.
     void set_unified_embed_table(const uint16_t* embed_table_mapped_dev) {
         unified_embed_mapped_dev_ = embed_table_mapped_dev;

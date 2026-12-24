@@ -989,10 +989,9 @@ private:
     kernels::VerifyAcceptParams* d_w5c_params_{nullptr};
     kernels::VerifyAcceptParams* h_w5c_params_{nullptr};  // pinned host fill slot
     kernels::QsaLayerCommitDesc* d_w5c_qsa_descs_{nullptr};  // filled once at init (stable views)
-    // Mapped host copy of the BF16 embedding table: device-readable rows for the DFlash2
+    // Registered host BF16 embedding table: device-readable rows for the DFlash2
     // anchor-embed reseed kernel (spec_fold_df2_load_anchor_embed_dev). nullptr when off.
     uint16_t* w5c_emb_mapped_{nullptr};
-    const uint16_t* d_w5c_emb_mapped_{nullptr};
     // Unified spec-tail graph cache: <= 8 keys (bit0 greedy, bit1 GDN f16_inline, bit2 tree).
     // Everything round-varying flows through the params/result device slots, never recapture.
     struct W5cSpecGraphSlot {
