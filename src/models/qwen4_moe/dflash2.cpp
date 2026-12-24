@@ -352,20 +352,18 @@ bool SpecCostModel::enabled() {
 }
 
 int SpecCostModel::adaptive_v_mode() {
-    static const int value = [] {
-        const char* env = std::getenv("EXTENSA_ALL_VRAM_ADAPTIVE_V");
-        if (env != nullptr) {
-            // Exact string match only: atoi would silently coerce malformed ("2x", " 1") or
-            // overflowing values into a valid mode, so every other value falls back to legacy 0.
-            if (std::strcmp(env, "1") == 0) return 1;
-            if (std::strcmp(env, "2") == 0) return 2;
-        }
-        return 0;
-    }();
-    return value;
+    const char* env = std::getenv("EXTENSA_ALL_VRAM_ADAPTIVE_V");
+    if (env != nullptr) {
+        // Exact string match only: atoi would silently coerce malformed ("2x", " 1") or
+        // overflowing values into a valid mode, so every other value falls back to legacy 0.
+        if (std::strcmp(env, "1") == 0) return 1;
+        if (std::strcmp(env, "2") == 0) return 2;
+    }
+    return 0;
 }
 
-void SpecCostModel::set_all_vram(bool resident) {
+void SpecCostModel::set_all_vram(bool resident, int mode) {
+    adaptive_mode_ = mode;
     if (resident == all_vram_) return;
     all_vram_ = resident;
     gpu_slope_obs = 0u;
@@ -381,7 +379,7 @@ float SpecCostModel::predict_step_ms(uint32_t W) const {
     const float w_f = static_cast<float>(W);
     const float n_tiles = static_cast<float>((W + kTcTileN - 1u) / kTcTileN);
     const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
-    if (all_vram_ && adaptive_v_mode() == 1) {
+    if (all_vram_ && adaptive_mode_ == 1) {
         // Wave 5A mode 1: the online GPU-MoE unique-expert slope replaces the collapsed 0.015 ms/tok
         // linear term; all_vram rounds have cpu_miss_ms == 0 so the CPU slope carries nothing.
         const float phi = (std::pow(w_f, 0.72f) - 1.0f) / (std::pow(8.0f, 0.72f) - 1.0f);
@@ -425,7 +423,7 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
 
     // Wave 5A mode 1 (EXTENSA_ALL_VRAM_ADAPTIVE_V=1, all_vram): bucketed {3, 5, 8} ladder instead of
     // the full 2..max_V sweep, so high-entropy prose never pins V=8 on the collapsed cost model.
-    const bool ladder = (all_vram_ && adaptive_v_mode() == 1);
+    const bool ladder = (all_vram_ && adaptive_mode_ == 1);
     static constexpr uint32_t kLadder[3] = {3u, 5u, 8u};
 
     uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
@@ -489,7 +487,7 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                 ? draft_plus_commit_ms
                 : ((1.0f - alpha_c) * draft_overhead_ms + alpha_c * draft_plus_commit_ms);
         }
-        if (all_vram_ && adaptive_v_mode() == 1 && cpu_miss_ms == 0.0f) {
+        if (all_vram_ && adaptive_mode_ == 1 && cpu_miss_ms == 0.0f) {
             // Wave 5A mode 1: stable 2-parameter online update of (verify_fixed_ms, gpu_var_unit_ms)
             // against the same basis predict_step_ms() uses: verify_fixed_ms * tile_mult(W) +
             // gpu_var_unit_ms * phi(W), with phi(W) = (W^0.72 - 1) / (8^0.72 - 1) and the N=8 tile

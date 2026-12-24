@@ -336,11 +336,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // SpecCostModel variable term for an online GPU-MoE unique-expert slope over a {3, 5, 8} ladder;
     // mode 2 snaps the causal trim window to the same ladder. Both stay strictly gated on all_vram so
     // 8 GB hybrid / RTX 5060 setups keep bit-identical legacy output.
-    const int adaptive_v_mode = SpecCostModel::adaptive_v_mode();
+    const int adaptive_v_mode = adaptive_v_mode_;
     const bool adaptive_vram = large_all_vram_spec && adaptive_v_mode > 0;
     if (drafter_) {
-        drafter_->cost_model(false).set_all_vram(adaptive_vram);
-        drafter_->cost_model(true).set_all_vram(adaptive_vram);
+        drafter_->cost_model(false).set_all_vram(adaptive_vram, adaptive_v_mode);
+        drafter_->cost_model(true).set_all_vram(adaptive_vram, adaptive_v_mode);
     }
     // Gate check (not a tautology): both cost models must report exactly the adaptive gate after
     // the set_all_vram() sync, so adaptive verify width can never activate off all_vram
@@ -393,8 +393,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // Wave 5A: draft shaping knobs are env-tunable (EXTENSA_DRAFT_TEMP_SCALE / EXTENSA_DRAFT_TOP_P)
         // but ONLY on all_vram large-Blackwell; hybrid / RTX 5060 keep the historical 0.60 / 0.90
         // shaping constants bit-identically even when the env vars are set.
-        const float fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec);
-        const float eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec);
+        const float fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec, draft_scale_);
+        const float eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec, draft_top_p_);
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
@@ -473,7 +473,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         } else if (adaptive_v_mode == 2 && adaptive_vram) {
             // Wave 5A mode 2: causal prefix-confidence trim snapped to the {3, 5, 8} all_vram ladder.
             const bool is_greedy_v = (params.temperature <= 0.0f && !has_rep_pen);
-            const float trim_tau = all_vram_trim_tau(is_greedy_v);
+            const float trim_tau = all_vram_trim_tau(is_greedy_v, trim_override_);
             const uint32_t trimmed = compute_causal_trim_window(
                 draft_conf, draft_conf_exp, max_V, is_greedy_v, trim_tau, /*kmin=*/2u);
             V = quantize_all_vram_verify_width(trimmed, max_V);

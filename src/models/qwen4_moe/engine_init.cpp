@@ -565,10 +565,10 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     unified_spec_graph_init();
 
     // Prime the shared draft settings before either cost model runs.
-    (void) SpecCostModel::adaptive_v_mode();
-    (void) draft_shaping_scale();
-    (void) draft_shaping_top_p();
-    (void) all_vram_trim_tau(false);
+    adaptive_v_mode_ = SpecCostModel::adaptive_v_mode();
+    draft_scale_ = draft_shaping_scale();
+    draft_top_p_ = draft_shaping_top_p();
+    trim_override_ = all_vram_trim_override();
     (void) ReAnchorState::enabled();
     sam_skip_on_ = SamSkipController::env_enabled();
     sam_min_match_ = SamSkipController::env_min_match();

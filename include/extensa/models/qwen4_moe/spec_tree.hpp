@@ -15,13 +15,13 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Cached draft-shaping knobs (env-backed) and the causal-trim default tau.
+// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
 float draft_shaping_scale();     // EXTENSA_DRAFT_TEMP_SCALE, clamped [0.2, 1.5], default 0.6f
 float draft_shaping_top_p();     // EXTENSA_DRAFT_TOP_P, clamped (0, 1], default 0.9f
 // Wave 5A: engine-side shaping resolution gated on all_vram. The env overrides above apply ONLY
 // when all_vram is true; hybrid / RTX 5060 keep the historical 0.60 / 0.90 constants bit-identically.
-float draft_shaping_fixed_mult(bool use_stoch, bool all_vram);
-float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram);
+float draft_shaping_fixed_mult(bool use_stoch, bool all_vram, float scale = draft_shaping_scale());
+float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram, float top_p = draft_shaping_top_p());
 float causal_trim_tau(bool greedy);  // 0.25f greedy / 0.35f sampled
 
 // Zero-extra-V budget-matched causal decision for lossless T>0 2nd-candidate Branch B (V_A + V_B == V_chosen).
@@ -172,7 +172,8 @@ uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V);
 
 // Wave 5A: EXTENSA_ALL_VRAM_TRIM_TAU override for the mode-2 causal trim (default 0.30 sampled /
 // 0.22 greedy). Returns the per-mode default when unset or invalid.
-float all_vram_trim_tau(bool greedy);
+float all_vram_trim_override();
+float all_vram_trim_tau(bool greedy, float override_tau = all_vram_trim_override());
 
 // Opt-in FLy entropy-gated relaxed speculation (EXTENSA_SPEC_RELAXED=0 / --spec-relaxed, STRICTLY OFF by default).
 struct SpecRelaxedConfig {

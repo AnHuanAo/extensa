@@ -11,44 +11,38 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Cached draft-shaping knobs (env-backed) and the causal-trim default tau.
+// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
 float draft_shaping_scale() {
-    static const float value = [] {
-        const char* env = std::getenv("EXTENSA_DRAFT_TEMP_SCALE");
-        if (env != nullptr && env[0] != '\0') {
-            char* end = nullptr;
-            const float v = std::strtof(env, &end);
-            if (end != env && std::isfinite(v)) {
-                return std::clamp(v, 0.2f, 1.5f);
-            }
+    const char* env = std::getenv("EXTENSA_DRAFT_TEMP_SCALE");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v)) {
+            return std::clamp(v, 0.2f, 1.5f);
         }
-        return 0.6f;
-    }();
-    return value;
+    }
+    return 0.6f;
 }
 float draft_shaping_top_p() {
-    static const float value = [] {
-        const char* env = std::getenv("EXTENSA_DRAFT_TOP_P");
-        if (env != nullptr && env[0] != '\0') {
-            char* end = nullptr;
-            const float v = std::strtof(env, &end);
-            if (end != env && std::isfinite(v) && v > 0.0f) {
-                return std::min(v, 1.0f);
-            }
+    const char* env = std::getenv("EXTENSA_DRAFT_TOP_P");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return std::min(v, 1.0f);
         }
-        return 0.9f;
-    }();
-    return value;
+    }
+    return 0.9f;
 }
 // Wave 5A: the env shaping overrides apply ONLY on all_vram large-Blackwell; hybrid / RTX 5060
 // keep the historical 0.60 / 0.90 shaping constants bit-identically even when the env vars are set.
-float draft_shaping_fixed_mult(bool use_stoch, bool all_vram) {
+float draft_shaping_fixed_mult(bool use_stoch, bool all_vram, float scale) {
     if (!use_stoch) return 0.0f;
-    return all_vram ? draft_shaping_scale() : 0.60f;
+    return all_vram ? scale : 0.60f;
 }
-float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram) {
+float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram, float top_p) {
     if (!use_stoch) return 1.0f;
-    return all_vram ? std::min(params_top_p, draft_shaping_top_p()) : std::min(params_top_p, 0.90f);
+    return all_vram ? std::min(params_top_p, top_p) : std::min(params_top_p, 0.90f);
 }
 float causal_trim_tau(bool greedy) { return greedy ? 0.25f : 0.35f; }
 
@@ -157,19 +151,20 @@ uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V) {
     return max_V;  // cap below the smallest rung: keep the cap itself
 }
 
-float all_vram_trim_tau(bool greedy) {
-    static const float value = [] {
-        const char* env = std::getenv("EXTENSA_ALL_VRAM_TRIM_TAU");
-        if (env != nullptr && env[0] != '\0') {
-            char* end = nullptr;
-            const float v = std::strtof(env, &end);
-            if (end != env && std::isfinite(v) && v > 0.0f) {
-                return v;
-            }
+float all_vram_trim_override() {
+    const char* env = std::getenv("EXTENSA_ALL_VRAM_TRIM_TAU");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return v;
         }
-        return 0.0f;
-    }();
-    return value > 0.0f ? value : (greedy ? 0.22f : 0.30f);
+    }
+    return 0.0f;
+}
+
+float all_vram_trim_tau(bool greedy, float override_tau) {
+    return override_tau > 0.0f ? override_tau : (greedy ? 0.22f : 0.30f);
 }
 
 bool parse_spec_relaxed_spec(const char* raw, SpecRelaxedConfig& out) {

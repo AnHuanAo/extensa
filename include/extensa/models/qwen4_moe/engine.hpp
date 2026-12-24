@@ -854,6 +854,10 @@ private:
     uint32_t spec_window_{8};
     SpecRelaxedConfig spec_relaxed_{};
     bool spec_relaxed_override_{false};
+    int adaptive_v_mode_{0};
+    float draft_scale_{0.6f};
+    float draft_top_p_{0.9f};
+    float trim_override_{0.0f};
     bool sam_skip_on_{true};
     uint32_t sam_min_match_{5};
     bool sam_min_explicit_{false};
