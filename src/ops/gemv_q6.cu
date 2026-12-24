@@ -844,7 +844,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
 }
 
 
-// Persistent / 2-tile hc.up + silu(x/4) + pre_gated_mix (parameterized by WaveAlign for 78-CTA 26-SM wave balance!)
+// One or two tiles per CTA: hc.up + silu(x/4) + pre_gated_mix.
 template <bool StreamHints, bool PdlV2, bool WaveAlign = false>
 __global__ void __launch_bounds__(128)
 hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
@@ -868,9 +868,10 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     // 2-stage register double buffer over 16-row tiles: a tile's 2 x 256 FP8 weight rows per
     // lane group (8 x uint4) are issued one stage ahead. Weights are static, so the first
     // tile is issued before pdl_wait() and the Split-K reduce, and tile t+1 before tile t's MMAs.
-    const uint32_t t_beg = WaveAlign ? blockIdx.x : (blockIdx.x * 2u);
-    const uint32_t t_end = WaveAlign ? 128u : (blockIdx.x * 2u + 2u);
-    const uint32_t t_step = WaveAlign ? gridDim.x : 1u;
+    // A compile-time trip count eliminates the second register stage on the 128-CTA grid.
+    constexpr uint32_t kTiles = WaveAlign ? 1u : 2u;
+    const uint32_t t_beg = blockIdx.x * kTiles;
+    const uint32_t t_end = t_beg + kTiles;
     struct HcUpStage { uint4 w0[4], w1[4]; };
     const auto load_tile = [&](uint32_t tile_idx, HcUpStage& st) {
         const uint32_t r0 = warp * kHidden + tile_idx * 16u + g;
@@ -883,7 +884,7 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
         }
     };
     HcUpStage cur;
-    if (t_beg < t_end) load_tile(t_beg, cur);
+    load_tile(t_beg, cur);
 
     if constexpr (PdlV2) ::extensa::pdl_wait();
     const float* partial_coh = PdlV2 ? pdl_coherent(partial) : partial;
@@ -926,9 +927,9 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const uint32_t col1 = 2u * c + 1u;
     auto sig = [](float x) -> float { return 1.0f / (1.0f + __expf(-x)); };
 
-    // 2. WaveAlign=true: persistent stride over 128 tiles across exact 3*SMs (78 CTAs on 26-SM RTX 5060)!
+    // 2. WaveAlign=true: one 16-row tile per CTA (128 CTAs).
     //    WaveAlign=false: legacy 2 consecutive 16-row tiles per CTA (64 CTAs).
-    for (uint32_t tile_idx = t_beg; tile_idx < t_end; tile_idx += t_step) {
+    for (uint32_t tile_idx = t_beg; tile_idx < t_end; ++tile_idx) {
         const uint32_t d_tile = tile_idx * 16u;
         const uint32_t d0 = d_tile + g;
         const uint32_t d1 = d_tile + g + 8u;
@@ -937,7 +938,7 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
 
         // Stage 2: issue the next tile's weight loads before consuming the current tile.
         HcUpStage nxt = cur;
-        if (tile_idx + t_step < t_end) load_tile(tile_idx + t_step, nxt);
+        if (tile_idx + 1u < t_end) load_tile(tile_idx + 1u, nxt);
 
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -1014,7 +1015,7 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                 }
             }
         }
-        if (tile_idx + t_step < t_end) __syncthreads();
+        if (tile_idx + 1u < t_end) __syncthreads();
         cur = nxt;
     }
     if constexpr (PdlV2) ::extensa::pdl_trigger();
@@ -1024,7 +1025,32 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
 std::atomic<int> g_q6_fuse_inputs_override{-1};
 std::atomic<int> g_pdl_v2_override{-1};
 
+// Device attributes are immutable. Publish only the derived hint, shared by
+// model loading and decode threads. No property queries during graph capture.
+std::atomic<uint64_t> g_large_blackwell_devices{0};
+
 }  // namespace
+
+void cache_decode_grid_hint() {
+    int dev = 0, sm_count = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    if (detail::current_device_cc() >= 120 &&
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+        sm_count >= 128) {
+        // A single visible GPU needs no cudaGetDevice calls during decode.
+        int count = 0;
+        const bool single = cudaGetDeviceCount(&count) == cudaSuccess && count == 1;
+        g_large_blackwell_devices.fetch_or(single ? UINT64_MAX : (1ull << dev), std::memory_order_relaxed);
+    }
+}
+
+bool large_blackwell_decode() {
+    const uint64_t devices = g_large_blackwell_devices.load(std::memory_order_relaxed);
+    if (devices == 0) return false;
+    if (devices == UINT64_MAX) return true;
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && (devices & (1ull << dev)) != 0;
+}
 
 bool gemv_q6(const Q6Matrix& w, const float* x_dev, float* y_dev, void* stream, std::string& err) {
     if (w.bf16_ref != nullptr) {
@@ -1409,12 +1435,17 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
         if (mixed_f16_dev != nullptr) launch_f32_to_f16_vec(mixed_dev, mixed_f16_dev, batch * 2048u, cs);
         return true;
     }
+    const bool wave_align = large_blackwell_decode();
+    const uint32_t grid_up = wave_align ? 128u : 64u;
     if (use_pdl_v2) {
-        return ::extensa::pdl_launch("hc_up_silu_mix_4sk", err, hc_up_silu_mix_4sk_fp8_tc_kernel<false, true, false>,
-                                     dim3(64u), dim3(128u), 0, cs,
+        const auto kernel = wave_align ? hc_up_silu_mix_4sk_fp8_tc_kernel<false, true, true>
+                                       : hc_up_silu_mix_4sk_fp8_tc_kernel<false, true, false>;
+        return ::extensa::pdl_launch("hc_up_silu_mix_4sk", err, kernel, dim3(grid_up), dim3(128u), 0, cs,
                                      up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     }
-    hc_up_silu_mix_4sk_fp8_tc_kernel<false, false, false><<<64u, 128u, 0, cs>>>(
+    const auto kernel = wave_align ? hc_up_silu_mix_4sk_fp8_tc_kernel<false, false, true>
+                                   : hc_up_silu_mix_4sk_fp8_tc_kernel<false, false, false>;
+    kernel<<<grid_up, 128u, 0, cs>>>(
         up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

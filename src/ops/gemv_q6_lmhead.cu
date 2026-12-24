@@ -2098,6 +2098,7 @@ bool q6_repack_bitplane_inplace(const Q6Matrix& w, void* stream, std::string& er
         return false;
     }
     if (detail::sm61_device()) return true;  // Keep Q6Block1024Pod intact for sm_61 kernels.
+    cache_decode_grid_hint();
     {
         uint32_t existing_rows = 0u;
         if (lookup_q6_bitplane(w, existing_rows) && existing_rows == w.rows) {
