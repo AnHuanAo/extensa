@@ -1088,6 +1088,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // device slot, ONE graph replay, ONE D2H of VerifyAcceptResult + ONE stream sync.
         use_gpu_accept_ran = true;
         const bool w5c_greedy = (params.temperature <= 0.0f);
+        // Invariants: the switch-only slots must exist (w5c_unified_ready_ gates this branch) and
+        // the verify window must fit the 16-row params block.
+        EXTENSA_ASSERT(d_w5c_params_ != nullptr && h_w5c_params_ != nullptr && d_w5c_qsa_descs_ != nullptr);
+        EXTENSA_ASSERT(d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr);
+        EXTENSA_ASSERT(V >= 1u && V <= kMaxVerifyWindow);
+        static_assert(sizeof(kernels::VerifyAcceptParams) == 224u, "VerifyAcceptParams layout drift");
         // 1. Target top-k / argmax source: the SAME launches the legacy branches run.
         int32_t* d_w5c_tk_ids = nullptr;
         float* d_w5c_tk_vals = nullptr;
