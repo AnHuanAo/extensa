@@ -46,6 +46,25 @@ inline float max_abs_diff_f16(const uint16_t* a, const uint16_t* b, size_t n) {
     return m;
 }
 
+// FP16 state parity in ULPs: a fused kernel with a different FP32 accumulation order may round
+// an FP16 state element to the neighbouring value (1 ULP = 2^-10 near 1.0, far above a 2e-4
+// absolute bound). Elements within 2e-4 absolute count as 0 ULP; others are scaled by the FP16
+// ULP of max(|a|,|b|). Returns the worst element in ULPs.
+inline float max_ulp_diff_f16(const uint16_t* a, const uint16_t* b, size_t n) {
+    float m = 0.0f;
+    for (size_t i = 0; i < n; ++i) {
+        const float fa = __half2float(*reinterpret_cast<const __half*>(&a[i]));
+        const float fb = __half2float(*reinterpret_cast<const __half*>(&b[i]));
+        const float d = std::fabs(fa - fb);
+        if (!(d == d)) return 1e30f;  // NaN
+        if (d < 2e-4f) continue;
+        const float mag = std::max(std::fabs(fa), std::fabs(fb));
+        const float ulp = std::max(std::ldexp(1.0f, std::ilogb(mag) - 10), std::ldexp(1.0f, -24));
+        m = std::max(m, d / ulp);
+    }
+    return m;
+}
+
 inline void fill_det(std::vector<float>& v, uint32_t seed, float scale) {
     uint32_t s = seed;
     for (size_t i = 0; i < v.size(); ++i) {
@@ -183,7 +202,8 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
             EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(st_a.data(), state_ref, state_bytes, err), err.c_str());
             EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(st_b.data(), state_f, state_bytes, err), err.c_str());
             const float d_st = max_abs_diff_f16(st_a.data(), st_b.data(), st_a.size());
-            EXTENSA_ASSERT_MSG(d_st < 2e-4f, ("F4 state diff=" + std::to_string(d_st)).c_str());
+            const float u_st = max_ulp_diff_f16(st_a.data(), st_b.data(), st_a.size());
+            EXTENSA_ASSERT_MSG(u_st <= 1.0f, ("F4 state diff=" + std::to_string(d_st) + " ulp=" + std::to_string(u_st)).c_str());
 
             std::vector<float> h_a(3 * STRIDE), h_b(3 * STRIDE);
             EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(h_a.data(), hist_ref, h_a.size() * sizeof(float), err), err.c_str());
