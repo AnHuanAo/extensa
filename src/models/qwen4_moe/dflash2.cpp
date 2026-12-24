@@ -337,6 +337,12 @@ void SpecCostModel::reset_all() {
     draft_overhead_ms = 1.2f;
     verify_fixed_ms = 11.5f;
     verify_var_unit_ms = 0.85f;
+    // Project the cold 0.42 ms/token prior into the exact 10-85% slope band so it always
+    // activates in-band (hybrid keeps 0.0f so the legacy CPU miss slope carries the cost).
+    gpu_var_unit_ms = all_vram_
+        ? std::clamp(kGpuSlopePriorMs, 0.10f * verify_fixed_ms, 0.85f * verify_fixed_ms)
+        : 0.0f;
+    gpu_slope_obs = 0u;
     cost_obs = 0u;
 }
 
@@ -344,11 +350,39 @@ bool SpecCostModel::enabled() {
     return true;
 }
 
+int SpecCostModel::adaptive_v_mode() {
+    const char* env = std::getenv("EXTENSA_ALL_VRAM_ADAPTIVE_V");
+    if (env != nullptr) {
+        // Exact string match only: atoi would silently coerce malformed ("2x", " 1") or
+        // overflowing values into a valid mode, so every other value falls back to legacy 0.
+        if (std::strcmp(env, "1") == 0) return 1;
+        if (std::strcmp(env, "2") == 0) return 2;
+    }
+    return 0;
+}
+
+void SpecCostModel::set_all_vram(bool resident) {
+    if (resident == all_vram_) return;
+    all_vram_ = resident;
+    gpu_slope_obs = 0u;
+    // Project the cold 0.42 ms/token prior into the exact 10-85% slope band on the false->true
+    // transition so the first observation can never override it from outside the band.
+    gpu_var_unit_ms = resident
+        ? std::clamp(kGpuSlopePriorMs, 0.10f * verify_fixed_ms, 0.85f * verify_fixed_ms)
+        : 0.0f;
+}
+
 float SpecCostModel::predict_step_ms(uint32_t W) const {
     if (W <= 1u) return std::max(0.1f, verify_fixed_ms);
     const float w_f = static_cast<float>(W);
     const float n_tiles = static_cast<float>((W + kTcTileN - 1u) / kTcTileN);
     const float gpu_fixed = verify_fixed_ms * (1.0f + 0.65f * (n_tiles - 1.0f));
+    if (all_vram_ && adaptive_v_mode() == 1) {
+        // Wave 5A mode 1: the online GPU-MoE unique-expert slope replaces the collapsed 0.015 ms/tok
+        // linear term; all_vram rounds have cpu_miss_ms == 0 so the CPU slope carries nothing.
+        const float phi = (std::pow(w_f, 0.72f) - 1.0f) / (std::pow(8.0f, 0.72f) - 1.0f);
+        return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_var_unit_ms * phi);
+    }
     const float gpu_linear = 0.015f * verify_fixed_ms * static_cast<float>(W - 2u);
     const float cpu_var = verify_var_unit_ms * std::pow(w_f, 0.75f);
     return std::max(0.1f, draft_overhead_ms + gpu_fixed + gpu_linear + cpu_var);
@@ -384,7 +418,16 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
                                              uint32_t min_V,
                                              bool stochastic) const {
     if (max_V <= 1u) return max_V;
-    const uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
+
+    // Wave 5A mode 1 (EXTENSA_ALL_VRAM_ADAPTIVE_V=1, all_vram): bucketed {3, 5, 8} ladder instead of
+    // the full 2..max_V sweep, so high-entropy prose never pins V=8 on the collapsed cost model.
+    const bool ladder = (all_vram_ && adaptive_v_mode() == 1);
+    static constexpr uint32_t kLadder[3] = {3u, 5u, 8u};
+
+    uint32_t eff_min = std::min<uint32_t>(std::max<uint32_t>(min_V, 2u), max_V);
+    // The ladder's own floor is rung 3: a sampled min_V of 4 must never skip rung 3 nor return an
+    // off-ladder 4, so clamp the effective floor to the ladder minimum before the early return.
+    if (ladder) eff_min = std::min<uint32_t>(eff_min, kLadder[0]);
     if (max_V <= eff_min) return max_V;
 
     // Expected emitted tokens E[a(v) + 1] = 1 + sum_{j=0}^{v-1} prod_{i=0}^{j} q_i.
@@ -405,14 +448,24 @@ uint32_t SpecCostModel::choose_verify_window(const float* draft_probs,
         }
         cum_p *= q_j;
         exp_tok += cum_p;
-        if (W >= eff_min) {
-            const float step_ms = predict_step_ms(W);
-            const float rate = exp_tok / step_ms;
-            if (rate > best_rate) {
-                best_rate = rate;
-                best_W = W;
+        if (W < eff_min) continue;
+        if (ladder) {
+            bool on_ladder = false;
+            for (uint32_t i = 0; i < 3u; ++i) {
+                if (W == kLadder[i]) { on_ladder = true; break; }
             }
+            if (!on_ladder) continue;
         }
+        const float step_ms = predict_step_ms(W);
+        const float rate = exp_tok / step_ms;
+        if (rate > best_rate) {
+            best_rate = rate;
+            best_W = W;
+        }
+    }
+    if (ladder && best_rate < 0.0f) {
+        // Ladder empty (max_V < 3): fall back to the widest allowed window.
+        return max_V;
     }
     return best_W;
 }
@@ -432,17 +485,43 @@ void SpecCostModel::observe_round(uint32_t W_verified,
                 ? draft_plus_commit_ms
                 : ((1.0f - alpha_c) * draft_overhead_ms + alpha_c * draft_plus_commit_ms);
         }
-        const float cpu_clamped = std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f);
-        const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
-        const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
-        const float obs_fixed = std::max(verify_ms - cpu_clamped, 0.25f * verify_ms) / tile_mult;
-        const float obs_var = cpu_clamped / std::pow(static_cast<float>(W_verified), 0.75f);
-        verify_fixed_ms = (cost_obs == 0u)
-            ? obs_fixed
-            : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
-        verify_var_unit_ms = (cost_obs == 0u)
-            ? obs_var
-            : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        if (all_vram_ && adaptive_v_mode() == 1 && cpu_miss_ms == 0.0f) {
+            // Wave 5A mode 1: stable 2-parameter online update of (verify_fixed_ms, gpu_var_unit_ms)
+            // against the same basis predict_step_ms() uses: verify_fixed_ms * tile_mult(W) +
+            // gpu_var_unit_ms * phi(W), with phi(W) = (W^0.72 - 1) / (8^0.72 - 1) and the N=8 tile
+            // multiplier tile_mult(W) = 1 + 0.65 * (ceil(W/8) - 1) so W > 8 alt-branch rounds are
+            // fit with their tile term. The joint gradient step is LMS-normalized by the squared
+            // basis norm (tile_mult^2 + phi^2; reduces to 1 + phi^2 on the {3,5,8} ladder), and the
+            // fixed cost is floored BEFORE the slope clamp so std::clamp() never sees lo > hi (UB)
+            // even after a single fast cold round. The slope is held to the exact 10-85% band; the
+            // cold prior is projected into that band on activation/reset (see set_all_vram), so the
+            // first observation can never override it from outside the band.
+            const float w_f = static_cast<float>(W_verified);
+            const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
+            const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f);
+            const float phi = (std::pow(w_f, 0.72f) - 1.0f) / (std::pow(8.0f, 0.72f) - 1.0f);
+            const float err = verify_ms - (verify_fixed_ms * tile_mult + gpu_var_unit_ms * phi);
+            const float basis_norm = tile_mult * tile_mult + phi * phi;
+            verify_fixed_ms += alpha_c * err * tile_mult / basis_norm;
+            gpu_var_unit_ms += alpha_c * err * phi / basis_norm;
+            verify_fixed_ms = std::max(verify_fixed_ms, kVerifyFixedFloorMs);
+            gpu_var_unit_ms = std::clamp(gpu_var_unit_ms,
+                                         0.10f * verify_fixed_ms,
+                                         0.85f * verify_fixed_ms);
+            ++gpu_slope_obs;
+        } else {
+            const float cpu_clamped = std::clamp(cpu_miss_ms, 0.0f, verify_ms * 0.85f);
+            const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
+            const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f) + 0.015f * static_cast<float>(W_verified - 2u);
+            const float obs_fixed = std::max(verify_ms - cpu_clamped, 0.25f * verify_ms) / tile_mult;
+            const float obs_var = cpu_clamped / std::pow(static_cast<float>(W_verified), 0.75f);
+            verify_fixed_ms = (cost_obs == 0u)
+                ? obs_fixed
+                : ((1.0f - alpha_c) * verify_fixed_ms + alpha_c * obs_fixed);
+            verify_var_unit_ms = (cost_obs == 0u)
+                ? obs_var
+                : ((1.0f - alpha_c) * verify_var_unit_ms + alpha_c * obs_var);
+        }
         ++cost_obs;
     }
 
