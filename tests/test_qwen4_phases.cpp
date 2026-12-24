@@ -1985,10 +1985,10 @@ void test_gdn_wy_prefill_parity_and_bench() {
                                                                      kMaxT, kQkvDim, nullptr, err, true),
                            err.c_str());
         EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep(d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
-                                                d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err, 0),
+                                                d_wy_scratch, kMaxT, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err),
                            err.c_str());
         EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out(d_st_ref, d_wy_scratch, d_raw_scratch,
-                                                         kMaxT, kHv, nullptr, err, true, 0),
+                                                         kMaxT, kHv, nullptr, err, true),
                            err.c_str());
         EXTENSA_ASSERT_MSG(kernels::gdn_out_norm_gate_bf16z_to_fp8(d_raw_scratch, d_z_bf16_io, d_gamma,
                                                                    d_fp8_ref_io, d_sc_ref_io, kHv, kHd, kEps, nullptr, err, kMaxT),
@@ -2073,22 +2073,22 @@ void test_gdn_wy_prefill_parity_and_bench() {
 
         const double leg_prep_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep(d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
-                                                    d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err, 1),
+                                                    d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err),
                                err.c_str());
         });
         const double leg_so_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out(d_st_wy, d_wy_scratch, d_raw_scratch,
-                                                             bench_T, kHv, nullptr, err, true, 1),
+                                                             bench_T, kHv, nullptr, err, true),
                                err.c_str());
         });
         const double v3_prep_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_prep(d_qkv_par, d_alpha_in, d_beta_in, d_dt_bias, d_a_negexp,
-                                                    d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err, 0),
+                                                    d_wy_scratch, bench_T, kQkvDim, kKeyDim, kHk, kHv, kEps, nullptr, err),
                                err.c_str());
         });
         const double v3_so_f32_ms = bench_fn([&]() {
             EXTENSA_ASSERT_MSG(kernels::gdn_wy_state_and_out(d_st_wy, d_wy_scratch, d_raw_scratch,
-                                                             bench_T, kHv, nullptr, err, true, 0),
+                                                             bench_T, kHv, nullptr, err, true),
                                err.c_str());
         });
         const double v3_prep_f16_ms = bench_fn([&]() {

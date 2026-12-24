@@ -3274,8 +3274,7 @@ bool gdn_out_norm_gate_f16in_bf16z_to_fp8(const uint16_t* attn_f16_dev,
                       static_cast<const void*>(attn_f16_dev), static_cast<const void*>(z_bf16_dev), gamma_dev, dst_fp8_dev, dst_scales_dev, h_v, eps);
 }
 
-uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v, int force_legacy) {
-    (void) force_legacy;
+uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v) {
     if (gdn_v4::gdn_wy_use_v4()) {
         return gdn_v4::gdn_wy_v4_scratch_bytes(batch, h_v);
     }
@@ -3295,8 +3294,7 @@ bool gdn_wy_prep(const float* qkv_dev,
                  uint32_t h_v,
                  float eps,
                  void* stream,
-                 std::string& err,
-                 int force_legacy) {
+                 std::string& err) {
     if (batch == 0u || h_v == 0u) return true;
     if (h_k == 0u || (h_v % h_k) != 0u) {
         err = "gdn_wy_prep: invalid h_k/h_v ratio";
@@ -3310,7 +3308,6 @@ bool gdn_wy_prep(const float* qkv_dev,
         err = "gdn_wy_prep: null scratch_dev";
         return false;
     }
-    (void) force_legacy;
     auto cs = static_cast<cudaStream_t>(stream);
     const auto L = GdnWyV2ScratchLayout::compute(batch, h_v);
     auto* base = static_cast<uint8_t*>(scratch_dev);
@@ -3370,14 +3367,12 @@ static bool gdn_wy_state_and_out_impl(void* state_void,
                                       uint32_t h_v,
                                       void* stream,
                                       std::string& err,
-                                      bool write_state,
-                                      int force_legacy) {
+                                      bool write_state) {
     if (batch == 0u || h_v == 0u) return true;
     if (scratch_dev == nullptr) {
         err = "gdn_wy_state_and_out: null scratch_dev";
         return false;
     }
-    (void) force_legacy;
     auto cs = static_cast<cudaStream_t>(stream);
     const auto L = GdnWyV2ScratchLayout::compute(batch, h_v);
     const auto* base = static_cast<const uint8_t*>(scratch_dev);
@@ -3442,10 +3437,9 @@ bool gdn_wy_state_and_out(float* state_dev,
                           uint32_t h_v,
                           void* stream,
                           std::string& err,
-                          bool write_state,
-                          int force_legacy) {
+                          bool write_state) {
     return gdn_wy_state_and_out_impl<false>(
-        state_dev, scratch_dev, out_dev, batch, h_v, stream, err, write_state, force_legacy);
+        state_dev, scratch_dev, out_dev, batch, h_v, stream, err, write_state);
 }
 
 bool gdn_wy_state_and_out_f16(uint16_t* state_f16_dev,
@@ -3455,10 +3449,9 @@ bool gdn_wy_state_and_out_f16(uint16_t* state_f16_dev,
                               uint32_t h_v,
                               void* stream,
                               std::string& err,
-                              bool write_state,
-                              int force_legacy) {
+                              bool write_state) {
     return gdn_wy_state_and_out_impl<true>(
-        state_f16_dev, scratch_dev, out_dev, batch, h_v, stream, err, write_state, force_legacy);
+        state_f16_dev, scratch_dev, out_dev, batch, h_v, stream, err, write_state);
 }
 
 bool gdn_wy_prefill(float* state_dev,
@@ -3480,8 +3473,7 @@ bool gdn_wy_prefill(float* state_dev,
                     const float* gamma_dev,
                     float eps,
                     bool write_state,
-                    float* raw_out_scratch_dev,
-                    int force_legacy) {
+                    float* raw_out_scratch_dev) {
     if (batch == 0u || h_v == 0u) return true;
     const bool apply_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
     if (apply_norm_gate && out_dev == z_dev && raw_out_scratch_dev == nullptr) {
@@ -3494,10 +3486,10 @@ bool gdn_wy_prefill(float* state_dev,
         return false;
     }
     if (!gdn_wy_prep(qkv_dev, alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
-                     scratch_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err, force_legacy)) {
+                     scratch_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err)) {
         return false;
     }
-    if (!gdn_wy_state_and_out(state_dev, scratch_dev, raw_dst, batch, h_v, stream, err, write_state, force_legacy)) {
+    if (!gdn_wy_state_and_out(state_dev, scratch_dev, raw_dst, batch, h_v, stream, err, write_state)) {
         return false;
     }
     if (apply_norm_gate) {
@@ -3525,8 +3517,7 @@ bool gdn_wy_prefill_f16(uint16_t* state_f16_dev,
                         const float* gamma_dev,
                         float eps,
                         bool write_state,
-                        float* raw_out_scratch_dev,
-                        int force_legacy) {
+                        float* raw_out_scratch_dev) {
     if (batch == 0u || h_v == 0u) return true;
     const bool apply_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
     if (apply_norm_gate && out_dev == z_dev && raw_out_scratch_dev == nullptr) {
@@ -3539,10 +3530,10 @@ bool gdn_wy_prefill_f16(uint16_t* state_f16_dev,
         return false;
     }
     if (!gdn_wy_prep(qkv_dev, alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
-                     scratch_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err, force_legacy)) {
+                     scratch_dev, batch, qkv_stride, key_dim, h_k, h_v, eps, stream, err)) {
         return false;
     }
-    if (!gdn_wy_state_and_out_f16(state_f16_dev, scratch_dev, raw_dst, batch, h_v, stream, err, write_state, force_legacy)) {
+    if (!gdn_wy_state_and_out_f16(state_f16_dev, scratch_dev, raw_dst, batch, h_v, stream, err, write_state)) {
         return false;
     }
     if (apply_norm_gate) {

@@ -593,8 +593,7 @@ bool gdn_out_norm_gate_f16in_bf16z_to_fp8(const uint16_t* attn_f16_dev,
 
 // Required scratch buffer size (bytes, 256-byte aligned) for 2-pass WY GDN prefill.
 // Phase 8B default (Chunk-32 Split-FP16): ~2.29 MiB @ batch=256, ~4.59 MiB @ batch=512 (h_v=32).
-// force_legacy is deprecated/ignored (legacy Chunk-64 BF16 WY path was removed in Pass 1).
-uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v = 32u, int force_legacy = -1);
+uint64_t gdn_wy_prefill_scratch_bytes(uint32_t batch, uint32_t h_v = 32u);
 
 // 2-Pass WY GDN prefill stage 1 (prep):
 // Phase 8B default (Chunk-32 Split-FP16): Grid (h_k, n_chunks), computes QK/KK ONCE per key head with
@@ -613,8 +612,7 @@ bool gdn_wy_prep(const float* qkv_dev,
                  uint32_t h_v,
                  float eps,
                  void* stream,
-                 std::string& err,
-                 int force_legacy = -1);
+                 std::string& err);
 
 // 2-Pass WY GDN prefill stage 2 (scan) for FP32 state_dev [h_v, 128(K), 128(V)]:
 // Consumes `scratch_dev` produced by gdn_wy_prep, carries FP32 state in MMA accumulators across all chunks,
@@ -627,8 +625,7 @@ bool gdn_wy_state_and_out(float* state_dev,
                           uint32_t h_v,
                           void* stream,
                           std::string& err,
-                          bool write_state = true,
-                          int force_legacy = -1);
+                          bool write_state = true);
 
 // Phase 9B + 8B: 2-Pass WY GDN prefill stage 2 (scan) for FP16 transposed state_f16_dev [h_v, 128(V), 128(K)]:
 // Loads FP16 state into FP32 MMA accumulators, runs full FP32/Split-FP16 chunk scan, rounds once to FP16 on store!
@@ -639,8 +636,7 @@ bool gdn_wy_state_and_out_f16(uint16_t* state_f16_dev,
                               uint32_t h_v,
                               void* stream,
                               std::string& err,
-                              bool write_state = true,
-                              int force_legacy = -1);
+                              bool write_state = true);
 
 // Phase 8B: FP16-QKV 2-Pass WY prep (reads FP16 post-conv qkv directly, halves QKV read traffic!).
 bool gdn_wy_prep_f16in(const uint16_t* qkv_f16_dev,
@@ -711,8 +707,7 @@ bool gdn_wy_prefill(float* state_dev,
                     const float* gamma_dev = nullptr,
                     float eps = 1e-6f,
                     bool write_state = true,
-                    float* raw_out_scratch_dev = nullptr,
-                    int force_legacy = -1);
+                    float* raw_out_scratch_dev = nullptr);
 
 // Phase 9B + 8B: End-to-end 2-pass WY GDN prefill for FP16 transposed state [h_v, 128(V), 128(K)].
 bool gdn_wy_prefill_f16(uint16_t* state_f16_dev,
@@ -734,8 +729,7 @@ bool gdn_wy_prefill_f16(uint16_t* state_f16_dev,
                         const float* gamma_dev = nullptr,
                         float eps = 1e-6f,
                         bool write_state = true,
-                        float* raw_out_scratch_dev = nullptr,
-                        int force_legacy = -1);
+                        float* raw_out_scratch_dev = nullptr);
 
 #ifdef __CUDACC__
 #define EXTENSA_QSA_HD __host__ __device__
