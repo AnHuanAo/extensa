@@ -1259,6 +1259,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         w5c_stopped_on_eos = (h_verify_res_->stopped_on_eos != 0u);
         EXTENSA_ASSERT(w5c_accepted >= 1u && w5c_accepted <= V && w5c_accepted <= max_new_tokens);
         w5c_unified_ran = true;
+        ++w5c_unified_rounds_;
     } else if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         if (!use_fused_lmhead_argmax) {
             if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {

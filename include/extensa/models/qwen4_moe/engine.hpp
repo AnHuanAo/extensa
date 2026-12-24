@@ -1001,6 +1001,7 @@ private:
     };
     std::array<W5cSpecGraphSlot, 8> w5c_graph_slots_{};
     uint64_t w5c_graph_captures_{0};
+    uint64_t w5c_unified_rounds_{0};
 
     uint8_t* d_ple_raw_fp8_{nullptr};
     float* d_ple_emb_{nullptr};

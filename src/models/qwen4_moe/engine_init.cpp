@@ -287,6 +287,12 @@ void Qwen4Engine::release() {
         (void) cuda_stream_sync(moe_aux_stream_, ignore_err);
     }
     // Wave 5C unified spec graph teardown: destroy cached tail graphs + free the switch-only slots.
+    if (unified_spec_graph_enabled() && (w5c_unified_rounds_ != 0u || w5c_graph_captures_ != 0u)) {
+        std::fprintf(stderr, "[extensa] unified spec graph: rounds=%llu captures=%llu\n",
+                     static_cast<unsigned long long>(w5c_unified_rounds_),
+                     static_cast<unsigned long long>(w5c_graph_captures_));
+    }
+    w5c_unified_rounds_ = 0;
     for (auto& slot : w5c_graph_slots_) {
         if (slot.exec) { cuda_graph_exec_destroy(slot.exec); slot.exec = nullptr; }
         slot.key = 0xFF;
