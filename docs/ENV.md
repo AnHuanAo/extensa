@@ -47,7 +47,7 @@ Conventions:
 | `EXTENSA_GDN_WY_V4` | on for Blackwell | Boolean. Gated DeltaNet chunkwise WY prefill v4 kernel; off falls back to v3. | `include/extensa/models/qwen4_moe/gdn_prefill_v4.cuh` |
 | `EXTENSA_QSA_QMMA_SF` | on for Blackwell | Boolean. `QMMA.SF` scaled tensor-core path for QSA attention. | `src/models/qwen4_moe/ops_qsa_common.cuh` |
 | `EXTENSA_PLE_FUSED` | on | `=0` disables the fused PLE prefill path. | `src/models/qwen4_moe/engine_prefill.cpp` |
-| `EXTENSA_DECODE_GRAPH` | off | Boolean. Captures and replays per-layer CUDA graphs for decode. | `src/models/qwen4_moe/decode_graph.cpp` |
+| `EXTENSA_DECODE_GRAPH` | auto (Wave 1) | Unset enables graphs for eligible all-VRAM execution (typically 24+ GB) and leaves hybrid execution (including 8 GB laptops) off. `0` forces eager execution. `1` requests graphs subject to runtime eligibility. Full-model replay requires all 10,240 experts resident and no CPU-only SC6 outliers. Before Wave 1, unset defaults to off. | `src/models/qwen4_moe/decode_graph.cpp` |
 | `EXTENSA_PDL` | on (only effective on `sm_90`+) | Boolean. Programmatic dependent launch between kernels. | `src/core/memory.cu` |
 | `EXTENSA_MOE_STREAM8` | on for `sm_89`+ | Boolean. Streams decode MoE experts in groups of eight. | `src/ops/gemv_moe_nvfp4_decode.cu` |
 | `EXTENSA_LMHEAD_TOPK_PIPE` | on | Boolean. Pipelined `lm_head` top-k. | `src/ops/gemv_q6_lmhead.cu` |

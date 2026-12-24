@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 #include <thread>
+#include <type_traits>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "extensa/models/qwen4_moe/weights.hpp"
@@ -2142,12 +2143,213 @@ void test_gdn_wy_prefill_parity_and_bench() {
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+// Exercise real upload and host-release decisions without allocating 17 GiB.
+// Slots carry only a marker, never run expert math or KV writes on this fixture.
+static void test_expert_residency_boundaries() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    constexpr uint64_t stride = 256u;
+    std::string err;
+    struct Case { uint32_t slots; bool outlier; bool uploaded; bool all_vram; bool released; };
+    constexpr Case cases[] = {
+        { 3293u, false, false, false, false},
+        {10239u, false, false, false, false},
+        {10240u, false, true,  true,  false},
+        {11263u, false, true,  true,  false},
+        {11264u, false, true,  true,  true },
+        {11264u, true,  true,  false, false},
+    };
+    for (const Case& c : cases) {
+        auto w = std::make_unique<Qwen4Weights>();
+        auto engine = std::make_unique<Qwen4Engine>();
+        w->expert_layout = ExpertSlotLayout::packed_sc6();
+        w->expert_layout.slot_bytes = stride;
+        w->expert_cache_slots = c.slots;
+        w->expert_cpu_only.assign(S::kTotalExperts, 0u);
+        if (c.outlier) {
+            w->expert_cpu_only.back() = 1u;
+            w->sc6_outlier_count = 1u;
+        }
+        EXTENSA_ASSERT_MSG(w->pinned_experts.init(S::kTotalExperts * stride, false, err), err.c_str());
+        std::memset(w->pinned_experts.host_base(), 0x5a, S::kTotalExperts * stride);
+        EXTENSA_ASSERT_MSG(w->expert_cache_vram.init(c.slots * stride, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_memset_zero(w->expert_cache_vram.base(), c.slots * stride, err), err.c_str());
+        EXTENSA_ASSERT_MSG(engine->init(w.get(), 4096u, err, nullptr, 64u, 1u), err.c_str());
+        EXTENSA_ASSERT(engine->active_expert_slots() == c.slots);
+        uint8_t marker = 0;
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(&marker, w->expert_cache_vram.base(), 1u, err), err.c_str());
+        EXTENSA_ASSERT(marker == (c.uploaded ? 0x5a : 0));
+        EXTENSA_ASSERT(w->is_expert_cpu_only(S::kTotalExperts - 1u) == c.outlier);
+        // A bulk upload can still contain unmapped CPU-only experts. The
+        // graph manager accepts a residency flag, not a physical GPU size.
+        const bool resident = marker == 0x5a && engine->active_expert_slots() >= S::kTotalExperts &&
+                              w->sc6_outlier_count == 0u;
+        EXTENSA_ASSERT(resident == c.all_vram);
+        const char* mode = std::getenv("EXTENSA_DECODE_GRAPH");
+        if (!mode || !*mode) {
+            // The pre-Wave-1 switch takes no arguments and defaults off.
+            // Exercise the residency-aware default when linked with Wave 1.
+            auto check_default = [&](auto enabled) {
+                if constexpr (std::is_invocable_v<decltype(enabled), bool>) {
+                    EXTENSA_ASSERT(enabled(resident) == c.all_vram);
+                } else {
+                    EXTENSA_ASSERT(!enabled());
+                }
+            };
+            check_default(decode_graph_enabled);
+        }
+        EXTENSA_ASSERT((w->pinned_experts.host_base() == nullptr) == c.released);
+        if (c.released) EXTENSA_ASSERT(engine->kv_vram_cap_pages() == 0u);
+    }
+    std::printf("[PASS] expert_residency_boundaries (3293, 10239/10240, 11263/11264, forced SC6 outlier)\n");
+}
+
+// Independent FP32 attention oracle. K is constant along each row, so Q.K/sqrt(D)
+// is exact for these dyadic inputs. High-scoring page edges expose off-by-one
+// reads; dropping block zero changes the result sharply at the sparse transition.
+static void test_qsa_prefill_page_boundaries(bool q4) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using KV = kernels::QsaKvView;
+    constexpr uint32_t B = 9, H = 16, D = 256, budget = 2048, page = 1024;
+    static_assert(KV::kPageTokens == page && Qwen4A3BShape::kIdxBudget == budget);
+    constexpr uint32_t count = B * H * D;
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(8ull << 20, err), err.c_str());
+    auto upload = [&](const auto& data) {
+        using T = typename std::decay_t<decltype(data)>::value_type;
+        const size_t bytes = data.size() * sizeof(T);
+        auto* dst = static_cast<T*>(arena.alloc(bytes, 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(dst, data.data(), bytes, err), err.c_str());
+        return dst;
+    };
+    auto key = [](uint32_t t) {
+        return (t == 0 || t % page == page - 1 || t % page == 0) ? 4 : int(t % 3u);
+    };
+    auto value = [](uint32_t t, uint32_t kvh, uint32_t d) {
+        const int magnitude = 1 + int((t * 3u + t / page + d / 32u + kvh) % 7u);
+        return ((t + kvh + d) & 1u) ? -magnitude : magnitude;
+    };
+    KV kv{};
+    kv.q4_kv = q4;
+    kv.idx_fp8 = true;
+    std::array<uint8_t*, 3> pages{};
+    for (uint32_t p = 0; p < pages.size(); ++p) {
+        std::vector<uint8_t> bytes(kv.layer_stride(), 0);
+        const uint32_t groups = q4 ? 8u : 4u;
+        const uint16_t scale = 0x3000u; // FP16 1/8
+        for (uint32_t row = 0; row < page * 2u; ++row) {
+            const uint32_t t = p * page + row / 2u;
+            for (uint32_t g = 0; g < groups; ++g) {
+                const size_t off = (row * groups + g) * sizeof(scale);
+                std::memcpy(bytes.data() + (q4 ? KV::kQ4KScaleOff : KV::kKScaleOff) + off, &scale, sizeof(scale));
+                std::memcpy(bytes.data() + (q4 ? KV::kQ4VScaleOff : KV::kVScaleOff) + off, &scale, sizeof(scale));
+            }
+            for (uint32_t d = 0; d < D; ++d) {
+                const uint32_t i = row * D + d;
+                const int v = value(t, row % 2u, d);
+                if (q4) {
+                    const unsigned shift = 4u * (d & 1u);
+                    bytes[KV::kQ4KDataOff + i / 2] |= uint8_t(key(t) << shift);
+                    bytes[KV::kQ4VDataOff + i / 2] |= uint8_t((v < 0 ? 8 - v : v) << shift);
+                } else {
+                    bytes[KV::kKDataOff + i] = uint8_t(key(t));
+                    bytes[KV::kVDataOff + i] = uint8_t(v);
+                }
+            }
+        }
+        pages[p] = upload(bytes);
+    }
+    kv.pages = upload(pages);
+    std::vector<float> q(count), gates(2 * count, 0.0f);
+    for (uint32_t r = 0; r < B * H; ++r) {
+        for (uint32_t d = 0; d < D; ++d) {
+            q[r * D + d] = (r & 1u) ? 0.5f : 1.0f;
+            gates[(2 * r + 1) * D + d] = (r % H < 8u) ? -0.5f : 0.5f;
+        }
+    }
+    auto* out = static_cast<float*>(arena.alloc(count * sizeof(float), 256));
+    constexpr uint32_t scratch = B * H * KV::kSplitStrideFloats * 2u;
+    auto* split = static_cast<float*>(arena.alloc(scratch * sizeof(float), 256));
+    float worst = 0.0f;
+    for (uint32_t base : {page - 3u, budget - 3u}) {
+        const bool sparse = base + B > budget;
+        const uint32_t stride = q4 ? budget / 4u : budget;
+        int32_t* cells = nullptr;
+        if (sparse) {
+            // Increasing scores select the most recent complete groups of four.
+            // Exercise the real compact INT4 and expanded INT8 cell layouts.
+            constexpr uint32_t score_stride = budget / 4u + 16u;
+            std::vector<float> scores(B * score_stride);
+            for (size_t i = 0; i < scores.size(); ++i) scores[i] = float(i % score_stride);
+            cells = static_cast<int32_t*>(arena.alloc(B * stride * sizeof(int32_t), 256));
+            EXTENSA_ASSERT_MSG(cuda_memset_zero(cells, B * stride * sizeof(int32_t), err), err.c_str());
+            EXTENSA_ASSERT_MSG(kernels::qsa_indexer_topk_prefill(
+                upload(scores), score_stride, cells, base, B, budget, q4, nullptr, err), err.c_str());
+        }
+        std::vector<float> got(count);
+        EXTENSA_ASSERT_MSG(cuda_memset_zero(out, count * sizeof(float), err), err.c_str());
+        if (q4) {
+            std::vector<uint8_t> fp8(count);
+            std::vector<uint16_t> bf16(gates.size());
+            for (size_t i = 0; i < q.size(); ++i) fp8[i] = q[i] == 1.0f ? 0x38 : 0x30;
+            for (size_t i = 0; i < gates.size(); ++i) bf16[i] = f32_to_bf16(gates[i]);
+            auto* dst = reinterpret_cast<uint16_t*>(out);
+            EXTENSA_ASSERT_MSG(kernels::qsa_prefill_i4_tc_fp8q_bf16_window(
+                upload(fp8), upload(std::vector<float>(B * H, 1.0f)), nullptr, nullptr, nullptr, nullptr,
+                upload(bf16), dst, base, B, H, 2u, D, nullptr, err, cells, budget, kv, true), err.c_str());
+            std::vector<uint16_t> bits(count);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(bits.data(), dst, count * sizeof(uint16_t), err), err.c_str());
+            for (size_t i = 0; i < count; ++i) {
+                const uint32_t f = uint32_t(bits[i]) << 16;
+                std::memcpy(&got[i], &f, sizeof(f));
+            }
+        } else {
+            EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
+                upload(q), nullptr, nullptr, nullptr, nullptr, upload(gates), out, base, B, H, 2u, D,
+                nullptr, err, cells, budget, kv, split, 0u, scratch), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got.data(), out, count * sizeof(float), err), err.c_str());
+        }
+        for (uint32_t r = 0; r < B * H; ++r) {
+            const uint32_t n = base + r / H + 1;
+            const uint32_t kvh = (r % H) / 8u;
+            float sum = 0.0f;
+            std::array<float, D> acc{};
+            const uint32_t first = n <= budget ? 0u : ((n - budget + 3u) & ~3u);
+            for (uint32_t t = first; t < n; ++t) {
+                const float weight = std::exp(2.0f * q[r * D] * (key(t) - 4));
+                sum += weight;
+                for (uint32_t d = 0; d < D; ++d) acc[d] += weight * (0.125f * value(t, kvh, d));
+            }
+            for (uint32_t d = 0; d < D; ++d) {
+                const float ref = acc[d] / sum / (1.0f + std::exp(-gates[(2 * r + 1) * D + d]));
+                const float delta = std::abs(got[r * D + d] - ref);
+                EXTENSA_ASSERT(std::isfinite(delta));
+                worst = std::max(worst, delta);
+            }
+        }
+    }
+    // FP8 tensor-core probabilities and BF16 output allow more rounding than INT8.
+    std::printf("[QSA] INT%u prefill vs FP32, 1024/2048 boundaries, max_abs=%.6g\n", q4 ? 4u : 8u, worst);
+    EXTENSA_ASSERT(worst < (q4 ? 0.001f : 0.00005f));
+}
+
 void test_int4_kv_and_fp8_qsa_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
     std::string err;
+
+    test_expert_residency_boundaries();
+    test_qsa_prefill_page_boundaries(false);
+    DeviceInfo gpu{};
+    EXTENSA_ASSERT_MSG(query_device_info(0, gpu, err), err.c_str());
+    if (gpu.cc_major * 10 + gpu.cc_minor >= 89) {
+        test_qsa_prefill_page_boundaries(true);
+    }
 
     // 1. Verify exact page layout sizes and 7 -> 4 expert slot reduction in MemoryPlan
     {

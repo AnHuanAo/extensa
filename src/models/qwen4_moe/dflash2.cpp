@@ -776,6 +776,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     const auto t0 = Clock::now();
 
     if (!load_dflash2_config(dflash_dir, cfg_, err)) return false;
+    ops::cache_decode_grid_hint();
 
     SafeTensorsArchive ar;
     if (!ar.open(dflash_dir, err)) return false;
@@ -1486,7 +1487,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 (target_w.lm_head.bf16_ref == nullptr) && !target_w.lm_head.is_nvfp4() &&
                 ((target_w.lm_head.cols & 1023u) == 0u) &&
                 (dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK) >=
-                 static_cast<uint64_t>(D1) * 104ull * 34ull);
+                 // 16 uint64 keys plus the FP32 maximum and sum per row and CTA.
+                 static_cast<uint64_t>(D1) * ops::draft_lmhead_ctas() * 34ull);
 
             // Zero-VRAM FP16 activation aliases reusing unused d_up_ / d_gate_ and in-place FP16 intermediates!
             uint16_t* d_xn_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_up_) : nullptr;

@@ -1,4 +1,7 @@
 #include "test_common.hpp"
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "test_w2_sc6.hpp"
+#endif
 #include "../src/core/cache_paths.hpp"
 #include "../src/ops/cpu_nvfp4_internal.hpp"
 #include <atomic>
@@ -608,6 +611,7 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(fp_pol_hcup != fp_pol_both);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         {
+            extensa::test_w2_sc6::test_release_memory_plans();
             auto set_env_var = [](const char* k, const char* v) {
 #ifdef _WIN32
                 _putenv_s(k, v ? v : "");
