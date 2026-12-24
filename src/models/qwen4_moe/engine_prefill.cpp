@@ -17,6 +17,7 @@
 #include "extensa/server/tool_choice.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -31,7 +32,51 @@
 
 namespace extensa::models::qwen4_moe {
 
+namespace kernels {
+// Defined in ops_qsa_prefill.cu: 2-query-per-CTA INT8-KV FP16 tensor-core prefill attention + fused gate.
+bool qsa_prefill_i8_tc_window_supported(uint32_t h_q, uint32_t h_kv, uint32_t head_dim, QsaKvView kv);
+bool qsa_prefill_i8_tc_window(const float* q_dev, const int8_t* k_cache_i8_dev, const uint16_t* k_scales_f16_dev,
+                              const int8_t* v_cache_i8_dev, const uint16_t* v_scales_f16_dev, const float* q_full_dev,
+                              float* out_dev, int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv,
+                              uint32_t head_dim, void* stream, std::string& err, const int32_t* selected_cells_batch,
+                              int32_t budget, QsaKvView kv);
+}  // namespace kernels
+
 namespace {
+
+// HC prefill tile width on >= 64 MiB L2 GPUs (see run_hc_tiled).
+constexpr uint32_t kHcBigTile = 1024u;
+
+bool hc_l2_allows_1024_tiles() {
+    static const bool ok = [] {
+        DeviceInfo dev{};
+        std::string derr;
+        return query_device_info(0, dev, derr) && dev.l2_cache_bytes >= (64ull << 20);
+    }();
+    return ok;
+}
+
+// Smallest batch worth a GPU mega-batch pass (matches gpu_prefill_min in engine_prefill_cache.cpp).
+constexpr uint32_t kGpuPrefillMinBatch = 96u;
+
+// INT8-KV prefill attention: dedicated 2Q/CTA tensor-core kernel on sm_80+ (16+ token windows), otherwise the
+// generic decode split-KV path (sm_61/sm_75, INT4 KV, tiny tails).
+bool qsa_prefill_attn_i8_window(const float* q_dev, const int8_t* k_cache_i8_dev, const uint16_t* k_scales_f16_dev,
+                                const int8_t* v_cache_i8_dev, const uint16_t* v_scales_f16_dev,
+                                const float* q_full_dev, float* out_dev, int32_t base_pos, uint32_t batch,
+                                uint32_t h_q, uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err,
+                                const int32_t* selected_cells_batch, int32_t budget, kernels::QsaKvView kv,
+                                float* split_scratch_dev, uint32_t branch_split, uint32_t split_scratch_floats) {
+    if (branch_split == 0u && batch >= 16u && kernels::qsa_prefill_i8_tc_window_supported(h_q, h_kv, head_dim, kv)) {
+        return kernels::qsa_prefill_i8_tc_window(q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev,
+                                                 v_scales_f16_dev, q_full_dev, out_dev, base_pos, batch, h_q, h_kv,
+                                                 head_dim, stream, err, selected_cells_batch, budget, kv);
+    }
+    return kernels::qsa_gqa_decode_i8_gated_window(q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev,
+                                                   v_scales_f16_dev, q_full_dev, out_dev, base_pos, batch, h_q, h_kv,
+                                                   head_dim, stream, err, selected_cells_batch, budget, kv,
+                                                   split_scratch_dev, branch_split, split_scratch_floats);
+}
 
 // C++20 zero-overhead hook for Phase 13A NVMe cold-KV staging: compiles cleanly standalone on feat/p13b
 // and binds directly to Qwen4Engine::has_nvme_spilled_kv() / stage_nvme_kv_pages() when merged with feat/p13a.
@@ -203,6 +248,25 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
 }
 
 }  // namespace
+
+// Slot count handed to compute_prefill_megabatch_plan(): with the host expert arena released (24 GB+ all-VRAM),
+// only slots above the 10,240 resident experts are borrowable, so present exactly that budget to the planner
+// (hard_max_borrow = active - 64) and let it shrink the batch instead of over-planning and falling back.
+// With host backing (8-16 GB GPUs) the planner keeps its original active-slot view unchanged.
+uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released) {
+    using S = Qwen4A3BShape;
+    if (!host_released || active_expert_slots < S::kTotalExperts) return active_expert_slots;
+    return (active_expert_slots - S::kTotalExperts) + 64u;
+}
+
+void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch) {
+    static std::atomic<bool> warned{false};
+    if (warned.exchange(true, std::memory_order_relaxed)) return;
+    std::fprintf(stderr,
+                 "[extensa] warning: GPU mega-batch prefill scratch unavailable (active_slots=%u, batch=%u); "
+                 "falling back to 16-token chunked prefill (expect ~10x slower prefill)\n",
+                 active_expert_slots, batch);
+}
 
 PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t active_expert_slots,
@@ -647,15 +711,33 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const uint32_t NT = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
     const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
     const uint32_t n_slots = active_expert_slots_;
+    const bool host_released = (w_->pinned_experts.host_base() == nullptr);
     const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
-        batch, n_slots, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
+        batch, prefill_plan_slots(n_slots, host_released), static_cast<uint32_t>(pos_), w_->config.indexer_budget,
         drafter_win, NT, hybrid_cpu_enabled, kMaxMegaBatch, pf_f32, el.slot_bytes);
 
     if (plan.mega_batch < batch || plan.n_borrow_slots + 64u > n_slots ||
-        (w_->pinned_experts.host_base() == nullptr && n_slots >= S::kTotalExperts &&
+        (host_released && n_slots >= S::kTotalExperts &&
          plan.n_borrow_slots > n_slots - S::kTotalExperts)) {
-        // Fallback to standard chunked prefill if VRAM expert pool is tiny (join early PLE thread & flush deferred tail first).
         if (ple_fetch_thread.joinable()) ple_fetch_thread.join();
+        if (plan.mega_batch >= kGpuPrefillMinBatch && plan.mega_batch < batch) {
+            // Borrowable scratch only fits a smaller mega-batch: split into GPU sub-batches instead of dropping
+            // to 16-token chunks (each sub-call re-plans; strictly smaller batches guarantee termination).
+            uint32_t off = 0u;
+            while (off < batch) {
+                const uint32_t c = std::min<uint32_t>(plan.mega_batch, batch - off);
+                const bool last = (off + c == batch);
+                if (!forward_prefill_gpu(token_ids + off, c, last && compute_last_logits, err, cancel, out_cancelled,
+                                         vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all,
+                                         last ? defer_restore : true)) {
+                    return false;
+                }
+                off += c;
+            }
+            return true;
+        }
+        // Fallback to standard chunked prefill if VRAM expert pool is tiny (flush deferred tail first).
+        warn_chunked_prefill_fallback_once(n_slots, batch);
         if (!flush_deferred_borrowed_slots(err)) return false;
         uint32_t off = 0;
         while (off < batch) {
@@ -1124,9 +1206,30 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             uint8_t* d_hc_lo_fp8 = w_base + (4ull << 20) + 4096ull;               // 64 KiB (256 x 256)
             auto* d_hc_lo_sc = reinterpret_cast<float*>(w_base + (4ull << 20) + 69632ull);  // 1 KiB
             auto* d_t_xn_bf16 = reinterpret_cast<uint16_t*>(d_t_xn);              // 4 MiB (256 x 8192 BF16)
+            float* d_hc_lo_f32 = d_t_hc_lo;
+            uint16_t* d_hc_gate_bf16 = d_t_hc_gate_bf16;
+            // Wave 1: 1,024-token HC tiles on >= 64 MiB L2 GPUs (RTX 4090/5090: ~41 MiB tile working set stays
+            // L2-resident) cut HC launches 4x. They reuse the idle 32 MiB d_w_bf16_primary / d_w_bf16_extra weight
+            // buffers (0 extra VRAM, 0 borrowed slots); 32 MiB-L2 GPUs (RTX 5060) keep the 256-token layout.
+            const bool hc_big_tile = (batch > 256u) && hc_l2_allows_1024_tiles();
+            if (hc_big_tile) {
+                constexpr uint64_t kBigT = kHcBigTile;
+                d_hc_x_fp8 = w_base + (2ull << 20);                                              //  8 MiB (1024 x 8192)
+                d_hc_x_sc = reinterpret_cast<float*>(w_base + (10ull << 20));                    //  4 KiB
+                d_hc_lo_fp8 = w_base + (10ull << 20) + 4096ull;                                  // 256 KiB (1024 x 256)
+                d_hc_lo_sc = reinterpret_cast<float*>(w_base + (10ull << 20) + 4096ull + (256ull << 10));  // 4 KiB
+                d_hc_lo_f32 = reinterpret_cast<float*>(w_base + (11ull << 20));                  //  1 MiB (1024 x 256)
+                auto* ex = reinterpret_cast<uint8_t*>(d_w_bf16_extra);
+                d_t_xn_bf16 = reinterpret_cast<uint16_t*>(ex);                                   // 16 MiB (1024 x 8192)
+                d_hc_gate_bf16 = reinterpret_cast<uint16_t*>(ex + (16ull << 20));                // 16 MiB -> 32 MiB
+                static_assert(kBigT * Qwen4A3BShape::kHcStreamDim * 2ull * 2ull <= (32ull << 20),
+                              "HC big-tile BF16 xn + gate must fit d_w_bf16_extra");
+                static_assert((11ull << 20) + kBigT * Qwen4A3BShape::kHcLowRank * 4ull <= (32ull << 20),
+                              "HC big-tile FP8/F32 scratch must fit d_w_bf16_primary");
+            }
             if (!blas_.dequant_q6_to_fp8(hc.down, w_down_fp8, stream_, err)) return false;
 
-            const uint32_t T_hc = std::min<uint32_t>(T, 256u);
+            const uint32_t T_hc = hc_big_tile ? kHcBigTile : std::min<uint32_t>(T, 256u);
             for (uint32_t off = 0; off < batch; off += T_hc) {
                 const uint32_t tc = std::min<uint32_t>(T_hc, batch - off);
                 float* R_tile = d_m_R + static_cast<size_t>(off) * S::kHcStreamDim;
@@ -1141,18 +1244,18 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         S::kHiddenSize, S::kHcCount, eps, stream_, err, tc,
                         /*streaming_r=*/true))
                     return false;
-                if (!blas_.gemm_fp8_raw(w_down_fp8, hc.down.row_scales, d_hc_x_fp8, d_hc_x_sc, d_t_hc_lo,
+                if (!blas_.gemm_fp8_raw(w_down_fp8, hc.down.row_scales, d_hc_x_fp8, d_hc_x_sc, d_hc_lo_f32,
                                         tc, S::kHcLowRank, S::kHcStreamDim, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                     return false;
-                if (!blas_.silu_scale_quantize_f32_to_fp8(d_t_hc_lo, d_hc_lo_fp8, d_hc_lo_sc,
+                if (!blas_.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc,
                                                           tc, S::kHcLowRank, 1.0f / static_cast<float>(S::kHcCount), stream_, err))
                     return false;
-                if (!blas_.gemm_fp8_raw_to_bf16(hc.up.data, hc.up.row_scales, d_hc_lo_fp8, d_hc_lo_sc, d_t_hc_gate_bf16,
+                if (!blas_.gemm_fp8_raw_to_bf16(hc.up.data, hc.up.row_scales, d_hc_lo_fp8, d_hc_lo_sc, d_hc_gate_bf16,
                                                 tc, S::kHcStreamDim, S::kHcLowRank, 1.0f, stream_, err))
                     return false;
                 if ((mixed_fp8_out != nullptr || !write_mixed_f32)) {
                     if (!kernels::gr_pre_gated_mix_bf16_xn_gate_quant(
-                            d_t_xn_bf16, d_t_hc_gate_bf16,
+                            d_t_xn_bf16, d_hc_gate_bf16,
                             write_mixed_f32 ? (d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
                             mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
                             mixed_fp8_out ? (mixed_fp8_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
@@ -1161,7 +1264,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         return false;
                 } else {
                     if (!kernels::gr_pre_gated_mix_bf16_xn_gate(
-                            d_t_xn_bf16, d_t_hc_gate_bf16,
+                            d_t_xn_bf16, d_hc_gate_bf16,
                             d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
                             S::kHiddenSize, S::kHcCount, stream_, err, tc,
                             mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr))
@@ -2039,7 +2142,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
                                                        static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
@@ -2063,7 +2166,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                        false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err,
@@ -2294,7 +2397,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                 if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
                                                                static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                                     return fail();
-                                if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                                if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                              q_sub, d_t_tmp4096,
                                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                              S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
@@ -2339,7 +2442,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                 if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                                false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                                     return fail();
-                                if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                                if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                              q_sub, d_t_tmp4096,
                                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                              S::kQsaHeadDim, stream_, err,
@@ -2403,7 +2506,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
                                                        static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
@@ -2427,7 +2530,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                        false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err,

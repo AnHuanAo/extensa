@@ -32,6 +32,10 @@
 
 namespace extensa::models::qwen4_moe {
 
+// engine_prefill.cpp: borrow-aware planner slot view and one-shot chunked-fallback warning.
+uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released);
+void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch);
+
 namespace {
 
 uint32_t read_prefill_max_batch_env() {
@@ -88,7 +92,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     constexpr uint32_t gpu_prefill_min = 96u;
     const bool all_vram_prefill_ok =
         (w_->pinned_experts.host_base() == nullptr &&
-         active_expert_slots_ >= Qwen4A3BShape::kTotalExperts + 1024u &&
+         active_expert_slots_ > Qwen4A3BShape::kTotalExperts &&
          free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
     if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk() rather than
@@ -109,7 +113,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
             const bool hybrid_cpu = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
                                     !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
-                rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
+                rem, prefill_plan_slots(active_expert_slots_, w_->pinned_experts.host_base() == nullptr),
+                static_cast<uint32_t>(pos_), w_->config.indexer_budget,
                 dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
@@ -121,6 +126,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                     return false;
                 }
             } else {
+                warn_chunked_prefill_fallback_once(active_expert_slots_, chunk);
                 uint32_t sub = 0;
                 while (sub < chunk) {
                     if (check_cancelled()) return false;
@@ -135,6 +141,9 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         return true;
     }
 
+    if (count >= gpu_prefill_min && w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots > 0u) {
+        warn_chunked_prefill_fallback_once(active_expert_slots_, count);
+    }
     uint32_t off = 0;
     while (off < count) {
         if (check_cancelled()) return false;
@@ -575,7 +584,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
     bool ok = true;
     const bool all_vram_prefill_ok =
         (w_->pinned_experts.host_base() == nullptr &&
-         active_expert_slots_ >= Qwen4A3BShape::kTotalExperts + 1024u &&
+         active_expert_slots_ > Qwen4A3BShape::kTotalExperts &&
          free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
     if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk()!
@@ -596,7 +605,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
             const bool hybrid_cpu = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
                                     !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
-                rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
+                rem, prefill_plan_slots(active_expert_slots_, w_->pinned_experts.host_base() == nullptr),
+                static_cast<uint32_t>(pos_), w_->config.indexer_budget,
                 dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
@@ -610,6 +620,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                     break;
                 }
             } else {
+                warn_chunked_prefill_fallback_once(active_expert_slots_, chunk);
                 uint32_t sub = 0;
                 while (sub < chunk) {
                     if (check_cancelled()) { ok = false; break; }
@@ -627,6 +638,9 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
             off += chunk;
         }
     } else {
+        if (count >= gpu_prefill_min && w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots > 0u) {
+            warn_chunked_prefill_fallback_once(active_expert_slots_, count);
+        }
         uint32_t off = 0;
         while (off < count) {
             if (check_cancelled()) { ok = false; break; }

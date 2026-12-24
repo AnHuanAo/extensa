@@ -240,6 +240,20 @@ struct ScopedPendingMoeCombineClear {
     ~ScopedPendingMoeCombineClear() { tl_pending_moe_combine = {}; }
 };
 
+// all_vram B=1 decode: forward_token() redirects into forward_chunk()'s fused batched lambdas + all_vram graph.
+// The marker stops forward_chunk() from routing batch=1 straight back to forward_token() (zero engine.hpp edits).
+thread_local bool tl_b1_graph_redirect = false;
+
+struct ScopedB1GraphRedirect {
+    ScopedB1GraphRedirect() {
+        EXTENSA_ASSERT(!tl_b1_graph_redirect);
+        tl_b1_graph_redirect = true;
+    }
+    ~ScopedB1GraphRedirect() { tl_b1_graph_redirect = false; }
+    ScopedB1GraphRedirect(const ScopedB1GraphRedirect&) = delete;
+    ScopedB1GraphRedirect& operator=(const ScopedB1GraphRedirect&) = delete;
+};
+
 }  // namespace
 
 bool Qwen4Engine::run_hyper_conn_read(const HyperConnWeights& hc, bool has_inject, std::string& err, bool xn_ready) {
@@ -581,6 +595,22 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         suffix_cache_.record_output(suffix_req_buf_);
         suffix_req_buf_.clear();
         suffix_req_last_pos_ = -1;
+    }
+    // all_vram B=1: replay the fused batched 40L decode graph (~14 launches/layer, 2 graph launches/token)
+    // instead of ~950 eager launches/token below. Every condition here is also required by forward_chunk()'s
+    // graph gate; forward_chunk() re-checks after its housekeeping and stays correct (eager batched) if a
+    // rare mid-call flip (e.g. NVMe KV spill) disables the graph.
+    if (!tl_b1_graph_redirect) {
+        const bool all_vram_tok = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
+                                   w_->sc6_outlier_count == 0u && d_expert_to_slot_ != nullptr &&
+                                   w_->expert_cache_vram.base() != nullptr);
+        // Pascal (sm_61) all_vram keeps the eager B=1 path: its batched Q8 B=1 graph is not validated.
+        if (all_vram_tok && !blas_.is_sm61() && decode_graph_enabled(/*all_vram=*/true) && decode_graphs_.is_initialized() &&
+            !profile_ && !has_nvme_spilled_kv() && rope_delta_ == 0 && d_idx_scores_ == d_idx_scores_static_ &&
+            static_cast<uint64_t>(pos_) + 1ull <= kStaticIdxScoresMaxCtx) {
+            ScopedB1GraphRedirect redirect;
+            return forward_chunk(&token_id, 1u, compute_logits, err);
+        }
     }
     if (token_id < 0 || static_cast<uint32_t>(token_id) >= S::kVocabSize) {
         err = "token_id out of vocab range: " + std::to_string(token_id);
@@ -1902,7 +1932,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                 TreeSpecDesc tree) {
     using S = Qwen4A3BShape;
     if (batch == 0) return true;
-    if (batch == 1 && !verify_mode && vision_embs_bf16 == nullptr && d_mrope_pos3d_all == nullptr) {
+    if (batch == 1 && !verify_mode && vision_embs_bf16 == nullptr && d_mrope_pos3d_all == nullptr &&
+        !tl_b1_graph_redirect) {
         return forward_token(token_ids[0], compute_last_logits, err);
     }
     if (pos_ < 0 || static_cast<uint32_t>(pos_) + batch > max_ctx_) {
@@ -2062,15 +2093,27 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // full 40-layer verify graph hook for all_vram (24-96 GB cards).
     const bool all_vram_g = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
                              w_->sc6_outlier_count == 0u);
-    const bool dev_plan_ready_g = (verify_mode &&
-                                   d_expert_to_slot_ != nullptr && w_->expert_cache_vram.base() != nullptr &&
-                                   free_slot_cursor_ >= active_expert_slots_ && !device_expert_map_dirty_);
-    const bool use_decode_graph = (decode_graph_enabled() && decode_graphs_.is_initialized() &&
-                                   dev_plan_ready_g && batch >= 1u && batch <= 8u && branch_split == 0u && !tree.has_branch() &&
-                                   !profile_ && !has_nvme_spilled_kv() &&
+    // B=1 decode redirected from forward_token(): all_vram only (hybrid GPUs keep forward_token eager).
+    const bool b1_decode_g = (!verify_mode && batch == 1u && tl_b1_graph_redirect && all_vram_g);
+    // Device-planned MoE needs a frozen, uploaded expert map. `freeze_map` holds once every slot is filled
+    // OR every expert is placed: all_vram has free_slot_cursor_ == kTotalExperts < active_expert_slots_,
+    // so the old `free_slot_cursor_ >= active_expert_slots_` test never fired a graph on 24-96 GB GPUs.
+    const bool dev_plan_ready_g = ((verify_mode || b1_decode_g) && freeze_map &&
+                                   w_->expert_cache_vram.base() != nullptr && !device_expert_map_dirty_);
+    // Branching rounds (2-branch tree or linear branch_split) graph only on all_vram, dense QSA regime only:
+    // the sparse graph-mode indexer (ops_qsa_indexer.cu qsa_indexer_select_window) falls back to host-sized
+    // launches with a baked base_pos when tree.has_branch(), which is not replay-safe.
+    const bool has_branch_g = (branch_split > 0u || tree.has_branch());
+    const bool dense_round_g = (base_pos + static_cast<int32_t>(batch) <= static_cast<int32_t>(w_->config.indexer_budget));
+    // Auto-on only for all_vram on sm_75+; EXTENSA_DECODE_GRAPH=0/1 overrides everywhere (incl. sm_61, hybrid).
+    const bool use_decode_graph = (decode_graph_enabled(all_vram_g && !blas_.is_sm61()) && decode_graphs_.is_initialized() &&
+                                   dev_plan_ready_g && batch >= 1u && batch <= 8u &&
+                                   (!has_branch_g || (all_vram_g && dense_round_g)) &&
+                                   !profile_ && !has_nvme_spilled_kv() && vision_embs_bf16 == nullptr &&
                                    d_mrope_pos3d_all == nullptr && rope_delta_ == 0 &&
                                    d_idx_scores_ == d_idx_scores_static_ &&
                                    static_cast<uint64_t>(base_pos + static_cast<int32_t>(batch)) <= kStaticIdxScoresMaxCtx);
+    EXTENSA_ASSERT(!use_decode_graph || verify_mode || all_vram_g);
 
     bool run_layers_loop = true;
     bool is_sparse_now_g = false;
@@ -2101,7 +2144,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 return false;
             if (!ops::gemv_q6_batch(w_->ple_key_proj, d_b_tmp2048_, d_b_tmp8192_, batch, stream_, rerr)) return false;
             if (!ops::gemv_q6_batch(w_->ple_val_proj, d_b_tmp2048_, d_b_block_out_, batch, stream_, rerr)) return false;
-            float* ple_norm_buf = d_verify_ple_norm_;
+            float* ple_norm_buf = verify_mode ? d_verify_ple_norm_ : d_b_xn_;
             if (!kernels::ple_norm_gate_conv_norm(d_b_tmp8192_, d_b_R_, d_b_block_out_,
                                                   w_->ple_norm_key, w_->ple_norm_query, w_->ple_norm_conv,
                                                   ple_norm_buf, d_b_hc_inject_, S::kHiddenSize, S::kHcCount, eps,
@@ -2111,7 +2154,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!kernels::ple_dilated_conv_residual_gated_window(d_ple_hist_, ple_norm_buf, w_->ple_conv1d,
                                                                  d_b_block_out_, d_b_hc_inject_, d_b_R_,
                                                                  S::kHiddenSize, S::kHcCount, batch, stream_, rerr,
-                                                                 /*write_hist=*/false)) {
+                                                                 /*write_hist=*/!verify_mode, branch_split, tree)) {
                 return false;
             }
         }
@@ -2125,7 +2168,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
         if (!lw.is_qsa) {
             const uint32_t gi = layer_gdn_idx[l];
-            float* gdn_conv_in = d_verify_gdn_conv_in_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim;
+            // Verify: immutable state/conv/PLE history (exact commit after accept). B=1 decode: in-place writes
+            // through the same d_b_* scratch as the eager non-verify path (zero extra VRAM).
+            float* gdn_conv_in = verify_mode
+                ? (d_verify_gdn_conv_in_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim)
+                : d_b_tmp8192_;
             if (batch <= 8u) {
                 if (!ops::gemv_q6_gdn_inputs_fused(lw.gdn_qkv, lw.gdn_z, lw.gdn_in_a, lw.gdn_in_b, S::kGdnValHeads,
                                                    d_b_mixed_, gdn_conv_in, d_b_tmp4096_, d_b_small_a_, d_b_small_b_,
@@ -2141,16 +2188,20 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     return false;
                 }
             }
-            float* qkv_base = (d_verify_gdn_qkv_ != nullptr)
+            float* qkv_base = (verify_mode && d_verify_gdn_qkv_ != nullptr)
                                   ? (d_verify_gdn_qkv_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnQkvDim)
                                   : d_b_xn_;
-            float* gate_base = d_verify_gdn_gate_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads;
-            float* beta_base = d_verify_gdn_beta_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads;
+            float* gate_base = verify_mode
+                ? (d_verify_gdn_gate_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads)
+                : d_b_small_a_;
+            float* beta_base = verify_mode
+                ? (d_verify_gdn_beta_ + static_cast<size_t>(gi) * kMaxVerifyWindow * S::kGdnValHeads)
+                : d_b_small_b_;
             if (!dflash2_kernels::gdn_conv_silu_preprocess_window(
                     d_gdn_conv_hist_[gi], gdn_conv_in, lw.gdn_conv1d, qkv_base,
                     d_b_small_a_, d_b_small_b_, lw.gdn_dt_bias, lw.gdn_a_negexp, gate_base, beta_base,
                     batch, S::kGdnQkvDim, S::kGdnKeyDim, S::kGdnKeyHeads, S::kGdnValHeads, S::kGdnHeadDim,
-                    eps, stream_, rerr, /*write_hist=*/false, 0u)) {
+                    eps, stream_, rerr, /*write_hist=*/!verify_mode, branch_split, tree)) {
                 return false;
             }
             if (gdn_state_fp16_) {
@@ -2158,8 +2209,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                        qkv_base, gate_base, beta_base, d_b_tmp4096_,
                                                        batch, S::kGdnQkvDim, S::kGdnKeyDim,
                                                        S::kGdnKeyHeads, S::kGdnValHeads, stream_, rerr,
-                                                       d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/false,
-                                                       d_b_hc_gate_, 0u)) {
+                                                       d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode,
+                                                       d_b_hc_gate_, branch_split, tree)) {
                     return false;
                 }
             } else {
@@ -2167,8 +2218,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                    qkv_base, gate_base, beta_base, d_b_tmp4096_,
                                                    batch, S::kGdnQkvDim, S::kGdnKeyDim,
                                                    S::kGdnKeyHeads, S::kGdnValHeads, stream_, rerr,
-                                                   d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/false,
-                                                   d_b_hc_gate_, 0u)) {
+                                                   d_b_tmp4096_, lw.gdn_norm, eps, /*write_state=*/!verify_mode,
+                                                   d_b_hc_gate_, branch_split, tree)) {
                     return false;
                 }
             }
@@ -2193,16 +2244,21 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                       nullptr, nullptr, nullptr, nullptr,
                                                       base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                       S::kQsaHeadDim, S::kQsaRopeDim, eps, w_->config.rope_theta,
-                                                      stream_, rerr, kv, 0u, 0, nullptr, TreeSpecDesc{}, d_base_pos_g)) {
+                                                      stream_, rerr, kv, branch_split, 0, nullptr, tree, d_base_pos_g)) {
                 return false;
             }
+            // Branching verify saves raw indexer K rows so the deferred commit replays the winning path.
+            float* save_idx_k = (verify_mode && has_branch_g && d_verify_qsa_idx_k_ != nullptr)
+                ? (d_verify_qsa_idx_k_ + static_cast<size_t>(qi) * kMaxVerifyWindow * S::kIdxHeadDim)
+                : nullptr;
             if (!kernels::qsa_indexer_append_k_window(d_b_tmp512_, S::kIdxProjOut, S::kIdxQHeads * S::kIdxHeadDim,
                                                       lw.idx_k_ln, d_idx_tail_[qi], nullptr,
                                                       base_pos, batch, S::kIdxHeadDim, S::kQsaRopeDim,
                                                       eps, w_->config.rope_theta,
-                                                      d_verify_idx_tail_snaps_[0],
+                                                      verify_mode ? d_verify_idx_tail_snaps_[0] : nullptr,
                                                       idx_tail_snap_stride_bytes_, idx_tail_off_[qi],
-                                                      stream_, rerr, kv, 0u, nullptr, 0, nullptr, TreeSpecDesc{}, 0ull, d_base_pos_g)) {
+                                                      stream_, rerr, kv, branch_split, save_idx_k, 0, nullptr, tree, 0ull,
+                                                      d_base_pos_g)) {
                 return false;
             }
         }
@@ -2218,8 +2274,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                            d_b_tmp8192_, d_b_tmp4096_,
                                                            base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                            S::kQsaHeadDim, stream_, rerr, nullptr, 0, kv,
-                                                           qsa_split_buf_g, 0u, chunk_split_floats_g, TreeSpecDesc{}, d_base_pos_g);
+                                                           qsa_split_buf_g, branch_split, chunk_split_floats_g, tree,
+                                                           d_base_pos_g);
         }
+        // Branching graphs are dense-only (DecodeGraphKey::dense_only): never capture the sparse body for them.
+        EXTENSA_ASSERT(!has_branch_g);
         if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                 d_idx_scores_, static_scores_stride_g, d_idx_cells_,
                                                 base_pos, batch, budget_g,
@@ -2364,9 +2423,15 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                               d_idx_page_ptrs_,
                               d_verify_gdn_qkv_,
                               use_gpu_q8_f16_key};
+        gkey.verify_mode = verify_mode;
+        gkey.dense_only = has_branch_g;
+        gkey.branch_split = branch_split;
+        // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
+        static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
+        std::memcpy(gkey.tree_bytes.data(), &tree, sizeof(TreeSpecDesc));
+        EXTENSA_ASSERT(!gkey.dense_only || !is_sparse_now_g);
 
         if (all_vram_g) {
-            if (!ensure_ple_batch_ready()) return false;
             DecodeGraphManager::AllVramLayerCallbacks av_cbs{};
             av_cbs.is_qsa_layer = [&](uint32_t l) { return w_->layers[l].is_qsa; };
             av_cbs.record_pre_qsa = [&](uint32_t l, std::string& rerr) {
@@ -2400,11 +2465,22 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 }
                 return true;
             };
-            if (!decode_graphs_.run_or_capture_all_vram_verify(gkey, is_sparse_now_g, av_cbs, stream_, err)) {
+            // Segment 0 = layer 0 (needs no PLE) runs on the GPU while the host reaps the PLE rows (NVMe/RAM)
+            // and queues their H2D; segment 1 = layers 1..39 (PLE block at layer 1). Restores eager overlap.
+            static_assert(S::kPleLayerIndex == 1u, "all_vram graph split assumes the PLE block at layer 1");
+            if (!decode_graphs_.run_or_capture_all_vram_segment(gkey, 0u, 0u, S::kPleLayerIndex,
+                                                                is_sparse_now_g, av_cbs, stream_, err)) {
                 return false;
             }
-            if (!cuda_event_record(ev_promo_wait_, stream_, err)) return false;
-            promo_wait_recorded_ = true;
+            if (!ensure_ple_batch_ready()) return false;
+            if (!decode_graphs_.run_or_capture_all_vram_segment(gkey, 1u, S::kPleLayerIndex, S::kNumLayers,
+                                                                is_sparse_now_g, av_cbs, stream_, err)) {
+                return false;
+            }
+            if (verify_mode) {
+                if (!cuda_event_record(ev_promo_wait_, stream_, err)) return false;
+                promo_wait_recorded_ = true;
+            }
             stats_.expert_cache_hits += static_cast<uint64_t>(S::kNumLayers) * batch * S::kTopK;
             stats_.decode_expert_hits += static_cast<uint64_t>(S::kNumLayers) * batch * S::kTopK;
             attn_xn_ready = true;

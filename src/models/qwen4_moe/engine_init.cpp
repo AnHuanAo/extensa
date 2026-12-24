@@ -29,6 +29,8 @@
 
 namespace extensa::models::qwen4_moe {
 
+uint32_t all_vram_prefill_reserve_slots();  // config.cpp: single all-VRAM prefill scratch reserve
+
 void compute_ple_row_ids(int32_t tok,
                          int32_t prev1,
                          int32_t prev2,
@@ -102,6 +104,18 @@ uint32_t compute_promo_burst_limit(float round_miss_rate,
         target = (base * 4u) / 3u;  // mild 1.33x bump (e.g. 24/round, stays within overlap window)
     }
     return std::min<uint32_t>(target, max_burst);
+}
+
+// High-RAM PLE policy: hosts with >= 48 GiB total RAM and RAM-resident (non-mmap) experts read the 19 GiB PLE table
+// through the OS page cache (buffered io_uring) and use a 256 MiB direct-mapped row cache. Smaller hosts (16-32 GiB
+// laptops) and file-backed mmap expert stores keep O_DIRECT + the 8/64 MiB defaults so page cache never competes
+// with expert pages. Called by main.cpp (PLE open mode) and Qwen4Engine::init (row cache size).
+bool high_ram_ple_host(bool experts_file_backed) {
+    constexpr uint64_t kHighRamPleThresholdBytes = 48ull << 30;
+    if (experts_file_backed) return false;
+    uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
+    compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
+    return mem_tot >= kHighRamPleThresholdBytes;
 }
 
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
@@ -923,15 +937,16 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             device_expert_map_dirty_ = false;
         }
         heap_rebuild();
-        // B3: On 24+ GB GPUs with zero SC6 outliers and >= 1,024 surplus slots above all 10,240 experts,
+        // B3: On 24+ GB GPUs with zero SC6 outliers and >= reserve surplus slots above all 10,240 experts,
         // release the 16.88 GiB host expert arena immediately after VRAM upload and cap VRAM KV pages to
-        // (surplus - 1,024) so 1,024 scratch slots stay free for GPU mega-batch prefill and vision encoding
+        // (surplus - reserve) so the reserve stays free for GPU mega-batch prefill and vision encoding
         // and resident experts are never evicted without host backing.
         const uint32_t slots_pp = kv_slots_per_page();
+        const uint32_t reserve = all_vram_prefill_reserve_slots();
         const uint32_t surplus_slots =
             (w_->expert_cache_slots > S::kTotalExperts) ? (w_->expert_cache_slots - S::kTotalExperts) : 0u;
-        if (surplus_slots >= 1024u && w_->sc6_outlier_count == 0u) {
-            const uint32_t kv_surplus_pages = (surplus_slots - 1024u) / slots_pp;
+        if (surplus_slots >= reserve && w_->sc6_outlier_count == 0u) {
+            const uint32_t kv_surplus_pages = (surplus_slots - reserve) / slots_pp;
             vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, kv_surplus_pages);
             w_->pinned_experts.release();
         }
@@ -977,12 +992,15 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
 #endif  // ENABLE_EXPERIMENTAL_VK_IGPU
 
-    // 6. Initialize direct-mapped in-RAM PLE row cache (64 MiB default on >= 24 GiB RAM, else 8 MiB; 1..256 MiB power-of-2)
+    // 6. Initialize direct-mapped in-RAM PLE row cache (256 MiB on >= 48 GiB RAM with RAM experts, 64 MiB on >= 24 GiB,
+    //    else 8 MiB; 1..256 MiB power-of-2)
     uint32_t req_ple_mb = ple_cache_mb;
     if (req_ple_mb == 0u) {
         uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
         compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-        req_ple_mb = default_ple_cache_mb_for_host_ram(mem_tot);
+        req_ple_mb = high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap)
+                         ? PleCacheLayout::kMaxMb
+                         : default_ple_cache_mb_for_host_ram(mem_tot);
         if (const char* env_ple = std::getenv("EXTENSA_PLE_CACHE_MB"); env_ple && env_ple[0] != '\0') {
             char* end = nullptr;
             const unsigned long v = std::strtoul(env_ple, &end, 10);
@@ -1514,9 +1532,13 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
     const uint32_t idx_pages_per_chunk = kv_idx_pages_per_chunk();
     const uint32_t idx_slots_per_chunk = kv_idx_slots_per_chunk();
 
+    // Host arena released (24 GB+ all-VRAM): never carve KV / idx_scores / idx pages out of the 10,240 resident
+    // experts OR the prefill scratch reserve above them (otherwise prefill silently degrades to 16-token chunks).
     const uint32_t expert_floor =
         (w_ != nullptr && w_->pinned_experts.host_base() == nullptr &&
-         w_->expert_cache_slots >= S::kTotalExperts) ? S::kTotalExperts : 0u;
+         w_->expert_cache_slots >= S::kTotalExperts)
+            ? std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
+            : 0u;
 
     // Phase 13A: Lazy d_idx_scores_ growth ONLY when live context crosses static 128K cap (0 small-job VRAM tax!).
     const uint64_t needed_score_blocks =

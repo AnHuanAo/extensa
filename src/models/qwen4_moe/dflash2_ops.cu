@@ -3865,7 +3865,7 @@ bool topk_vals_to_logprobs(float* vals_inplace_dev,
 
 // =============================================================================
 // Blackwell / Ampere+ FP16-Activation NVFP4 DFlash2 GEMVs, Multi-Projection
-// Fusions, and Persistent 104-CTA Fused 40K Q6_32 lm_head + LSE + Top-16
+// Fusions, and Persistent Fused 40K Q6_32 lm_head + LSE + Top-16
 // =============================================================================
 namespace {
 
@@ -4725,7 +4725,7 @@ df2_qk_rope_ring_write_commit5_kernel(const float* __restrict__ kv_all_in,
 }
 
 // -----------------------------------------------------------------------------
-// 7. Persistent 104-CTA Fused 40K Q6_32 lm_head + Supplement + Exact LSE + Top-16
+// 7. Persistent Fused 40K Q6_32 lm_head + Supplement + Exact LSE + Top-16
 //    Supports BOTH bit-plane (Q6ScreenBlock1024Pod + Q6Lo2Block1024Pod) and plain Q6Block1024Pod!
 // -----------------------------------------------------------------------------
 struct Df2Q6ScreenBlock1024Pod {
@@ -4845,8 +4845,6 @@ __device__ __forceinline__ void df2_hw16_topk_merge(uint64_t& top_desc, uint64_t
         top_desc = df2_hw16_bitonic_merge_desc(merged, hl);
     }
 }
-
-constexpr uint32_t kDf2LmheadNumCtas = 104u;
 
 struct Df2LmheadStage {
     uint2 gs0, gs1;
@@ -5140,7 +5138,7 @@ df2_lmhead_bp_topk_lse_kernel(const uint8_t* __restrict__ blocks,
     ::extensa::pdl_trigger();
 }
 
-// Stage 2: Grid (batch), Block 128 (~3 us). Exact global LSE + Top-16 merge across 104 CTAs!
+// Stage 2: Grid (batch), Block 128 (~3 us). Exact global LSE + Top-16 merge across the stage-1 grid.
 __global__ void __launch_bounds__(128)
 df2_lmhead_topk_lse_finalize_kernel(const float* __restrict__ scratch,
                                     uint32_t batch,
@@ -5433,18 +5431,19 @@ bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
         err = "df2_lmhead_bp_topk_lse requires 1 <= batch <= 8, 1 <= top_k <= 16, cols % 1024 == 0, non-bf16_ref";
         return false;
     }
+    const uint32_t num_ctas = ops::draft_lmhead_ctas();
     const bool is_bp = ops::q6_is_bitplane(lm_head);
     auto cs = static_cast<cudaStream_t>(stream);
     if (is_bp) {
         if (!::extensa::pdl_launch("df2_lmhead_bp_topk_lse", err, df2_lmhead_bp_topk_lse_kernel<true>,
-                                   dim3(kDf2LmheadNumCtas), dim3(128u), 0, cs,
+                                   dim3(num_ctas), dim3(128u), 0, cs,
                                    lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
                                    supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
             return false;
         }
     } else {
         if (!::extensa::pdl_launch("df2_lmhead_q6_topk_lse", err, df2_lmhead_bp_topk_lse_kernel<false>,
-                                   dim3(kDf2LmheadNumCtas), dim3(128u), 0, cs,
+                                   dim3(num_ctas), dim3(128u), 0, cs,
                                    lm_head.blocks, lm_head.row_scales, lm_head.rows, eff_vocab,
                                    supp_ids_dev, supp_count_dev, max_supp, x_f16_dev, batch, lm_head.cols, scratch_dev)) {
             return false;
@@ -5452,7 +5451,7 @@ bool df2_lmhead_bp_topk_lse(const ops::Q6Matrix& lm_head,
     }
     return ::extensa::pdl_launch("df2_lmhead_topk_lse_finalize", err, df2_lmhead_topk_lse_finalize_kernel,
                                  dim3(batch), dim3(128u), 0, cs,
-                                 scratch_dev, batch, kDf2LmheadNumCtas, top_k, out_ids_dev, out_lp_dev, out_lse_dev);
+                                 scratch_dev, batch, num_ctas, top_k, out_ids_dev, out_lp_dev, out_lse_dev);
 }
 
 }  // namespace extensa::models::qwen4_moe::dflash2_kernels

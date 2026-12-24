@@ -148,6 +148,17 @@ void q6_clear_bitplane_registry(bool free_device_mem = true);
 // Phase 9A bit-exact screened lm_head (always enabled for greedy T==0 on non-sm_61 bitplane matrices).
 bool screened_lmhead_enabled();
 
+// Prime the per-device grid hint at model load. Unprimed devices use the small grids.
+void cache_decode_grid_hint();
+bool large_blackwell_decode();
+
+// Each finalizer warp merges two 16-lane lists. All eight lists need equal trip counts.
+inline uint32_t draft_lmhead_ctas() {
+    constexpr uint32_t small = 104u, large = 256u;
+    static_assert(small % 8u == 0u && large % 8u == 0u);
+    return large_blackwell_decode() ? large : small;
+}
+
 // Runtime overrides for Blackwell sm_120a dense/MoE/lm_head optimizations (used by internal parity tests):
 bool q6_fuse_inputs_enabled();
 void q6_fuse_inputs_set_override(int mode);

@@ -11,9 +11,12 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Runtime toggle for D3 per-layer pre-MoE CUDA Graphs + all_vram 40L verify graph
-// (EXTENSA_DECODE_GRAPH=1/0, default 1). Override: <0 = env/default, 0 = eager, >0 = graph.
-bool decode_graph_enabled();
+// Runtime toggle for D3 per-layer pre-MoE CUDA Graphs + all_vram 40L decode/verify graphs.
+// Precedence: decode_graph_set_override (>= 0) > EXTENSA_DECODE_GRAPH=0/1 > default.
+// Default: ON only when the caller passes `all_vram` (every expert VRAM-resident, 24-96 GB GPUs, sm_75+);
+// OFF on hybrid CPU/GPU expert GPUs (8 GB RTX 5060 A/B/B/A regressed, see docs/HISTORY.md).
+// Override: <0 = env/default, 0 = eager, >0 = graph.
+bool decode_graph_enabled(bool all_vram = false);
 void decode_graph_set_override(int mode);
 
 // Compact 64-byte per-round dynamic parameter block (updated ONCE per verify round via a single
@@ -47,6 +50,14 @@ struct DecodeGraphKey {
     const void* idx_page_ptrs{nullptr};
     const void* gdn_verify_qkv_ptr{nullptr};
     bool use_gpu_q8_f16{false};
+    // all_vram decode/verify graph shape: verify (immutable GDN/PLE state) vs B=1 decode (in-place writes),
+    // the by-value 64 B TreeSpecDesc bytes baked into tree-aware kernels, and the linear Branch-B split.
+    bool verify_mode{true};
+    // Branching rounds (tree or branch_split) capture ONLY the dense QSA body: the sparse graph-mode
+    // indexer is not replay-safe for branching trees (ops_qsa_indexer.cu host-sized fallback).
+    bool dense_only{false};
+    uint32_t branch_split{0};
+    std::array<uint8_t, 64> tree_bytes{};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -55,7 +66,8 @@ struct DecodeGraphKey {
                use_sm61_q8 == o.use_sm61_q8 && idx_scores_ptr == o.idx_scores_ptr &&
                stream_ptr == o.stream_ptr && kv_page_ptrs == o.kv_page_ptrs &&
                idx_page_ptrs == o.idx_page_ptrs && gdn_verify_qkv_ptr == o.gdn_verify_qkv_ptr &&
-               use_gpu_q8_f16 == o.use_gpu_q8_f16;
+               use_gpu_q8_f16 == o.use_gpu_q8_f16 && verify_mode == o.verify_mode &&
+               dense_only == o.dense_only && branch_split == o.branch_split && tree_bytes == o.tree_bytes;
     }
 };
 
@@ -81,15 +93,19 @@ struct LayerPreMoeCallbacks {
     StepFn record_moe_zero;
 };
 
-// Manages per-layer pre-MoE CUDA Graphs (40 graphs per cached V bucket, <= 4 buckets => < 4 MiB VRAM)
-// plus an all_vram 40-layer full verify graph hook for 24-96 GB GPUs.
+// Manages per-layer pre-MoE CUDA Graphs (40 graphs per cached hybrid bucket) plus all_vram multi-layer
+// decode/verify graph segments for 24-96 GB GPUs (layer 0 | layers 1..39, split around the PLE wait).
 // Properly destroys all graph handles on release() (--idle-sleep teardown/wake safe!).
 class DecodeGraphManager {
 public:
     static constexpr uint32_t kNumLayers = Qwen4A3BShape::kNumLayers;
-    // Covers all Causal Verify Trimming widths V=1..8 (plus dense/sparse / all_vram variants)
+    // Hybrid per-layer buckets: covers Causal Verify Trimming widths V=1..8 (+ dense/sparse variants)
     // without LRU thrashing (~8 MiB max driver metadata).
     static constexpr size_t kMaxCachedBuckets = 16u;
+    // all_vram buckets (separate LRU class): linear V=1..8 + 2-branch tree / branch_split shapes + B=1 decode.
+    static constexpr size_t kMaxCachedAllVramBuckets = 32u;
+    // all_vram graph segments per bucket: [0] = layer 0 (pre-PLE) or full 40L, [1] = layers 1..39.
+    static constexpr uint32_t kMaxAllVramSegments = 2u;
     // Small pinned host ring prevents host overwrite races across back-to-back async H2D param updates.
     static constexpr size_t kParamRingSlots = 4u;
 
@@ -144,6 +160,16 @@ public:
                                         const AllVramLayerCallbacks& cbs,
                                         void* stream,
                                         std::string& err);
+    // Capture (on miss) and launch layers [layer_begin, layer_end) as all_vram graph segment `segment`.
+    // A cached segment must always be replayed with the same layer range (asserted).
+    bool run_or_capture_all_vram_segment(const DecodeGraphKey& key,
+                                         uint32_t segment,
+                                         uint32_t layer_begin,
+                                         uint32_t layer_end,
+                                         bool is_sparse_now,
+                                         const AllVramLayerCallbacks& cbs,
+                                         void* stream,
+                                         std::string& err);
 
     size_t cached_bucket_count() const { return buckets_.size(); }
     uint64_t total_captures() const { return total_captures_; }
@@ -155,12 +181,17 @@ private:
         void* unified_exec{nullptr};  // Used for GDN layers AND CUDA 12.8+ conditional QSA layers
         void* sparse_exec{nullptr};   // Used for QSA sparse fallback when CUDA < 12.8
     };
+    struct AllVramSegment {
+        void* unified_exec{nullptr};  // CUDA 12.8+ conditional graph, dense-only graph, or dense fallback
+        void* sparse_exec{nullptr};   // Sparse fallback when CUDA < 12.8
+        uint32_t layer_begin{0};
+        uint32_t layer_end{0};
+    };
     struct GraphBucket {
         DecodeGraphKey key{};
         uint64_t last_use{0};
         std::array<LayerSlot, kNumLayers> layers{};
-        void* all_vram_unified_exec{nullptr};
-        void* all_vram_sparse_exec{nullptr};
+        std::array<AllVramSegment, kMaxAllVramSegments> all_vram{};
     };
 
     static void destroy_bucket(GraphBucket& b);

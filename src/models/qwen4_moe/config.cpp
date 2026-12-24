@@ -7,6 +7,13 @@
 
 namespace extensa::models::qwen4_moe {
 
+// Single source of truth for the 24 GB+ all-VRAM prefill/vision scratch reserve: expert slots kept free above all
+// 10,240 experts + hot KV pages once the host expert arena is released. The worst-case mega-batch layout
+// (B=16,384 with sparse QSA scores at 1M context) borrows ~810 slots, so 1,024 keeps >= 350 MiB of margin.
+// Declared next to each user (weights.cpp, engine_init.cpp, engine_prefill*.cpp); never consulted on 8-16 GB
+// GPUs because the VRAM-limited slot count never exceeds kTotalExperts there.
+uint32_t all_vram_prefill_reserve_slots() { return 1024u; }
+
 bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& err) {
     const auto parsed = json::parse_file(model_dir + "/config.json");
     if (!parsed.ok || !parsed.value.is_object()) {
@@ -194,7 +201,7 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     // decode path or keep the 16.41 GiB host expert arena pinned. Explicit EXTENSA_SC6_SCALES overrides.
     const bool all_u8_fit_with_surplus =
         (avail_vram > fixed_vram) &&
-        ((avail_vram - fixed_vram) / S::kExpertSlotBytes >= S::kTotalExperts + 1024u);
+        ((avail_vram - fixed_vram) / S::kExpertSlotBytes >= S::kTotalExperts + all_vram_prefill_reserve_slots());
     const bool use_sc6 = (dev.cc_major == 0 || dev.cc_major >= 7) &&
                          (sc6_env >= 0 ? (sc6_env != 0) : !all_u8_fit_with_surplus);
     p.sc6_scales = use_sc6;
@@ -205,7 +212,8 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
         const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
         // Reserve 1,024 scratch slots above experts + KV on 24+ GB GPUs so GPU mega-batch prefill
         // and vision encoding keep borrowing headroom even after the 16.88 GiB host arena is freed.
-        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page + 1024ull;
+        const uint64_t max_pool_slots =
+            S::kTotalExperts + max_kv_pages * slots_per_kv_page + all_vram_prefill_reserve_slots();
         const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(pool / p.expert_slot_bytes, max_pool_slots));
         p.expert_cache_slots = slots;
         p.expert_cache_vram_bytes = static_cast<uint64_t>(slots) * p.expert_slot_bytes;

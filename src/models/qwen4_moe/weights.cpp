@@ -25,6 +25,8 @@
 
 namespace extensa::models::qwen4_moe {
 
+uint32_t all_vram_prefill_reserve_slots();  // config.cpp: single all-VRAM prefill scratch reserve
+
 bool PleTableStore::fetch_rows(const uint64_t* global_row_ids, size_t count, uint8_t* dst_fp8, std::string& err) {
     if (count == 0) return true;
     std::vector<IoReadReq> reqs(count);
@@ -2164,7 +2166,8 @@ bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
     // on 24-32 GB+ GPUs (0 expert evictions even after releasing the 16.88 GiB host expert arena!).
     const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
     const uint64_t slots_per_kv_page = (q4_kv || q4_kv_override) ? 4ull : 7ull;
-    const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page + 1024ull;
+    const uint64_t max_pool_slots =
+        S::kTotalExperts + max_kv_pages * slots_per_kv_page + all_vram_prefill_reserve_slots();
     uint32_t target_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / slot_bytes, max_pool_slots));
     if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
         const int v = std::atoi(env_max);
