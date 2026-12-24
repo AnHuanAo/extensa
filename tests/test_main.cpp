@@ -161,27 +161,25 @@ static void test_warm_cache_paths() {
 
 static void test_reasoning_effort_table() {
     using namespace extensa::tokenizer;
-    struct Case { const char* raw; const char* canon; const char* qwen; const char* inkling; };
+    struct Case { const char* raw; const char* canon; const char* qwen; };
     static constexpr Case kCases[] = {
-        {"off", "off", "off", "0"},          {"None", "off", "off", "0"},        {"disabled", "off", "off", "0"},
-        {"minimal", "minimal", "low", "0.1"}, {"low", "low", "low", "0.2"},       {" Medium ", "medium", "high", "0.7"},
-        {"high", "high", "high", "0.9"},     {"xhigh", "xhigh", "xhigh", "0.99"}, {"MAX", "xhigh", "xhigh", "0.99"},
-        {"0", "off", "off", "0"},            {"0.0", "off", "off", "0"},          {"0.1", "0.1", "low", "0.1"},
-        {"0.5", "0.5", "high", "0.5"},       {"0.50", "0.5", "high", "0.5"},      {".7", "0.7", "high", "0.7"},
-        {"0.95", "0.95", "xhigh", "0.95"},   {"1", "1", "xhigh", "0.99"},         {"1.0", "1", "xhigh", "0.99"},
-        {"0.00001", "0.00001", "low", "0.00001"},
+        {"off", "off", "off"},          {"None", "off", "off"},        {"disabled", "off", "off"},
+        {"minimal", "minimal", "low"}, {"low", "low", "low"},          {" Medium ", "medium", "high"},
+        {"high", "high", "high"},       {"xhigh", "xhigh", "xhigh"},    {"MAX", "xhigh", "xhigh"},
+        {"0", "off", "off"},            {"0.0", "off", "off"},          {"0.1", "0.1", "low"},
+        {"0.5", "0.5", "high"},         {"0.50", "0.5", "high"},        {".7", "0.7", "high"},
+        {"0.95", "0.95", "xhigh"},      {"1", "1", "xhigh"},            {"1.0", "1", "xhigh"},
+        {"0.00001", "0.00001", "low"},
     };
     for (const auto& c : kCases) {
         EXTENSA_ASSERT_MSG(normalize_reasoning_effort(c.raw) == c.canon, c.raw);
         EXTENSA_ASSERT_MSG(qwen4_template_effort(c.raw) == c.qwen, c.raw);
-        EXTENSA_ASSERT_MSG(inkling_template_effort(c.raw) == c.inkling, c.raw);
     }
     for (const char* bad : {"", " ", "bogus", "1.5", "-0.3", "-0", "+0.5", "1e-1", "inf", "nan", "0x1", "0..5", ".", "0.5/1"}) {
         EXTENSA_ASSERT_MSG(normalize_reasoning_effort(bad).empty(), bad);
         EXTENSA_ASSERT_MSG(qwen4_template_effort(bad) == "high", bad);    // ChatOptions default
-        EXTENSA_ASSERT_MSG(inkling_template_effort(bad) == "0.9", bad);
     }
-    std::printf("[PASS] reasoning effort table (canonical 6 levels + numerics; Qwen4 4-level fold; Inkling scale)\n");
+    std::printf("[PASS] reasoning effort table (canonical 6 levels + numerics; Qwen4 4-level fold)\n");
 }
 
 static void test_agent_setup() {
@@ -1553,15 +1551,7 @@ static void test_cli_flag_parsing(const char* argv0) {
     // Unauthenticated non-loopback bind warns; an API key file suppresses the warning.
     expect(srv + "--host 0.0.0.0", 1, "WARNING: binding 0.0.0.0:8087 without authentication", nullptr);
     expect(srv + "--host 0.0.0.0 --api-key-file /nonexistent-key", 1, nullptr, "WARNING: binding");
-    // Optional encoded-prompt check against real tokenizers (CPU only): EXTENSA_TEST_INKLING_DIR / EXTENSA_TEST_QWEN4_DIR.
-    if (const char* ink = std::getenv("EXTENSA_TEST_INKLING_DIR"); ink && *ink) {
-        const std::string t = std::string("tokenize '") + ink + "' --prompt hi --effort ";
-        // o200k splits digits, so the level shows up as its last digit token; "hi" has no digits and 0.9 is the default.
-        for (const auto& [e, want] : {std::pair{"medium", "'7'"}, std::pair{"minimal", "'1'"}, std::pair{"0.5", "'5'"}}) {
-            expect(t + e, 0, want, "'9'");
-        }
-        std::printf("[PASS] inkling encoded effort (medium 0.7, minimal 0.1, 0.5)\n");
-    }
+    // Optional encoded-prompt check against the real tokenizer (CPU only): EXTENSA_TEST_QWEN4_DIR.
     if (const char* qw = std::getenv("EXTENSA_TEST_QWEN4_DIR"); qw && *qw) {
         const std::string t = std::string("tokenize '") + qw + "' --prompt hi --effort ";
         expect(t + "medium", 0, "' high'", "' medium'");
@@ -1684,12 +1674,6 @@ int main(int argc, char** argv) {
     test_real_qwen4_lora_adapter();
     test_real_qwen4_metadata_and_tokenizer();
     test_real_expert_store_parity();
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-    test_inkling2_shape_and_schedule();
-    test_inkling2_kernels_parity();
-    test_inkling2_softcap_moe_gpu_cpu_parity();
-    test_real_inkling2_metadata_and_tokenizer();
 #endif
     std::printf("ALL EXTENSA UNIT TESTS PASSED!\n");
     return 0;

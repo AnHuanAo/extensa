@@ -3,7 +3,7 @@
 ## Principles
 - **Zero Python at runtime:** Single native C++20 + CUDA binary built via `python3 configure.py && ninja`.
 - **Raw safetensors first:** Never require proprietary repacking; load Hugging Face safetensors directly (with optional on-load FP8 dense packing for 8 GB VRAM).
-- **Qwen4-MoE-first, compile-time model selection:** `qwen4_moe` is the primary target and `inkling2_mini` the portability target. `--models=...` selects model sources and defines at configure time; there is no virtual dispatch inside the token loop.
+- **Qwen4-MoE-first, compile-time model selection:** `qwen4_moe` is the sole model target. `--models=...` selects model sources and defines at configure time; there is no virtual dispatch inside the token loop.
 - **TigerStyle discipline:** Release-active invariants (`EXTENSA_ASSERT`), explicit memory arenas, zero hidden allocations in hot paths.
 
 ## Build & Test
@@ -53,17 +53,16 @@ One row per file or directory; public headers mirror `src/` under `include/exten
 | `src/models/qwen4_moe/dflash2.cpp`, `dflash2_ops.cu`, `spec_tree.cpp` | DFlash2 drafter and speculation trees |
 | `src/models/qwen4_moe/weights.cpp`, `config.cpp`, `lora*.{cpp,cu}` | Weight loading/packing, config parsing, LoRA |
 | `src/models/qwen4_moe/vision.cpp`, `vision_ops.cu`, `vision_npu.cpp` | Vision encoder; `vision_npu.cpp` is built only with `--enable-npu-vision` |
-| `src/models/inkling2_mini/` | Inkling-2-Mini model: config, weights, engine, ops (portability target) |
 | `src/server/` | OpenAI/Anthropic-compatible HTTP server (`http_server.cpp`), Anthropic protocol, tool calling, JSON grammar |
 | `src/tokenizer/` | tiktoken-style BPE tokenizer (`tiktoken_bpe.cpp`, PCRE2) |
 | `src/core/cache_paths.hpp` | Shared `extensa_cache_root()` & XDG warm-profile path builder (optional LoRA key, legacy fallback) |
-| `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests), `test_core_server.cpp` (CPU-only), `test_qwen4_kernels.cpp` & `test_qwen4_phases.cpp` (GPU parity), `test_prefill_qsa.cu`, `test_inkling2.cpp` |
+| `tests/` | `extensa-test` sources: `test_main.cpp` (CLI/agent_setup/warm-path tests), `test_core_server.cpp` (CPU-only), `test_qwen4_kernels.cpp` & `test_qwen4_phases.cpp` (GPU parity), `test_prefill_qsa.cu` |
 | `tools/` | Dev-only Python verification harnesses: `bench_ab.py` (A/B/B/A judge), `bench_suite.py` (chat + long-context suite, `suites/`), `eval_kld.py` (deterministic KLD + `p95`/`max` over `dump-logits`), `lora_eval_gate.py` (LoRA release gate) |
 | `.github/workflows/` | `ci-linux.yml` (CUDA 12.8/13.1 + tool/env self-tests), `ci-windows.yml`, `release.yml` (tag-triggered draft Linux tarballs) |
 | `scripts/` | `check_env_docs.py` (enforces `docs/ENV.md` parity with `EXTENSA_*` reads) |
 | `docs/` | `STABILITY.md`, `ENV.md`, `HISTORY.md`, `SM61_DP4A_REPORT.md` (plus root `CONTRIBUTING.md`, `SECURITY.md`) |
 
 ## Verification & PR Hygiene
-- Keep changes portable across `sm_61`, `sm_75`, `sm_86`, `sm_89`, `sm_120a`, `inkling2_mini`, Linux (`--asan --ubsan`), and Windows MSVC.
+- Keep changes portable across `sm_61`, `sm_75`, `sm_86`, `sm_89`, `sm_120a`, Linux (`--asan --ubsan`), and Windows MSVC.
 - Verify numerical fidelity with `tools/eval_kld.py` (`KLD <= 0.025` vs BF16 + INT8 KV gold) and paired speedups with `tools/bench_ab.py`.
 - Keep commit messages clean without AI `Co-Authored-By:` or session trailers.

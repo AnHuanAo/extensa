@@ -14,7 +14,7 @@
 ## Install & Build
 - Prebuilt Linux binaries: https://github.com/dialectmaterial/extensa/releases/latest
 - From source (Linux needs `ninja`, `liburing`, `pcre2`, CUDA): `python3 configure.py --models=qwen4_moe && ninja`
-- Models: `qwen4_moe` is primary, `inkling2_mini` is the portability target; `--models=...` selects sources at configure time, with no virtual dispatch in the token loop.
+- Models: `qwen4_moe` is the sole model target; `--models=...` selects sources at configure time, with no virtual dispatch in the token loop.
 - CLI probe: `./build/extensa --help` and `./build/extensa --version` (both exit 0)
 
 ## Serve & Connect Coding Agents

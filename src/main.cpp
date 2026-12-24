@@ -22,12 +22,6 @@
 #include "extensa/models/qwen4_moe/weights.hpp"
 #endif
 
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-#include "extensa/models/inkling2_mini/config.hpp"
-#include "extensa/models/inkling2_mini/engine.hpp"
-#include "extensa/models/inkling2_mini/weights.hpp"
-#endif
-
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -63,7 +57,6 @@ namespace {
 enum class ModelArch : uint8_t {
     Unknown = 0,
     Qwen4Moe = 1,
-    Inkling2Mini = 2,
 };
 
 ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type, std::string& err) {
@@ -84,16 +77,12 @@ ModelArch detect_model_arch(const std::string& model_dir, std::string& raw_type,
     if (raw_type == "qwen4_moe" || raw_type == "qwen4_moe_text" || raw_type == "qwen3_5_moe") {
         return ModelArch::Qwen4Moe;
     }
-    if (raw_type == "inkling2_loop" || raw_type == "inkling2_loop_text") {
-        return ModelArch::Inkling2Mini;
-    }
 
     if (const auto* archs = root.get("architectures"); archs && archs->is_array()) {
         for (const auto& a : archs->as_array()) {
             if (!a.is_string()) continue;
             const std::string& s = a.as_string();
             if (s.find("Qwen4") != std::string::npos) return ModelArch::Qwen4Moe;
-            if (s.find("Inkling2") != std::string::npos) return ModelArch::Inkling2Mini;
         }
     }
 
@@ -106,10 +95,6 @@ std::string compiled_models_list() {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     if (!s.empty()) s += ",";
     s += "qwen4_moe";
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-    if (!s.empty()) s += ",";
-    s += "inkling2_mini";
 #endif
     return s.empty() ? "(none)" : s;
 }
@@ -143,7 +128,7 @@ void print_usage() {
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
         "  2,048 MiB lazy NVMe prefix cache when >= 16 GiB disk is free (--prefix-cache-disk-mib 0 disables); pass --expert-store mmap on 16 GB Linux hosts.\n"
         "  --effort LEVEL: off|none|disabled, minimal, low, medium, high, xhigh|max, or a number in [0, 1]; qwen4_moe folds\n"
-        "  minimal->low and medium->high, inkling2_mini keeps each level (0.1/0.2/0.7/0.9/0.99) and numbers as given.\n"
+        "  minimal->low and medium->high and maps numbers onto those levels.\n"
         "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
         "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
         "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
@@ -361,9 +346,8 @@ int cmd_tokenize(const std::string& model_dir, const std::string& prompt, const 
     opts.reasoning_effort = effort;
     const auto ids = tok.encode_chat(msgs, opts);
 
-    std::printf("Loaded %u tokens (%s) in %.1f ms. Encoded %zu tokens:\n",
+    std::printf("Loaded %u tokens (qwen4) in %.1f ms. Encoded %zu tokens:\n",
                 tok.vocab_size(),
-                tok.chat_format() == extensa::tokenizer::ChatFormat::Inkling2 ? "inkling2" : "qwen4",
                 load_ms, ids.size());
     for (int32_t id : ids) {
         const std::string piece = tok.decode_token(id);
@@ -1383,450 +1367,6 @@ int cmd_serve_qwen4(const std::string& model_dir,
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-
-int cmd_inspect_inkling2(const std::string& model_dir, uint32_t ctx_tokens) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    Inkling2Config cfg;
-    if (!load_config(model_dir, cfg, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    std::string mismatch;
-    if (!cfg.matches_mini_shape(mismatch)) {
-        std::fprintf(stderr, "error: shape mismatch: %s\n", mismatch.c_str());
-        return 1;
-    }
-
-    SafeTensorsArchive ar;
-    if (!ar.open(model_dir, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    std::printf("Model directory: %s\n", model_dir.c_str());
-    std::printf("Architecture:    %s (%u physical layers -> %u visits: %u local SWA + %u global, H=%u, E=%u top-%u, V=%u)\n",
-                cfg.model_type.c_str(), cfg.num_hidden_layers, Inkling2MiniShape::kNumVisits,
-                Inkling2MiniShape::kNumLocalVisits, Inkling2MiniShape::kNumGlobalVisits,
-                cfg.hidden_size, cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.unpadded_vocab_size);
-    std::printf("Safetensors:     %zu shards, %zu tensors, %.2f GiB total\n",
-                ar.shards().size(), ar.tensors().size(),
-                static_cast<double>(ar.total_tensor_bytes()) / (1024.0 * 1024.0 * 1024.0));
-
-    auto plan = compute_memory_plan(cfg, dev, ctx_tokens);
-    print_memory_plan(plan, dev);
-    return 0;
-}
-
-int cmd_load_test_inkling2(const std::string& model_dir, uint32_t ctx_tokens) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    const uint64_t free_before = dev.vram_free_bytes;
-
-    Inkling2Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, err, /*defer_expert_cache=*/true)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    Inkling2Engine eng;
-    if (!eng.init(&w, ctx_tokens, err)) {
-        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
-        return 1;
-    }
-
-    uint64_t free_after = 0, total_after = 0;
-    if (!query_vram_usage(free_after, total_after, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    auto gib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0); };
-    std::printf("\n=== Extensa Inkling-2-Mini Real-Model Load Verified ===\n");
-    std::printf("  Dense NVFP4 VRAM:       %.2f / %.2f GiB used (loaded & quantized in %.2fs)\n",
-                gib(w.dense_vram.used()), gib(w.dense_vram.capacity()), w.dense_load_sec);
-    std::printf("  Host NVFP4 Experts:     %.2f GiB (3,072 slots packed in %.2fs, pinned=%s)\n",
-                gib(w.pinned_experts.capacity()), w.experts_load_sec,
-                w.pinned_experts.is_pinned() ? "yes" : "pageable-safe");
-    std::printf("  VRAM Expert Cache:      %u / %u slots (%.2f GiB, loop core pre-warmed)\n",
-                w.expert_cache_slots, Inkling2MiniShape::kTotalExperts, gib(w.expert_cache_vram.capacity()));
-    std::printf("  Live VRAM free:         %.2f GiB -> %.2f GiB (delta %.2f GiB)\n",
-                gib(free_before), gib(free_after),
-                gib(free_before > free_after ? free_before - free_after : 0));
-    return 0;
-}
-
-int cmd_generate_inkling2(const std::string& model_dir,
-                          const std::string& prompt,
-                          const std::vector<int32_t>& pretokenized_ids,
-                          const std::string& effort,
-                          uint32_t ctx_tokens,
-                          uint32_t max_tokens,
-                          float temperature,
-                          float top_p,
-                          int32_t top_k,
-                          float rep_penalty,
-                          uint64_t seed,
-                          bool raw_prompt,
-                          uint64_t vram_headroom_mib,
-                          bool json_object_mode,
-                          const std::string& json_schema_file) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-
-    tokenizer::TiktokenTokenizer tok;
-    if (!tok.load(model_dir, err)) {
-        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
-        return 1;
-    }
-
-    std::vector<int32_t> prompt_ids;
-    if (!pretokenized_ids.empty()) {
-        prompt_ids = pretokenized_ids;
-    } else if (raw_prompt) {
-        prompt_ids = tok.encode(prompt, /*allow_special=*/true);
-    } else {
-        std::vector<tokenizer::ChatMessage> msgs = {{"user", prompt, ""}};
-        tokenizer::ChatOptions opts;
-        opts.reasoning_effort = effort;
-        prompt_ids = tok.encode_chat(msgs, opts);
-    }
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "error: prompt encoded to 0 tokens\n");
-        return 1;
-    }
-
-    std::fprintf(stderr, "[extensa] loading Inkling-2-Mini from %s (ctx=%u, prompt=%zu tok)...\n",
-                 model_dir.c_str(), ctx_tokens, prompt_ids.size());
-    Inkling2Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, err, /*defer_expert_cache=*/true)) {
-        std::fprintf(stderr, "load error: %s\n", err.c_str());
-        return 1;
-    }
-    Inkling2Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, vram_headroom_mib)) {
-        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
-        return 1;
-    }
-    std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
-                 w.dense_load_sec, w.experts_load_sec, w.expert_cache_slots, Inkling2MiniShape::kTotalExperts);
-
-    eng.reset_stats();
-    const auto t_pf0 = std::chrono::steady_clock::now();
-    if (!eng.forward_batch(prompt_ids.data(), static_cast<uint32_t>(prompt_ids.size()), /*compute_last_logits=*/true, err)) {
-        std::fprintf(stderr, "prefill error: %s\n", err.c_str());
-        return 1;
-    }
-    const double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
-    const auto pf_stats = eng.stats();
-    std::fprintf(stderr, "[extensa] prefill: %zu tok in %.2fs (%.1f tok/s, cache hit %.1f%%)\n",
-                 prompt_ids.size(), pf_sec, prompt_ids.size() / std::max(pf_sec, 1e-6),
-                 100.0 * pf_stats.expert_cache_hits /
-                     std::max<uint64_t>(1, pf_stats.expert_cache_hits + pf_stats.expert_cache_misses));
-
-    eng.reset_stats();
-    SamplingParams sp;
-    sp.temperature = temperature;
-    sp.top_p = top_p;
-    sp.top_k = top_k;
-    sp.repetition_penalty = rep_penalty;
-    sp.seed = seed;
-    std::vector<int32_t> generated;
-    generated.reserve(max_tokens);
-
-    std::unique_ptr<server::JsonGrammarRunner> grammar_runner;
-    if (json_object_mode || !json_schema_file.empty()) {
-        if (!json_schema_file.empty()) {
-            std::ifstream ifs(json_schema_file, std::ios::binary);
-            if (!ifs) {
-                std::fprintf(stderr, "cannot open --json-schema: %s\n", json_schema_file.c_str());
-                return 1;
-            }
-            const std::string txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            const auto parsed = json::parse(txt);
-            if (!parsed.ok || !parsed.value.is_object()) {
-                std::fprintf(stderr, "invalid JSON in --json-schema: %s\n", json_schema_file.c_str());
-                return 1;
-            }
-            server::JsonSchemaGrammar gram;
-            if (!server::JsonSchemaGrammar::from_json_schema(parsed.value, gram, err)) {
-                std::fprintf(stderr, "invalid JSON schema: %s\n", err.c_str());
-                return 1;
-            }
-            grammar_runner = std::make_unique<server::JsonGrammarRunner>(
-                std::move(gram), &tok, Inkling2MiniShape::kEosTokenId, Inkling2MiniShape::kEotTokenId);
-        } else {
-            grammar_runner = std::make_unique<server::JsonGrammarRunner>(
-                server::JsonSchemaGrammar::make_json_object(), &tok,
-                Inkling2MiniShape::kEosTokenId, Inkling2MiniShape::kEotTokenId);
-        }
-        const int32_t content_txt_id = tok.special_id("<|content_text|>");
-        if (!raw_prompt && content_txt_id >= 0) {
-            grammar_runner->set_activate_after(content_txt_id);
-        }
-    }
-
-    auto emit_tok = [&](int32_t tid) {
-        generated.push_back(tid);
-        if (grammar_runner) (void) grammar_runner->accept_token(tid);
-        const std::string piece = tok.decode_token(tid);
-        std::fwrite(piece.data(), 1, piece.size(), stdout);
-        std::fflush(stdout);
-    };
-
-    const auto t_dec0 = std::chrono::steady_clock::now();
-    if (max_tokens > 0) {
-        int32_t cur_tok = -1;
-        if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-            std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
-            return 1;
-        }
-        if (cur_tok != Inkling2MiniShape::kEosTokenId && cur_tok != Inkling2MiniShape::kEotTokenId) {
-            emit_tok(cur_tok);
-            while (generated.size() < max_tokens) {
-                if (!eng.forward_token(cur_tok, /*compute_logits=*/true, err)) {
-                    std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
-                    return 1;
-                }
-                if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-                    std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
-                    return 1;
-                }
-                if (cur_tok == Inkling2MiniShape::kEosTokenId || cur_tok == Inkling2MiniShape::kEotTokenId) {
-                    break;
-                }
-                emit_tok(cur_tok);
-            }
-        }
-    }
-    std::printf("\n");
-    const double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count();
-    const auto ds = eng.stats();
-    const double hit_pct = 100.0 * ds.expert_cache_hits /
-                           std::max<uint64_t>(1, ds.expert_cache_hits + ds.expert_cache_misses);
-    std::fprintf(stderr,
-                 "[extensa] decode: %zu tok in %.2fs (%.2f tok/s | cache hit %.1f%% | miss_cpu %.1fms)\n",
-                 generated.size(), dec_sec, generated.size() / std::max(dec_sec, 1e-6),
-                 hit_pct, ds.miss_cpu_ms);
-    return 0;
-}
-
-int cmd_dump_logits_inkling2(const std::string& model_dir,
-                             const std::string& prompt,
-                             const std::vector<int32_t>& pretokenized_ids,
-                             const std::string& out_path,
-                             uint64_t rows_from,
-                             uint32_t ctx_tokens) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    DeviceInfo dev{};
-    if (!query_device_info(0, dev, err)) {
-        std::fprintf(stderr, "error: %s\n", err.c_str());
-        return 1;
-    }
-    tokenizer::TiktokenTokenizer tok;
-    if (!tok.load(model_dir, err)) {
-        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
-        return 1;
-    }
-    std::vector<int32_t> ids = !pretokenized_ids.empty() ? pretokenized_ids : tok.encode(prompt, /*allow_special=*/true);
-    if (ids.empty()) {
-        std::fprintf(stderr, "error: 0 tokens\n");
-        return 1;
-    }
-    if (rows_from >= ids.size()) {
-        std::fprintf(stderr, "error: --rows-from %llu leaves no rows (prompt has %zu tokens)\n",
-                     static_cast<unsigned long long>(rows_from), ids.size());
-        return 2;
-    }
-
-    Inkling2Weights w;
-    if (!w.load(model_dir, dev, ctx_tokens, err, /*defer_expert_cache=*/true)) {
-        std::fprintf(stderr, "load error: %s\n", err.c_str());
-        return 1;
-    }
-    Inkling2Engine eng;
-    if (!eng.init(&w, ctx_tokens, err)) {
-        std::fprintf(stderr, "engine init error: %s\n", err.c_str());
-        return 1;
-    }
-    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
-    if (!ofs) {
-        std::fprintf(stderr, "cannot open --out %s\n", out_path.c_str());
-        return 1;
-    }
-    std::vector<float> row;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
-            std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
-            return 1;
-        }
-        if (i < rows_from) continue;  // the token still ran; only its row is not written
-        if (!eng.copy_logits_to_host(row, err)) {
-            std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
-            return 1;
-        }
-        ofs.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
-    }
-    ofs.flush();
-    if (!ofs) {
-        std::fprintf(stderr, "write error on --out %s\n", out_path.c_str());
-        return 1;
-    }
-    std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",
-                 ids.size() - static_cast<size_t>(rows_from), row.size(), static_cast<unsigned long long>(rows_from),
-                 ids.size() - 1, out_path.c_str(), w.expert_cache_slots);
-    return 0;
-}
-
-int cmd_serve_inkling2(const std::string& model_dir,
-                       const std::string& host,
-                       uint16_t port,
-                       const std::string& model_name,
-                       const std::string& api_key_file,
-                       const std::string& cors_origin,
-                       uint32_t idle_sleep_sec,
-                       uint32_t sse_keepalive_ms,
-                       float default_temp,
-                       float default_top_p,
-                       int32_t default_top_k,
-                       const std::string& effort,
-                       uint32_t ctx_tokens,
-                       uint64_t vram_headroom_mib) {
-    using namespace extensa;
-    using namespace extensa::models::inkling2_mini;
-
-    std::string err;
-    std::vector<std::string> api_keys;
-    if (!api_key_file.empty()) {
-        if (!load_api_key_file(api_key_file, api_keys, err)) {
-            std::fprintf(stderr, "error: %s\n", err.c_str());
-            return 1;
-        }
-    }
-
-    tokenizer::TiktokenTokenizer tok;
-    if (!tok.load(model_dir, err)) {
-        std::fprintf(stderr, "tokenizer error: %s\n", err.c_str());
-        return 1;
-    }
-
-    std::unique_ptr<Inkling2Weights> weights;
-    std::unique_ptr<Inkling2Engine> engine;
-    server::ServeEngine facade;
-
-    bool teardown_pending = false;
-    auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
-        if (engine) return &facade;
-        DeviceInfo dev{};
-        if (!query_device_info(0, dev, werr)) return nullptr;
-
-        std::fprintf(stderr, "[extensa] loading Inkling-2-Mini from %s for OpenAI server (ctx=%u)...\n",
-                     model_dir.c_str(), ctx_tokens);
-        auto w = std::make_unique<Inkling2Weights>();
-        if (!w->load(model_dir, dev, ctx_tokens, werr, /*defer_expert_cache=*/true)) {
-            return nullptr;
-        }
-        auto eng = std::make_unique<Inkling2Engine>();
-        if (!eng->init(w.get(), ctx_tokens, werr, vram_headroom_mib)) {
-            w.reset();
-            return nullptr;
-        }
-        std::fprintf(stderr, "[extensa] ready: dense=%.2fs, experts=%.2fs, vram_cache=%u/%u slots\n",
-                     w->dense_load_sec, w->experts_load_sec, w->expert_cache_slots, Inkling2MiniShape::kTotalExperts);
-        weights = std::move(w);
-        engine = std::move(eng);
-        facade = server::bind_serve_engine(engine.get());
-        const auto& store = weights->pinned_experts;
-        if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
-        teardown_pending = false;
-        return &facade;
-    };
-
-    auto sleep_now = [&]() -> bool {
-        if (!engine && !weights && !teardown_pending) return true;
-        if (engine || weights) {
-            std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM & host expert RAM...\n");
-            facade = server::ServeEngine{};
-            engine.reset();
-            weights.reset();
-        }
-        if (!cuda_device_reset()) {
-            teardown_pending = true;
-            std::fprintf(stderr, "[extensa] CUDA teardown failed; keeping GPU bookkeeping intact\n");
-            return false;
-        }
-        ops::q6_clear_bitplane_registry(/*free_device_mem=*/false);
-        ops::reset_sm61_q8_scratch_state(/*free_device_mem=*/false);
-        teardown_pending = false;
-        std::fprintf(stderr, "[extensa] sleeping (0 MiB VRAM); listening for next request.\n");
-        return true;
-    };
-
-    if (!wake_up(err)) {
-        std::fprintf(stderr, "startup load error: %s\n", err.c_str());
-        return 1;
-    }
-
-    server::ServerConfig scfg;
-    scfg.host = host;
-    scfg.port = port;
-    scfg.model_id = model_name;
-    scfg.default_effort = effort;
-    scfg.max_ctx = ctx_tokens;
-    scfg.idle_sleep_sec = idle_sleep_sec;
-    scfg.sse_keepalive_ms = sse_keepalive_ms;
-    scfg.default_temperature = default_temp;
-    scfg.default_top_p = default_top_p;
-    scfg.default_top_k = default_top_k;
-    scfg.api_keys = std::move(api_keys);
-    scfg.cors_origin = cors_origin;
-
-    server::ServerHooks hooks;
-    hooks.ensure_awake = wake_up;
-    hooks.sleep_now = sleep_now;
-    hooks.is_awake = [&]() { return engine != nullptr; };
-    hooks.peek_engine = [&]() -> server::ServeEngine* { return engine ? &facade : nullptr; };
-
-    const int rc = server::run_openai_server(hooks, tok, scfg, err);
-    server::secure_wipe_string(scfg.api_key);
-    for (auto& k : scfg.api_keys) server::secure_wipe_string(k);
-    scfg.api_keys.clear();
-    if (rc != 0 && !err.empty()) {
-        std::fprintf(stderr, "server error: %s\n", err.c_str());
-    }
-    facade = server::ServeEngine{};
-    engine.reset();
-    weights.reset();
-    return rc;
-}
-
-#endif  // EXTENSA_MODEL_INKLING2_MINI
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1904,7 +1444,6 @@ int main(int argc, char** argv) {
     std::string expert_store_path;
     std::string prefix_cache_dir;
     std::string prefix_cache_disk_mib;
-    bool headroom_set = false;
 
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2043,7 +1582,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "invalid --vram-headroom (expected unsigned integer MiB)\n");
                 return 2;
             }
-            headroom_set = true;
         } else if (a == "--ple-cache-mb" && i + 1 < argc) {
             uint32_t v = 0;
             if (!parse_u32_cli(argv[++i], v, 1u, UINT32_MAX)) {
@@ -2163,9 +1701,6 @@ int main(int argc, char** argv) {
     (void) profile;
     (void) ple_cache_mb;
 #endif
-#ifndef EXTENSA_MODEL_INKLING2_MINI
-    (void) headroom_set;
-#endif
     extensa::ExpertStoreOptions expert_store;
     {
         std::string serr;
@@ -2277,68 +1812,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "error: checkpoint '%s' is model_type='%s' (qwen4_moe), which was not compiled into this binary "
                      "(compiled models: %s). Rebuild with: python3 configure.py --models=qwen4_moe && ninja\n",
-                     model_dir.c_str(), raw_type.c_str(), compiled_models_list().c_str());
-        return 1;
-#endif
-    } else if (arch == ModelArch::Inkling2Mini) {
-        if (q4_kv) {
-            std::fprintf(stderr, "error: --kv-mode int4 is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (cmd != "inspect" && !lora_dir.empty()) {
-            std::fprintf(stderr, "error: --lora is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (cmd != "inspect" && expert_store.mode == extensa::ExpertStoreMode::Mmap) {
-            std::fprintf(stderr, "error: --expert-store mmap is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (cmd != "inspect" && prefix_cache_opts.enabled()) {
-            std::fprintf(stderr, "error: --prefix-cache-disk-mib is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (spec_relaxed_set) {
-            std::fprintf(stderr, "error: --spec-relaxed is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-        if (deterministic_promotions) {
-            std::fprintf(stderr, "error: --deterministic-promotions is only implemented for qwen4_moe checkpoints\n");
-            return 2;
-        }
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-        const std::string eff_name = model_name.empty() ? "inkling-2-mini" : model_name;
-        const uint64_t eff_headroom = headroom_set ? vram_headroom_mib : 128ull;
-        if (cmd == "inspect") return cmd_inspect_inkling2(model_dir, ctx_tokens);
-        if (cmd == "load-test") return cmd_load_test_inkling2(model_dir, ctx_tokens);
-        if (cmd == "generate") {
-            if (!image_paths.empty()) {
-                std::fprintf(stderr, "error: --image is not supported by inkling2_mini\n");
-                return 2;
-            }
-            if (prompt.empty() && pretokenized_ids.empty()) {
-                std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, or --prompt-ids-file PATH\n");
-                return 2;
-            }
-            return cmd_generate_inkling2(model_dir, prompt, pretokenized_ids, effort, ctx_tokens, max_tokens,
-                                         temperature, top_p, top_k, rep_penalty, seed, raw_prompt, eff_headroom,
-                                         json_object_mode, json_schema_file);
-        }
-        if (cmd == "dump-logits") {
-            if ((prompt.empty() && pretokenized_ids.empty()) || out_path.empty()) {
-                std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
-                return 2;
-            }
-            return cmd_dump_logits_inkling2(model_dir, prompt, pretokenized_ids, out_path, rows_from, ctx_tokens);
-        }
-        if (cmd == "serve") {
-            const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_inkling2(model_dir, host, port, eff_name, api_key_file, cors_origin, idle_sleep_sec,
-                                      sse_keepalive_ms, serve_temp, top_p, top_k, effort, ctx_tokens, eff_headroom);
-        }
-#else
-        std::fprintf(stderr,
-                     "error: checkpoint '%s' is model_type='%s' (inkling2_mini), which was not compiled into this binary "
-                     "(compiled models: %s). Rebuild with: python3 configure.py --models=inkling2_mini && ninja\n",
                      model_dir.c_str(), raw_type.c_str(), compiled_models_list().c_str());
         return 1;
 #endif

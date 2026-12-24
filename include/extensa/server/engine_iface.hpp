@@ -190,7 +190,7 @@ struct ServeEngine {
     }
 };
 
-// Compile-time binder for any concrete Extensa model engine (Qwen4Engine, Inkling2Engine, ...).
+// Compile-time binder for any concrete Extensa model engine (Qwen4Engine, ...).
 template <typename EngineT>
 inline ServeEngine bind_serve_engine(EngineT* engine) {
     ServeEngine se;

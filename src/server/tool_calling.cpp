@@ -627,45 +627,6 @@ bool parse_tool_call_body(std::string_view inner,
     return true;
 }
 
-bool parse_inkling2_tool_call_json(std::string_view json_payload,
-                                   ParsedToolCall& out,
-                                   const ToolParamSchemas* /*schemas*/) {
-    json_payload = trim(json_payload);
-    if (json_payload.empty() || json_payload.front() != '{') return false;
-    const auto parsed = extensa::json::parse(json_payload);
-    if (!parsed.ok || !parsed.value.is_object()) return false;
-    const auto* nv = parsed.value.get("name");
-    if (!nv || !nv->is_string() || nv->as_string().empty()) return false;
-    out.name = nv->as_string();
-
-    std::vector<std::pair<std::string, std::string>> members;
-    std::string raw_args;
-    if (raw_object_members(json_payload, members)) {
-        for (auto& [k, v] : members) {
-            if (k == "args" || k == "arguments") {
-                raw_args = std::move(v);
-            }
-        }
-    }
-    if (raw_args.empty()) {
-        out.arguments_json = "{}";
-        return true;
-    }
-    const auto ap = extensa::json::parse(raw_args);
-    if (ap.ok && ap.value.is_object()) {
-        out.arguments_json = compact_json(trim(raw_args));
-        return true;
-    }
-    if (ap.ok && ap.value.is_string()) {
-        const auto inner = extensa::json::parse(ap.value.as_string());
-        if (inner.ok && inner.value.is_object()) {
-            out.arguments_json = compact_json(trim(ap.value.as_string()));
-            return true;
-        }
-    }
-    return false;
-}
-
 bool parse_tool_calls(std::string_view text,
                       std::vector<ParsedToolCall>& out,
                       const ToolParamSchemas* schemas) {
@@ -750,14 +711,14 @@ void StreamingToolCallParser::begin_param_value(std::vector<ToolStreamEvent>& ou
     }
 }
 
-void StreamingToolCallParser::on_tool_open(std::vector<ToolStreamEvent>& out, bool json_mode) {
-    raw_text_ += json_mode ? "<|content_invoke_tool_json|>" : "<tool_call>";
+void StreamingToolCallParser::on_tool_open(std::vector<ToolStreamEvent>& out) {
+    raw_text_ += "<tool_call>";
     if (state_ != State::OutsideBlock) {
         all_valid_ = false;
         close_open_tool_truncated(out);
     }
     reset_block_state();
-    state_ = json_mode ? State::InJsonTool : State::AwaitFunction;
+    state_ = State::AwaitFunction;
 }
 
 void StreamingToolCallParser::on_text(std::string_view utf8_chunk, std::vector<ToolStreamEvent>& out) {
@@ -972,12 +933,6 @@ void StreamingToolCallParser::process_text_internal(std::string_view chunk, std:
                 }
                 break;
             }
-            case State::InJsonTool: {
-                const std::string_view rem = chunk.substr(i);
-                param_buf_.append(rem.data(), rem.size());
-                i = chunk.size();
-                break;
-            }
             case State::AfterFunctionEnd: {
                 while (i < chunk.size()) {
                     if (!is_ws_char(chunk[i++])) {
@@ -993,26 +948,9 @@ void StreamingToolCallParser::process_text_internal(std::string_view chunk, std:
 }
 
 void StreamingToolCallParser::on_tool_close(std::vector<ToolStreamEvent>& out) {
-    raw_text_ += (state_ == State::InJsonTool) ? "<|end_message|>" : "</tool_call>";
+    raw_text_ += "</tool_call>";
     if (state_ == State::OutsideBlock) {
         all_valid_ = false;
-        return;
-    }
-    if (state_ == State::InJsonTool) {
-        ParsedToolCall parsed_call;
-        if (parse_inkling2_tool_call_json(param_buf_, parsed_call, schemas_)) {
-            cur_idx_ = emitted_tool_count_++;
-            out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ToolStart, cur_idx_, parsed_call.name, {}});
-            out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ArgsDelta, cur_idx_, {}, parsed_call.arguments_json});
-            out.push_back(ToolStreamEvent{ToolStreamEvent::Kind::ToolEnd, cur_idx_, {}, {}});
-            completed_calls_.push_back(std::move(parsed_call));
-            reset_block_state();
-            state_ = State::OutsideBlock;
-            return;
-        }
-        all_valid_ = false;
-        reset_block_state();
-        state_ = State::OutsideBlock;
         return;
     }
     if (state_ == State::AfterFunctionEnd && cur_tool_started_) {

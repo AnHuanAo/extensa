@@ -82,7 +82,6 @@ These may change or disappear in any release, with no deprecation period:
 - **`/metrics` diagnostic keys** beyond those listed above.
 - **Performance figures.** Throughput, latency and memory use are not part of the contract.
 - **On-disk formats**: the prefix cache, the warm expert profile, the KV spill file and the NPU vision cache. These may be invalidated by any release; Extensa rebuilds them.
-- **The `inkling2_mini` model** is a portability target. Its CLI surface matches `qwen4_moe` where it implements the same verb, but model-specific behaviour is not frozen.
 
 ### Reserved namespaces
 
