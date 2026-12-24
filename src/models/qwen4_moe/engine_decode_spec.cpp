@@ -406,18 +406,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         DraftTreeConfig draft_cfg{};
         draft_cfg.tree_enabled = 0u;
         draft_cfg.kcand32_enabled = 0u;
-        // 6-template stochastic DP stays opt-in (EXTENSA_STOCH_TREE=1): RTX 5090 A/B/B/A showed the
-        // ~15-20 distinct TreeSpecDesc graph shapes cost +0.70-1.79 ms/r in graph capture churn for +0.02 AL,
-        // while the 2-branch residual tree captures branching gain with only 2-3 graph buckets.
-        const bool stoch_tree_req = large_all_vram_spec && use_stoch && stoch_tree_enabled() && tree_spec_enabled &&
-                                    !has_rep_pen && wait_think_end < 0 && eff_k_cfg >= 4u && eff_k_cfg <= 64u &&
-                                    max_V >= 6u && d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr;
-        if (stoch_tree_req) {
-            const auto& cm = drafter_->cost_model(true);
-            configure_stoch_tree(draft_cfg, std::min<uint32_t>(max_V, TreeSpecDesc::kMaxNodes), 3u,
-                                 cm.sigma, SpecCostModel::kMaxSlots,
-                                 cm.draft_overhead_ms, cm.verify_fixed_ms, cm.verify_var_unit_ms);
-        }
         if (use_stoch && ReAnchorState::enabled()) {
             const auto& ra = drafter_->reanchor_state();
             if (ra.bonus_anchor == anchor_tok && ra.stoch_rej_count > 0u && ra.stoch_rej_tok >= 0) {
@@ -469,18 +457,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                              /*beta_low_h_p1=*/0.75f,
                              /*beta_high_h_p1=*/0.85f,
                              use_stoch ? &draft_cfg : nullptr,
-                             stoch_tree_req ? &drafted_tree : nullptr,
+                             nullptr,
                              draft_conf,
                              draft_conf_exp)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
-        // The GPU selector is the only path that honours tree_cfg (CPU fallback stays linear).
-        draft_tree_mode = stoch_tree_req && gpu_stoch_used;
-        if (draft_tree_mode) {
-            EXTENSA_ASSERT_MSG(drafted_tree_valid(drafted_tree, std::min<uint32_t>(max_V, TreeSpecDesc::kMaxNodes)),
-                               "speculative_step: drafter emitted an invalid speculation tree");
-        }
         round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
         stats_.prof_dflash_draft_ms += round_draft_ms;
         if (anchor_ple_submitted) {
@@ -1301,7 +1283,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const bool use_gpu_accept = use_gpu_topk && d_verify_res_ && d_verify_draft_ids_ &&
                                     (!has_stochastic_draft || gpu_stoch_used);
 
-        // Drafter trees are only consumable by the GPU SpecTr-GBV accept (gated in stoch_tree_req above).
+        // Drafter trees are only consumable by the GPU SpecTr-GBV accept (stoch-tree path retired).
         EXTENSA_ASSERT(!draft_tree_mode || use_gpu_accept);
         if (use_gpu_accept) {
             use_gpu_accept_ran = true;

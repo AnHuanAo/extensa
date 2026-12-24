@@ -726,10 +726,6 @@ bool PinnedArena::init(uint64_t capacity_bytes,
             const long v = std::atol(env_mp);
             if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
         }
-        if (const char* env_cl = std::getenv("EXTENSA_PIN_CEILING_MIB")) {
-            const long v = std::atol(env_cl);
-            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
-        }
     }
 
     const uint64_t mem_avail = pin_mem_available(eff_max_pin);
@@ -965,10 +961,6 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
         }
         if (const char* env_mp = std::getenv("EXTENSA_PIN_MAX_MIB")) {
             const long v = std::atol(env_mp);
-            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
-        }
-        if (const char* env_cl = std::getenv("EXTENSA_PIN_CEILING_MIB")) {
-            const long v = std::atol(env_cl);
             if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
         }
     }

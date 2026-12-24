@@ -268,14 +268,6 @@ struct SamSkipController {
     void tick_dflash_round();
 };
 
-// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool decode_fuse_v2_enabled();          // true
-bool causal_alpha_fix_enabled();        // false
-bool no_det_branch_b_stoch_enabled();   // true
-bool dual_shaping_ema_enabled();        // false
-bool suffix_stoch_guard_enabled();      // true
-bool ple_early_submit_enabled();        // false
-
 class DFlash2Drafter {
 public:
     DFlash2Drafter() = default;
