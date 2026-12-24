@@ -5963,7 +5963,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         EXTENSA_ASSERT_MSG(fp8_direct_rel < 0.04, "Phase 7A direct Fp8Matrix + silu + gemm_fp8_raw_to_bf16 rel_l2 exceeded 0.04");
     }
 
-    // 3. MxFp8Matrix -> dequant_mxfp8_to_fp8 + quantize_bf16_to_fp8_rowwise + gemm_fp8_raw (Shared Expert pattern)
+    // 3. MxFp8Matrix -> dequant_mxfp8_to_fp8 + quantize_f32_to_fp8_rowwise + gemm_fp8_raw (Shared Expert pattern)
     {
         constexpr uint32_t M = 512u, N = 256u, K = 2048u;
         std::vector<uint16_t> h_w_bf16(static_cast<size_t>(M) * K);
@@ -5995,7 +5995,7 @@ void test_prefill_phase7a_fp8_dense_gemm() {
         auto* d_x_sc = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * 4ull, 256));
         auto* d_y_fp8 = static_cast<float*>(arena.alloc(static_cast<size_t>(N) * M * 4ull, 256));
         EXTENSA_ASSERT_MSG(blas.dequant_mxfp8_to_fp8(w_mx, d_w_fp8, d_w_sc, stream, err), err.c_str());
-        EXTENSA_ASSERT_MSG(blas.quantize_bf16_to_fp8_rowwise(d_x_bf16, d_x_fp8, d_x_sc, N, K, stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(blas.quantize_f32_to_fp8_rowwise(d_x_f32, d_x_fp8, d_x_sc, N, K, stream, err), err.c_str());
         EXTENSA_ASSERT_MSG(blas.gemm_fp8_raw(d_w_fp8, d_w_sc, d_x_fp8, d_x_sc, d_y_fp8, N, M, K, 1.0f, stream, err),
                            err.c_str());
         EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());

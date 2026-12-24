@@ -2469,10 +2469,14 @@ void test_stage3_serial_gpu_kernels() {
 
         // Pass 0: Q6_32 layout (gemv_q6_lmhead_topk_persistent_kernel); pass 1: bit-plane layout
         // (gemv_q6_bp_lmhead_topk_persistent_kernel), checked against the pass-0 results.
+        // sm_61 keeps Q6Block1024Pod intact (q6_repack_bitplane_inplace is a no-op), so skip pass 1.
+        DeviceInfo dev{};
+        EXTENSA_ASSERT_MSG(query_device_info(0, dev, err), err.c_str());
+        const bool sm61 = (dev.cc_major == 6 && dev.cc_minor == 1);
         std::vector<std::vector<int32_t>> ref_ids(MAX_B * 4u);
         std::vector<std::vector<float>> ref_vals(MAX_B * 4u);
         uint32_t checks = 0u;
-        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        for (uint32_t pass = 0u; pass < (sm61 ? 1u : 2u); ++pass) {
             if (pass == 1u) {
                 EXTENSA_ASSERT_MSG(ops::q6_repack_bitplane_inplace(q6, nullptr, err), err.c_str());
                 EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
@@ -2509,8 +2513,8 @@ void test_stage3_serial_gpu_kernels() {
         }
         ops::lmhead_topk_pipe_set_override(-1);
         ops::q6_unregister_bitplane(q6.blocks);
-        std::printf("[PASS] stage3_q6_lmhead_topk_pipe_parity (R=%u, %u B x K cases, Q6_32 + bit-plane, 100%% bit-exact)\n",
-                    R, checks);
+        std::printf("[PASS] stage3_q6_lmhead_topk_pipe_parity (R=%u, %u B x K cases, %s, 100%% bit-exact)\n",
+                    R, checks, sm61 ? "Q6_32 only (sm_61)" : "Q6_32 + bit-plane");
     }
 
     // 3. GDN 4-CTA/head, QSA Split-KV=2 + exp2f, and DFlash2 RoPE LUT + SWA Split-KV=2 parity
@@ -3761,6 +3765,9 @@ static void test_phase14a_dense_nvfp4_kernels() {
         }
 
         double max_rel = 0.0;
+        // sm_61 batches use Q8/32 activation quantization + __dp4a (gemv_nvfp4_batch_sm61),
+        // so allow ~0.5% quantization error there; TC/FP16 paths keep the tighter bound.
+        const double rel_tol = (dev.cc_major == 6 && dev.cc_minor == 1) ? 6e-3 : 3e-3;
         for (uint32_t B : {1u, 4u, 8u, 9u}) {
             if (B == 1u) {
                 EXTENSA_ASSERT_MSG(ops::gemv_q6(mq, d_x, d_y, nullptr, err), err.c_str());
@@ -3773,7 +3780,7 @@ static void test_phase14a_dense_nvfp4_kernels() {
             std::vector<float> rr(ref_y.begin(), ref_y.begin() + B * R);
             const double rel = rel_l2(got, rr);
             max_rel = std::max(max_rel, rel);
-            EXTENSA_ASSERT_MSG(rel < 3e-3, "QSA NVFP4 gemv_q6_batch parity failed");
+            EXTENSA_ASSERT_MSG(rel < rel_tol, "QSA NVFP4 gemv_q6_batch parity failed");
         }
 
         // Verify Q6-prefill FP8-TC contract: dequant_q6_to_fp8 + gemm_fp8_raw(..., mq.row_scales, ..., kQ6Fp8Alpha)
