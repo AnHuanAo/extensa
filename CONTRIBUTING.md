@@ -43,7 +43,7 @@ CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8) and `sm_120a` (CUDA 
 
 1. **Fidelity:** `tools/eval_kld.py` output comparing `dump-logits` from the change against a BF16 weights + INT8 KV gold run on the same prompt IDs. Report mean KLD (must be `<= 0.025`), `p95` and `max`, plus the GPU, model and prompt set.
 2. **Speed:** `tools/bench_ab.py` paired A/B/B/A output, old binary as A and the new one as B, on the same machine, with the GPU and settings stated. A change that claims a speedup also needs the A/A noise floor (`--aa`) so the gain can be told apart from noise.
-3. **Prefill:** `dump-logits` checks the decode path only (see the known gap in [docs/STABILITY.md](docs/STABILITY.md)). If the change touches prefill code, say so and add evidence for it: the relevant `extensa-test` GPU parity results and a generation comparison on a long prompt.
+3. **Prefill:** For prefill changes, also run the [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity) with `dump-logits --prefill-stride N` and `tools/eval_kld.py --gold-stride N` against the same full decode gold. Report the stride, mean KLD (must be `<= 0.025`), `p95` and `max`. Include prefixes long enough to exercise GPU prefill (at least 96 tokens).
 
 A PR without these receipts can still be reviewed, but it will not be merged until someone with suitable hardware has produced them.
 

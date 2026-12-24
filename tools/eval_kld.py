@@ -22,23 +22,30 @@ import numpy as np
 LIMIT = 0.025
 
 
-def rows(path, vocab, fmt):
+def rows(path, vocab, fmt, stride=1, offset=0):
+    first = offset + stride - 1
     if fmt == "text" or (fmt == "auto" and path.suffix.lower() == ".txt"):
         with path.open(encoding="utf-8") as stream:
-            for line in stream:
-                yield np.array(line.split(), dtype=np.float64)
+            for i, line in enumerate(stream):
+                if i >= first and (i - first) % stride == 0:
+                    yield np.array(line.split(), dtype=np.float64)
     else:
-        if path.stat().st_size % (4 * vocab):
+        row_bytes = 4 * vocab
+        count, remainder = divmod(path.stat().st_size, row_bytes)
+        if remainder:
             raise ValueError(f"{path}: incomplete float32 row")
         with path.open("rb") as stream:
-            while (row := np.fromfile(stream, dtype="=f4", count=vocab)).size:
-                yield row.astype(np.float64)
+            for i in range(first, count, stride):
+                if stride != 1 or i == first:
+                    stream.seek(i * row_bytes)
+                yield np.fromfile(stream, dtype="=f4", count=vocab).astype(np.float64)
 
 
-def evaluate(gold, candidate, vocab, fmt):
+def evaluate(gold, candidate, vocab, fmt, gold_stride=1, gold_offset=0):
     top1 = top5 = count = 0
     kls = []
-    for p, q in itertools.zip_longest(rows(gold, vocab, fmt), rows(candidate, vocab, fmt)):
+    selected = rows(gold, vocab, fmt, gold_stride, gold_offset)
+    for p, q in itertools.zip_longest(selected, rows(candidate, vocab, fmt)):
         if p is None or q is None or p.size != vocab or q.size != vocab:
             raise ValueError(f"mismatched or malformed row {count}")
         if not (np.isfinite(p).all() and np.isfinite(q).all()):
@@ -74,9 +81,10 @@ def self_test():
             proc = subprocess.run([sys.executable, __file__, str(gold), str(path), "--vocab", "6", *extra],
                                   capture_output=True, text=True)
             assert proc.returncode == expected, (proc.returncode, proc.stderr)
-            return json.loads(proc.stdout)
+            return json.loads(proc.stdout) if expected != 2 else None
 
         same = run(gold, 0)
+        assert "gold_stride" not in same and "gold_offset" not in same
         assert same["kld"] == same["p95"] == same["max"] == 0 and same["top1_pct"] == same["top5_pct"] == 100
         print("PASS identical float32 rows, KL=0, top-1/top-5=100%, exit 0")
         for shift, code in [(0.1, 0), (3.0, 1)]:
@@ -95,12 +103,29 @@ def self_test():
         assert [abs(float(x) - e) < 1e-6 for x, e in zip(per_row.read_text().split(), exact)] == [True, True]
         print(f"PASS p95={result['p95']:.6f} max={result['max']:.6f} over two analytic rows, --per-row-out")
 
+        # Offset 1 and stride 2 select rows 2 and 4, leaving row 5 unused.
+        full = np.eye(6, dtype=np.float32) * 5
+        full[[2, 4]] = 0
+        full.tofile(gold)
+        flags = ("--gold-stride", "2", "--gold-offset", "1")
+        sampled = run(other, 1, *flags)
+        assert sampled["gold_stride"] == 2 and sampled["gold_offset"] == 1
+        assert sampled["rows"] == 2 and abs(sampled["kld"] - sum(exact) / 2) < 1e-6
+        for n in (1, 3):
+            other.write_text("0 0 0 0 0 0\n" * n)
+            run(other, 2, *flags)
+        print("PASS analytic strided KL with offset, short and extra candidates rejected")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("gold", type=Path, nargs="?")
     parser.add_argument("candidate", type=Path, nargs="?")
     parser.add_argument("--vocab", type=int, default=248320)
+    parser.add_argument("--gold-stride", type=int, default=1, metavar="N",
+                        help="Compare gold rows R+N-1, R+2N-1, ... to consecutive candidate rows (default 1)")
+    parser.add_argument("--gold-offset", type=int, default=0, metavar="R",
+                        help="Skip R gold rows before applying the stride (default 0)")
     parser.add_argument("--format", choices=["auto", "f32", "text"], default="auto")
     parser.add_argument("--per-row-out", type=Path, help="Also write each row's KL, one per line")
     parser.add_argument("--self-test", action="store_true")
@@ -110,8 +135,14 @@ def main():
         return 0
     if not args.gold or not args.candidate or args.vocab <= 0:
         parser.error("provide both files and a positive vocabulary size")
+    if args.gold_stride < 1 or args.gold_offset < 0:
+        parser.error("--gold-stride must be positive and --gold-offset nonnegative")
     try:
-        result, kls = evaluate(args.gold, args.candidate, args.vocab, args.format)
+        result, kls = evaluate(args.gold, args.candidate, args.vocab, args.format, args.gold_stride, args.gold_offset)
+        if args.gold_stride != 1:
+            result["gold_stride"] = args.gold_stride
+        if args.gold_offset != 0:
+            result["gold_offset"] = args.gold_offset
         if args.per_row_out:
             args.per_row_out.write_text("".join(f"{k!r}\n" for k in kls), encoding="utf-8")
     except (OSError, ValueError) as exc:

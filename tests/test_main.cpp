@@ -1448,7 +1448,7 @@ static void test_cli_flag_parsing(const char* argv0) {
         expect(gen + "--spec-relaxed '" + bad + "'", 2, "invalid --spec-relaxed", "unknown flag");
     }
     expect(gen + "--spec-relaxed --effort high", 1, nullptr, "invalid");
-    // --deterministic-promotions is generate-only; --rows-from is dump-logits-only.
+    // --deterministic-promotions is generate-only; --rows-from and --prefill-stride are dump-logits-only.
     expect(gen + "--deterministic-promotions", 1, nullptr, "deterministic-promotions");
     expect(srv + "--deterministic-promotions", 2, "only valid for generate", nullptr);
 #else
@@ -1460,6 +1460,11 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(dump + "--rows-from x", 2, "invalid --rows-from", nullptr);
     expect(dump + "--rows-from", 2, "missing value for --rows-from", nullptr);
     expect(gen + "--rows-from 4", 2, "only valid for dump-logits", nullptr);
+    expect(dump + "--prefill-stride 1", 1, nullptr, "prefill-stride");
+    expect(dump + "--prefill-stride 0", 2, "invalid --prefill-stride", nullptr);
+    expect(dump + "--prefill-stride x", 2, "invalid --prefill-stride", nullptr);
+    expect(dump + "--prefill-stride", 2, "missing value for --prefill-stride", nullptr);
+    expect(gen + "--prefill-stride 64", 2, "only valid for dump-logits", nullptr);
     // --sse-keepalive-ms: serve-only, unsigned ms in [0, 3600000] (0 disables keepalives).
     for (const char* ok : {"0", "15000", "3600000"}) {
         expect(srv + "--sse-keepalive-ms " + ok, 1, nullptr, "sse-keepalive-ms");
@@ -1559,7 +1564,7 @@ static void test_cli_flag_parsing(const char* argv0) {
         std::printf("[PASS] qwen4 encoded effort (medium -> high, minimal -> low)\n");
     }
     std::printf("[PASS] cli flag parsing (--effort table, tokenize dispatch, missing values, --spec-relaxed, "
-                "--deterministic-promotions, --rows-from, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
+                "--deterministic-promotions, --rows-from, --prefill-stride, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
 }
 #endif
 
