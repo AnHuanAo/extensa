@@ -332,14 +332,19 @@ inline void w5_back_to_back_unsynced_run(W5RouterState& st, std::mt19937& rng,
 // graph kReplays times. Every replay must be bit-exact vs the unfused reference and
 // must leave done_cnt at 0 (graph-replay safe with zero memset).
 // Wave 5B review 6c: poison every fused output slot with 0xFF before each replay so a
-// stale or unwritten output cannot masquerade as a match.
+// stale or unwritten output cannot masquerade as a match. d_done is NOT an output: it is
+// the retirement counter whose documented entry contract is "MUST be 0 on entry" (the last
+// CTA self-resets it). Poisoning it with 0xFF would make the 256 atomicAdds observe old
+// values 0xFFFFFFFF, 0..254, so no CTA ever sees old == 255 and the last-CTA top-8/plan
+// phase never runs. Restore the zero entry value instead; the done_cnt == 0 assertion after
+// each replay still verifies the self-reset.
 inline void w5_poison_fused_outputs(W5RouterState& st, uint32_t B, void* stream, std::string& err) {
     const uint32_t n_tok = B * 8u;
     const auto ms = [&](void* p, size_t bytes) {
         EXTENSA_ASSERT(cudaMemsetAsync(p, 0xFF, bytes, static_cast<cudaStream_t>(stream)) == cudaSuccess);
     };
     ms(st.d_logits_fused, static_cast<size_t>(B) * kW5Experts * 4u);
-    ms(st.d_done, 4u);
+    EXTENSA_ASSERT(cudaMemsetAsync(st.d_done, 0, 4u, static_cast<cudaStream_t>(stream)) == cudaSuccess);
     ms(st.b.ids, n_tok * 4u);
     ms(st.b.wts, n_tok * 4u);
     ms(st.b.us, kW5Experts * sizeof(void*));
