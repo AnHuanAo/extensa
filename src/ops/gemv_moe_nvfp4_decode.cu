@@ -2251,11 +2251,11 @@ void set_moe_stream8_override(int mode) {
 bool moe_stream8_enabled() {
     const int ov = g_moe_stream8_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const char* env_v = std::getenv("EXTENSA_MOE_STREAM8");
-    if (env_v != nullptr && env_v[0] != '\0') {
-        return std::atoi(env_v) != 0;
-    }
-    return is_ada_or_newer_gpu_cached();
+    static const int env_mode = [] {
+        const char* env = std::getenv("EXTENSA_MOE_STREAM8");
+        return env && env[0] != '\0' ? int(std::atoi(env) != 0) : -1;
+    }();
+    return env_mode >= 0 ? env_mode != 0 : is_ada_or_newer_gpu_cached();
 }
 
 bool moe_router_top8_fast(const float* logits_dev,

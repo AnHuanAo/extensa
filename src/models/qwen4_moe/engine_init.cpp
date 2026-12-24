@@ -1,4 +1,5 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "engine_internal.hpp"
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/auto_config.hpp"
@@ -583,6 +584,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // Prime the per-device large-Blackwell grid hint unconditionally (the drafter and screened lm_head paths also
     // prime it, but no-drafter + unscreened runs would otherwise keep the small HC grid on RTX 5090-class GPUs).
     ops::cache_decode_grid_hint();
+    suffix_cache_.cache_env_setting();
+    (void) device_join_spin_us();
+    (void) ops::moe_stream8_enabled();
+    (void) ops::pdl_early_trigger_enabled();
+    (void) ops::lmhead_topk_pipe_enabled();
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
