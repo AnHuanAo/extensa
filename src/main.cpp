@@ -116,7 +116,7 @@ void print_usage() {
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
-        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from N]\n"
+        "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--sse-keepalive-ms N]\n"
@@ -132,7 +132,9 @@ void print_usage() {
         "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
         "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
         "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
-        "  dump-logits --rows-from N still runs every token but writes only rows >= N (default 0).\n"
+        "  dump-logits --rows-from R writes decode rows >= R (default 0).\n"
+        "  --prefill-stride N instead prefills from scratch at lengths R+N, R+2N, ... and writes each last row.\n"
+        "  Prefixes under 96 tokens use chunked decode. Larger ones use GPU prefill when resources permit.\n"
         "  generate --deterministic-promotions (qwen4_moe): drain async expert-cache promotions at fixed boundaries (removes cache-timing races; not bit-exact text across batched GPU reductions); off by default.\n"
         "  serve --sse-keepalive-ms N: SSE keepalive comment period while streaming prefill runs (default 15000, 0 disables).\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
@@ -210,7 +212,7 @@ bool cli_flag_takes_value(std::string_view a) {
         "--dflash", "--spec-window", "--expert-profile", "--effort", "--max-tokens", "--temp", "--top-p", "--top-k",
         "--rep-penalty", "--seed", "--host", "--port", "--model-name", "--api-key-file", "--cors-origin",
         "--idle-sleep", "--sse-keepalive-ms", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
-        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from",
+        "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema", "--rows-from", "--prefill-stride",
     };
     for (const auto f : kValueFlags) {
         if (a == f) return true;
@@ -934,6 +936,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
                           const std::vector<int32_t>& pretokenized_ids,
                           const std::string& out_path,
                           uint64_t rows_from,
+                          uint32_t prefill_stride,
                           uint32_t ctx_tokens,
                           bool q4_kv,
                           bool direct_ple,
@@ -963,6 +966,14 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
                      static_cast<unsigned long long>(rows_from), ids.size());
         return 2;
     }
+    if (prefill_stride > ids.size() - rows_from) {
+        std::fprintf(stderr, "error: --prefill-stride leaves no rows after --rows-from\n");
+        return 2;
+    }
+    if (prefill_stride && ids.size() > UINT32_MAX) {
+        std::fprintf(stderr, "error: too many tokens for batched prefill\n");
+        return 2;
+    }
 
     Qwen4Weights w;
     w.expert_store = expert_store;
@@ -985,12 +996,20 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
         return 1;
     }
     std::vector<float> row;
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
+    const size_t steps = prefill_stride ? (ids.size() - rows_from) / prefill_stride : ids.size();
+    for (size_t i = 0; i < steps; ++i) {
+        if (prefill_stride) {
+            // Call the cold path of prefill_cached directly, bypassing RAM and disk prefix lookups.
+            const auto count = static_cast<uint32_t>(rows_from + (i + 1) * prefill_stride);
+            if (!eng.reset(err) || !eng.forward_batch(ids.data(), count, /*compute_last_logits=*/true, err)) {
+                std::fprintf(stderr, "prefill error at length %u: %s\n", count, err.c_str());
+                return 1;
+            }
+        } else if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
             std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
             return 1;
         }
-        if (i < rows_from) continue;  // the token still ran; only its row is not written
+        if (!prefill_stride && i < rows_from) continue;  // the token still ran; only its row is not written
         if (!eng.copy_logits_to_host(row, err)) {
             std::fprintf(stderr, "copy_logits error: %s\n", err.c_str());
             return 1;
@@ -1001,6 +1020,11 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     if (!ofs) {
         std::fprintf(stderr, "write error on --out %s\n", out_path.c_str());
         return 1;
+    }
+    if (prefill_stride) {
+        std::fprintf(stderr, "[extensa] dumped %zu prefill logit rows (%zu floats each, stride=%u, rows_from=%llu) to %s\n",
+                     steps, row.size(), prefill_stride, static_cast<unsigned long long>(rows_from), out_path.c_str());
+        return 0;
     }
     std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",
                  ids.size() - static_cast<size_t>(rows_from), row.size(), static_cast<unsigned long long>(rows_from),
@@ -1420,6 +1444,7 @@ int main(int argc, char** argv) {
     float spec_relaxed_entropy = 1.2f;
     bool deterministic_promotions = false;
     uint64_t rows_from = 0;
+    uint32_t prefill_stride = 0;
     std::string expert_profile;
     std::string effort = "low";
     std::string host = "127.0.0.1";
@@ -1503,6 +1528,11 @@ int main(int argc, char** argv) {
 #endif
         } else if (a == "--deterministic-promotions") {
             deterministic_promotions = true;
+        } else if (a == "--prefill-stride" && i + 1 < argc) {
+            if (!parse_u32_cli(argv[++i], prefill_stride, 1u)) {
+                std::fprintf(stderr, "invalid --prefill-stride (expected positive integer)\n");
+                return 2;
+            }
         } else if (a == "--rows-from" && i + 1 < argc) {
             if (!parse_u64_cli(argv[++i], rows_from)) {
                 std::fprintf(stderr, "invalid --rows-from (expected unsigned integer row index)\n");
@@ -1638,6 +1668,10 @@ int main(int argc, char** argv) {
     }
     if (sse_keepalive_set && cmd != "serve") {
         std::fprintf(stderr, "error: --sse-keepalive-ms is only valid for serve\n");
+        return 2;
+    }
+    if (prefill_stride != 0 && cmd != "dump-logits") {
+        std::fprintf(stderr, "error: --prefill-stride is only valid for dump-logits\n");
         return 2;
     }
     if (rows_from != 0 && cmd != "dump-logits") {
@@ -1797,7 +1831,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, prompt, pretokenized_ids, out_path,
-                                         rows_from, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
+                                         rows_from, prefill_stride, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;

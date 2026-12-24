@@ -16,7 +16,7 @@ These verbs, and the flags listed in the table below, keep their names and meani
 | `tokenize <model_dir>` | `--prompt`, `--prompt-file`, `--effort` |
 | `load-test <model_dir>` | `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--buffered-ple`, `--direct-ple` |
 | `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--direct-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
-| `dump-logits <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--out`, `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--ple-cache-mb`, `--rows-from` |
+| `dump-logits <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--out`, `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--ple-cache-mb`, `--rows-from`, `--prefill-stride` |
 | `serve <model_dir>` | `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--host`, `--port`, `--model-name`, `--api-key-file`, `--cors-origin`, `--idle-sleep`, `--sse-keepalive-ms`, `--temp`, `--top-p`, `--top-k`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--effort`, `--buffered-ple`, `--direct-ple`, `--prefix-cache-dir`, `--prefix-cache-disk-mib` |
 | `setup` | `--list`, `<agent>` (`pi`, `omp`, `claude-code`, `codex`, `opencode`), `--dry-run`, `--apply`, `--check`, `--uninstall`, `--force`, `--url`, `--model`, `--provider`, `--api-key`, `--ctx`, `--config-path` |
 | `--help`, `--version` | |
@@ -28,7 +28,7 @@ Also frozen:
 - Exit status `0` on success, `2` on a usage error, and non-zero on any other failure.
 - `serve` defaults: binds `127.0.0.1:8087`; `--host` takes an IPv4 literal or `localhost`.
 - `--effort` levels: `off`/`none`/`disabled`, `minimal`, `low`, `medium`, `high`, `xhigh`/`max`, or a number in `[0, 1]`.
-- The `dump-logits` output format: headerless native `float32` (little-endian on every supported platform), one row of logits per token, rows from `--rows-from` on.
+- The `dump-logits` output format: headerless native `float32` (little-endian on every supported platform), one row per token from `--rows-from` onward by default, or one row per [prefill probe](#prefill-fidelity).
 
 Human-readable output on stdout and stderr (progress lines, warnings, `inspect` and `load-test` reports) is not frozen. Do not parse it.
 
@@ -87,14 +87,15 @@ These may change or disappear in any release, with no deprecation period:
 
 The `extensa.*` name prefix (in request and response JSON, such as an `extensa` extension object or `extensa.`-prefixed fields) and the `X-Extensa-*` HTTP header prefix are reserved for Extensa extensions planned for `v1.1` (DeLaForge). Nothing in `v1.0.0` defines keys in them. Clients must not send fields or headers in these namespaces, because their meaning will be assigned later.
 
-## Known gap: prefill fidelity is not independently gated
+## Prefill fidelity
 
-`dump-logits`, and therefore the `eval_kld.py` gate, runs every prompt token through the decode path, one `forward_token` call at a time. It does not exercise batched prefill (`forward_prefill_gpu` with its megabatch plan, grouped MoE prefill kernels, FP8/FP4 tensor-core prefill GEMMs, the chunkwise Gated DeltaNet prefill and QSA prefill attention).
+By default, `dump-logits` runs each token through decode. To check batched prefill against the same full BF16 + INT8 KV decode gold, use identical prompt IDs and matching strides. The same mean KLD limit of `<= 0.025` applies.
 
-Consequences:
+```sh
+./build/extensa dump-logits M --prompt-file tools/suites/kld_gate_corpus.txt --kv-mode int8 --prefill-stride 64 --out pf.f32
+python3 tools/eval_kld.py gold.f32 pf.f32 --gold-stride 64
+```
 
-- A change that alters batched prefill numerics can pass the KLD gate unchanged.
-- In real `generate` and `serve` runs, the prompt goes through batched prefill and only the generated tokens go through decode. The gate measures the second half of that path.
-- On supported GPUs, `extensa-test` compares batched INT8 QSA prefill against both an independent FP64 attention reference and the decode kernel. It covers 16- and 17-token batches, contiguous and paged KV, and dense and sparse attention. Separate tests check INT4 attention and fused hyper-connection (HC) prefill operations. These kernel tests do not measure end-to-end prefill KLD against BF16 gold logits.
+With `--rows-from R` (default 0) and `--prefill-stride N` (N >= 1), each probe resets sequence state and prefills from token zero without prefix cache reuse. It writes the last row at prefix lengths R+N, R+2N, ... up to the prompt length. Pass `--gold-offset R` to select zero-based gold rows R+N-1, R+2N-1, and so on. The candidate must contain exactly one row per selected gold row.
 
-Until a prefill-logits gate exists, PRs that touch prefill code must say so and include their own evidence, such as parity-test results and generation comparisons (see [CONTRIBUTING.md](../CONTRIBUTING.md)). Closing this gap is planned before the gate is treated as covering the whole inference path.
+Prefixes shorter than 96 tokens use chunked decode, including the first probe above. Longer prefixes use GPU prefill when the engine's memory and expert layout permit it.
