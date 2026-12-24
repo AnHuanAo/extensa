@@ -40,6 +40,32 @@ namespace extensa::models::qwen4_moe {
 
 namespace {
 
+// Wave 5B review B2: host-side predicates mirroring EVERY fused-launcher rejection (gemv_q6.cu)
+// ANDed with large_blackwell_decode(). The engine guards AND these in, so unsupported configs
+// FALL BACK to the legacy path instead of the launcher rejecting and aborting the round.
+// sm_61 is covered by large_blackwell_decode() (it is false there), matching the F1 launcher's
+// detail::sm61_device() rejection.
+bool w5_f1_supported(const extensa::ops::Q6Matrix& down, const extensa::ops::Fp8Matrix& up) {
+    return extensa::ops::large_blackwell_decode() &&
+           down.bf16_ref == nullptr && up.bf16_ref == nullptr &&
+           !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256() &&
+           down.blocks != nullptr && down.row_scales != nullptr &&
+           up.data != nullptr && up.row_scales != nullptr;
+}
+bool w5_f3_supported(const extensa::ops::Q6Matrix& w) {
+    return extensa::ops::large_blackwell_decode() &&
+           w.bf16_ref == nullptr && !w.is_nvfp4() && !extensa::ops::q6_is_bitplane(w) &&
+           w.blocks != nullptr && w.row_scales != nullptr;
+}
+bool w5_f6_ple1_supported(const extensa::ops::Q6Matrix& key_w, const extensa::ops::Q6Matrix& val_w) {
+    return extensa::ops::large_blackwell_decode() &&
+           key_w.bf16_ref == nullptr && val_w.bf16_ref == nullptr &&
+           !key_w.is_nvfp4() && !val_w.is_nvfp4() &&
+           !extensa::ops::q6_is_bitplane(key_w) && !extensa::ops::q6_is_bitplane(val_w) &&
+           key_w.blocks != nullptr && val_w.blocks != nullptr &&
+           key_w.row_scales != nullptr && val_w.row_scales != nullptr;
+}
+
 inline void host_cpu_pause() {
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
     _mm_pause();
@@ -722,7 +748,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
         if (l == S::kPleLayerIndex) {
             if (!ensure_ple_ready()) return false;
             prof_start();
-            if (w5sw.f6) {
+            if (w5sw.f6 && w5_f6_ple1_supported(w_->ple_key_proj, w_->ple_val_proj)) {
                 // F6-PLE1: in-kernel FP8 dequant + ple_key_proj + ple_val_proj in ONE launch (B=1).
                 if (!ops::gemv_q6_ple_key_val_fused(w_->ple_key_proj, w_->ple_val_proj, d_ple_raw_fp8_,
                                                     w_->ple.weight_scale, d_ple_key_raw_, d_ple_val_,
@@ -778,7 +804,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                                          eps, stream_, err)) {
                 return false;
             }
-            if (gdn_state_fp16_ && w5sw.f3) {
+            if (gdn_state_fp16_ && w5sw.f3 && w5_f3_supported(lw.gdn_out)) {
                 // F3: recurrent window writes the RAW GDN output (no in-kernel norm+gate), then
                 // the fused gdn_out RMSNorm*sigmoid(z) + gdn_out Q6 GEMV runs as ONE launch
                 // (attn=d_gdn_out_ != z=d_gdn_z_, 16 B-aligned arena buffers).
@@ -874,13 +900,20 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
 
         // Fused Attention Hyper-Connection Write + MLP Hyper-Connection Read
         prof_start();
-        if (w5sw.f1 && d_w5_f1_r_ != nullptr &&
-            lw.mlp_hc.down.bf16_ref == nullptr && lw.mlp_hc.up.bf16_ref == nullptr) {
+        if (w5sw.f1 && d_w5_f1_r_ != nullptr && w5_f1_supported(lw.mlp_hc.down, lw.mlp_hc.up) &&
+            lw.mlp_hc.block_inject != nullptr) {
             // F1: residual + per-stream RMSNorm prologue fused into the Q6 hc.down Split-K GEMV
             // (ResMode=1 PostAttn) + fused block_inject over the NEW residual. R ping-pong:
             // R_in=d_R_ (read-only), R_out=d_w5_f1_r_ (write-only, never aliased; partial R
             // overlap is unsupported), then R_new/inject_new are copied back once for the next
             // layer's consumers. Graph-capture safe (fixed pointers, D2D copies only).
+            // Wave 5B review F2: the inject copy-back below assumes the fused kernel's inject
+            // CTAs ran, which requires block_inject != nullptr (guard above); assert the
+            // invariant here. True pointer ping-pong across layers is NOT safe without threading
+            // parity-dependent R pointers through every residual consumer (gr_post_residual,
+            // PLE, final mixer, graphs) -- copy-back kept for Gate 1 to judge.
+            EXTENSA_ASSERT_MSG(lw.mlp_hc.block_inject != nullptr,
+                               "F1 fused HC read: inject copy-back requires block_inject weights");
             if (!ops::hc_read_fused_q6_fp8_batch_with_residual(
                     lw.mlp_hc.down, lw.mlp_hc.up, d_R_, d_w5_f1_r_, d_block_out_, d_hc_inject_,
                     lw.mlp_hc.hc_norm, eps, d_xn_, d_hc_gate_, d_mixed_, 1u, stream_, err,
@@ -2251,7 +2284,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
     uint32_t gdn_idx = 0;
     uint32_t qsa_idx = 0;
-    bool attn_xn_ready = false;
+    // Wave 5B review F4: the F6 embed fusion above already emitted the layer-0 attn_hc RMSNorm
+    // into d_b_xn_, so seed attn_xn_ready from it and do not recompute the L0 norm.
+    bool attn_xn_ready = w5_fusion_switches().f6;
     bool attn_inject_ready = false;
     ScopedPendingMoeCombineClear clear_pending_combine;
 
@@ -2319,7 +2354,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         const bool layer_attn_xn_ready = (l >= 2u) || (l == 0u && w5sw_ple.f6);
         bool ple_xn_ready = false;
         if (l == S::kPleLayerIndex) {
-            if (w5sw_ple.f6 && batch == 1u) {
+            if (w5sw_ple.f6 && batch == 1u &&
+                w5_f6_ple1_supported(w_->ple_key_proj, w_->ple_val_proj)) {
                 // F6-PLE1: in-kernel FP8 dequant + ple_key_proj + ple_val_proj in ONE launch (B=1).
                 if (!ops::gemv_q6_ple_key_val_fused(w_->ple_key_proj, w_->ple_val_proj, d_b_ple_fp8_,
                                                     w_->ple.weight_scale, d_b_tmp8192_, d_b_block_out_,
@@ -2343,7 +2379,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                         w_->ple_norm_key, w_->ple_norm_query, w_->ple_norm_conv,
                         d_ple_hist_, w_->ple_conv1d,
                         lw.attn_hc.hc_norm, d_b_xn_, d_b_hc_inject_,
-                        S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch, /*write_hist=*/true)) {
+                        S::kHiddenSize, S::kHcCount, eps, stream_, rerr, batch, /*write_hist=*/true,
+                        /*norm_scratch_dev=*/d_b_xn_)) {
+                    // Wave 5B review F5: d_b_xn_ doubles as the 3-kernel fallback scratch (the
+                    // fallback's final rmsnorm rewrites it with the correct layer-1 xn, exactly
+                    // like the else-branch's ple_norm_buf), so an ineligible fused config falls
+                    // back instead of erroring out.
                     return false;
                 }
                 ple_xn_ready = true;
@@ -2407,8 +2448,12 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             // HasBranch stays on the unfused pair: the fused HasBranch instantiation is REG ~172,
             // so branching verify/spec keeps the legacy gdn_conv_silu_preprocess_window +
             // gdn_recurrent_window_f16 sequence unless parity + register budgets justify it.
+            // Wave 5B review B1: in verify_mode the fused kernel never writes qkv_base
+            // (d_verify_gdn_qkv_), so gdn_commit_all_layers_f16 would commit stale qkv whenever
+            // that buffer exists (EXTENSA_VRAM_RECLAIM off). Keep the unfused pair there.
             const bool w5_f4_ok = w5_fusion_switches().f4 && gdn_state_fp16_ &&
-                                  branch_split == 0u && !tree.has_branch();
+                                  branch_split == 0u && !tree.has_branch() &&
+                                  (!verify_mode || d_verify_gdn_qkv_ == nullptr);
             if (w5_f4_ok) {
                 // The fused launcher also fires the gdn_conv_hist_qk_update_kernel follow-up when
                 // write_state (stream-ordered + pdl_wait-guarded: zero races, zero allocations).
@@ -2470,7 +2515,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             float* save_idx_k = (verify_mode && has_branch_g && d_verify_qsa_idx_k_ != nullptr)
                 ? (d_verify_qsa_idx_k_ + static_cast<size_t>(qi) * kMaxVerifyWindow * S::kIdxHeadDim)
                 : nullptr;
-            if (w5_fusion_switches().f5) {
+            // Wave 5B review F3: the fused pair skips the legacy launch_indexer_append_k_prefill
+            // route at batch >= 16 (ops_qsa_indexer.cu), so gate F5 to batch < 16.
+            if (w5_fusion_switches().f5 && batch < 16u) {
                 // F5: heterogeneous prep_qkv_rope + indexer_append_k fusion in ONE launch
                 // (linear + tree, INT8/INT4 KV identical to the unfused pair; the launcher
                 // asserts idx_dim <= 128 and head_dim coverage).
@@ -2589,11 +2636,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
         uint16_t* mlp_mixed_f16 = (!use_sm61_q8_g && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
         if (w5_fusion_switches().f1 && d_b_w5_f1_r_ != nullptr &&
-            lw.mlp_hc.down.bf16_ref == nullptr && lw.mlp_hc.up.bf16_ref == nullptr) {
+            w5_f1_supported(lw.mlp_hc.down, lw.mlp_hc.up) && lw.mlp_hc.block_inject != nullptr) {
             // F1: residual + RMSNorm prologue fused into the Q6 hc.down Split-K GEMV (ResMode=1
             // PostAttn), chunked at 8 (the fused launcher's cap). R/inject ping-pong scratch is
             // allocated once at init; R_new/inject_new are copied back per chunk. Partial R
             // overlap is unsupported; xn (d_b_xn_) is disjoint from every streamed input.
+            // Wave 5B review F2: inject copy-back requires block_inject (guard above); true
+            // pointer ping-pong is not safe without threading parity-dependent R pointers
+            // through every residual consumer -- copy-back kept for Gate 1 to judge.
+            EXTENSA_ASSERT_MSG(lw.mlp_hc.block_inject != nullptr,
+                               "F1 fused HC read (chunked): inject copy-back requires block_inject weights");
             for (uint32_t off = 0u; off < batch; off += 8u) {
                 const uint32_t b = std::min<uint32_t>(8u, batch - off);
                 if (!ops::hc_read_fused_q6_fp8_batch_with_residual(
@@ -3158,7 +3210,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             float* save_idx_k = (verify_mode && (branch_split > 0u || tree.has_branch()) && d_verify_qsa_idx_k_ != nullptr)
                 ? (d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_idx) * kMaxVerifyWindow * S::kIdxHeadDim)
                 : nullptr;
-            if (w5_fusion_switches().f5) {
+            // Wave 5B review F3: batch >= 16 keeps the legacy launch_indexer_append_k_prefill route.
+            if (w5_fusion_switches().f5 && batch < 16u) {
                 // F5: heterogeneous prep_qkv_rope + indexer_append_k fusion in ONE launch
                 // (linear + tree, INT8/INT4 KV identical to the unfused pair).
                 if (!kernels::qsa_prep_qkv_rope_and_indexer_append_i8_window(
