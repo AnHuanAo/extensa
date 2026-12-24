@@ -4,8 +4,11 @@
 //   (qsa_compact_branch_b_kv_kernel), ops_qsa_indexer.cu (qsa_indexer_append_k_window_kernel),
 //   engine_decode_spec.cpp (greedy accept + host clamp/commit), dflash2.cpp (defer_commit meta).
 // Entry points: spec_fold_* launchers declared in extensa/models/qwen4_moe/ops_spec_fold.hpp.
-// Targets: sm_61/sm_75/sm_86/sm_89/sm_120a + Windows MSVC. Pure standard CUDA C++ (no __nv_fp8
-//   types, no Blackwell-only PTX, no std::min/std::max in device code). EXTENSA_ASSERT host-only.
+// Targets: sm_61/sm_75/sm_86/sm_89/sm_120a + Windows MSVC. Pure standard CUDA C++ (FP8 quantization
+//   uses only the portable __nv_cvt_float_to_fp8 intrinsic shared with ops_qsa_indexer.cu; no
+//   __nv_fp8 types, no Blackwell-only PTX, no std::min/std::max in device code). EXTENSA_ASSERT
+//   host-only. Every kernel is launched via pdl_launch (programmatic stream serialization on
+//   CC>=9), so each kernel calls ::extensa::pdl_wait() first and ::extensa::pdl_trigger() last.
 
 #include "ops_qsa_common.cuh"
 
@@ -41,12 +44,34 @@ __device__ __forceinline__ float sf_reduce4_halfwarp(float p0, float p1, float p
     return acc;
 }
 
-// Device-indirect commit selectors shared by the GDN/PLE fold kernels. branch_b_start mirrors
-// engine_decode_spec.cpp L1327; path_packed is byte-packed except the inline-conv GDN kernel which
-// consumes 4-bit nibble packing (TreeSpecDesc::pack_path_nibbles).
-__device__ __forceinline__ uint32_t sf_branch_b_start(const VerifyAcceptResult* __restrict__ res,
+// Device-indirect commit selectors shared by the GDN/PLE fold kernels and both accept kernels.
+// branch_b_start mirrors engine_decode_spec.cpp L1327 exactly:
+//   (!active_tree.has_branch() && win_branch == 1 && accepted > 1) ? V_A : 0
+// Tree mode (incl. 2-branch trees) commits via path_packed and must never use branch_b_start:
+// win_branch is captured before the max_accept/tool-close clamp while win_path_packed is
+// recomputed after it, so win_path_packed == 0 does NOT imply "no branch". path_packed is
+// byte-packed except the inline-conv GDN kernel which consumes 4-bit nibble packing
+// (TreeSpecDesc::pack_path_nibbles).
+__device__ __forceinline__ uint32_t sf_branch_b_start(uint32_t win_branch, uint32_t accepted,
                                                       const VerifyAcceptParams* __restrict__ params) {
-    return (res->win_path_packed == 0ull && res->win_branch == 1u && res->accepted > 1u) ? params->V_A : 0u;
+    return (!params->tree.has_branch() && win_branch == 1u && accepted > 1u) ? params->V_A : 0u;
+}
+
+// Publish the deferred-commit meta. The fused DFlash2 commit graph only processes kCommitBatch=8
+// rows (dflash2.cpp draft(); dflash2_ops.cu applies min(max_rows, count)), so when accepted > 8
+// the meta is published as count=0 + pad[0]=1 (overflow flag): the host/graph must fall back to
+// the unfused commit()/flush_pending_commit path instead of silently dropping rows 8+.
+__device__ __forceinline__ void sf_write_commit_meta(DFlashCommitMeta* __restrict__ out_commit,
+                                                     uint32_t accepted, int32_t base_pos,
+                                                     uint64_t path_packed, uint32_t branch_b_start) {
+    const uint32_t overflow = (accepted > 8u) ? 1u : 0u;
+    out_commit->count = overflow ? 0u : accepted;
+    out_commit->pos0 = base_pos;
+    out_commit->path_packed = path_packed;
+    out_commit->branch_b_start = branch_b_start;
+    out_commit->pad[0] = overflow;
+    out_commit->pad[1] = 0u;
+    out_commit->pad[2] = 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -60,6 +85,7 @@ verify_accept_greedy_dev_kernel(const int32_t* __restrict__ argmax_ids,
                                 DFlashCommitMeta* __restrict__ out_commit,
                                 int32_t* __restrict__ out_anchor_pos,
                                 DraftStochParams* __restrict__ out_stoch) {
+    ::extensa::pdl_wait();
     if (threadIdx.x != 0u) return;
     const uint32_t V_A = params->V_A;
     const uint32_t V_B = params->V_B;
@@ -68,7 +94,9 @@ verify_accept_greedy_dev_kernel(const int32_t* __restrict__ argmax_ids,
     uint32_t matched = 0u;
     int32_t bonus_tok = -1;
     uint32_t win_branch = 0u;
-    if (argmax_ids[0] == vids[1]) {
+    // V_A > 1 guard: an anchor-only Branch-A (V_A == 1) has no A draft at vids[1]; vids[1] is
+    // then the Branch-B head and must not be swallowed by the linear arm.
+    if (V_A > 1u && argmax_ids[0] == vids[1]) {
         // Linear: verify row r predicts draft_ids[r] == vids[r+1]; bonus row = V_A-1.
         for (uint32_t r = 0u; r + 1u < V_A; ++r) {
             if (argmax_ids[r] == vids[r + 1u]) {
@@ -128,16 +156,10 @@ verify_accept_greedy_dev_kernel(const int32_t* __restrict__ argmax_ids,
     for (uint32_t i = 0u; i < 8u; ++i) out_res->win_tokens[i] = win_tokens[i];
 
     if ((params->flags & 1u) != 0u) {
-        const uint32_t branch_b_commit =
-            (out_res->win_path_packed == 0ull && win_branch == 1u && accepted > 1u) ? V_A : 0u;
+        const uint32_t branch_b_commit = sf_branch_b_start(win_branch, accepted, params);
         if (out_commit != nullptr) {
-            out_commit->count = accepted;
-            out_commit->pos0 = params->base_pos;
-            out_commit->path_packed = out_res->win_path_packed;
-            out_commit->branch_b_start = branch_b_commit;
-            out_commit->pad[0] = 0u;
-            out_commit->pad[1] = 0u;
-            out_commit->pad[2] = 0u;
+            sf_write_commit_meta(out_commit, accepted, params->base_pos, out_res->win_path_packed,
+                                 branch_b_commit);
         }
         if (out_anchor_pos != nullptr) {
             out_anchor_pos[0] = params->base_pos + static_cast<int32_t>(accepted);
@@ -149,6 +171,7 @@ verify_accept_greedy_dev_kernel(const int32_t* __restrict__ argmax_ids,
             out_stoch->base_pos = params->base_pos + static_cast<int32_t>(accepted);
         }
     }
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -166,6 +189,7 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
                                     DFlashCommitMeta* __restrict__ out_commit,
                                     int32_t* __restrict__ out_anchor_pos,
                                     DraftStochParams* __restrict__ out_stoch) {
+    ::extensa::pdl_wait();
     constexpr uint32_t kMaxV = 16u;
     constexpr uint32_t kMaxK = 64u;
     __shared__ int32_t s_p_ids[kMaxV][kMaxK];
@@ -815,16 +839,10 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
         for (uint32_t i = 0u; i < 8u; ++i) out_res->win_tokens[i] = win_tokens[i];
 
         if ((params->flags & 1u) != 0u) {
-            const uint32_t branch_b_commit =
-                (win_path_packed == 0ull && win_branch == 1u && accepted > 1u) ? V_A : 0u;
+            const uint32_t branch_b_commit = sf_branch_b_start(win_branch, accepted, params);
             if (out_commit != nullptr) {
-                out_commit->count = accepted;
-                out_commit->pos0 = params->base_pos;
-                out_commit->path_packed = win_path_packed;
-                out_commit->branch_b_start = branch_b_commit;
-                out_commit->pad[0] = 0u;
-                out_commit->pad[1] = 0u;
-                out_commit->pad[2] = 0u;
+                sf_write_commit_meta(out_commit, accepted, params->base_pos, win_path_packed,
+                                     branch_b_commit);
             }
             if (out_anchor_pos != nullptr) {
                 out_anchor_pos[0] = params->base_pos + static_cast<int32_t>(accepted);
@@ -835,6 +853,7 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
             }
         }
     }
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -853,9 +872,10 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_dev_kernel(
     uint32_t ratio_v_per_k,
     const VerifyAcceptResult* __restrict__ res,
     const VerifyAcceptParams* __restrict__ params) {
+    ::extensa::pdl_wait();
     constexpr uint32_t S = 128u;
     const uint32_t accepted = res->accepted;
-    const uint32_t branch_b_start = sf_branch_b_start(res, params);
+    const uint32_t branch_b_start = sf_branch_b_start(res->win_branch, accepted, params);
     const uint64_t path_packed = res->win_path_packed;
     const uint32_t g = blockIdx.y;
     const uint32_t head = blockIdx.x >> 2;
@@ -940,6 +960,7 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_dev_kernel(
         const uint2 hi = sf_pack_f32x4_f16x4_u2(s1[r]);
         reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
     }
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -963,9 +984,10 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_inline_dev_k
     float eps,
     const VerifyAcceptResult* __restrict__ res,
     const VerifyAcceptParams* __restrict__ params) {
+    ::extensa::pdl_wait();
     constexpr uint32_t S = 128u;
     const uint32_t accepted = res->accepted;
-    const uint32_t branch_b_start = sf_branch_b_start(res, params);
+    const uint32_t branch_b_start = sf_branch_b_start(res->win_branch, accepted, params);
     const uint64_t path_packed = params->tree.pack_path_nibbles(res->win_path_packed, accepted);
     const uint32_t g = blockIdx.y;
     const uint32_t head = blockIdx.x >> 2;
@@ -1092,6 +1114,7 @@ __global__ void __launch_bounds__(128, 4) gdn_commit_all_layers_f16_inline_dev_k
         const uint2 hi = sf_pack_f32x4_f16x4_u2(s1[r]);
         reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
     }
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,8 +1127,9 @@ __global__ void gdn_commit_conv_hist_all_layers_dev_kernel(float* __restrict__ h
                                                            uint32_t channels,
                                                            const VerifyAcceptResult* __restrict__ res,
                                                            const VerifyAcceptParams* __restrict__ params) {
+    ::extensa::pdl_wait();
     const uint32_t accepted = res->accepted;
-    const uint32_t branch_b_start = sf_branch_b_start(res, params);
+    const uint32_t branch_b_start = sf_branch_b_start(res->win_branch, accepted, params);
     const uint64_t path_packed = res->win_path_packed;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t g = blockIdx.y;
@@ -1125,6 +1149,7 @@ __global__ void gdn_commit_conv_hist_all_layers_dev_kernel(float* __restrict__ h
     h[0] = h0;
     h[1] = h1;
     h[2] = h2;
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,8 +1160,9 @@ __global__ void ple_commit_hist_window_dev_kernel(float* __restrict__ hist,
                                                   uint32_t hc_dim,
                                                   const VerifyAcceptResult* __restrict__ res,
                                                   const VerifyAcceptParams* __restrict__ params) {
+    ::extensa::pdl_wait();
     const uint32_t accepted = res->accepted;
-    const uint32_t branch_b_start = sf_branch_b_start(res, params);
+    const uint32_t branch_b_start = sf_branch_b_start(res->win_branch, accepted, params);
     const uint64_t path_packed = res->win_path_packed;
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hc_dim) return;
@@ -1150,6 +1176,7 @@ __global__ void ple_commit_hist_window_dev_kernel(float* __restrict__ hist,
         r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = r5; r5 = r6; r6 = r7; r7 = r8; r8 = cur;
     }
     h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4; h[5] = r5; h[6] = r6; h[7] = r7; h[8] = r8;
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,6 +1188,7 @@ __global__ void qsa_restore_idx_tail_dev_kernel(float* __restrict__ tail_base,
                                                 uint64_t total_bytes,
                                                 const VerifyAcceptResult* __restrict__ res,
                                                 const VerifyAcceptParams* __restrict__ params) {
+    ::extensa::pdl_wait();
     const uint32_t accepted = res->accepted;
     const uint32_t V = params->V;
     const bool tree = params->tree.has_branch();
@@ -1183,12 +1211,15 @@ __global__ void qsa_restore_idx_tail_dev_kernel(float* __restrict__ tail_base,
     for (uint32_t b = rem_off + gtid; b < static_cast<uint32_t>(total_bytes); b += stride) {
         dst[b] = src[b];
     }
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
 // 8. QSA compact winning Branch-B/tree KV rows AND replay idx_k_ln + RoPE into idx_tail +
 //    kv.idx_pages for all QSA layers in ONE launch (grid = num_qsa_layers, block = idx_dim).
 //    Mirrors qsa_compact_branch_b_kv_kernel + qsa_indexer_append_k_window_kernel (tree=empty).
+//    theta_scale must be qsa_rope_theta_scale_arg(rope_theta, n_rot) (ops_common.cuh), NOT the
+//    raw rope_theta: it feeds qsa_rope_sincos directly.
 // ---------------------------------------------------------------------------
 __global__ void qsa_compact_and_append_all_layers_dev_kernel(const QsaLayerCommitDesc* __restrict__ descs,
                                                              uint32_t idx_dim,
@@ -1200,6 +1231,7 @@ __global__ void qsa_compact_and_append_all_layers_dev_kernel(const QsaLayerCommi
                                                              int32_t rope_delta,
                                                              const VerifyAcceptResult* __restrict__ res,
                                                              const VerifyAcceptParams* __restrict__ params) {
+    ::extensa::pdl_wait();
     const uint32_t l = blockIdx.x;
     const QsaLayerCommitDesc desc = descs[l];
     const QsaKvView kv = desc.kv;
@@ -1338,6 +1370,7 @@ __global__ void qsa_compact_and_append_all_layers_dev_kernel(const QsaLayerCommi
     tail[d] = t0;
     tail[idx_dim + d] = t1;
     tail[2u * idx_dim + d] = t2;
+    ::extensa::pdl_trigger();
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,10 +1382,11 @@ df2_load_anchor_embed_kernel(const uint16_t* __restrict__ embed_table_mapped,
                              uint16_t* __restrict__ out_emb_bf16,
                              uint32_t hidden,
                              uint32_t vocab_size) {
+    ::extensa::pdl_wait();
+    // Defensive clamp: negative and out-of-range IDs both map to row 0 (host draft() never
+    // clamps; the engine guarantees a valid anchor, this only guards corrupted state).
     int32_t anchor_tok = *anchor_tok_dev;
-    anchor_tok = (anchor_tok < 0) ? 0 : ((static_cast<uint32_t>(anchor_tok) >= vocab_size)
-                                             ? static_cast<int32_t>(vocab_size - 1u)
-                                             : anchor_tok);
+    anchor_tok = (anchor_tok < 0 || static_cast<uint32_t>(anchor_tok) >= vocab_size) ? 0 : anchor_tok;
     const uint16_t* src = embed_table_mapped + static_cast<size_t>(anchor_tok) * hidden;
     const uint32_t n_u4 = hidden >> 3;  // 8 uint16 per uint4 (hidden is a multiple of 8)
     const uint32_t stride = blockDim.x;
@@ -1363,6 +1397,7 @@ df2_load_anchor_embed_kernel(const uint16_t* __restrict__ embed_table_mapped,
     for (uint32_t e = rem_off + threadIdx.x; e < hidden; e += stride) {
         out_emb_bf16[e] = src[e];
     }
+    ::extensa::pdl_trigger();
 }
 
 }  // namespace
@@ -1501,6 +1536,12 @@ bool spec_fold_qsa_restore_idx_tail_dev(float* tail_base_dev,
     EXTENSA_ASSERT(tail_base_dev != nullptr && snap0_dev != nullptr && res_dev != nullptr &&
                    params_dev != nullptr);
     EXTENSA_ASSERT(total_bytes == 0ull || (total_bytes % 16ull) == 0ull);
+    // The kernel copies uint4 (16 B) chunks: both endpoints and the snapshot stride must be
+    // 16-byte aligned so snap0 + (accepted-1)*snap_stride stays aligned too.
+    EXTENSA_ASSERT((reinterpret_cast<uintptr_t>(tail_base_dev) & 15u) == 0u);
+    EXTENSA_ASSERT((reinterpret_cast<uintptr_t>(snap0_dev) & 15u) == 0u);
+    EXTENSA_ASSERT((snap_stride_bytes & 15ull) == 0ull);
+    if (total_bytes == 0ull) return true;  // nothing to restore; a zero grid would be an invalid launch
     const uint32_t n_u4 = static_cast<uint32_t>(total_bytes >> 4);
     const dim3 grid((n_u4 + 255u) / 256u);
     return pdl_launch("spec_fold_qsa_restore_idx_tail_dev", err, qsa_restore_idx_tail_dev_kernel,
@@ -1540,6 +1581,7 @@ bool spec_fold_df2_load_anchor_embed_dev(const uint16_t* embed_table_mapped_dev,
     EXTENSA_ASSERT(embed_table_mapped_dev != nullptr && anchor_tok_dev != nullptr &&
                    out_emb_bf16_dev != nullptr);
     EXTENSA_ASSERT((hidden % 8u) == 0u);
+    EXTENSA_ASSERT(vocab_size > 0u);
     return pdl_launch("spec_fold_df2_load_anchor_embed_dev", err, df2_load_anchor_embed_kernel,
                       dim3(1u), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       embed_table_mapped_dev, anchor_tok_dev, out_emb_bf16_dev, hidden, vocab_size);

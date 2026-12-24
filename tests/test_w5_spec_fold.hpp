@@ -126,7 +126,9 @@ inline void test_w5_spec_fold_greedy_accept_parity() {
         uint32_t matched = 0u;
         int32_t bonus = -1;
         uint32_t wb = 0u;
-        if (am[0] == vids[1]) {
+        // V_A > 1 guard mirrors the kernel: an anchor-only Branch-A must not swallow the
+        // Branch-B head sitting at vids[1].
+        if (V_A > 1u && am[0] == vids[1]) {
             for (uint32_t r = 0u; r + 1u < V_A; ++r) {
                 if (am[r] == vids[r + 1u]) ++matched;
                 else { bonus = am[r]; break; }
@@ -168,7 +170,9 @@ inline void test_w5_spec_fold_greedy_accept_parity() {
         out.win_path_packed = 0ull;
         for (uint32_t i = 0u; i < 8u; ++i) out.win_tokens[i] = wt[i];
         out_anchor1 = stopped ? stop_tok : bonus;
-        out_branch_b = (out.win_path_packed == 0ull && wb == 1u && accepted > 1u) ? V_A : 0u;
+        // Host commit selector (engine_decode_spec.cpp L1327): tree mode commits via path_packed,
+        // never via branch_b_start.
+        out_branch_b = (!p.tree.has_branch() && wb == 1u && accepted > 1u) ? V_A : 0u;
     };
 
     auto run_case = [&](const char* name, uint32_t V_A, uint32_t V_B, uint32_t max_accept,
@@ -232,8 +236,15 @@ inline void test_w5_spec_fold_greedy_accept_parity() {
         EXTENSA_ASSERT_MSG(got.win_branch == exp.win_branch, name);
         EXTENSA_ASSERT_MSG(got.win_path_packed == exp.win_path_packed, name);
         for (uint32_t i = 0; i < 8u; ++i) EXTENSA_ASSERT_MSG(got.win_tokens[i] == exp.win_tokens[i], name);
-        // Commit-meta + anchor + stoch parity (flags bit 0).
-        EXTENSA_ASSERT_MSG(meta.count == exp.accepted, name);
+        // Commit-meta + anchor + stoch parity (flags bit 0). accepted > 8 overflows the fused
+        // commit batch (kCommitBatch=8): the kernel publishes count=0 + pad[0]=1 instead.
+        if (exp.accepted <= 8u) {
+            EXTENSA_ASSERT_MSG(meta.count == exp.accepted, name);
+            EXTENSA_ASSERT_MSG(meta.pad[0] == 0u, name);
+        } else {
+            EXTENSA_ASSERT_MSG(meta.count == 0u, name);
+            EXTENSA_ASSERT_MSG(meta.pad[0] == 1u, name);
+        }
         EXTENSA_ASSERT_MSG(meta.pos0 == p.base_pos, name);
         EXTENSA_ASSERT_MSG(meta.branch_b_start == exp_bb, name);
         EXTENSA_ASSERT_MSG(anchor[0] == p.base_pos + static_cast<int32_t>(exp.accepted), name);
@@ -293,6 +304,21 @@ inline void test_w5_spec_fold_greedy_accept_parity() {
         std::vector<int32_t> am = {200, 201, 202, 203, 300};
         run_case("stop_tool_close", 5, 0, 10, 777, am, da, {}, -1);
     }
+    // Linear V=12 full match: accepted=12 overflows the fused commit batch (kCommitBatch=8),
+    // so the kernel must publish count=0 + pad[0]=1 (host falls back to unfused commit()).
+    {
+        std::vector<int32_t> da(11), am(12);
+        for (uint32_t i = 0; i < 11u; ++i) da[i] = static_cast<int32_t>(200 + i);
+        for (uint32_t r = 0; r < 12u; ++r) am[r] = (r < 11u) ? da[r] : static_cast<int32_t>(300);
+        run_case("linear_v12_commit_overflow", 12, 0, 17, -1, am, da, {}, -1);
+    }
+    // Anchor-only Branch-A (V_A=1): vids[1] is the Branch-B head; the linear arm must not
+    // swallow it (V_A > 1 guard), so the B arm wins with win_branch=1 and branch_b_start=V_A=1.
+    {
+        std::vector<int32_t> db = {400, 401};
+        std::vector<int32_t> am = {400, 401, 500};
+        run_case("anchor_only_a_v1", 1, 2, 10, -1, am, {}, db, -1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +347,9 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
                         uint32_t max_accept, int32_t stop_tool_close, bool has_stoch,
                         bool use_block, float temperature, uint64_t seed,
                         const std::vector<int32_t>& draft_ids,
-                        const std::vector<DraftPosDist>& dists) {
+                        const std::vector<DraftPosDist>& dists,
+                        const std::vector<int32_t>* force_top1 = nullptr,
+                        DFlashCommitMeta* d_meta = nullptr) {
         VerifyAcceptParams p{};
         p.seed = seed;
         p.base_pos = 50;
@@ -343,13 +371,25 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
         p.verify_ids[0] = 7;
         for (uint32_t i = 0; i + 1u < V; ++i) p.verify_ids[1u + i] = draft_ids[i];
 
-        // Target top-k rows: deterministic sorted logits over a small token set.
+        // Target top-k rows: deterministic sorted logits over a small token set. With
+        // force_top1, row r becomes an all-mass row (top-1 = (*force_top1)[r], everything else
+        // underflows to p=0) so the tree walk is deterministic: a = min(1, wc/qc) = 1 for the
+        // forced child and 0 for every sibling.
         std::vector<int32_t> h_ids(V * eff_k);
         std::vector<float> h_vals(V * eff_k);
         for (uint32_t r = 0; r < V; ++r) {
-            for (uint32_t i = 0; i < eff_k; ++i) {
-                h_ids[r * eff_k + i] = w5_tok(seed + r * 131u + i, 10, 60);
-                h_vals[r * eff_k + i] = w5_f32(seed + r * 131u + i) + static_cast<float>(eff_k - i);
+            if (force_top1 != nullptr) {
+                h_ids[r * eff_k + 0] = (*force_top1)[r];
+                h_vals[r * eff_k + 0] = 1000.0f;
+                for (uint32_t i = 1u; i < eff_k; ++i) {
+                    h_ids[r * eff_k + i] = w5_tok(seed + r * 131u + i, 10, 60);
+                    h_vals[r * eff_k + i] = -1000.0f + static_cast<float>(i);
+                }
+            } else {
+                for (uint32_t i = 0; i < eff_k; ++i) {
+                    h_ids[r * eff_k + i] = w5_tok(seed + r * 131u + i, 10, 60);
+                    h_vals[r * eff_k + i] = w5_f32(seed + r * 131u + i) + static_cast<float>(eff_k - i);
+                }
             }
             // Sort descending by value (top-k order).
             std::vector<uint32_t> idx(eff_k);
@@ -389,7 +429,7 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
         // Fused device-indirect.
         EXTENSA_ASSERT_MSG(spec_fold_verify_accept_stochastic_dev(
                                d_tk_ids, d_tk_vals, dists.empty() ? nullptr : d_dists, d_params, d_res_f,
-                               nullptr, nullptr, nullptr, nullptr, err),
+                               d_meta, nullptr, nullptr, nullptr, err),
                            err.c_str());
         EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
 
@@ -399,6 +439,16 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
 
         const kernels::VerifyAcceptResult expected = w5_host_postprocess(unfused, p, draft_ids);
         w5_assert_res_eq(fused, expected, name);
+        if (d_meta != nullptr) {
+            DFlashCommitMeta meta{};
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(&meta, d_meta, sizeof(meta), err), err.c_str());
+            // Host commit-meta formulas (engine_decode_spec.cpp L1327 + kCommitBatch=8 overflow).
+            const uint32_t exp_bb =
+                (!p.tree.has_branch() && fused.win_branch == 1u && fused.accepted > 1u) ? p.V_A : 0u;
+            EXTENSA_ASSERT_MSG(meta.branch_b_start == exp_bb, name);
+            EXTENSA_ASSERT_MSG(meta.count == ((fused.accepted <= 8u) ? fused.accepted : 0u), name);
+            EXTENSA_ASSERT_MSG(meta.pad[0] == ((fused.accepted > 8u) ? 1u : 0u), name);
+        }
         std::printf("[PASS] w5_stochastic_accept %s (V=%u matched=%u accepted=%u wb=%u path=%llu)\n", name,
                     V, fused.matched_drafts, fused.accepted, fused.win_branch,
                     static_cast<unsigned long long>(fused.win_path_packed));
@@ -446,6 +496,20 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
         }
         run_case("tree_tpl4_stoch", 8, 8, 0, TreeSpecDesc::make_template(4, 8), 12, -1, true, false,
                  1.0f, 0xCAFE0003ull, drafts, dists);
+    }
+    // T2 tree with an all-mass target grid: the walk deterministically takes root -> node1 ->
+    // node5 (A2', path [0,1,5], win_branch=1, win_path_packed != 0), then max_accept=2 clamps
+    // the win to [0,1]: win_branch stays 1 while win_path_packed repacks to 0. The host
+    // branch_b_start must be 0 in tree mode (engine_decode_spec.cpp L1327); the old
+    // win_path_packed==0 shortcut wrongly returned V_A here.
+    {
+        std::vector<int32_t> drafts = {20, 21, 22, 23, 24, 25, 26};
+        // Row r top-1: row0 -> node1 token (drafts[0]), row1 -> node5 token (drafts[4]);
+        // the remaining rows are never visited by the walk.
+        std::vector<int32_t> top1 = {20, 24, 20, 20, 20, 26, 25, 26};
+        auto* d_meta_t2 = static_cast<DFlashCommitMeta*>(arena.alloc(sizeof(DFlashCommitMeta), 256));
+        run_case("tree_t2_clamp_max_accept_2", 8, 8, 0, TreeSpecDesc::make_template(2, 8), 2, -1, false,
+                 false, 1.0f, 0x7A2E0007ull, drafts, {}, &top1, d_meta_t2);
     }
     // EOS mid-window (stochastic linear, draft[1] == eos).
     {
@@ -538,7 +602,8 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_conv_w_ptrs, h_ptrs.data(), h_ptrs.size() * sizeof(float*), err), err.c_str());
     }
 
-    auto set_res_params = [&](uint32_t accepted, uint32_t win_branch, uint64_t path_packed, uint32_t V_A) {
+    auto set_res_params = [&](uint32_t accepted, uint32_t win_branch, uint64_t path_packed, uint32_t V_A,
+                              TreeSpecDesc tree) {
         VerifyAcceptResult r{};
         r.accepted = accepted;
         r.win_branch = win_branch;
@@ -546,7 +611,7 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_res, &r, sizeof(r), err), err.c_str());
         VerifyAcceptParams p{};
         p.V_A = V_A;
-        p.tree = TreeSpecDesc::make_linear(1);
+        p.tree = tree;
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_params, &p, sizeof(p), err), err.c_str());
     };
 
@@ -563,18 +628,25 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
         for (size_t i = 0; i < n; ++i) EXTENSA_ASSERT_MSG(a[i] == b[i], name);
     };
 
-    // Three commit shapes: linear, Branch-B (branch_b_start=V_A), tree (byte-packed path).
-    struct Shape { const char* name; uint32_t accepted; uint32_t wb; uint64_t path; uint32_t V_A; };
+    // Commit shapes: linear, Branch-B (branch_b_start=V_A), tree (byte-packed path), and a
+    // clamped tree win (win_branch=1, path repacks to 0 after the max_accept clamp): the fused
+    // sf_branch_b_start must mirror the host (!tree.has_branch() && ...) and yield 0 in tree
+    // mode, never V_A.
+    struct Shape { const char* name; uint32_t accepted; uint32_t wb; uint64_t path; uint32_t V_A; TreeSpecDesc tree; };
     const uint64_t tree_path = 0x00010200ull;  // bytes [0,2,1] (non-contiguous)
     const Shape shapes[] = {
-        {"linear", 5, 0, 0ull, 0},
-        {"branch_b", 4, 1, 0ull, 5},
-        {"tree", 3, 1, tree_path, 0},
+        {"linear", 5, 0, 0ull, 0, TreeSpecDesc::make_linear(1)},
+        {"branch_b", 4, 1, 0ull, 5, TreeSpecDesc::make_linear(1)},
+        {"tree", 3, 1, tree_path, 0, TreeSpecDesc::make_linear(1)},
+        {"tree_clamped_b0", 2, 1, 0ull, 5, TreeSpecDesc::make_template(2, 8)},
     };
 
     for (const auto& sh : shapes) {
-        set_res_params(sh.accepted, sh.wb, sh.path, sh.V_A);
+        set_res_params(sh.accepted, sh.wb, sh.path, sh.V_A, sh.tree);
         const uint64_t nib_path = TreeSpecDesc::pack_path_nibbles(sh.path, sh.accepted);
+        // Host branch_b_start formula (engine_decode_spec.cpp L1327).
+        const uint32_t ref_bbs =
+            (!sh.tree.has_branch() && sh.wb == 1u && sh.accepted > 1u) ? sh.V_A : 0u;
 
         // --- GDN FP16 (non-inline) ---
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_state_ref, h_state.data(), h_state.size() * 2u, err), err.c_str());
@@ -582,7 +654,7 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
         EXTENSA_ASSERT_MSG(gdn_commit_all_layers_f16(
                                d_state_ref, state_stride_halves, d_qkv, d_gate, d_beta, num_layers,
                                max_window, sh.accepted, qkv_stride, key_dim, h_k, h_v, nullptr, err,
-                               sh.wb == 1 && sh.path == 0 && sh.accepted > 1 ? sh.V_A : 0, sh.path),
+                               ref_bbs, sh.path),
                            err.c_str());
         EXTENSA_ASSERT_MSG(spec_fold_gdn_commit_all_layers_f16_dev(
                                d_state_fus, state_stride_halves, d_qkv, d_gate, d_beta, num_layers,
@@ -598,7 +670,7 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
                                d_state_ref, state_stride_halves, d_conv_in, d_conv_hist, channels * 3u,
                                d_conv_w_ptrs, d_gate, d_beta, num_layers, max_window, sh.accepted,
                                qkv_stride, key_dim, h_k, h_v, 1e-6f, nullptr, err,
-                               sh.wb == 1 && sh.path == 0 && sh.accepted > 1 ? sh.V_A : 0, nib_path),
+                               ref_bbs, nib_path),
                            err.c_str());
         EXTENSA_ASSERT_MSG(spec_fold_gdn_commit_all_layers_f16_inline_dev(
                                d_state_fus, state_stride_halves, d_conv_in, d_conv_hist, channels * 3u,
@@ -615,7 +687,7 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
             EXTENSA_ASSERT_MSG(gdn_commit_conv_hist_all_layers(
                                    d_hist_ref, channels * 3u, d_conv_in, num_layers, max_window, sh.accepted,
                                    channels, nullptr, err,
-                                   sh.wb == 1 && sh.path == 0 && sh.accepted > 1 ? sh.V_A : 0, sh.path),
+                                   ref_bbs, sh.path),
                                err.c_str());
             EXTENSA_ASSERT_MSG(spec_fold_gdn_commit_conv_hist_all_layers_dev(
                                    d_hist_fus, channels * 3u, d_conv_in, num_layers, max_window, channels,
@@ -631,7 +703,7 @@ inline void test_w5_spec_fold_gdn_ple_commit_parity() {
             EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_ple_c_fus, h_ple_hist.data(), h_ple_hist.size() * 4u, err), err.c_str());
             EXTENSA_ASSERT_MSG(ple_commit_hist_window(
                                    d_ple_c_ref, d_ple_norm, sh.accepted, 8192u, nullptr, err,
-                                   sh.wb == 1 && sh.path == 0 && sh.accepted > 1 ? sh.V_A : 0, sh.path),
+                                   ref_bbs, sh.path),
                                err.c_str());
             EXTENSA_ASSERT_MSG(spec_fold_ple_commit_hist_window_dev(
                                    d_ple_c_fus, d_ple_norm, 8192u, d_res, d_params, nullptr, err),
@@ -715,6 +787,38 @@ inline void test_w5_spec_fold_qsa_parity() {
                 for (uint64_t b = 0; b < total_bytes; ++b) EXTENSA_ASSERT_MSG(got[b] == ref_host[b], c.name);
             }
             std::printf("[PASS] w5_qsa_restore %s\n", c.name);
+        }
+
+        // Minimal 16-byte restore: single-uint4 grid path (n_u4=1) on 16B-aligned endpoints.
+        {
+            VerifyAcceptResult r{};
+            r.accepted = 3u;
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_res, &r, sizeof(r), err), err.c_str());
+            VerifyAcceptParams p{};
+            p.V = 8u;
+            p.tree = TreeSpecDesc::make_linear(8);
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_params, &p, sizeof(p), err), err.c_str());
+            const std::vector<uint8_t> sentinel16(16, 0xCD);
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tail, sentinel16.data(), 16, err), err.c_str());
+            EXTENSA_ASSERT_MSG(spec_fold_qsa_restore_idx_tail_dev(d_tail, d_snaps, snap_stride, 16ull,
+                                                                  d_res, d_params, nullptr, err),
+                               err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+            std::vector<uint8_t> got16(16);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(got16.data(), d_tail, 16, err), err.c_str());
+            for (uint32_t b = 0; b < 16u; ++b) {
+                EXTENSA_ASSERT_MSG(got16[b] == h_snap[2u * snap_stride + b], "qsa_restore_min_16B");
+            }
+            std::printf("[PASS] w5_qsa_restore min_16B\n");
+        }
+
+        // Zero-byte restore: the launcher must return success without launching (a zero grid
+        // would be an invalid launch); the tail must stay untouched.
+        {
+            EXTENSA_ASSERT_MSG(spec_fold_qsa_restore_idx_tail_dev(d_tail, d_snaps, snap_stride, 0ull,
+                                                                  d_res, d_params, nullptr, err),
+                               err.c_str());
+            std::printf("[PASS] w5_qsa_restore zero_bytes_noop\n");
         }
     }
 
@@ -880,8 +984,8 @@ inline void test_w5_spec_fold_df2_anchor_embed_parity() {
     struct AC { const char* name; int32_t tok; };
     const AC cases[] = {
         {"in_range", 30},
-        {"clamp_low", -5},
-        {"clamp_high", static_cast<int32_t>(vocab) + 100},
+        {"neg_id_row0", -5},
+        {"over_id_row0", static_cast<int32_t>(vocab) + 100},
         {"exact_last", static_cast<int32_t>(vocab) - 1},
     };
     for (const auto& c : cases) {
@@ -894,9 +998,8 @@ inline void test_w5_spec_fold_df2_anchor_embed_parity() {
         EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
         std::vector<uint16_t> got(hidden);
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(got.data(), d_out, hidden * 2u, err), err.c_str());
-        const int32_t clamped = (c.tok < 0) ? 0 : ((static_cast<uint32_t>(c.tok) >= vocab)
-                                                       ? static_cast<int32_t>(vocab) - 1
-                                                       : c.tok);
+        // Negative and out-of-range IDs both map to row 0 (kernel + host-launcher contract).
+        const int32_t clamped = (c.tok < 0 || static_cast<uint32_t>(c.tok) >= vocab) ? 0 : c.tok;
         for (uint32_t i = 0; i < hidden; ++i) {
             EXTENSA_ASSERT_MSG(got[i] == h_table[static_cast<size_t>(clamped) * hidden + i], c.name);
         }

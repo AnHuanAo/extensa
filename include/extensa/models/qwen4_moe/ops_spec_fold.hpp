@@ -17,8 +17,12 @@
 //   - ops_qsa_indexer.cu      (qsa_indexer_append_k_window_kernel)
 //   - dflash2.cpp             (defer_commit meta, anchor embed upload)
 //
-// Portability: pure standard CUDA C++ (no __nv_fp8 types, no Blackwell-only PTX). Compiles for
-// sm_61..sm_120a and Windows MSVC. EXTENSA_ASSERT is host-side only.
+// Portability: pure standard CUDA C++ (FP8 quantization uses only the portable
+// __nv_cvt_float_to_fp8 intrinsic shared with ops_qsa_indexer.cu; no __nv_fp8 types, no
+// Blackwell-only PTX). Compiles for sm_61..sm_120a and Windows MSVC. EXTENSA_ASSERT is host-side
+// only. All launchers use ::extensa::pdl_launch, and every kernel calls ::extensa::pdl_wait()
+// first / ::extensa::pdl_trigger() last so producers/consumers stay ordered under programmatic
+// stream serialization on CC>=9.
 
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
@@ -47,6 +51,10 @@ namespace extensa::models::qwen4_moe::kernels {
 //
 // flags bit 0: also populate DFlashCommitMeta (out_df2_commit_dev), anchor_pos_dev[0..1], and
 //   stoch_params_dev->base_pos so the next round's DFlash2 draft graph re-seeds with zero host work.
+//   DFlashCommitMeta overflow: the fused commit graph only processes kCommitBatch=8 rows, so when
+//   accepted > 8 the meta is published as count=0 + pad[0]=1 (overflow flag) and the host/graph
+//   must fall back to the unfused commit()/flush_pending_commit path (dflash2.cpp defer_commit
+//   semantics) instead of silently dropping rows 8+.
 struct alignas(16) VerifyAcceptParams {
     uint64_t seed{0};
     int32_t base_pos{0};
@@ -195,6 +203,8 @@ bool spec_fold_qsa_restore_idx_tail_dev(float* tail_base_dev,
 // QSA compact winning Branch-B/tree KV rows AND replay idx_k_ln + RoPE into idx_tail + kv.idx_pages
 // for all QSA layers in ONE launch (grid = num_qsa_layers). Early-returns when accepted <= 1 or the
 // winning path is strictly linear (no compaction / replay needed).
+// theta_scale MUST be qsa_rope_theta_scale_arg(rope_theta, n_rot) (ops_common.cuh), NOT the raw
+// rope_theta: the kernel feeds it straight into qsa_rope_sincos.
 bool spec_fold_qsa_compact_and_append_all_layers_dev(const QsaLayerCommitDesc* descs_dev,
                                                      uint32_t num_qsa_layers,
                                                      uint32_t idx_dim,
@@ -210,8 +220,9 @@ bool spec_fold_qsa_compact_and_append_all_layers_dev(const QsaLayerCommitDesc* d
                                                      std::string& err);
 
 // DFlash2 anchor embed re-seed: 1 CTA x 256 threads, uint4 vectorized copy of one BF16 embedding
-// row (hidden uint16) from the mapped host embed table at clamp(*anchor_tok_dev, 0, vocab_size-1)
-// into out_emb_bf16_dev. Replaces the host memcpy + H2D in DFlash2Drafter::draft().
+// row (hidden uint16) from the mapped host embed table at row clamp0(*anchor_tok_dev) — negative
+// and out-of-range IDs both map to row 0 — into out_emb_bf16_dev. Replaces the host memcpy + H2D
+// in DFlash2Drafter::draft(). vocab_size must be > 0.
 bool spec_fold_df2_load_anchor_embed_dev(const uint16_t* embed_table_mapped_dev,
                                          const int32_t* anchor_tok_dev,
                                          uint16_t* out_emb_bf16_dev,
