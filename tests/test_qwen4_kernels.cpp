@@ -5119,16 +5119,17 @@ void test_blackwell_graph_d3_d5_parity() {
             EXTENSA_ASSERT_MSG(graphs.total_replays() == 3u, "Expected 3 graph replays");
         }
 
-        // A full capture and split captures share a shape but have different
-        // layer ranges. Invalidate before changing the segmentation.
+        // All-VRAM segments capture flat dense and sparse graphs separately (no
+        // conditional child-graph overhead): 1 dense + 1 sparse capture, then zero recapture.
         const auto full_before = graphs.total_captures();
         run_round_and_verify(16, false, 4u, Path::FullVerify);
         run_round_and_verify(128, true, 4u, Path::FullVerify);
         run_round_and_verify(32, false, 4u, Path::FullVerify);
-        if (graphs.uses_conditional_nodes()) EXTENSA_ASSERT(graphs.total_captures() == full_before + 1u);
+        EXTENSA_ASSERT(graphs.total_captures() == full_before + 2u);
         graphs.invalidate_graphs();
 
-        // A conditional graph captures exactly once per segment across dense/sparse.
+        // Each 2-segment all-VRAM path captures 2 flat graphs for dense (+2 for sparse),
+        // then replays both regimes with zero additional captures.
         for (Path path : {Path::Verify, Path::Decode, Path::Branch, Path::ZeroHits}) {
             const auto replays = graphs.total_replays();
             const auto before = graphs.total_captures();
@@ -5138,7 +5139,7 @@ void test_blackwell_graph_d3_d5_parity() {
             EXTENSA_ASSERT(graphs.total_captures() == before + 2u);
             run_round_and_verify(sparse ? 128 : 20, sparse, hits, path);
             const auto captures = graphs.total_captures();
-            if (graphs.uses_conditional_nodes() || !sparse) EXTENSA_ASSERT(captures == before + 2u);
+            EXTENSA_ASSERT(captures == before + (sparse ? 4u : 2u));
             run_round_and_verify(32, false, hits, path);
             run_round_and_verify(sparse ? 136 : 36, sparse, hits, path);
             EXTENSA_ASSERT(graphs.total_captures() == captures && graphs.total_replays() == replays + 8u);

@@ -1,6 +1,6 @@
 // Module: QSA Tensor Core prefill attention (dense 4q, sparse 2q_v2/4q_bn64, INT8-KV 2q) and fused prefill indexer kernels.
 // Siblings: ops_qsa_indexer.cu (scoring/radix top-K), ops_qsa_decode.cu (GQA decode); shared header: ops_qsa_common.cuh.
-// Entry points: qsa_prefill_i4_tc_fp8q_bf16_window, qsa_prefill_i8_tc_window (declared in engine_prefill.cpp),
+// Entry points: qsa_prefill_i4_tc_fp8q_bf16_window, qsa_prefill_i8_tc_window (declared in ops.hpp),
 //   qsa_internal::launch_{indexer_append_k_prefill,
 //   indexer_score_fp8tc_prefill,indexer_radix12_prefill,prefill_i4_tc_f32_window}.
 // Targets: sm_75/sm_86 (2q_v2 qmma_sf=false), sm_89 (4q/4q_bn64), sm_120a (QMMA.SF; owns prefill/radix12 SMEM carveouts).

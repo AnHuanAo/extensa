@@ -357,7 +357,11 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     seg.layer_begin = layer_begin;
     seg.layer_end = layer_end;
 
-    const bool use_cond = use_conditionals_ && !key.dense_only;
+    // Whole-step all_vram segments always know is_sparse_now on the host and
+    // already hold separate dense/sparse exec slots; flat single-capture graphs
+    // avoid 10x nested CUDA conditional child-graph dispatch overhead (~1 ms/round
+    // measured on RTX 5090 Blackwell).
+    const bool use_cond = false;
     void*& target_exec = (!use_cond && is_sparse_now) ? seg.sparse_exec : seg.unified_exec;
 
     auto capture = [&]() -> bool {
