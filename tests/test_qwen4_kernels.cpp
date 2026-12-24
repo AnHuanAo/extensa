@@ -4,6 +4,7 @@
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_prefill_moe.hpp"
 #include "test_w2_prefill.hpp"
+#include "test_w5_router.hpp"
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/spec_tree.hpp"
 #include <limits>
@@ -19,6 +20,15 @@ bool moe_router_top8_fast(const float* logits_dev,
                           void* stream,
                           std::string& err);
 }  // namespace extensa::ops
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+// Wave 5A router parity suite (tests/test_w5_router.hpp): fused BF16 router GEMV +
+// top-8 + device route plan vs the unfused pair, incl. B=1..8, NaN rows, unsynced
+// back-to-back launches and CUDA graph replay.
+void test_w5_router_top8_plan_parity() {
+    extensa::tests::run_w5_router_tests();
+}
+#endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_real_expert_store_parity() {
