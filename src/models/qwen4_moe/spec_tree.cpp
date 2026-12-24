@@ -17,8 +17,28 @@ bool stoch_kcand32_enabled() { return false; }
 bool stoch_tree_enabled() { return false; }
 bool stoch_ema_enabled() { return true; }
 bool draft_shaping_enabled() { return true; }
-float draft_shaping_scale() { return 0.6f; }
-float draft_shaping_top_p() { return 0.9f; }
+float draft_shaping_scale() {
+    const char* env = std::getenv("EXTENSA_DRAFT_TEMP_SCALE");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v)) {
+            return std::clamp(v, 0.2f, 1.5f);
+        }
+    }
+    return 0.6f;
+}
+float draft_shaping_top_p() {
+    const char* env = std::getenv("EXTENSA_DRAFT_TOP_P");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return std::min(v, 1.0f);
+        }
+    }
+    return 0.9f;
+}
 bool causal_trim_enabled() { return false; }
 float causal_trim_tau(bool greedy) { return greedy ? 0.25f : 0.35f; }
 uint32_t causal_trim_kmin() { return 2u; }
@@ -116,6 +136,31 @@ uint32_t compute_causal_trim_window(const float* conf,
     }
     const uint32_t keep = std::min<uint32_t>(max_drafts, std::max<uint32_t>(k, kmin));
     return keep + 1u;
+}
+
+uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V) {
+    // Wave 5A all_vram ladder: {2,3}->3, {4,5}->5, {6,7,8}->8, clamped to max_V.
+    uint32_t q;
+    if (V <= 3u) {
+        q = 3u;
+    } else if (V <= 5u) {
+        q = 5u;
+    } else {
+        q = 8u;
+    }
+    return std::min(q, max_V);
+}
+
+float all_vram_trim_tau(bool greedy) {
+    const char* env = std::getenv("EXTENSA_ALL_VRAM_TRIM_TAU");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return v;
+        }
+    }
+    return greedy ? 0.22f : 0.30f;
 }
 
 bool parse_spec_relaxed_spec(const char* raw, SpecRelaxedConfig& out) {
