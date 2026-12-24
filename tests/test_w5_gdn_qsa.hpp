@@ -47,20 +47,23 @@ inline float max_abs_diff_f16(const uint16_t* a, const uint16_t* b, size_t n) {
 }
 
 // FP16 state parity in ULPs: a fused kernel with a different FP32 accumulation order may round
-// an FP16 state element to the neighbouring value (1 ULP = 2^-10 near 1.0, far above a 2e-4
-// absolute bound). Elements within 2e-4 absolute count as 0 ULP; others are scaled by the FP16
-// ULP of max(|a|,|b|). Returns the worst element in ULPs.
-inline float max_ulp_diff_f16(const uint16_t* a, const uint16_t* b, size_t n) {
-    float m = 0.0f;
+// an FP16 state element to the neighbouring representable value (2^-10 near 1.0, far above a
+// 2e-4 absolute bound). Distance is the ordered FP16 bit distance (exact ULP count across binade
+// and sign boundaries; +0/-0 equal). Elements within 2e-4 absolute count as 0 ULP. Any NaN or
+// Inf on either side returns a huge distance (fails).
+inline uint32_t max_ulp_diff_f16(const uint16_t* a, const uint16_t* b, size_t n) {
+    const auto ord = [](uint16_t h) -> int32_t {
+        const int32_t mag = static_cast<int32_t>(h & 0x7FFFu);
+        return (h & 0x8000u) ? -mag : mag;
+    };
+    uint32_t m = 0u;
     for (size_t i = 0; i < n; ++i) {
+        if ((a[i] & 0x7C00u) == 0x7C00u || (b[i] & 0x7C00u) == 0x7C00u) return 0xFFFFFFFFu;  // Inf/NaN
         const float fa = __half2float(*reinterpret_cast<const __half*>(&a[i]));
         const float fb = __half2float(*reinterpret_cast<const __half*>(&b[i]));
-        const float d = std::fabs(fa - fb);
-        if (!(d == d)) return 1e30f;  // NaN
-        if (d < 2e-4f) continue;
-        const float mag = std::max(std::fabs(fa), std::fabs(fb));
-        const float ulp = std::max(std::ldexp(1.0f, std::ilogb(mag) - 10), std::ldexp(1.0f, -24));
-        m = std::max(m, d / ulp);
+        if (std::fabs(fa - fb) < 2e-4f) continue;
+        const int32_t d = ord(a[i]) - ord(b[i]);
+        m = std::max(m, static_cast<uint32_t>(d < 0 ? -d : d));
     }
     return m;
 }
@@ -202,8 +205,8 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
             EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(st_a.data(), state_ref, state_bytes, err), err.c_str());
             EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(st_b.data(), state_f, state_bytes, err), err.c_str());
             const float d_st = max_abs_diff_f16(st_a.data(), st_b.data(), st_a.size());
-            const float u_st = max_ulp_diff_f16(st_a.data(), st_b.data(), st_a.size());
-            EXTENSA_ASSERT_MSG(u_st <= 1.0f, ("F4 state diff=" + std::to_string(d_st) + " ulp=" + std::to_string(u_st)).c_str());
+            const uint32_t u_st = max_ulp_diff_f16(st_a.data(), st_b.data(), st_a.size());
+            EXTENSA_ASSERT_MSG(u_st <= 1u, ("F4 state diff=" + std::to_string(d_st) + " ulp=" + std::to_string(u_st)).c_str());
 
             std::vector<float> h_a(3 * STRIDE), h_b(3 * STRIDE);
             EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(h_a.data(), hist_ref, h_a.size() * sizeof(float), err), err.c_str());
