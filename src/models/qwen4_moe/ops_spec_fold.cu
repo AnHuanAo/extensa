@@ -228,7 +228,7 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
     const float top_p = params->top_p;
     const float spec_relaxed_tau = params->spec_relaxed_tau;
     const float spec_relaxed_entropy = params->spec_relaxed_entropy;
-    // Retired toggle (dual_shaping_ema_enabled() == false): legacy beta grid + raw top_p on q.
+    // Retired toggle (dual-shaping EMA always off): legacy beta grid + raw top_p on q.
     constexpr bool dual_shaping_ema = false;
 
     // draft_ids[r] == verify_ids[r+1] (verify_ids[0] is the anchor).

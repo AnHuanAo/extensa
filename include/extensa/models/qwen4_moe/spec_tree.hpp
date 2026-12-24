@@ -15,33 +15,14 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool stoch_calib_enabled();      // true
-bool stoch_kcand32_enabled();    // false
-bool stoch_tree_enabled();       // false
-bool stoch_ema_enabled();        // true
-
-bool draft_shaping_enabled();    // true
+// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
 float draft_shaping_scale();     // EXTENSA_DRAFT_TEMP_SCALE, clamped [0.2, 1.5], default 0.6f
 float draft_shaping_top_p();     // EXTENSA_DRAFT_TOP_P, clamped (0, 1], default 0.9f
 // Wave 5A: engine-side shaping resolution gated on all_vram. The env overrides above apply ONLY
 // when all_vram is true; hybrid / RTX 5060 keep the historical 0.60 / 0.90 constants bit-identically.
 float draft_shaping_fixed_mult(bool use_stoch, bool all_vram);
 float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram);
-bool causal_trim_enabled();      // false
 float causal_trim_tau(bool greedy);  // 0.25f greedy / 0.35f sampled
-uint32_t causal_trim_kmin();     // 2u
-
-bool df2_p0_kcand40_enabled();     // false
-bool df2_slot_shaping_enabled();   // false
-bool causal_6p2_tree_enabled();    // false
-float causal_6p2_entropy_thresh(); // 2.0f
-bool online_spec_bias_enabled();   // false
-float online_spec_alpha();         // 0.35f
-bool sam_shadow_view_enabled();    // true
-bool moe_tail_mask_enabled();      // false
-float moe_tail_mask_tau();         // 0.10f
-bool overlap_q8_router_enabled();  // true
 
 // Zero-extra-V budget-matched causal decision for lossless T>0 2nd-candidate Branch B (V_A + V_B == V_chosen).
 // Depends ONLY on pre-draw root quantities (h0, res_mass0, top1_nom0), chosen V, and SpecCostModel history

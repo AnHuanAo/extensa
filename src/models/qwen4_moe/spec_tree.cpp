@@ -11,12 +11,7 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Retired env toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool stoch_calib_enabled() { return true; }
-bool stoch_kcand32_enabled() { return false; }
-bool stoch_tree_enabled() { return false; }
-bool stoch_ema_enabled() { return true; }
-bool draft_shaping_enabled() { return true; }
+// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
 float draft_shaping_scale() {
     const char* env = std::getenv("EXTENSA_DRAFT_TEMP_SCALE");
     if (env != nullptr && env[0] != '\0') {
@@ -49,19 +44,7 @@ float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram)
     if (!use_stoch) return 1.0f;
     return all_vram ? std::min(params_top_p, draft_shaping_top_p()) : std::min(params_top_p, 0.90f);
 }
-bool causal_trim_enabled() { return false; }
 float causal_trim_tau(bool greedy) { return greedy ? 0.25f : 0.35f; }
-uint32_t causal_trim_kmin() { return 2u; }
-bool df2_p0_kcand40_enabled() { return false; }
-bool df2_slot_shaping_enabled() { return false; }
-bool causal_6p2_tree_enabled() { return false; }
-float causal_6p2_entropy_thresh() { return 2.0f; }
-bool online_spec_bias_enabled() { return false; }
-float online_spec_alpha() { return 0.35f; }
-bool sam_shadow_view_enabled() { return true; }
-bool moe_tail_mask_enabled() { return false; }
-float moe_tail_mask_tau() { return 0.10f; }
-bool overlap_q8_router_enabled() { return true; }
 
 void configure_stoch_tree(DraftTreeConfig& cfg,
                           uint32_t max_nodes,
@@ -136,7 +119,7 @@ uint32_t compute_causal_trim_window(const float* conf,
     if (max_V <= 2u || conf == nullptr || conf_expected == nullptr) return max_V;
     const uint32_t max_drafts = max_V - 1u;
     const float tau = (tau_override >= 0.0f) ? tau_override : causal_trim_tau(greedy);
-    const uint32_t kmin = (kmin_override > 0u) ? kmin_override : causal_trim_kmin();
+    const uint32_t kmin = (kmin_override > 0u) ? kmin_override : 2u;
     if (tau <= 0.0f) return max_V;
     double run = 1.0;
     uint32_t k = 0u;

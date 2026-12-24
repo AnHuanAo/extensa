@@ -4284,8 +4284,10 @@ bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    const bool dual_ema = dual_shaping_ema_enabled();
-    const float shaped_top_p = (dual_ema && draft_shaping_enabled()) ? fminf(top_p, draft_shaping_top_p()) : top_p;
+    // Retired shaping toggles folded to their unset defaults: dual-shaping EMA off, so the
+    // kernel keeps the legacy beta grid and raw top_p.
+    const bool dual_ema = false;
+    const float shaped_top_p = top_p;
     return pdl_launch("verify_accept_stochastic_batch", err, verify_accept_stochastic_kernel,
                       dim3(1u), dim3(256u), 0, cs,
                       tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,

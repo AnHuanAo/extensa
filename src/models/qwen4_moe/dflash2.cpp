@@ -693,14 +693,6 @@ void SamSkipController::tick_dflash_round() {
     }
 }
 
-// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool decode_fuse_v2_enabled() { return true; }
-bool causal_alpha_fix_enabled() { return false; }
-bool no_det_branch_b_stoch_enabled() { return true; }
-bool dual_shaping_ema_enabled() { return false; }
-bool suffix_stoch_guard_enabled() { return true; }
-bool ple_early_submit_enabled() { return false; }
-
 DFlash2Drafter::~DFlash2Drafter() { release(); }
 
 void DFlash2Drafter::release() {
