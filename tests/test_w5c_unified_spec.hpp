@@ -86,6 +86,18 @@ inline void test_w5c_unified_spec_cpu() {
         in.greedy_reanchor_conflict = true;
         EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
     }
+    {
+        auto in = w5c_base_inputs();
+        in.dynamic_rope = true;
+        EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
+    }
+    {
+        auto in = w5c_base_inputs();
+        in.eff_k = 0u;
+        EXTENSA_ASSERT(!unified_spec_graph_eligible(in));
+    }
+    EXTENSA_ASSERT(unified_spec_qsa_theta_scale(1e7, 64u) == -1.0f);
+    EXTENSA_ASSERT(unified_spec_qsa_theta_scale(16.0, 4u) == 0.25f);
     // eff_k <= 64 boundary.
     {
         auto in = w5c_base_inputs();

@@ -749,7 +749,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
         w_->lm_head.bf16_ref == nullptr;
     auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
-    auto* d_fused_tk_vals = use_fused_lmhead_topk ? (d_b_tmp4096_ + static_cast<size_t>(V) * lmhead_topk_k) : nullptr;
+    // Graph nodes retain pointer arguments. Leave space for the largest ID grid
+    // so both top-k producers write values at one address across V and k changes.
+    constexpr size_t w5c_values_offset = kMaxVerifyWindow * 64u;
+    static_assert(2u * w5c_values_offset <= kMaxPrefillBatch * S::kGdnValDim);
+    const size_t values_offset = w5c_unified_ready_ && !use_greedy_relaxed
+                                     ? w5c_values_offset : static_cast<size_t>(V) * lmhead_topk_k;
+    auto* d_fused_tk_vals = use_fused_lmhead_topk ? d_b_tmp4096_ + values_offset : nullptr;
     const double cpu_ms_before_verify = stats_.miss_h2d_ms;
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy && !use_greedy_relaxed,
@@ -821,7 +827,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (unified_spec_graph_enabled() && w5c_unified_ready_ && drafter_ != nullptr &&
         !constrained_active && large_all_vram_spec && gdn_state_fp16_ && !use_greedy_relaxed) {
         UnifiedSpecGraphInputs w5c_in{};
-        w5c_in.all_vram_large_blackwell = large_all_vram_spec;
+        // forward_chunk may have borrowed expert slots for a new KV page.
+        w5c_in.all_vram_large_blackwell = large_all_vram_spec && active_expert_slots_ >= S::kTotalExperts &&
+                                          free_slot_cursor_ >= S::kTotalExperts;
         w5c_in.drafter_active = true;
         w5c_in.constrained = constrained_active;
         w5c_in.host_rep_pen = has_rep_pen && !gpu_rep_pen_applied;
@@ -831,7 +839,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         w5c_in.gdn_fp16_state = gdn_state_fp16_;
         // Greedy ReAnchor records rejected rows from the host argmax D2H, which the unified path
         // does not perform; those rounds stay legacy (stochastic ReAnchor reads the result struct).
-        w5c_in.greedy_reanchor_conflict = (params.temperature <= 0.0f && ReAnchorState::enabled());
+        w5c_in.dynamic_rope = rope_delta_ != 0;
+        w5c_in.greedy_reanchor_conflict = (params.temperature <= 0.0f && w5c_reanchor_);
         w5c_in.eff_k = eff_k_cfg;
         w5c_in.V = V;
         w5c_unified = unified_spec_graph_eligible(w5c_in);
@@ -1106,7 +1115,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
         } else {
             d_w5c_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
-            d_w5c_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k_cfg;
+            d_w5c_tk_vals = d_b_tmp4096_ + w5c_values_offset;
             if (!use_fused_lmhead_topk) {
                 if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k_cfg, d_b_tmp8192_, d_w5c_tk_ids,
                                              d_w5c_tk_vals, stream_, err)) {
@@ -1145,8 +1154,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                     return false;
                 }
             } else {
-                const DraftPosDist* w5c_dists =
-                    (has_stochastic_draft && gpu_stoch_used) ? drafter_->draft_dists_dev() : nullptr;
+                // SAM/suffix rounds share this graph. has_stoch_draft in the
+                // device params gates reads, so always capture the stable slot.
+                const DraftPosDist* w5c_dists = drafter_->draft_dists_dev();
+                EXTENSA_ASSERT(w5c_dists != nullptr);
                 if (!kernels::spec_fold_verify_accept_stochastic_dev(
                         d_w5c_tk_ids, d_w5c_tk_vals, w5c_dists, d_w5c_params_, d_verify_res_,
                         drafter_->unified_commit_meta_dev(), drafter_->unified_anchor_pos_dev(),
@@ -1214,7 +1225,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         }
         if (w5c_slot != nullptr && w5c_slot->exec == nullptr) {
             // Lazy capture on the decode stream (same discipline as the DecodeGraphManager buckets).
-            if (!cuda_stream_sync(stream_, err)) return false;
             if (!cuda_stream_begin_capture(stream_, err)) return false;
             const bool rec_ok = record_w5c_tail();
             std::string end_err;
@@ -1247,6 +1257,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         win_path_packed = h_verify_res_->win_path_packed;
         w5c_accepted = h_verify_res_->accepted;
         w5c_stopped_on_eos = (h_verify_res_->stopped_on_eos != 0u);
+        EXTENSA_ASSERT(w5c_accepted >= 1u && w5c_accepted <= V && w5c_accepted <= max_new_tokens);
         w5c_unified_ran = true;
     } else if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         if (!use_fused_lmhead_argmax) {
@@ -1294,7 +1305,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (use_gpu_accept) {
             use_gpu_accept_ran = true;
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
-            auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+            auto* d_tk_vals = use_fused_lmhead_topk ? d_fused_tk_vals : d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
             if (!use_fused_lmhead_topk) {
                 if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
                                              stream_, err)) {
@@ -1345,7 +1356,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             std::vector<float> all_logits;
             if (use_gpu_topk) {
                 auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
-                auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+                auto* d_tk_vals = use_fused_lmhead_topk ? d_fused_tk_vals : d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
                 if (!use_fused_lmhead_topk) {
                     if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
                                                  stream_, err)) {
@@ -1593,7 +1604,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             prev_tok2_ = prev_tok1_;
             prev_tok1_ = history_tokens_[base_hist_size + t];
         }
-        if (win_branch == 1u) ++stats_.spec_branch_b_wins;
+        if (win_branch == 1u && (active_tree.has_branch() || branch_b_commit > 0u)) ++stats_.spec_branch_b_wins;
         ngram_index_range(base_hist_size, base_hist_size + accepted);
     } else {
         const auto t_r0 = Clock::now();

@@ -98,11 +98,13 @@ bool unified_spec_graph_eligible(const UnifiedSpecGraphInputs& in) {
     if (!in.stoch_dists_ready) return false;
     // FP16 GDN state only: the spec-fold GDN commit variants are the f16 / f16_inline pair.
     if (!in.gdn_fp16_state) return false;
+    // The QSA launcher captures rope_delta by value. Only zero is replay-safe across requests.
+    if (in.dynamic_rope) return false;
     // Greedy + ReAnchor conflict: the legacy greedy ReAnchor recorder reads the host argmax D2H,
     // which the unified path does not perform; those rounds stay legacy.
     if (in.greedy_reanchor_conflict) return false;
     // eff_k <= 64: the GPU top-k target rows fit the V x eff_k scratch the fold kernels read.
-    if (in.eff_k > 64u) return false;
+    if (in.eff_k == 0u || in.eff_k > 64u) return false;
     // V <= 16: VerifyAcceptParams.verify_ids holds exactly kMaxVerifyWindow (16) rows.
     if (in.V == 0u || in.V > 16u) return false;
     return true;
@@ -1118,6 +1120,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             if (!device) (void) cudaGetLastError();
             drafter_->set_unified_embed_table(static_cast<const uint16_t*>(device));
         }
+        w5c_reanchor_ = ReAnchorState::enabled();
         w5c_unified_ready_ = true;
     }
     h_verify_draft_ids_ = reinterpret_cast<int32_t*>(hb + 61568);                       // 64 B

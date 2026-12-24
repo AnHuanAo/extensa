@@ -986,6 +986,7 @@ private:
     // replay of the accept -> GDN/PLE/QSA commit -> DFlash2 reseed tail, ONE D2H of the result
     // (reuses the existing d_verify_res_/h_verify_res_ slots) + ONE stream sync.
     bool w5c_unified_ready_{false};
+    bool w5c_reanchor_{false};
     kernels::VerifyAcceptParams* d_w5c_params_{nullptr};
     kernels::VerifyAcceptParams* h_w5c_params_{nullptr};  // pinned host fill slot
     kernels::QsaLayerCommitDesc* d_w5c_qsa_descs_{nullptr};  // filled once at init (stable views)
