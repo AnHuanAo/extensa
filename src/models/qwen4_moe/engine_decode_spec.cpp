@@ -1769,25 +1769,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // 6. Track C2: Defer committing `accepted` real target taps into DFlash2's KV ring so they fuse into
     //    the next round's draft() CUDA Graph.
     const auto t_c0 = Clock::now();
-    if (w5c_unified_ran) {
-        if (accepted > 8u) {
-            // Overflow: the fused DFlash2 commit graph only processes kCommitBatch=8 rows; the
-            // accept kernel published count=0 + pad[0]=1 (overflow flag). Fall back to the unfused
-            // commit()/flush_pending_commit path (defer_commit commits immediately when count > 8).
-            if (!drafter_->defer_commit(accepted, base_pos, stream_, err, branch_b_commit, win_path_packed))
-                return false;
-        } else {
-            // Device-published commit meta + anchor pos + stoch base_pos reseed the next draft()
-            // graph with zero host work (one-shot arm, consumed by draft()). Mirror the same meta
-            // into the host pending_commit_ slot so the non-draft flush sites (forward_token /
-            // forward_chunk / checkpoint / rewind) stay correct: draft() clears the mirror when it
-            // consumes the device meta; an earlier flush commits the taps eagerly (same rows,
-            // same ring positions) and disarms.
-            drafter_->arm_unified_reseed();
-            drafter_->set_pending_commit_mirror(accepted, base_pos, branch_b_commit, win_path_packed);
-        }
-    } else if (!drafter_->defer_commit(accepted, base_pos, stream_, err, branch_b_commit, win_path_packed)) {
-        return false;
+    // Reuse the legacy pending slot for non-draft flushes. Overflow (>8) commits
+    // immediately here and never consumes the device's count=0 overflow marker.
+    if (!drafter_->defer_commit(accepted, base_pos, stream_, err, branch_b_commit, win_path_packed)) return false;
+    if (w5c_unified_ran && accepted <= 8u) {
+        EXTENSA_ASSERT(drafter_->has_pending_commit() && !out_tokens.empty());
+        drafter_->arm_unified_reseed(out_tokens.back());
     }
     const double round_commit_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_c0).count();
     stats_.prof_dflash_commit_ms += round_commit_ms;

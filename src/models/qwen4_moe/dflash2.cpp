@@ -1320,6 +1320,7 @@ bool DFlash2Drafter::reset(void* stream, std::string& err) {
     sam_skip_stoch_.reset();
     last_alt_cont_len_ = 0u;
     pending_commit_ = {};
+    disarm_unified_reseed();
     shadow_sam_.reset();
     return cuda_memset_zero_async(d_ring_base_, ring_total_bytes_, stream, err);
 }
@@ -1498,6 +1499,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
     // 1. Initialize persistent MASK rows 1..B-1 ONCE per model load, then upload ONLY anchor_tok (4 KB) + pos (4 B)!
     const uint16_t* emb_table = target_w.host_embed_tokens.data();
+    // A caller can replace the bonus token between rounds. Keep the pending
+    // taps, but upload the actual anchor and the host commit meta in that case.
+    if (unified_reseed_armed_ &&
+        (anchor_tok != unified_anchor_ || !has_pending_commit() || !ring_matches_position(pos))) {
+        disarm_unified_reseed();
+    }
     // Wave 5C unified spec graph: when armed, the previous round's spec-fold accept kernel wrote
     // the next anchor token into d_anchor_pos_[1]; the anchor embedding row is re-seeded on-device
     // by spec_fold_df2_load_anchor_embed_dev (no host memcpy + H2D for the anchor row).
@@ -2095,6 +2102,7 @@ bool DFlash2Drafter::save_ring_checkpoint(std::vector<uint8_t>& out_bytes, void*
 bool DFlash2Drafter::restore_ring_checkpoint(const std::vector<uint8_t>& bytes, void* stream, std::string& err) {
     shadow_sam_.reset();
     pending_commit_ = {};
+    disarm_unified_reseed();
     if (!loaded_) return true;
     if (bytes.size() != ring_total_bytes_) {
         err = "dflash2: ring checkpoint size mismatch";

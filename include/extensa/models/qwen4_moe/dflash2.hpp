@@ -325,21 +325,11 @@ public:
     // spec_fold_df2_load_anchor_embed_dev instead of the host memcpy + H2D. One-shot: draft()
     // disarms after consumption; overflow rounds (accepted > 8) never arm and keep the unfused
     // commit()/flush_pending_commit path.
-    void arm_unified_reseed() { unified_reseed_armed_ = true; }
-    void disarm_unified_reseed() { unified_reseed_armed_ = false; }
-    bool unified_reseed_armed() const { return unified_reseed_armed_; }
-    // Wave 5C: host-side mirror of a device-published unified commit meta (identical values: the
-    // engine knows count/pos0/branch_b_start/path_packed from the round result). draft() consumes
-    // the device meta and clears this mirror; the non-draft flush sites (forward_token /
-    // forward_chunk / checkpoint / rewind) use has_pending_commit() + flush_pending_commit() to
-    // commit the taps eagerly when draft() has not consumed the meta yet.
-    void set_pending_commit_mirror(uint32_t count, int32_t pos0, uint32_t branch_b_start,
-                                   uint64_t path_packed) {
-        pending_commit_.count = count;
-        pending_commit_.pos0 = pos0;
-        pending_commit_.branch_b_start = branch_b_start;
-        pending_commit_.path_packed = path_packed;
+    void arm_unified_reseed(int32_t next_anchor) {
+        unified_anchor_ = next_anchor;
+        unified_reseed_armed_ = true;
     }
+    void disarm_unified_reseed() { unified_reseed_armed_ = false; }
     // Engine-managed host mapping of the BF16 embedding table (device-readable rows for the
     // anchor-embed reseed kernel). nullptr = keep the legacy host upload.
     void set_unified_embed_table(const uint16_t* embed_table_mapped_dev) {
@@ -575,6 +565,7 @@ private:
     DFlashCommitMeta pending_commit_{};
     // Wave 5C unified spec graph reseed state (see arm_unified_reseed()).
     bool unified_reseed_armed_{false};
+    int32_t unified_anchor_{-1};
     const uint16_t* unified_embed_mapped_dev_{nullptr};
     int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
