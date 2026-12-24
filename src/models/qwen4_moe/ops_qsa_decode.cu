@@ -126,34 +126,20 @@ __global__ void qsa_prep_qkv_rope_i8_kernel(const float* __restrict__ q_full,
     }
 }
 
-// Batched QSA prep across `batch` tokens in ONE launch: Grid (h_q + 2*h_kv, batch), Block 256.
-__global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_full_all,
-                                                   const float* __restrict__ k_in_all,
-                                                   const float* __restrict__ v_in_all,
-                                                   const float* __restrict__ q_norm,
-                                                   const float* __restrict__ k_norm,
-                                                   float* __restrict__ q_out_all,
-                                                   int8_t* __restrict__ k_cache,
-                                                   uint16_t* __restrict__ k_scales,
-                                                   int8_t* __restrict__ v_cache,
-                                                   uint16_t* __restrict__ v_scales,
-                                                   int32_t base_pos,
-                                                   uint32_t h_q,
-                                                   uint32_t h_kv,
-                                                   uint32_t head_dim,
-                                                   uint32_t n_rot,
-                                                   float eps,
-                                                   float theta_scale,
-                                                   QsaKvView kv,
-                                                   uint32_t branch_split,
-                                                   int32_t rope_delta,
-                                                   const int32_t* __restrict__ mrope_pos_3d_all,
-                                                   TreeSpecDesc tree,
-                                                   const int32_t* __restrict__ base_pos_dev = nullptr) {
-    if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
-    const uint32_t bid = blockIdx.x;
-    const uint32_t t = blockIdx.y;
-    const uint32_t tid = threadIdx.x;
+// Wave 5A F5: Shared device body for the batched QSA prep (Q/K/V RMSNorm + partial RoPE + INT8/INT4 KV
+// quant). Used by BOTH qsa_prep_qkv_rope_i8_window_kernel and the fused prep+indexer-append kernel so the
+// two share 100% identical math. The caller must have already run pdl_wait(); bid/t/tid replace the
+// blockIdx/threadIdx of the original kernel.
+__device__ __forceinline__ void qsa_prep_qkv_rope_i8_window_body(
+    uint32_t bid, uint32_t t, uint32_t tid,
+    const float* __restrict__ q_full_all, const float* __restrict__ k_in_all,
+    const float* __restrict__ v_in_all, const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm, float* __restrict__ q_out_all,
+    int8_t* __restrict__ k_cache, uint16_t* __restrict__ k_scales,
+    int8_t* __restrict__ v_cache, uint16_t* __restrict__ v_scales,
+    int32_t base_pos, uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
+    float eps, float theta_scale, QsaKvView kv, uint32_t branch_split, int32_t rope_delta,
+    const int32_t* __restrict__ mrope_pos_3d_all, TreeSpecDesc tree) {
     const int32_t pos = base_pos + static_cast<int32_t>(t);
     const int32_t rope_pos = qsa_tree_seq_len(base_pos, t, branch_split, tree) - 1;
     const float* q_full = q_full_all + static_cast<size_t>(t) * h_q * 2u * head_dim;
@@ -165,7 +151,6 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
     __shared__ float smem[8];
     const float* gamma = (bid < h_q) ? q_norm : ((bid < h_q + h_kv) ? k_norm : nullptr);
     const float g_val = (gamma != nullptr) ? gamma[tid] : 0.0f;
-    pdl_wait();
 
     if (bid < h_q + h_kv) {
         const bool is_q = (bid < h_q);
@@ -249,6 +234,82 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
                 quantize_256_i8_group64(val, tid, v_cache + row_idx * head_dim, v_scales + row_idx * 4u);
             }
         }
+    }
+}
+
+// Batched QSA prep across `batch` tokens in ONE launch: Grid (h_q + 2*h_kv, batch), Block 256.
+__global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_full_all,
+                                                   const float* __restrict__ k_in_all,
+                                                   const float* __restrict__ v_in_all,
+                                                   const float* __restrict__ q_norm,
+                                                   const float* __restrict__ k_norm,
+                                                   float* __restrict__ q_out_all,
+                                                   int8_t* __restrict__ k_cache,
+                                                   uint16_t* __restrict__ k_scales,
+                                                   int8_t* __restrict__ v_cache,
+                                                   uint16_t* __restrict__ v_scales,
+                                                   int32_t base_pos,
+                                                   uint32_t h_q,
+                                                   uint32_t h_kv,
+                                                   uint32_t head_dim,
+                                                   uint32_t n_rot,
+                                                   float eps,
+                                                   float theta_scale,
+                                                   QsaKvView kv,
+                                                   uint32_t branch_split,
+                                                   int32_t rope_delta,
+                                                   const int32_t* __restrict__ mrope_pos_3d_all,
+                                                   TreeSpecDesc tree,
+                                                   const int32_t* __restrict__ base_pos_dev = nullptr) {
+    if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
+    const uint32_t bid = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    pdl_wait();
+    qsa_prep_qkv_rope_i8_window_body(bid, t, tid, q_full_all, k_in_all, v_in_all, q_norm, k_norm,
+                                     q_out_all, k_cache, k_scales, v_cache, v_scales,
+                                     base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv,
+                                     branch_split, rope_delta, mrope_pos_3d_all, tree);
+    pdl_trigger();
+}
+
+// Wave 5A F5: Heterogeneous fused QSA prep + MQA indexer K append in ONE PDL-v2 launch.
+// Grid: ((h_q + 2*h_kv)*batch + 1) x 256 (= 20*B+1 x 256 for Qwen4). Blocks [0, (h_q+2*h_kv)*batch) run
+// qsa_prep_qkv_rope_i8_window_body (head = bid % n_prep_heads, b = bid / n_prep_heads); the final block
+// runs the indexer append helper across its 256 threads (threads >= idx_dim are barrier-only participants).
+// Shares 100% of the device bodies with the unfused kernels, so linear/tree/base_pos_dev/INT8/INT4 modes
+// behave identically.
+__global__ void qsa_prep_qkv_rope_and_indexer_append_i8_window_kernel(
+    const float* __restrict__ q_full_all, const float* __restrict__ k_in_all,
+    const float* __restrict__ v_in_all, const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm, float* __restrict__ q_out_all,
+    int8_t* __restrict__ k_cache, uint16_t* __restrict__ k_scales,
+    int8_t* __restrict__ v_cache, uint16_t* __restrict__ v_scales,
+    int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv,
+    uint32_t head_dim, uint32_t n_rot, float eps, float theta_scale, QsaKvView kv,
+    uint32_t branch_split, int32_t rope_delta, const int32_t* __restrict__ mrope_pos_3d_all,
+    TreeSpecDesc tree, const int32_t* __restrict__ base_pos_dev,
+    const float* __restrict__ idx_qk, uint32_t idx_qk_stride, uint32_t idx_k_off,
+    const float* __restrict__ idx_k_ln, float* __restrict__ idx_tail, float* __restrict__ idx_pooled_k,
+    uint32_t idx_dim, uint8_t* __restrict__ snap_base, uint64_t snap_stride_bytes,
+    uint64_t idx_tail_small_off_bytes, float* __restrict__ save_k_raw, uint64_t path_packed) {
+    if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
+    const uint32_t bid = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t n_prep_heads = h_q + 2u * h_kv;  // 20 for Qwen4
+    pdl_wait();
+    if (bid < n_prep_heads * batch) {
+        const uint32_t head = bid % n_prep_heads;
+        const uint32_t b = bid / n_prep_heads;
+        qsa_prep_qkv_rope_i8_window_body(head, b, tid, q_full_all, k_in_all, v_in_all, q_norm, k_norm,
+                                         q_out_all, k_cache, k_scales, v_cache, v_scales,
+                                         base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv,
+                                         branch_split, rope_delta, mrope_pos_3d_all, tree);
+    } else if (bid == n_prep_heads * batch) {
+        qsa_indexer_append_k_window_body(tid, idx_qk, idx_qk_stride, idx_k_off, idx_k_ln, idx_tail,
+                                         idx_pooled_k, base_pos, batch, idx_dim, n_rot, eps, theta_scale,
+                                         kv, branch_split, save_k_raw, rope_delta, mrope_pos_3d_all, tree,
+                                         path_packed, snap_base, snap_stride_bytes, idx_tail_small_off_bytes);
     }
     pdl_trigger();
 }
@@ -2901,6 +2962,35 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                       k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
                       base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split,
                       rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev);
+}
+
+// Wave 5A F5 launcher: fused QSA prep + MQA indexer K append in ONE PDL-v2 launch. Grid ((h_q+2*h_kv)*B+1)
+// x 256 (= 20*B+1 x 256 for Qwen4). Mirrors qsa_prep_qkv_rope_i8_window + qsa_indexer_append_k_window.
+bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
+    const float* q_full_dev, const float* k_in_dev, const float* v_in_dev,
+    const float* q_norm_dev, const float* k_norm_dev, float* q_out_dev,
+    int8_t* k_cache_i8_dev, uint16_t* k_scales_f16_dev, int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev,
+    int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
+    float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv, uint32_t branch_split,
+    int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev, TreeSpecDesc tree, const int32_t* base_pos_dev,
+    const float* idx_qk_dev, uint32_t idx_qk_stride, uint32_t idx_k_off, const float* idx_k_ln_dev,
+    float* idx_tail_3x128_dev, float* idx_pooled_k_dev, uint32_t idx_dim, uint8_t* snap_base_dev,
+    uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes, float* save_k_raw_dev, uint64_t path_packed) {
+    if (batch == 0) return true;
+    EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
+    EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
+    EXTENSA_ASSERT(!kv.idx_fp8 || (idx_dim == 128u && kv.pages != nullptr));
+    const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
+    const uint32_t n_prep_heads = h_q + 2u * h_kv;
+    return pdl_launch("qsa_prep_qkv_rope_and_indexer_append_i8_window", err,
+                      qsa_prep_qkv_rope_and_indexer_append_i8_window_kernel,
+                      dim3(n_prep_heads * batch + 1u), dim3(head_dim), 0, static_cast<cudaStream_t>(stream),
+                      q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
+                      k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
+                      base_pos, batch, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split,
+                      rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev,
+                      idx_qk_dev, idx_qk_stride, idx_k_off, idx_k_ln_dev, idx_tail_3x128_dev, idx_pooled_k_dev,
+                      idx_dim, snap_base_dev, snap_stride_bytes, idx_tail_small_off_bytes, save_k_raw_dev, path_packed);
 }
 
 bool qsa_prep_qkv_rope_bf16q_fp8_window(const uint16_t* q_full_bf16_dev, const float* k_in_dev, const float* v_in_dev,

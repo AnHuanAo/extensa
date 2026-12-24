@@ -18,10 +18,23 @@ using namespace detail;
 
 namespace qsa_internal {
 
+// Wave 5A F5: register/constant-only TreeSpecDesc.depth[gstep] read (guarded gstep < kMaxNodes == 8).
+// The dynamic-index tree.depth[gstep] in qsa_tree_seq_len/_total_tail otherwise forces the 64 B
+// TreeSpecDesc kernel parameter into local memory (the STACK:64 spill); unrolled constant-offset
+// reads stay in constant memory, so cuobjdump reports STACK:0. Semantically identical.
+__device__ __forceinline__ int32_t qsa_tree_depth_at(const TreeSpecDesc& tree, uint32_t gstep) {
+    uint8_t d = tree.depth[0];
+#pragma unroll
+    for (uint32_t i = 1u; i < TreeSpecDesc::kMaxNodes; ++i) {
+        d = (gstep == i) ? tree.depth[i] : d;
+    }
+    return static_cast<int32_t>(d);
+}
+
 __device__ __forceinline__ int32_t qsa_tree_seq_len(int32_t base_pos, uint32_t gstep,
                                                     uint32_t branch_split, const TreeSpecDesc& tree) {
     if (tree.has_branch() && gstep < tree.n_nodes) {
-        return base_pos + 1 + static_cast<int32_t>(tree.depth[gstep]);
+        return base_pos + 1 + qsa_tree_depth_at(tree, gstep);
     }
     const bool is_b = (branch_split > 0u && gstep >= branch_split);
     return is_b ? (base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
@@ -31,7 +44,7 @@ __device__ __forceinline__ int32_t qsa_tree_seq_len(int32_t base_pos, uint32_t g
 __device__ __forceinline__ int32_t qsa_tree_total_tail(int32_t base_pos, uint32_t gstep,
                                                        uint32_t branch_split, const TreeSpecDesc& tree) {
     if (tree.has_branch() && gstep < tree.n_nodes) {
-        return ((base_pos + 1) & 3) + static_cast<int32_t>(tree.depth[gstep]);
+        return ((base_pos + 1) & 3) + qsa_tree_depth_at(tree, gstep);
     }
     const bool is_b = (branch_split > 0u && gstep >= branch_split);
     const int32_t seq_len = is_b ? (base_pos + 2 + static_cast<int32_t>(gstep - branch_split))
@@ -268,6 +281,134 @@ __device__ __forceinline__ void qsa_store_vt_blk4(uint32_t* __restrict__ s_vt_sl
     s_vt_slice[(d_loc0 + 5u) * 8u + qsa_vt_col_swiz(d_loc0 + 5u, b_idx)] = __byte_perm(c01, c23, 0x7632u);
     s_vt_slice[(d_loc0 + 6u) * 8u + qsa_vt_col_swiz(d_loc0 + 6u, b_idx)] = __byte_perm(d01, d23, 0x5410u);
     s_vt_slice[(d_loc0 + 7u) * 8u + qsa_vt_col_swiz(d_loc0 + 7u, b_idx)] = __byte_perm(d01, d23, 0x7632u);
+}
+
+// Wave 5A F5: Shared device body for the QSA MQA indexer K append (window variant). Used by BOTH the
+// standalone qsa_indexer_append_k_window_kernel (ops_qsa_indexer.cu, blockDim == idx_dim) and the fused
+// prep+append kernel (ops_qsa_decode.cu, blockDim == 256) so the two share 100% identical math. The caller
+// must have already run pdl_wait(). In the fused 256-thread indexer block, threads with d >= idx_dim become
+// barrier-only participants (clamped dc reads, active-guarded writes) so every __syncthreads() below stays
+// block-uniform; for the standalone 128-thread launch active is always true and dc == d, so the math is
+// byte-identical to the original kernel.
+__device__ __forceinline__ void qsa_indexer_append_k_window_body(
+    uint32_t d,
+    const float* __restrict__ idx_qk,
+    uint32_t idx_qk_stride,
+    uint32_t idx_k_off,
+    const float* __restrict__ k_ln,
+    float* __restrict__ tail,
+    float* __restrict__ pooled_k,
+    int32_t base_pos,
+    uint32_t batch,
+    uint32_t idx_dim,
+    uint32_t n_rot,
+    float eps,
+    float theta_scale,
+    QsaKvView kv,
+    uint32_t branch_split,
+    float* __restrict__ save_k_raw,
+    int32_t rope_delta,
+    const int32_t* __restrict__ mrope_pos_3d_all,
+    TreeSpecDesc tree,
+    uint64_t path_packed,
+    uint8_t* __restrict__ snap_base,
+    uint64_t snap_stride_bytes,
+    uint64_t idx_tail_small_off_bytes) {
+    const bool active = (d < idx_dim);
+    const uint32_t dc = active ? d : 0u;
+    const float k_ln_d = k_ln[dc];
+    float t0 = tail[dc];
+    float t1 = tail[idx_dim + dc];
+    float t2 = tail[2u * idx_dim + dc];
+    __shared__ float smem[4];
+    __shared__ float normed[128];
+    const uint32_t half_rot = n_rot >> 1;
+
+    for (uint32_t step = 0; step < batch; ++step) {
+        const uint32_t src_row = (path_packed != 0ull && (step + 1u) < 8u)
+                                     ? static_cast<uint32_t>((path_packed >> (8u * (step + 1u))) & 0xFFu)
+                                     : step;
+        const float incoming = idx_qk[static_cast<size_t>(src_row) * idx_qk_stride + idx_k_off + dc];
+        if (active && save_k_raw != nullptr) {
+            save_k_raw[static_cast<size_t>(step) * idx_dim + d] = incoming;
+        }
+        if (tree.has_branch()) {
+            if (step > 0u) continue;
+        } else if (branch_split > 0u && step >= branch_split) {
+            continue;
+        }
+        const int32_t pos = base_pos + static_cast<int32_t>(step);
+        const uint32_t slot = static_cast<uint32_t>(pos) & 3u;
+        if (slot == 0u) t0 = incoming;
+        else if (slot == 1u) t1 = incoming;
+        else if (slot == 2u) t2 = incoming;
+        else {
+            const float mean = 0.25f * (t0 + t1 + t2 + incoming);
+            float ss = warp_sum(mean * mean);
+            if (active && (d & 31u) == 0) smem[d >> 5] = ss;
+            __syncthreads();
+            const float total = smem[0] + smem[1] + smem[2] + smem[3];
+            const float inv_rms = rsqrtf(total / static_cast<float>(idx_dim) + eps);
+            if (active) normed[d] = mean * inv_rms * k_ln_d;
+            __syncthreads();
+
+            const uint32_t b = static_cast<uint32_t>(pos) >> 2;
+            const uint32_t grp_start = b << 2;
+            float y = normed[dc];
+            if (dc < n_rot) {
+                const uint32_t pair = (dc < half_rot) ? dc : (dc - half_rot);
+                const int32_t p_axis = (mrope_pos_3d_all != nullptr)
+                                           ? mrope_pos_3d_all[static_cast<size_t>(grp_start) * 3u + (pair % 3u)]
+                                           : (static_cast<int32_t>(grp_start) + rope_delta);
+                float s_ang, c_ang;
+                qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
+                const float a = normed[pair];
+                const float z = normed[pair + half_rot];
+                y = (dc < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
+            }
+            if (kv.idx_fp8) {
+                __syncthreads();
+                const float am = warp_max(fabsf(y));
+                if (active && (d & 31u) == 0u) smem[d >> 5] = am;
+                __syncthreads();
+                const float gm = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
+                const __half h_sc = __float2half(fmaxf(gm * (1.0f / 448.0f), 1e-6f));
+                const float sc = fmaxf(__half2float(h_sc), 1e-6f);
+                if (active) {
+                    const uint8_t q8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y / sc, __NV_SATFINITE, __NV_E4M3));
+                    uint8_t* ip = kv_layer_idx_fp8_rw(kv, b >> QsaKvView::kPageIdxShift);
+                    const uint32_t lb = b & QsaKvView::kPageIdxMask;
+                    ip[static_cast<size_t>(lb) * idx_dim + d] = q8;
+                    if (d == 0u) {
+                        reinterpret_cast<uint16_t*>(ip + QsaKvView::kIdxFp8ScaleOff)[lb] =
+                            *reinterpret_cast<const uint16_t*>(&h_sc);
+                    }
+                }
+            } else if (kv.pages != nullptr) {
+                if (active) {
+                    float* pk = kv_layer_idx_pool_rw(kv, b >> QsaKvView::kPageIdxShift);
+                    pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
+                }
+            } else {
+                if (active) {
+                    pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
+                }
+            }
+            __syncthreads();
+        }
+        if (active && snap_base != nullptr && (step + 1u) < batch) {
+            float* st = reinterpret_cast<float*>(
+                snap_base + static_cast<size_t>(step) * snap_stride_bytes + idx_tail_small_off_bytes);
+            st[d] = t0;
+            st[idx_dim + d] = t1;
+            st[2u * idx_dim + d] = t2;
+        }
+    }
+    if (active) {
+        tail[d] = t0;
+        tail[idx_dim + d] = t1;
+        tail[2u * idx_dim + d] = t2;
+    }
 }
 
 static constexpr uint32_t kRadix12MaxBlocks = 3072u;
