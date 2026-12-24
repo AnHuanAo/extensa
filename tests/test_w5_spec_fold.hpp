@@ -441,6 +441,14 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
 
         const kernels::VerifyAcceptResult expected = w5_host_postprocess(unfused, p, draft_ids);
         w5_assert_res_eq(fused, expected, name);
+        // Wave 5B spill-fix coverage: the ov_grid telemetry is computed by warps 1..7 from the
+        // per-warp s_qp shared slot and the beta select chain -- both changed in the spill fix.
+        // The dev compute_ov mirrors the unfused reference formula exactly, so these must be
+        // bit-identical (same expf/fminf/reduction order).
+        for (uint32_t i = 0; i < 7u; ++i) {
+            EXTENSA_ASSERT_MSG(fused.ov_grid[i] == expected.ov_grid[i], name);
+            EXTENSA_ASSERT_MSG(fused.ov_grid_p1[i] == expected.ov_grid_p1[i], name);
+        }
         if (d_meta != nullptr) {
             DFlashCommitMeta meta{};
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(&meta, d_meta, sizeof(meta), err), err.c_str());

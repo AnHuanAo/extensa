@@ -180,7 +180,7 @@ verify_accept_greedy_dev_kernel(const int32_t* __restrict__ argmax_ids,
 //    dual_shaping_ema is a retired toggle hardcoded false (dflash2.cpp L620), so shaped_top_p == top_p.
 //    1 CTA x 256 threads.
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 1)
 verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
                                     const float* __restrict__ tk_vals,
                                     const DraftPosDist* __restrict__ draft_dists,
@@ -196,6 +196,21 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
     __shared__ float s_p_probs[kMaxV][kMaxK];
     __shared__ uint32_t s_p_cnt[kMaxV];
     __shared__ double s_w[TreeSpecDesc::kMaxNodes][kMaxK];
+    // Wave 5B spill fix (REG 127 / STACK 592 -> 0): the five per-thread arrays below used to
+    // live in local memory because every index is dynamic. Each is owned by a single thread
+    // (tid 0 for the accept walk) or one slot per warp (s_qp, slot = wid), so shared memory
+    // removes the spill with zero extra synchronization and zero arithmetic change -- the
+    // loads/stores, order and RNG consumption are identical to the local-memory version.
+    __shared__ float s_qp[8][kMaxK];                        // warps 1..7 counterfactual overlap
+    __shared__ int32_t s_win_tokens[8];                     // tid 0 winning-path tokens
+    __shared__ double s_cur_W[TreeSpecDesc::kMaxNodes];     // tid 0 tree-walk weights
+    __shared__ uint8_t s_rem_children[TreeSpecDesc::kMaxNodes];  // tid 0 tree child masks
+    __shared__ double s_rho[kMaxV + 1u];                    // tid 0 block-verify residuals
+    // Wave 5B spill fix: params->tree used to be copied into a 64-byte per-thread local struct
+    // whose fields are dynamically indexed (child_mask[u], depth[u], parent[c], anc_packed[node]),
+    // forcing ptxas to cache it in local memory. Thread 0 loads it into shared once; the
+    // __syncthreads() after the p-grid setup publishes it before the first read (is_tree_mode).
+    __shared__ TreeSpecDesc s_tree;
 
     const uint32_t V = params->V;
     const uint32_t eff_k = params->eff_k;
@@ -209,7 +224,6 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
     const bool greedy_relaxed = (params->greedy_relaxed != 0u);
     const uint32_t branch_b_dist_src = params->branch_b_dist_src;
     const uint32_t V_A = params->V_A;
-    const TreeSpecDesc tree = params->tree;
     const float temperature = params->temperature;
     const float top_p = params->top_p;
     const float spec_relaxed_tau = params->spec_relaxed_tau;
@@ -223,6 +237,8 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
     const uint32_t tid = threadIdx.x;  // 0..255
     const uint32_t wid = tid >> 5;     // 0..7
     const uint32_t lane = tid & 31u;   // 0..31
+    if (tid == 0u) s_tree = params->tree;  // single load; published by the p-grid __syncthreads()
+    const TreeSpecDesc& tree = s_tree;
     const float inv_t = greedy_relaxed ? 1.0f : (1.0f / fmaxf(temperature, 1e-6f));
     const float eff_top_p = greedy_relaxed ? 1.0f : top_p;
 
@@ -269,9 +285,14 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
     // 2. B1: Warps 1..7 compute 7-grid counterfactual overlap for BOTH p=0 AND p>=1.
     if (wid >= 1u && wid <= 7u && lane == 0u) {
         const uint32_t m = wid - 1u;
-        constexpr float kLegacyBetaGrid[7] = {0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f, 1.15f};
-        constexpr float kDualBetaGrid[7]   = {0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.95f, 1.05f};
-        const float beta_m = dual_shaping_ema ? kDualBetaGrid[m] : kLegacyBetaGrid[m];
+        // Wave 5B spill fix: the old constexpr kLegacyBetaGrid[7]/kDualBetaGrid[7] arrays were
+        // dynamically indexed by m and materialized into local memory. A select chain over the
+        // same exact float constants (m = wid-1 is 0..6) is bit-identical and register-only.
+        const float beta_m = dual_shaping_ema
+                                 ? (m == 0u ? 0.45f : m == 1u ? 0.55f : m == 2u ? 0.65f
+                                    : m == 3u ? 0.75f : m == 4u ? 0.85f : m == 5u ? 0.95f : 1.05f)
+                                 : (m == 0u ? 0.55f : m == 1u ? 0.65f : m == 2u ? 0.75f
+                                    : m == 3u ? 0.85f : m == 4u ? 0.95f : m == 5u ? 1.05f : 1.15f);
         const float inv_dt = 1.0f / fmaxf(beta_m * temperature, 1e-4f);
 
         auto compute_ov = [&](uint32_t target_row, uint32_t dist_idx) -> float {
@@ -280,7 +301,7 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
             const uint32_t rk = min(qd.raw_count, kMaxK);
             if (rk == 0u) return 0.0f;
             const float max_s = qd.raw_scores[0];
-            float qp[kMaxK];
+            float* qp = s_qp[wid];  // per-warp slot; was a local float qp[kMaxK] (spill)
             float qsum = 0.0f;
             for (uint32_t i = 0u; i < rk; ++i) {
                 qp[i] = expf((qd.raw_scores[i] - max_s) * inv_dt);
@@ -425,7 +446,8 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
         uint32_t win_leaf = 0u;
         uint32_t win_branch = 0u;
         uint64_t win_path_packed = 0ull;
-        int32_t win_tokens[8]{};
+        int32_t* win_tokens = s_win_tokens;  // was int32_t win_tokens[8]{} (spill)
+        for (uint32_t i = 0u; i < 8u; ++i) win_tokens[i] = 0;  // keep the {} zero-init semantics
         int32_t rej_tok = -1;
         uint32_t rej_row = 0u;
 
@@ -523,8 +545,12 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
             }
         } else if (is_tree_mode) {
             const uint32_t n = min(static_cast<uint32_t>(tree.n_nodes), V);
-            double cur_W[TreeSpecDesc::kMaxNodes]{};
-            uint8_t rem_children[TreeSpecDesc::kMaxNodes]{};
+            double* cur_W = s_cur_W;                // was double cur_W[kMaxNodes]{} (spill)
+            uint8_t* rem_children = s_rem_children;  // was uint8_t rem_children[kMaxNodes]{} (spill)
+            for (uint32_t u = 0u; u < TreeSpecDesc::kMaxNodes; ++u) {
+                cur_W[u] = 0.0;
+                rem_children[u] = 0u;
+            }
 
             auto lookup_tree_q = [&](uint32_t child_node, int32_t tok_id) -> double {
                 if (child_node == 0u || child_node >= n) return 0.0;
@@ -678,7 +704,7 @@ verify_accept_stochastic_dev_kernel(const int32_t* __restrict__ tk_ids,
             }
         } else {
             if (use_block_verify && has_stoch_draft && !relaxed) {
-                double rho[kMaxV + 1u];
+                double* rho = s_rho;  // was double rho[kMaxV + 1] (spill); every read is a written entry
                 rho[0] = 1.0;
                 for (uint32_t j = 0u; j < n_draft; ++j) {
                     const int32_t d = draft_ids[j];
