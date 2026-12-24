@@ -316,6 +316,23 @@ public:
     }
     bool flush_pending_commit(void* stream, std::string& err);
     bool has_pending_commit() const { return pending_commit_.count > 0u; }
+    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH): the previous round's device-indirect
+    // spec-fold accept kernel published this drafter's commit meta + anchor pos + stochastic
+    // base_pos directly into the device ctrl slab (d_commit_meta_ / d_anchor_pos_ /
+    // d_stoch_params_). arm_unified_reseed() makes the NEXT draft() consume them: fused_commit
+    // from the device meta (no host pending_commit_ roundtrip), no ctrl-slab upload for the
+    // device-filled regions, and the anchor embedding row re-seeded on-device by
+    // spec_fold_df2_load_anchor_embed_dev instead of the host memcpy + H2D. One-shot: draft()
+    // disarms after consumption; overflow rounds (accepted > 8) never arm and keep the unfused
+    // commit()/flush_pending_commit path.
+    void arm_unified_reseed() { unified_reseed_armed_ = true; }
+    void disarm_unified_reseed() { unified_reseed_armed_ = false; }
+    bool unified_reseed_armed() const { return unified_reseed_armed_; }
+    // Engine-owned mapped host copy of the BF16 embedding table (device-readable rows for the
+    // anchor-embed reseed kernel). nullptr = keep the legacy host upload.
+    void set_unified_embed_table(const uint16_t* embed_table_mapped_dev) {
+        unified_embed_mapped_dev_ = embed_table_mapped_dev;
+    }
     // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.
     bool commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err);
 
@@ -539,6 +556,9 @@ private:
     TreeSpecDesc* h_out_tree_{nullptr};
     DFlashCommitMeta* h_commit_meta_{nullptr};
     DFlashCommitMeta pending_commit_{};
+    // Wave 5C unified spec graph reseed state (see arm_unified_reseed()).
+    bool unified_reseed_armed_{false};
+    const uint16_t* unified_embed_mapped_dev_{nullptr};
     int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* h_supp_ids_{nullptr};     // [kMaxSuppTokens]

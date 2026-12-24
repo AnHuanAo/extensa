@@ -4,6 +4,7 @@
 #include "extensa/core/safetensors.hpp"
 #include "extensa/models/qwen4_moe/config.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/tokenizer/tiktoken_bpe.hpp"
@@ -735,6 +736,8 @@ void DFlash2Drafter::release() {
     h_out_tree_ = nullptr;
     h_commit_meta_ = nullptr;
     pending_commit_ = {};
+    unified_reseed_armed_ = false;
+    unified_embed_mapped_dev_ = nullptr;
     d_cand_lse_ = nullptr;
     d_stoch_params_ = nullptr;
     d_draft_dists_ = nullptr;
@@ -1490,7 +1493,15 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
 
     // 1. Initialize persistent MASK rows 1..B-1 ONCE per model load, then upload ONLY anchor_tok (4 KB) + pos (4 B)!
     const uint16_t* emb_table = target_w.host_embed_tokens.data();
-    std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
+    // Wave 5C unified spec graph: when armed, the previous round's spec-fold accept kernel wrote
+    // the next anchor token into d_anchor_pos_[1]; the anchor embedding row is re-seeded on-device
+    // by spec_fold_df2_load_anchor_embed_dev (no host memcpy + H2D for the anchor row).
+    const bool unified_embed_ok =
+        (unified_reseed_armed_ && unified_embed_mapped_dev_ != nullptr &&
+         mask_init_emb_key_ == static_cast<const void*>(emb_table));
+    if (!unified_embed_ok) {
+        std::memcpy(h_emb_, emb_table + static_cast<size_t>(anchor_tok) * H, H * sizeof(uint16_t));
+    }
     if (mask_init_emb_key_ != static_cast<const void*>(emb_table)) {
         const uint16_t* mask_row = emb_table + static_cast<size_t>(cfg_.mask_token_id) * H;
         for (uint32_t t = 1; t < B; ++t) {
@@ -1499,6 +1510,10 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
         if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(B) * H * sizeof(uint16_t), stream, err))
             return false;
         mask_init_emb_key_ = static_cast<const void*>(emb_table);
+    } else if (unified_embed_ok) {
+        if (!kernels::spec_fold_df2_load_anchor_embed_dev(unified_embed_mapped_dev_, d_anchor_pos_ + 1,
+                                                          d_emb_bf16_, H, cfg_.vocab_size, stream, err))
+            return false;
     } else {
         if (!cuda_copy_h2d_async(d_emb_bf16_, h_emb_, static_cast<uint64_t>(H) * sizeof(uint16_t), stream, err))
             return false;
@@ -1567,19 +1582,38 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     }
 
     // Track C2: Fuse deferred commit (1..8 rows) directly into the draft() CUDA Graph!
-    const bool fused_commit = (pending_commit_.count > 0u && pending_commit_.count <= 8u);
-    if (fused_commit) {
+    // Wave 5C: an armed unified round publishes the meta on-device (d_commit_meta_, written by the
+    // previous round's spec-fold accept kernel); consume it as fused_commit without touching the
+    // host pending_commit_ mirror -- the device slot is authoritative and the ctrl-slab upload
+    // below must not clobber it with stale pinned bytes.
+    const bool unified_armed = unified_reseed_armed_;
+    const bool fused_commit = unified_armed || (pending_commit_.count > 0u && pending_commit_.count <= 8u);
+    if (fused_commit && !unified_armed) {
         *h_commit_meta_ = pending_commit_;
         pending_commit_ = {};
     } else if (pending_commit_.count > 8u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
+    if (unified_armed) unified_reseed_armed_ = false;  // one-shot: consumed by this draft()
 
     // Upload anchor_pos + commit_meta + stoch_params + tree_cfg in ONE contiguous H2D DMA!
-    const uint64_t ctrl_h2d_bytes = (stochastic && gpu_sel_active)
-                                        ? (768ull + sizeof(DraftTreeConfig))
-                                        : (fused_commit ? (256ull + sizeof(DFlashCommitMeta)) : (2ull * sizeof(int32_t)));
-    if (!cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, ctrl_h2d_bytes, stream, err)) return false;
+    if (unified_armed) {
+        // Wave 5C: anchor_pos / commit meta / stoch base_pos are already correct on-device (the
+        // spec-fold accept kernel wrote them with the same values this round would upload). Only
+        // the host-shaped stochastic fields (seed/temp/top_p/eff_k/betas) and the tree cfg still
+        // need an upload; h_stoch_params_.base_pos == pos is the value the kernel published, so
+        // the [512..576) re-upload cannot clobber it. Greedy armed rounds upload nothing.
+        if (stochastic && gpu_sel_active) {
+            const uint64_t stoch_tree_bytes = (768ull + sizeof(DraftTreeConfig)) - 512ull;
+            if (!cuda_copy_h2d_async(d_stoch_params_, h_stoch_params_, stoch_tree_bytes, stream, err))
+                return false;
+        }
+    } else {
+        const uint64_t ctrl_h2d_bytes = (stochastic && gpu_sel_active)
+                                            ? (768ull + sizeof(DraftTreeConfig))
+                                            : (fused_commit ? (256ull + sizeof(DFlashCommitMeta)) : (2ull * sizeof(int32_t)));
+        if (!cuda_copy_h2d_async(d_anchor_pos_, h_anchor_pos_, ctrl_h2d_bytes, stream, err)) return false;
+    }
 
     const void* g_pen_ids = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_ids_dev) : nullptr;
     const void* g_pen_cnt = (stochastic && gpu_sel_active) ? static_cast<const void*>(pen_counts_dev) : nullptr;
