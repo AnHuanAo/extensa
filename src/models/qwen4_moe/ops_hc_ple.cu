@@ -1062,20 +1062,22 @@ __global__ void ple_norm_gate_conv_res_rmsnorm_kernel(const float* __restrict__ 
         const float inv_k = s_scalars[0];
         const float inv_q = s_scalars[1];
 
-        // Gate dot: exact left-associative order of the reference kernel, halves in turn
-        // (Opus review item 6: no cross-half register arrays).
+        // Gate dot: identical single expression to the reference kernel
+        // ple_norm_gate_conv_norm_kernel above, so the exact compare cannot depend
+        // on FMA contraction. No cross-half register arrays (Opus review item 6).
         const float4 gk0 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d0);
-        const float4 gq0 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d0);
-        float dot = (k0.x * inv_k * gk0.x) * (q0.x * inv_q * gq0.x);
-        dot += (k0.y * inv_k * gk0.y) * (q0.y * inv_q * gq0.y);
-        dot += (k0.z * inv_k * gk0.z) * (q0.z * inv_q * gq0.z);
-        dot += (k0.w * inv_k * gk0.w) * (q0.w * inv_q * gq0.w);
         const float4 gk1 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d1);
+        const float4 gq0 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d0);
         const float4 gq1 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d1);
-        dot += (k1.x * inv_k * gk1.x) * (q1.x * inv_q * gq1.x);
-        dot += (k1.y * inv_k * gk1.y) * (q1.y * inv_q * gq1.y);
-        dot += (k1.z * inv_k * gk1.z) * (q1.z * inv_q * gq1.z);
-        dot += (k1.w * inv_k * gk1.w) * (q1.w * inv_q * gq1.w);
+
+        float dot = (k0.x * inv_k * gk0.x) * (q0.x * inv_q * gq0.x) +
+                    (k0.y * inv_k * gk0.y) * (q0.y * inv_q * gq0.y) +
+                    (k0.z * inv_k * gk0.z) * (q0.z * inv_q * gq0.z) +
+                    (k0.w * inv_k * gk0.w) * (q0.w * inv_q * gq0.w) +
+                    (k1.x * inv_k * gk1.x) * (q1.x * inv_q * gq1.x) +
+                    (k1.y * inv_k * gk1.y) * (q1.y * inv_q * gq1.y) +
+                    (k1.z * inv_k * gk1.z) * (q1.z * inv_q * gq1.z) +
+                    (k1.w * inv_k * gk1.w) * (q1.w * inv_q * gq1.w);
 
         const float4 v0 = *reinterpret_cast<const float4*>(val + val_base + d0);
         const float4 v1 = *reinterpret_cast<const float4*>(val + val_base + d1);
@@ -1117,7 +1119,7 @@ __global__ void ple_norm_gate_conv_res_rmsnorm_kernel(const float* __restrict__ 
         const uint32_t off3 = (off + 3u) % 9u;
         const uint32_t off6 = (off + 6u) % 9u;
         float sum_sq = 0.0f;
-#pragma unroll
+#pragma unroll 1
         for (uint32_t h = 0u; h < 2u; ++h) {
             const float4 qh = h ? q1 : q0;
             const float4 vh = h ? v1 : v0;

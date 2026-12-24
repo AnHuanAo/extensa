@@ -18,6 +18,8 @@
 #include "extensa/ops/fp8_pack.hpp"
 #include "extensa/ops/gemv.hpp"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
