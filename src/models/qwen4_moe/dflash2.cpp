@@ -337,7 +337,11 @@ void SpecCostModel::reset_all() {
     draft_overhead_ms = 1.2f;
     verify_fixed_ms = 11.5f;
     verify_var_unit_ms = 0.85f;
-    gpu_var_unit_ms = all_vram_ ? kGpuSlopePriorMs : 0.0f;
+    // Project the cold 0.42 ms/token prior into the exact 10-85% slope band so it always
+    // activates in-band (hybrid keeps 0.0f so the legacy CPU miss slope carries the cost).
+    gpu_var_unit_ms = all_vram_
+        ? std::clamp(kGpuSlopePriorMs, 0.10f * verify_fixed_ms, 0.85f * verify_fixed_ms)
+        : 0.0f;
     gpu_slope_obs = 0u;
     cost_obs = 0u;
 }
@@ -361,7 +365,11 @@ void SpecCostModel::set_all_vram(bool resident) {
     if (resident == all_vram_) return;
     all_vram_ = resident;
     gpu_slope_obs = 0u;
-    gpu_var_unit_ms = resident ? kGpuSlopePriorMs : 0.0f;
+    // Project the cold 0.42 ms/token prior into the exact 10-85% slope band on the false->true
+    // transition so the first observation can never override it from outside the band.
+    gpu_var_unit_ms = resident
+        ? std::clamp(kGpuSlopePriorMs, 0.10f * verify_fixed_ms, 0.85f * verify_fixed_ms)
+        : 0.0f;
 }
 
 float SpecCostModel::predict_step_ms(uint32_t W) const {
@@ -484,9 +492,10 @@ void SpecCostModel::observe_round(uint32_t W_verified,
             // multiplier tile_mult(W) = 1 + 0.65 * (ceil(W/8) - 1) so W > 8 alt-branch rounds are
             // fit with their tile term. The joint gradient step is LMS-normalized by the squared
             // basis norm (tile_mult^2 + phi^2; reduces to 1 + phi^2 on the {3,5,8} ladder), and the
-            // fixed cost is floored BEFORE the slope band clamp so std::clamp() never sees lo > hi
-            // (UB) even after a single fast cold round. The band floor never exceeds the 0.42
-            // ms/token prior, so the first observation cannot override it.
+            // fixed cost is floored BEFORE the slope clamp so std::clamp() never sees lo > hi (UB)
+            // even after a single fast cold round. The slope is held to the exact 10-85% band; the
+            // cold prior is projected into that band on activation/reset (see set_all_vram), so the
+            // first observation can never override it from outside the band.
             const float w_f = static_cast<float>(W_verified);
             const float n_tiles = static_cast<float>((W_verified + kTcTileN - 1u) / kTcTileN);
             const float tile_mult = 1.0f + 0.65f * (n_tiles - 1.0f);
@@ -497,7 +506,7 @@ void SpecCostModel::observe_round(uint32_t W_verified,
             gpu_var_unit_ms += alpha_c * err * phi / basis_norm;
             verify_fixed_ms = std::max(verify_fixed_ms, kVerifyFixedFloorMs);
             gpu_var_unit_ms = std::clamp(gpu_var_unit_ms,
-                                         std::min(0.10f * verify_fixed_ms, kGpuSlopePriorMs),
+                                         0.10f * verify_fixed_ms,
                                          0.85f * verify_fixed_ms);
             ++gpu_slope_obs;
         } else {

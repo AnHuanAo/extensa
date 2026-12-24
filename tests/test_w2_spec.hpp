@@ -238,8 +238,8 @@ inline void test_w5a_adaptive_v() {
         EXTENSA_ASSERT(SpecCostModel::adaptive_v_mode() == 1);
 
         SpecCostModel cm;
-        cm.set_all_vram(true);  // seeds the 0.42 ms/token all_vram prior
-        EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.42f) < 1e-5f);
+        cm.set_all_vram(true);  // projects the 0.42 ms/token prior into the exact 10-85% band
+        EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.10f * cm.verify_fixed_ms) < 1e-5f);
         EXTENSA_ASSERT(cm.gpu_slope_obs == 0u);
 
         // A round costing more than the current prediction must raise the GPU-MoE slope.
@@ -288,7 +288,7 @@ inline void test_w5a_adaptive_v() {
         EXTENSA_ASSERT(cm.choose_verify_window(hi, 5u, 3u, false) == 5u);
     }
 
-    // ---- Mode 1 hardening: fast cold round, prior survival, W>8 tile fit, ladder floor ----
+    // ---- Mode 1 hardening: fast cold round, band projection, W>8 tile fit, ladder floor ----
     {
         const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
 
@@ -299,34 +299,37 @@ inline void test_w5a_adaptive_v() {
             cm.set_all_vram(true);
             cm.observe_round(8u, 7u, 0u, nullptr, 2.0f, 0.15f, 0.0f, false);
             EXTENSA_ASSERT(cm.verify_fixed_ms > 0.0f);
-            EXTENSA_ASSERT(cm.gpu_var_unit_ms >= std::min(0.10f * cm.verify_fixed_ms, 0.42f) - 1e-4f);
+            EXTENSA_ASSERT(cm.gpu_var_unit_ms >= 0.10f * cm.verify_fixed_ms - 1e-4f);
             EXTENSA_ASSERT(cm.gpu_var_unit_ms <= 0.85f * cm.verify_fixed_ms + 1e-4f);
             for (int i = 0; i < 20; ++i) {
                 cm.observe_round(8u, 7u, 0u, nullptr, 2.0f, 0.15f, 0.0f, false);
                 EXTENSA_ASSERT(cm.verify_fixed_ms >= SpecCostModel::kVerifyFixedFloorMs);
-                EXTENSA_ASSERT(cm.gpu_var_unit_ms >= std::min(0.10f * cm.verify_fixed_ms, 0.42f) - 1e-4f);
+                EXTENSA_ASSERT(cm.gpu_var_unit_ms >= 0.10f * cm.verify_fixed_ms - 1e-4f);
                 EXTENSA_ASSERT(cm.gpu_var_unit_ms <= 0.85f * cm.verify_fixed_ms + 1e-4f);
             }
         }
 
-        // The 0.42 ms/token prior is the slope band floor: a mildly fast round clamps down to the
-        // prior, never below it, so the first observation cannot override it with 0.10 * verify_fixed_ms.
+        // The cold prior is projected into the exact 10-85% band on activation, so the first
+        // observation can never override it from outside the band; a fast round clamps the slope
+        // down to the band floor (0.10 * verify_fixed_ms), never below it.
         {
             SpecCostModel cm;
             cm.set_all_vram(true);
-            EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.42f) < 1e-5f);
+            EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.10f * cm.verify_fixed_ms) < 1e-5f);
             cm.observe_round(3u, 2u, 0u, nullptr, 2.0f, 5.0f, 0.0f, false);
-            EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.42f) < 1e-5f);
-            EXTENSA_ASSERT(cm.verify_fixed_ms > 0.42f);
+            EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.10f * cm.verify_fixed_ms) < 1e-5f);
+            EXTENSA_ASSERT(cm.verify_fixed_ms > 0.0f);
         }
 
         // W > 8 alt-branch rounds are fit WITH the N=8 tile term: a round whose verify_ms matches
-        // verify_fixed_ms * tile_mult + slope * phi leaves both coefficients untouched.
+        // verify_fixed_ms * tile_mult + slope * phi leaves both coefficients untouched. The seed
+        // is in-band (projected prior), so the parity round cannot be clamped off the seed.
         {
             SpecCostModel cm;
             cm.set_all_vram(true);
             const float vf0 = cm.verify_fixed_ms;
             const float s0 = cm.gpu_var_unit_ms;
+            EXTENSA_ASSERT(s0 >= 0.10f * vf0 && s0 <= 0.85f * vf0);  // in-band seed
             // W=16: n_tiles=2 -> tile_mult=1.65; phi(16) = (16^0.72 - 1) / (8^0.72 - 1).
             const float phi16 = (std::pow(16.0f, 0.72f) - 1.0f) / (std::pow(8.0f, 0.72f) - 1.0f);
             cm.observe_round(16u, 15u, 0u, nullptr, 2.0f, vf0 * 1.65f + s0 * phi16, 0.0f, false);
@@ -507,8 +510,8 @@ inline void test_w5a_adaptive_v() {
         }
     }
 
-    std::printf("[PASS] w5a_adaptive_v (GPU-MoE slope update+clamp, fast-cold-round floor, prior survival, "
-                "W>8 tile fit, {3,5,8} ladder + min-3 floor, causal trim snap, quantize cap buckets, "
+    std::printf("[PASS] w5a_adaptive_v (GPU-MoE slope update+clamp, fast-cold-round floor, band-projected "
+                "prior, W>8 tile fit, {3,5,8} ladder + min-3 floor, causal trim snap, quantize cap buckets, "
                 "V==3->V_B==0, exact mode matching, shaping env gating, 8 GB hybrid invariance)\n");
 }
 

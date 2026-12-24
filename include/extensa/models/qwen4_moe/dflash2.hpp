@@ -108,8 +108,9 @@ inline constexpr float kDualShapingBetaGrid[kStochBetaGridSize] = {
 struct SpecCostModel {
     static constexpr uint32_t kMaxSlots = 15u;
     static constexpr uint32_t kTcTileN = 8u;
-    // Wave 5A mode 1: cold-start GPU-MoE slope prior (ms/token) and the hard floor for the online
-    // verify fixed cost. The floor keeps verify_fixed_ms positive so the slope band clamp
+    // Wave 5A mode 1: cold-start GPU-MoE slope prior (ms/token, projected into the exact 10-85%
+    // slope band on activation/reset) and the hard floor for the online verify fixed cost. The
+    // floor keeps verify_fixed_ms positive so the slope band clamp
     // [0.10 * verify_fixed_ms, 0.85 * verify_fixed_ms] never sees lo > hi (std::clamp UB).
     static constexpr float kGpuSlopePriorMs = 0.42f;
     static constexpr float kVerifyFixedFloorMs = 0.5f;
@@ -123,9 +124,9 @@ struct SpecCostModel {
     float verify_var_unit_ms{0.85f};
     // Wave 5A (EXTENSA_ALL_VRAM_ADAPTIVE_V): online 2-parameter GPU-MoE unique-expert slope for
     // all_vram verify rounds (cpu_miss_ms == 0), basis phi(W) = (W^0.72 - 1) / (8^0.72 - 1).
-    // The engine seeds the 0.42 ms/token prior via set_all_vram() when every routed expert is
-    // VRAM-resident; hybrid setups keep 0.0f so the legacy CPU miss slope keeps carrying the
-    // variable cost and output stays bit-identical.
+    // The engine projects the 0.42 ms/token prior into the exact 10-85% slope band via
+    // set_all_vram() when every routed expert is VRAM-resident; hybrid setups keep 0.0f so the
+    // legacy CPU miss slope keeps carrying the variable cost and output stays bit-identical.
     float gpu_var_unit_ms{0.0f};
     uint32_t gpu_slope_obs{0u};
     // Engine-set: true only when large_all_vram_spec && EXTENSA_ALL_VRAM_ADAPTIVE_V > 0. Gates the
@@ -144,8 +145,9 @@ struct SpecCostModel {
     // Wave 5A: EXTENSA_ALL_VRAM_ADAPTIVE_V mode (0 = legacy SpecCostModel, 1 = online GPU-MoE slope
     // + {3,5,8} bucketed ladder, 2 = causal trim snapped to {3,5,8}). Default 0 for clean A/B bring-up.
     static int adaptive_v_mode();
-    // Wave 5A: engine syncs live expert residency. Seeds the 0.42 ms/token GPU-MoE slope prior on
-    // the false->true transition and clears it on true->false (no-op when unchanged).
+    // Wave 5A: engine syncs live expert residency. Projects the 0.42 ms/token GPU-MoE slope prior
+    // into the exact 10-85% band on the false->true transition and clears it on true->false
+    // (no-op when unchanged).
     void set_all_vram(bool resident);
     bool all_vram() const { return all_vram_; }
 
