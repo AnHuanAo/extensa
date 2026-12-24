@@ -116,6 +116,7 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 **Verification & honest scope:**
 - **Reproducible tools:** Run [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile` for isolated runs) for end-to-end chat + 10.4K timings, [`tools/bench_ab.py`](tools/bench_ab.py) for interleaved `A/B/B/A` comparisons (supports `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (emits mean, `p95`, and `max`) against a raw BF16 dense gold reference (`EXTENSA_DENSE_BF16=1`), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py) for LoRA release gating.
+- **Prefill checks** in `./build/extensa-test` compare batched INT8 attention against FP64 and decode outputs and check fused hyper-connection (HC) kernels on supported GPUs. The [KLD release gate](docs/STABILITY.md#numerical-fidelity-gate) covers token-by-token decode.
 - **Single-machine disclosure:** CI compiles Linux CUDA 12.8 `sm_89` and CUDA 13.1 `sm_120a` (plus the experimental Vulkan iGPU path), and runs CPU/loopback tests on Linux (including ASan/UBSan) and Windows (3 MSVC configs). There is no GPU CI runner yet — all GPU figures come from one laptop.
 
 ## How It Works
@@ -164,8 +165,11 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 | `--sse-keepalive-ms <N>` | `15000` | SSE `: keepalive` comment period during streaming prefill (`0` disables, `serve`) |
 | `--prefix-cache-disk-mib <N>` / `--prefix-cache-dir <PATH>` | auto (`2048` in `serve` if `>= 16 GiB` free) | Lazy page-deduped NVMe Radix Prefix Cache (`0` to disable; `$XDG_CACHE_HOME/extensa/prefix-cache`) |
 | `--expert-store ram\|mmap` / `--expert-store-path <PATH>` | `ram` | Linux-only `mmap` fallback for 16 GB RAM hosts (`MADV_WILLNEED` prefetched) |
-| `--vram-headroom <MiB>` / `--ple-cache-mb <N>` / `--buffered-ple` | `64` / `64` (`8` on `< 24 GiB` RAM) / off | VRAM desktop reserve, in-RAM PLE row cache (`1–256` MiB), buffered I/O fallback |
+| `--vram-headroom <MiB>` / `--ple-cache-mb <N>` | `64` / auto | VRAM desktop reserve and in-RAM PLE row cache (1–256 MiB) |
+| `--buffered-ple` / `--direct-ple` | auto | Force buffered or direct PLE reads for `load-test`, `generate` and `serve` |
 | `setup <agent> [--dry-run\|--apply\|--check\|--uninstall]` | `--dry-run` | Wire `pi`, `omp`, `claude-code`, `codex`, or `opencode` (`--force`, `--url`, `--model`, `--provider`, `--api-key`, `--ctx`, `--config-path`) |
+
+Qwen4 automatically uses buffered PLE reads with RAM-backed experts when the host has at least 48 GiB total RAM and 32 GiB available. The row cache defaults to 256 MiB under those conditions. With `--direct-ple`, mmap experts or less memory, it defaults to 64 MiB (8 MiB below 24 GiB total RAM). Use `--ple-cache-mb` to set the size independently.
 
 ### HTTP Endpoints (`extensa serve`)
 

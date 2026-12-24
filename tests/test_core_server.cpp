@@ -611,7 +611,6 @@ void test_phase6_disk_prefix_cache() {
         EXTENSA_ASSERT(fp_pol_hcup != fp_pol_both);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         {
-            extensa::test_w2_sc6::test_release_memory_plans();
             auto set_env_var = [](const char* k, const char* v) {
 #ifdef _WIN32
                 _putenv_s(k, v ? v : "");
@@ -4288,7 +4287,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 }
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-void test_p1_ple_cache_layout() {
+static void test_ple_cache_layout_cases() {
     using namespace extensa::models::qwen4_moe;
 
     // Clamping and power-of-2 floor rounding across [0 .. 1024] MiB
@@ -4339,6 +4338,27 @@ void test_p1_ple_cache_layout() {
     }
 
     std::printf("[PASS] p1_ple_cache_layout (power-of-2 rounding 1..256 MiB, full-width hash shift & mask)\n");
+}
+
+static void test_host_released_prefill_plan() {
+    using namespace extensa::models::qwen4_moe;
+    EXTENSA_ASSERT(!high_ram_ple_host(/*experts_file_backed=*/true));
+    EXTENSA_ASSERT(prefill_plan_slots(3293u, false) == 3293u);
+    const uint32_t slots = prefill_plan_slots(11264u, true);
+    const auto plan = compute_prefill_megabatch_plan(16384u, slots, 0u, 2048u, 0u, 0u,
+        false, 16384u, false, Qwen4A3BShape::kExpertSlotBytes, /*host_released=*/true);
+    EXTENSA_ASSERT(plan.mega_batch >= 96u && plan.n_borrow_slots <= 1024u);
+    std::printf("[PASS] host_released_prefill_plan (1024 scratch slots)\n");
+}
+
+// Register independent CPU memory cases under the existing test_main entry.
+void test_p1_ple_cache_layout() {
+    constexpr void (*cases[])() = {
+        test_ple_cache_layout_cases,
+        extensa::test_w2_sc6::test_release_memory_plans,
+        test_host_released_prefill_plan,
+    };
+    for (auto run : cases) run();
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
