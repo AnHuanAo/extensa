@@ -93,6 +93,10 @@ void test_phase2_kernels_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_w5_router_top8_plan_parity();
+void test_w5_q6_fusion_parity();
+void test_w5_gdn_qsa_parity();
+void test_w5_spec_fold_parity();
+void test_w5_tail_ple_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_phase4_dflash2_kernels();

@@ -25,9 +25,9 @@
 #include <vector>
 
 namespace extensa::ops {
-
 // Wave 5B: hc_read_fused_q6_fp8_batch_with_residual, gemv_q6_gdn_out_norm_gate_b1 and
 // gemv_q6_ple_key_val_fused are declared in include/extensa/ops/gemv.hpp (included above).
+}  // namespace extensa::ops
 
 namespace extensa::tests {
 namespace w5_q6_detail {
@@ -239,7 +239,115 @@ inline void test_w5_f1_hc_residual_parity() {
                         d_xn, d_mix, d_inj);
         }
     }
-    std::printf("[PASS] w5_f1_hc_residual_parity (ResMode 1/2, B in {1,2,4,8}, max_abs=%.2e)\n", overall);
+
+    // Wave 5B review 6a: (a) no-inject case -- block_inject=nullptr + inject_out=nullptr runs the
+    // 128-CTA grid (no inject tail CTAs); inject_in stays a real buffer because the residual
+    // prologue gates block_out with it. (b) pdl_v2_set_override(0) covers the generic
+    // non-large-Blackwell hc_up<false,false,true,8u> path (saved/restored, never reset to -1).
+    {
+        const uint32_t B = 2u;
+        std::vector<float> h_R2(B * HC * H), h_bo2(B * H), h_in2(B * HC), h_gam2(HC * H);
+        for (size_t i = 0; i < h_R2.size(); ++i) h_R2[i] = std::sin(static_cast<float>(i) * 0.0113f) * 0.5f;
+        for (size_t i = 0; i < h_bo2.size(); ++i) h_bo2[i] = std::cos(static_cast<float>(i) * 0.0097f) * 0.25f;
+        uint32_t s2 = 0x9E3779B9u + B * 7919u;
+        for (auto& v : h_in2) v = w5_uniform(s2) * 2.0f;
+        for (size_t i = 0; i < h_gam2.size(); ++i) h_gam2[i] = 0.5f + w5_uniform(s2) * 0.5f;
+        std::vector<uint16_t> h_inj2(HC * SD);
+        for (size_t i = 0; i < h_inj2.size(); ++i) h_inj2[i] = w5_f32_to_bf16(w5_uniform(s2) * 0.25f);
+
+        void* d_R2 = al.alloc(B * HC * H * 4);
+        w5_h2d(d_R2, h_R2.data(), B * HC * H * 4);
+        void* d_R2b = al.alloc(B * HC * H * 4);
+        w5_h2d(d_R2b, h_R2.data(), B * HC * H * 4);
+        void* d_R2out = al.alloc(B * HC * H * 4);
+        void* d_bo2 = al.alloc(B * H * 4);
+        w5_h2d(d_bo2, h_bo2.data(), B * H * 4);
+        void* d_in2 = al.alloc(B * HC * 4);
+        w5_h2d(d_in2, h_in2.data(), B * HC * 4);
+        void* d_gam2 = al.alloc(HC * H * 4);
+        w5_h2d(d_gam2, h_gam2.data(), HC * H * 4);
+        void* d_inj2 = al.alloc(HC * SD * 2);
+        w5_h2d(d_inj2, h_inj2.data(), HC * SD * 2);
+        void* d_xn2ref = al.alloc(B * SD * 4);
+        void* d_xn2f = al.alloc(B * SD * 4);
+        void* d_part2ref = al.alloc(8 * B * LR * 4);
+        void* d_part2f = al.alloc(8 * B * LR * 4);
+        void* d_m2ref = al.alloc(B * H * 4);
+        void* d_m2f = al.alloc(B * H * 4);
+        void* d_if2 = al.alloc(B * HC * 4);
+        void* d_iref2 = al.alloc(B * HC * 4);
+
+        // (a) No-inject fused (grid 128) vs the legacy no-inject fused HC read.
+        EXTENSA_ASSERT_MSG(kern::gr_post_residual_rmsnorm(static_cast<float*>(d_R2),
+                                                          static_cast<const float*>(d_bo2),
+                                                          static_cast<const float*>(d_in2),
+                                                          static_cast<const float*>(d_gam2),
+                                                          static_cast<float*>(d_xn2ref), H, HC, eps, nullptr, err, B),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(extensa::ops::hc_read_fused_q6_fp8_batch(down, up, static_cast<const float*>(d_xn2ref),
+                                                                     static_cast<float*>(d_part2ref),
+                                                                     static_cast<float*>(d_m2ref), B, nullptr, err),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(extensa::ops::hc_read_fused_q6_fp8_batch_with_residual(
+                               down, up, static_cast<const float*>(d_R2), static_cast<float*>(d_R2out),
+                               static_cast<const float*>(d_bo2), static_cast<const float*>(d_in2),
+                               static_cast<const float*>(d_gam2), eps, static_cast<float*>(d_xn2f),
+                               static_cast<float*>(d_part2f), static_cast<float*>(d_m2f), B, nullptr, err,
+                               /*block_inject_bf16=*/nullptr, /*inject_out_dev=*/nullptr, nullptr,
+                               /*res_mode=*/1, nullptr, nullptr, nullptr),
+                           err.c_str());
+        EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<float> h_R2o(B * HC * H), h_R2r(B * HC * H), h_x2f(B * SD), h_x2r(B * SD), h_m2f(B * H), h_m2r(B * H);
+        w5_d2h(h_R2o.data(), d_R2out, B * HC * H * 4);
+        w5_d2h(h_R2r.data(), d_R2, B * HC * H * 4);
+        w5_d2h(h_x2f.data(), d_xn2f, B * SD * 4);
+        w5_d2h(h_x2r.data(), d_xn2ref, B * SD * 4);
+        w5_d2h(h_m2f.data(), d_m2f, B * H * 4);
+        w5_d2h(h_m2r.data(), d_m2ref, B * H * 4);
+        const float d_ni = std::max({w5_max_abs_diff(h_R2o.data(), h_R2r.data(), B * HC * H),
+                                     w5_max_abs_diff(h_x2f.data(), h_x2r.data(), B * SD),
+                                     w5_max_abs_diff(h_m2f.data(), h_m2r.data(), B * H)});
+        EXTENSA_ASSERT_MSG(d_ni < 1e-3f, "w5 F1 no-inject max_abs >= 1e-3");
+        std::printf("  [w5-f1] no-inject (grid 128, B=%u): max_abs=%.2e\n", B, d_ni);
+
+        // (b) Legacy PDL override 0: generic non-large-Blackwell hc_up<false,false,true,8u> path.
+        const int pdl_ov_saved = extensa::ops::pdl_v2_get_override();
+        extensa::ops::pdl_v2_set_override(0);
+        EXTENSA_ASSERT_MSG(kern::gr_post_residual_rmsnorm(static_cast<float*>(d_R2b),
+                                                          static_cast<const float*>(d_bo2),
+                                                          static_cast<const float*>(d_in2),
+                                                          static_cast<const float*>(d_gam2),
+                                                          static_cast<float*>(d_xn2ref), H, HC, eps, nullptr, err, B),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(extensa::ops::hc_read_fused_q6_fp8_batch(down, up, static_cast<const float*>(d_xn2ref),
+                                                                     static_cast<float*>(d_part2ref),
+                                                                     static_cast<float*>(d_m2ref), B, nullptr, err,
+                                                                     static_cast<const uint16_t*>(d_inj2),
+                                                                     static_cast<float*>(d_iref2)),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(extensa::ops::hc_read_fused_q6_fp8_batch_with_residual(
+                               down, up, static_cast<const float*>(d_R2b), static_cast<float*>(d_R2out),
+                               static_cast<const float*>(d_bo2), static_cast<const float*>(d_in2),
+                               static_cast<const float*>(d_gam2), eps, static_cast<float*>(d_xn2f),
+                               static_cast<float*>(d_part2f), static_cast<float*>(d_m2f), B, nullptr, err,
+                               static_cast<const uint16_t*>(d_inj2), static_cast<float*>(d_if2), nullptr,
+                               /*res_mode=*/1, nullptr, nullptr, nullptr),
+                           err.c_str());
+        extensa::ops::pdl_v2_set_override(pdl_ov_saved);
+        EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
+        std::vector<float> h_x2r2(B * SD), h_m2r2(B * H), h_i2f(B * HC), h_i2r(B * HC);
+        w5_d2h(h_x2r2.data(), d_xn2ref, B * SD * 4);
+        w5_d2h(h_m2r2.data(), d_m2ref, B * H * 4);
+        w5_d2h(h_i2f.data(), d_if2, B * HC * 4);
+        w5_d2h(h_i2r.data(), d_iref2, B * HC * 4);
+        const float d_ov0 = std::max({w5_max_abs_diff(h_x2f.data(), h_x2r2.data(), B * SD),
+                                      w5_max_abs_diff(h_m2f.data(), h_m2r2.data(), B * H),
+                                      w5_max_abs_diff(h_i2f.data(), h_i2r.data(), B * HC)});
+        EXTENSA_ASSERT_MSG(d_ov0 < 1e-3f, "w5 F1 pdl-override-0 max_abs >= 1e-3");
+        std::printf("  [w5-f1] pdl_v2 override 0 (legacy hc_up path, B=%u): max_abs=%.2e\n", B, d_ov0);
+        overall = std::max(overall, std::max(d_ni, d_ov0));
+    }
+    std::printf("[PASS] w5_f1_hc_residual_parity (ResMode 1/2, B in {1,2,4,8} + no-inject/override-0, max_abs=%.2e)\n", overall);
 #else
     std::printf("[SKIP] w5_f1_hc_residual_parity (EXTENSA_MODEL_QWEN4_MOE)\n");
 #endif
@@ -289,6 +397,8 @@ inline void test_w5_f3_gdn_out_b1_parity() {
     // Unfused reference: gated norm then the standalone Q6 GEMV.
     // Force the legacy PDL path (override 0) so gemv_q6 does not dispatch to the new warp_pdl
     // kernel: the fused kernel is what is under test, the reference must stay the legacy baseline.
+    // Wave 5B review 9d: save/restore the override instead of blindly resetting to -1.
+    const int pdl_ov_saved = extensa::ops::pdl_v2_get_override();
     extensa::ops::pdl_v2_set_override(0);
     EXTENSA_ASSERT_MSG(kern::gdn_out_norm_gate(static_cast<const float*>(d_attn),
                                                static_cast<const float*>(d_z),
@@ -298,7 +408,7 @@ inline void test_w5_f3_gdn_out_b1_parity() {
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6(w, static_cast<const float*>(d_outref),
                                              static_cast<float*>(d_yref), nullptr, err),
                        err.c_str());
-    extensa::ops::pdl_v2_set_override(-1);  // restore auto for the fused call below
+    extensa::ops::pdl_v2_set_override(pdl_ov_saved);  // restore for the fused call below
     EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
 
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6_gdn_out_norm_gate_b1(w, static_cast<const float*>(d_attn),
@@ -358,7 +468,13 @@ inline void test_w5_f6_ple_key_val_parity() {
 
     // Raw FP8 PLE embedding bytes (avoid the E4M3 NaN pattern 0x7F/0xFF).
     std::vector<uint8_t> h_fp8(COLS);
-    for (auto& b : h_fp8) b = static_cast<uint8_t>(w5_lcg(s0) % 126u);
+    // Wave 5B review 6b/9d: full 0..255 byte range, skipping the two FP8 NaN encodings
+    // (0x7F, 0xFF); values >= 128 carry the sign bit, so negative FP8 weights are covered.
+    for (size_t i = 0; i < COLS; ++i) {
+        uint32_t cand = w5_lcg(s0) % 254u;  // 0..253
+        if (cand >= 127u) ++cand;           // -> {0..126} u {128..254}, skipping 127 and 255
+        h_fp8[i] = static_cast<uint8_t>(cand);
+    }
     const float wscale = 0.01f;
     void* d_fp8 = al.alloc(COLS);
     w5_h2d(d_fp8, h_fp8.data(), COLS);
@@ -370,7 +486,8 @@ inline void test_w5_f6_ple_key_val_parity() {
 
     // Unfused reference: dequant then two standalone Q6 GEMVs.
     // Force the legacy PDL path (override 0) so both gemv_q6 references stay on the legacy
-    // kernel (the fused kernel is what is under test).
+    // kernel (the fused kernel is what is under test). Wave 5B review 9d: save/restore.
+    const int pdl_ov_saved = extensa::ops::pdl_v2_get_override();
     extensa::ops::pdl_v2_set_override(0);
     EXTENSA_ASSERT_MSG(kern::ple_dequant_fp8(static_cast<const uint8_t*>(d_fp8), wscale,
                                              static_cast<float*>(d_embref), COLS, nullptr, err),
@@ -381,7 +498,7 @@ inline void test_w5_f6_ple_key_val_parity() {
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6(val, static_cast<const float*>(d_embref),
                                              static_cast<float*>(d_vref), nullptr, err),
                        err.c_str());
-    extensa::ops::pdl_v2_set_override(-1);  // restore auto for the fused call below
+    extensa::ops::pdl_v2_set_override(pdl_ov_saved);  // restore for the fused call below
     EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
 
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6_ple_key_val_fused(key, val, static_cast<const uint8_t*>(d_fp8), wscale,
@@ -406,6 +523,9 @@ inline void test_w5_f6_ple_key_val_parity() {
 }
 
 inline void run_w5_q6_fusion_tests() {
+    // Wave 5B review 9d: the large-Blackwell PDL flag is sticky/order-dependent, so refresh
+    // the cached grid hint explicitly at suite start (same pattern as test_w5_router.hpp).
+    extensa::ops::cache_decode_grid_hint();
     test_w5_f1_hc_residual_parity();
     test_w5_f3_gdn_out_b1_parity();
     test_w5_f6_ple_key_val_parity();

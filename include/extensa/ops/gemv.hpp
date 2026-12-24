@@ -176,6 +176,8 @@ void q6_fuse_inputs_set_override(int mode);
 
 bool pdl_v2_enabled();
 void pdl_v2_set_override(int mode);
+// Wave 5B review 9d: current runtime override (-1 = auto/env); tests save/restore with this.
+int pdl_v2_get_override();
 
 // Wave 5B: SINGLE shared EXTENSA_PDL_EARLY_TRIGGER helper (defined once in src/ops/gemv_q6.cu,
 // cached on first use; unset or empty = default on, "0" = off). Every PDL-v2 early-trigger site

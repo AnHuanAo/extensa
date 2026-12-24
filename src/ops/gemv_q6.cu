@@ -2258,6 +2258,12 @@ void pdl_v2_set_override(int mode) {
     g_pdl_v2_override.store(mode, std::memory_order_relaxed);
 }
 
+// Wave 5B review 9d: read the current runtime override (-1 = auto/env) so tests can save and
+// restore it instead of blindly resetting to -1.
+int pdl_v2_get_override() {
+    return g_pdl_v2_override.load(std::memory_order_relaxed);
+}
+
 // P1: early pdl_trigger() in hc_up_silu_mix_fp8_tc_kernel (EXTENSA_PDL_EARLY_TRIGGER,
 // default on). The dependent grid's pdl_wait() still blocks until this grid fully
 // completes, so moving the trigger ahead of the store epilogue only hides launch latency.
@@ -2421,11 +2427,12 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
         err = "hc_read_fused_q6_fp8_batch_with_residual: res_mode must be 1 or 2";
         return false;
     }
-    // Wave 5B review 9a: inject mode (block_inject weights present) requires the per-stream
-    // inject input; the tail inject CTAs read inject_in_dev unconditionally, so reject the
-    // nullptr combination here instead of faulting in the kernel.
-    if (block_inject_bf16 != nullptr && inject_in_dev == nullptr) {
-        err = "hc_read_fused_q6_fp8_batch_with_residual: block_inject_bf16 requires inject_in_dev";
+    // Wave 5B review 9a: the ResMode 1/2 residual prologue gates block_out with the per-stream
+    // inject scalar (wg = 2*sigmoid(inject_in/4)) and the tail inject CTAs (when block_inject
+    // weights are present) read inject_in_dev unconditionally, so reject a null inject_in here
+    // instead of faulting in the kernel. block_inject without inject_in is rejected as well.
+    if (inject_in_dev == nullptr) {
+        err = "hc_read_fused_q6_fp8_batch_with_residual: ResMode 1/2 requires inject_in_dev";
         return false;
     }
     // Designated writer CTAs publish R_new / inject_out while other CTAs still stream the

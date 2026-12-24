@@ -254,8 +254,10 @@ inline void test_w5_spec_fold_greedy_accept_parity() {
                     got.matched_drafts, got.accepted, got.win_branch);
     };
 
-    // Linear full-match V=3..8 (am[r] == draft_a[r] for all r; bonus = am[V_A-1]).
-    for (uint32_t V_A = 3; V_A <= 8; ++V_A) {
+    // Linear full-match V=3..16 (am[r] == draft_a[r] for all r; bonus = am[V_A-1]).
+    // Wave 5B item 8: the verify window runs to kMaxVerifyWindow=16 (verify_ids[16]);
+    // V>8 exercises the commit-overflow pad[0] signal (kCommitBatch=8).
+    for (uint32_t V_A = 3; V_A <= 16; ++V_A) {
         std::vector<int32_t> da(V_A - 1), db, am(V_A);
         for (uint32_t i = 0; i < V_A - 1u; ++i) da[i] = static_cast<int32_t>(200 + i);
         for (uint32_t r = 0; r < V_A; ++r) am[r] = (r < V_A - 1u) ? da[r] : static_cast<int32_t>(300);
@@ -454,8 +456,9 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
                     static_cast<unsigned long long>(fused.win_path_packed));
     };
 
-    // Linear V=3..8 (token-level verify, no stochastic draft -> delta proposal).
-    for (uint32_t V = 3; V <= 8; ++V) {
+    // Linear V=3..16 (token-level verify, no stochastic draft -> delta proposal).
+    // Wave 5B item 8: through kMaxVerifyWindow=16; V>8 publishes commit-meta overflow.
+    for (uint32_t V = 3; V <= 16; ++V) {
         std::vector<int32_t> drafts(V - 1);
         for (uint32_t i = 0; i < V - 1u; ++i) drafts[i] = static_cast<int32_t>(20 + i);
         char nm[64];
@@ -528,6 +531,161 @@ inline void test_w5_spec_fold_stochastic_accept_parity() {
         std::vector<int32_t> drafts = {20, 21, 777, 23};
         run_case("stop_tool_close_stoch", 5, 5, 0, TreeSpecDesc::make_linear(5), 10, 777, false, false,
                  0.8f, 0x77770006ull, drafts, {});
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 5B item 8: nonzero branch_b_dist_src vs copied slots. A 2-branch stochastic
+// tree (V=8, V_A=6, V_B=2) with branch_b_dist_src=12: Branch-B node c reads proposal
+// slot 12 + (c - V_A) instead of the copied slot c - 1 (eliminates the engine's
+// copy_draft_dist_slot D2D). Reference = unfused kernel with the same Branch-B
+// distributions copied into the c-1 slots (the engine layout); the fused run keeps
+// DECOY distributions in the copied slots and must still match the reference, while
+// the unfused run with the decoys must differ whenever Branch-B is actually visited.
+// ---------------------------------------------------------------------------
+inline void test_w5_spec_fold_branch_b_dist_src_parity() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using namespace extensa::models::qwen4_moe::kernels;
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(8ull << 20, err), err.c_str());
+
+    auto* d_tk_ids = static_cast<int32_t*>(arena.alloc(16u * 64u * sizeof(int32_t), 256));
+    auto* d_tk_vals = static_cast<float*>(arena.alloc(16u * 64u * sizeof(float), 256));
+    auto* d_dids = static_cast<int32_t*>(arena.alloc(16u * sizeof(int32_t), 256));
+    auto* d_dists_ref = static_cast<DraftPosDist*>(arena.alloc(16u * sizeof(DraftPosDist), 256));
+    auto* d_dists_fused = static_cast<DraftPosDist*>(arena.alloc(16u * sizeof(DraftPosDist), 256));
+    auto* d_params = static_cast<VerifyAcceptParams*>(arena.alloc(sizeof(VerifyAcceptParams), 256));
+    auto* d_res_ref = static_cast<VerifyAcceptResult*>(arena.alloc(sizeof(VerifyAcceptResult), 256));
+    auto* d_res_f = static_cast<VerifyAcceptResult*>(arena.alloc(sizeof(VerifyAcceptResult), 256));
+
+    constexpr uint32_t V = 8u, V_A = 6u, V_B = 2u, eff_k = 8u, SRC = 12u;
+    const int32_t eos = 999, eot = 998;
+    const uint64_t seed = 0xBEEF0010ull;
+    // Node c token = drafts[c-1]: A chain nodes 1..5 -> 20..24, B head node 6 -> 25,
+    // B node 7 -> 26. A dies at node 1 (row 0 forces 999, absent from its proposal), so
+    // the walk falls to Branch-B, which must read the SRC-offset slots in the fused path.
+    const std::vector<int32_t> drafts = {20, 21, 22, 23, 24, 25, 26};
+    const std::vector<int32_t> force_top1 = {999, 21, 22, 23, 24, 25, 26, 300};
+
+    auto make_dist = [](int32_t id0, float p0, int32_t id1, float p1, int32_t id2, float p2) {
+        DraftPosDist d{};
+        d.count = 3u;
+        d.ids[0] = id0;
+        d.probs[0] = p0;
+        d.ids[1] = id1;
+        d.probs[1] = p1;
+        d.ids[2] = id2;
+        d.probs[2] = p2;
+        d.entropy = 0.9f;
+        return d;
+    };
+    const auto base = [&](uint32_t r) { return make_dist(20 + static_cast<int32_t>(r), 0.4f, 300 + static_cast<int32_t>(r), 0.35f, 400 + static_cast<int32_t>(r), 0.25f); };
+    // True Branch-B distributions: B head needs token 25 (D_0), B node 2 needs token 26 (D_1).
+    const DraftPosDist D0 = make_dist(25, 0.5f, 300, 0.3f, 400, 0.2f);
+    const DraftPosDist D1 = make_dist(26, 0.5f, 301, 0.3f, 401, 0.2f);
+    // Decoys: no draft token -> qc = 0 -> a = 0 whenever they are read.
+    const DraftPosDist Dp0 = make_dist(500, 0.6f, 600, 0.25f, 700, 0.15f);
+    const DraftPosDist Dp1 = make_dist(501, 0.6f, 601, 0.25f, 701, 0.15f);
+
+    // Reference layout ("copied slots", the engine's copy_draft_dist_slot target): slot c-1
+    // holds D_j for c = V_A + j. Fused layout: slot SRC + j holds D_j, copied slots hold decoys.
+    std::vector<DraftPosDist> dists_ref(16u), dists_fused(16u);
+    for (uint32_t r = 0; r < 16u; ++r) {
+        dists_ref[r] = base(r);
+        dists_fused[r] = base(r);
+    }
+    for (uint32_t j = 0; j < V_B; ++j) {
+        dists_ref[V_A + j - 1u] = (j == 0u) ? D0 : D1;
+        dists_fused[SRC + j] = (j == 0u) ? D0 : D1;
+        dists_fused[V_A + j - 1u] = (j == 0u) ? Dp0 : Dp1;
+    }
+
+    VerifyAcceptParams p{};
+    p.seed = seed;
+    p.base_pos = 50;
+    p.V = V;
+    p.V_A = V_A;
+    p.V_B = V_B;
+    p.eff_k = eff_k;
+    p.max_accept = 12;
+    p.has_stoch_draft = 1u;
+    p.use_block_verify = 1u;
+    p.greedy_relaxed = 0u;
+    p.branch_b_dist_src = SRC;
+    p.temperature = 0.9f;
+    p.top_p = 1.0f;
+    p.eos_id = eos;
+    p.eot_id = eot;
+    p.stop_tool_close_id = -1;
+    p.flags = 1u;
+    p.tree = TreeSpecDesc::make_two_branch(V_A, V_B);
+    p.verify_ids[0] = 7;
+    for (uint32_t i = 0; i + 1u < V; ++i) p.verify_ids[1u + i] = drafts[i];
+
+    // All-mass target rows (force_top1) so the walk is deterministic.
+    std::vector<int32_t> h_ids(V * eff_k);
+    std::vector<float> h_vals(V * eff_k);
+    for (uint32_t r = 0; r < V; ++r) {
+        h_ids[r * eff_k + 0] = force_top1[r];
+        h_vals[r * eff_k + 0] = 1000.0f;
+        for (uint32_t i = 1u; i < eff_k; ++i) {
+            h_ids[r * eff_k + i] = w5_tok(seed + r * 131u + i, 10, 60);
+            h_vals[r * eff_k + i] = -1000.0f + static_cast<float>(i);
+        }
+    }
+
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_params, &p, sizeof(p), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tk_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_tk_vals, h_vals.data(), h_vals.size() * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_dids, drafts.data(), drafts.size() * sizeof(int32_t), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_dists_ref, dists_ref.data(), dists_ref.size() * sizeof(DraftPosDist), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_dists_fused, dists_fused.data(), dists_fused.size() * sizeof(DraftPosDist), err), err.c_str());
+    const std::vector<uint8_t> zero(sizeof(VerifyAcceptResult), 0);
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_res_ref, zero.data(), zero.size(), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_res_f, zero.data(), zero.size(), err), err.c_str());
+
+    // Unfused reference: copied slots (c-1) hold the true Branch-B distributions.
+    EXTENSA_ASSERT_MSG(verify_accept_stochastic_batch_ex(
+                           d_tk_ids, d_tk_vals, V, eff_k, d_dids, d_dists_ref, 1, 1, 0.9f, 1.0f,
+                           seed, p.base_pos, eos, eot, d_res_ref, nullptr, err, p.tree, 0.0f, 1.2f, false),
+                       err.c_str());
+    // Fused: branch_b_dist_src=SRC reads slots SRC + (c - V_A); copied slots hold decoys.
+    EXTENSA_ASSERT_MSG(spec_fold_verify_accept_stochastic_dev(
+                           d_tk_ids, d_tk_vals, d_dists_fused, d_params, d_res_f, nullptr, nullptr, nullptr,
+                           nullptr, err),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+    VerifyAcceptResult ref{}, fused{};
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(&ref, d_res_ref, sizeof(ref), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(&fused, d_res_f, sizeof(fused), err), err.c_str());
+    const kernels::VerifyAcceptResult expected = w5_host_postprocess(ref, p, drafts);
+    w5_assert_res_eq(fused, expected, "branch_b_dist_src");
+
+    // Sanity: the unfused run with the decoys in the copied slots must differ from the
+    // reference whenever Branch-B was actually visited (otherwise every run is trivially
+    // zero and the offset would go unproven).
+    auto* d_res_dec = static_cast<VerifyAcceptResult*>(arena.alloc(sizeof(VerifyAcceptResult), 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_res_dec, zero.data(), zero.size(), err), err.c_str());
+    VerifyAcceptParams p_ref = p;
+    p_ref.branch_b_dist_src = 0u;
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_params, &p_ref, sizeof(p_ref), err), err.c_str());
+    EXTENSA_ASSERT_MSG(verify_accept_stochastic_batch_ex(
+                           d_tk_ids, d_tk_vals, V, eff_k, d_dids, d_dists_fused, 1, 1, 0.9f, 1.0f,
+                           seed, p.base_pos, eos, eot, d_res_dec, nullptr, err, p.tree, 0.0f, 1.2f, false),
+                       err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+    VerifyAcceptResult dec{};
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(&dec, d_res_dec, sizeof(dec), err), err.c_str());
+    if (ref.win_branch == 1u) {
+        EXTENSA_ASSERT_MSG(dec.win_branch != ref.win_branch || dec.accepted != ref.accepted,
+                           "branch_b_dist_src: decoy slots did not change the unfused result");
+        std::printf("[PASS] w5_spec_fold_branch_b_dist_src (SRC=%u, B visited: ref wb=%u acc=%u, decoy wb=%u acc=%u)\n",
+                    SRC, ref.win_branch, ref.accepted, dec.win_branch, dec.accepted);
+    } else {
+        std::printf("[PASS] w5_spec_fold_branch_b_dist_src (SRC=%u, B not visited this seed: parity holds, offset unproven)\n", SRC);
     }
 }
 
@@ -1010,6 +1168,7 @@ inline void test_w5_spec_fold_df2_anchor_embed_parity() {
 inline void test_w5_spec_fold() {
     test_w5_spec_fold_greedy_accept_parity();
     test_w5_spec_fold_stochastic_accept_parity();
+    test_w5_spec_fold_branch_b_dist_src_parity();
     test_w5_spec_fold_gdn_ple_commit_parity();
     test_w5_spec_fold_qsa_parity();
     test_w5_spec_fold_df2_anchor_embed_parity();

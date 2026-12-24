@@ -1641,6 +1641,10 @@ int main(int argc, char** argv) {
     extensa::tests::run_w2_lmhead_tests_and_microbench();
     extensa::tests::run_w2_prefill_tests_and_microbench();
     test_w5_router_top8_plan_parity();
+    test_w5_q6_fusion_parity();
+    test_w5_gdn_qsa_parity();
+    test_w5_spec_fold_parity();
+    test_w5_tail_ple_parity();
     test_stage6_sam_v16_and_vram_idx_pool();
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();
