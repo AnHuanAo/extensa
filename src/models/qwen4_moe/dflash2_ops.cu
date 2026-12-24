@@ -13,9 +13,25 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace extensa::models::qwen4_moe::dflash2_kernels {
 namespace {
+
+// W5A: EXTENSA_PDL_EARLY_TRIGGER (default on). PDL-v2 kernels that preload immutable
+// inputs before pdl_wait() fire pdl_trigger() immediately after the wait (instead of at
+// the very end) so the dependent grid's pre-wait prologue overlaps this grid's tail.
+// The dependent's pdl_wait() still blocks until this grid fully completes, so its
+// post-wait reads stay race-free. =0 restores the legacy end-of-kernel trigger.
+bool pdl_early_trigger_enabled() {
+    static const bool enabled = [] {
+        if (const char* env = std::getenv("EXTENSA_PDL_EARLY_TRIGGER")) {
+            return std::atoi(env) != 0;
+        }
+        return true;
+    }();
+    return enabled;
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -1912,7 +1928,8 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
                                       uint32_t* __restrict__ out_pair_tok,
                                       float* __restrict__ out_pair_w,
                                       uint32_t* __restrict__ out_num_unique_hits,
-                                      bool pack_weights_after_ids) {
+                                      bool pack_weights_after_ids,
+                                      bool early_trigger) {
     __shared__ int32_t s_ids[128];
     __shared__ float s_w[128];
     __shared__ uint32_t s_num_u;
@@ -1922,12 +1939,15 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
     const uint32_t warp = tid >> 5;   // 0..7
     const uint32_t lane = tid & 31u;  // 0..31
 
+    // W5A P3: layer_expert_to_slot is immutable — preload it before pdl_wait() so the
+    // load overlaps the predecessor grid; logits are read only after the wait.
+    const int32_t slot = layer_expert_to_slot[tid];
     ::extensa::pdl_wait();
+    if (early_trigger) ::extensa::pdl_trigger();
     if (tid == 0u) {
         s_num_u = 0u;
         s_tot_p = 0u;
     }
-    const int32_t slot = layer_expert_to_slot[tid];
 
     // Phase 1: Exact warp-per-token top-8 softmax + renormalize (bit-exact with moe_router_top8_kernel!)
     for (uint32_t b = warp; b < batch; b += 8u) {
@@ -2012,7 +2032,7 @@ moe_router_top8_and_plan_batch_kernel(const float* __restrict__ logits,
     if (tid == 0u) {
         *out_num_unique_hits = s_num_u;
     }
-    ::extensa::pdl_trigger();
+    if (!early_trigger) ::extensa::pdl_trigger();
 }
 
 // Phase 14B Decode Fusion #3: Fused MoE Combine (GPU hits + optional CPU misses [FP32 or FP16] + gated shared expert)
@@ -2031,7 +2051,8 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                          float* __restrict__ xn_out,
                                          uint32_t hidden,
                                          uint32_t hc,
-                                         float eps) {
+                                         float eps,
+                                         bool early_trigger) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -2043,9 +2064,27 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
                          ((has_cpu_mask == 0xFFFFFFFFu) || (b < 32u && ((has_cpu_mask >> b) & 1u)));
     const bool do_norm = (next_gamma != nullptr && xn_out != nullptr);
 
-    ::extensa::pdl_wait();
-    const float sg = df2_sigmoidf(shared_gate_scalars[b]);
+    // W5A P2: strictly preload immutable R (r0/r1), inject (gate w), and next_gamma
+    // (g0/g1) BEFORE pdl_wait(). routed_out/shared_out/shared_gate_scalars are written
+    // by the immediate predecessor and are NEVER preloaded.
     const float w = 2.0f * df2_sigmoidf(inject[static_cast<size_t>(b) * hc + c] / static_cast<float>(hc));
+    float4 r0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 r1 = r0;
+    float4 g0 = r0;
+    float4 g1 = r0;
+    if (hidden == 2048u) {
+        const uint32_t d0p = tid * 4u;
+        r0 = *reinterpret_cast<const float4*>(R + r_base + d0p);
+        r1 = *reinterpret_cast<const float4*>(R + r_base + d0p + 1024u);
+        if (do_norm) {
+            g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0p);
+            g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0p + 1024u);
+        }
+    }
+
+    ::extensa::pdl_wait();
+    if (early_trigger) ::extensa::pdl_trigger();
+    const float sg = df2_sigmoidf(shared_gate_scalars[b]);
 
     if (hidden == 2048u) {
         const uint32_t d0 = tid * 4u;
@@ -2077,8 +2116,7 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
         const float4 bo0 = make_float4(fmaf(s0.x, sg, v0.x), fmaf(s0.y, sg, v0.y), fmaf(s0.z, sg, v0.z), fmaf(s0.w, sg, v0.w));
         const float4 bo1 = make_float4(fmaf(s1.x, sg, v1.x), fmaf(s1.y, sg, v1.y), fmaf(s1.z, sg, v1.z), fmaf(s1.w, sg, v1.w));
 
-        const float4 r0 = *reinterpret_cast<const float4*>(R + r_base + d0);
-        const float4 r1 = *reinterpret_cast<const float4*>(R + r_base + d1);
+        // r0/r1 were preloaded before pdl_wait() (immutable residual).
         const float4 rv0 = make_float4(fmaf(bo0.x, w, r0.x), fmaf(bo0.y, w, r0.y), fmaf(bo0.z, w, r0.z), fmaf(bo0.w, w, r0.w));
         const float4 rv1 = make_float4(fmaf(bo1.x, w, r1.x), fmaf(bo1.y, w, r1.y), fmaf(bo1.z, w, r1.z), fmaf(bo1.w, w, r1.w));
         *reinterpret_cast<float4*>(R + r_base + d0) = rv0;
@@ -2097,14 +2135,13 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
             if (tid == 0u) inv_rms = rsqrtf(total * (1.0f / 2048.0f) + eps);
             __syncthreads();
             const float sc = inv_rms;
-            const float4 g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
-            const float4 g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
+            // g0/g1 were preloaded before pdl_wait() (immutable next_gamma).
             *reinterpret_cast<float4*>(xn_out + r_base + d0) =
                 make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
             *reinterpret_cast<float4*>(xn_out + r_base + d1) =
                 make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
         }
-        ::extensa::pdl_trigger();
+        if (!early_trigger) ::extensa::pdl_trigger();
         return;
     }
 
@@ -2138,7 +2175,7 @@ moe_combine_post_residual_rmsnorm_kernel(float* __restrict__ R,
             xn_out[r_base + d] = R[r_base + d] * sc * next_gamma[gamma_base + d];
         }
     }
-    ::extensa::pdl_trigger();
+    if (!early_trigger) ::extensa::pdl_trigger();
 }
 
 constexpr uint32_t kTopkChunk = 2048u;
@@ -3966,7 +4003,7 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                  cache_base, slot_bytes, batch,
                                  out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
                                  out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
-                                 pack_weights_after_ids);
+                                 pack_weights_after_ids, pdl_early_trigger_enabled());
 }
 
 bool moe_combine_post_residual_rmsnorm(float* R_dev,
@@ -3993,14 +4030,14 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                      dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                                      R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                      has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
-                                     hidden, hc, eps);
+                                     hidden, hc, eps, pdl_early_trigger_enabled());
     }
     return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm", err,
                                  moe_combine_post_residual_rmsnorm_kernel<false>,
                                  dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                                  R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                  has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
-                                 hidden, hc, eps);
+                                 hidden, hc, eps, pdl_early_trigger_enabled());
 }
 
 __global__ void __launch_bounds__(64, 4)
