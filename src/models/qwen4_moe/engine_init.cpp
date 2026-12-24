@@ -36,13 +36,6 @@ namespace extensa::models::qwen4_moe {
 // Wave 5B: EXTENSA_W5_F1..F6 switches -- parsed EXACTLY ONCE by w5_fusions_init() (called from
 // Qwen4Engine::init); the token loop only reads the cached struct. unset/empty = off, "0" = off.
 namespace {
-W5FusionSwitches g_w5_fusion_switches{};
-bool g_w5_fusions_read{false};
-
-// Wave 5C: EXTENSA_UNIFIED_SPEC_GRAPH -- parsed exactly once, same discipline as the F1..F6 switches.
-bool g_w5c_unified_spec_graph{false};
-bool g_w5c_unified_read{false};
-
 bool read_w5_env(const char* name) {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return false;
@@ -50,29 +43,26 @@ bool read_w5_env(const char* name) {
 }
 }  // namespace
 
-void w5_fusions_init() {
-    if (g_w5_fusions_read) return;
-    g_w5_fusions_read = true;
-    g_w5_fusion_switches.f1 = read_w5_env("EXTENSA_W5_F1");
-    g_w5_fusion_switches.f2 = read_w5_env("EXTENSA_W5_F2");
-    g_w5_fusion_switches.f3 = read_w5_env("EXTENSA_W5_F3");
-    g_w5_fusion_switches.f4 = read_w5_env("EXTENSA_W5_F4");
-    g_w5_fusion_switches.f5 = read_w5_env("EXTENSA_W5_F5");
-    g_w5_fusion_switches.f6 = read_w5_env("EXTENSA_W5_F6");
-}
-
 const W5FusionSwitches& w5_fusion_switches() {
-    return g_w5_fusion_switches;
+    static const W5FusionSwitches switches{
+        read_w5_env("EXTENSA_W5_F1"), read_w5_env("EXTENSA_W5_F2"),
+        read_w5_env("EXTENSA_W5_F3"), read_w5_env("EXTENSA_W5_F4"),
+        read_w5_env("EXTENSA_W5_F5"), read_w5_env("EXTENSA_W5_F6"),
+    };
+    return switches;
 }
 
-void unified_spec_graph_init() {
-    if (g_w5c_unified_read) return;
-    g_w5c_unified_read = true;
-    g_w5c_unified_spec_graph = read_w5_env("EXTENSA_UNIFIED_SPEC_GRAPH");
+void w5_fusions_init() {
+    (void) w5_fusion_switches();
 }
 
 bool unified_spec_graph_enabled() {
-    return g_w5c_unified_spec_graph;
+    static const bool enabled = read_w5_env("EXTENSA_UNIFIED_SPEC_GRAPH");
+    return enabled;
+}
+
+void unified_spec_graph_init() {
+    (void) unified_spec_graph_enabled();
 }
 
 // Wave 5C eligibility: one comment per condition. Every condition mirrors a guard the legacy
