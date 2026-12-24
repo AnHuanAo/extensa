@@ -776,6 +776,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         return true;
     }
 
+    stats_.prefill_gpu_tokens += batch;
     // Phase 14C: the leaf batch is confirmed to run on the GPU path: launch the async PLE fetch now so it overlaps
     // the pinned/embed setup and layer 0. Uses local copies of prev_tok1_/prev_tok2_ so member state is untouched
     // until the batch commits.

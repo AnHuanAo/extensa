@@ -28,7 +28,7 @@ Conventions:
 | `EXTENSA_MAX_VRAM_SLOTS` | auto | Caps the number of VRAM expert-cache slots (`>= 0`). | `src/models/qwen4_moe/weights.cpp` |
 | `EXTENSA_PIN_HEADROOM_MIB` | about 2.5 GiB | Host RAM left unpinned when pinning the expert arena, 256–16384 MiB. | `src/core/memory.cu` |
 | `EXTENSA_PIN_SLAB_MIB` | 512 | Size of each pinned slab, 2–4096 MiB. | `src/core/memory.cu` |
-| `EXTENSA_PIN_MAX_MIB` | unlimited | Upper bound on pinned host memory (`>= 0` MiB). | `src/core/memory.cu` |
+| `EXTENSA_PIN_MAX_MIB` | unlimited | Upper bound on pinned host memory (`>= 0` MiB). Replaces the removed duplicate pin-ceiling knob (`..._PIN_CEILING_MIB`): if you set it, set this one to the smaller of the two old values (including `0`). | `src/core/memory.cu` |
 | `EXTENSA_DISABLE_THP_PIN` | off | Boolean. Skips the 2 MiB-aligned transparent-hugepage pinned arena and its host registration. | `src/core/memory.cu` |
 | `EXTENSA_CPU_THP` | on | Boolean. Advises transparent hugepages on the CPU MoE expert arena. | `src/core/memory.cu` |
 | `EXTENSA_PLE_CACHE_MB` | 8, 64 or 256 MiB | In-RAM PLE row cache (1–256 MiB). `--ple-cache-mb` takes precedence. The default is 8 MiB below 24 GiB total RAM and 64 MiB otherwise. With at least 48 GiB total and 32 GiB available RAM, non-mmap experts and buffered reads, the default rises to 256 MiB. `--direct-ple` disables that increase. | `src/models/qwen4_moe/engine_init.cpp` |

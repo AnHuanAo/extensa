@@ -36,12 +36,20 @@ def parse(dump):
                 fields[field.strip()] = int(value)
 
 
+# nvcc names anonymous namespaces _GLOBAL__N__<8 hex>_<len>_<file>_...; the hash differs per checkout path.
+ANON_NS = re.compile(r"_GLOBAL__N__[0-9a-f]{8}_")
+
+
+def canonical(name):
+    return ANON_NS.sub("_GLOBAL__N__H_", name)
+
+
 def collect(dumps, toolkit):
     kernels = {}
     for dump in dumps:
         for arch, name, fields in parse(dump):
             # A symbol may be present in several objects. Keep the worst usage.
-            usage = kernels.setdefault((arch, toolkit, name), {})
+            usage = kernels.setdefault((arch, toolkit, canonical(name)), {})
             for field, value in fields.items():
                 usage[field] = max(usage.get(field, 0), value)
     if not kernels:
@@ -62,7 +70,7 @@ def read_baseline(path):
     for line in path.read_text(encoding="utf-8").splitlines():
         if line.strip() and not line.startswith("#"):
             arch, version, stack, local, name = line.split(maxsplit=4)
-            baseline[arch, version, name] = {"STACK": int(stack), "LOCAL": int(local)}
+            baseline[arch, version, canonical(name)] = {"STACK": int(stack), "LOCAL": int(local)}
     return baseline
 
 
@@ -102,6 +110,8 @@ def report(kernels, path, waivers, report_only):
 
 
 def self_test():
+    assert canonical("_ZN7extensa3ops49_GLOBAL__N__0b4efedb_16_gemv_cu_5c657c1e4kEv") == \
+        canonical("_ZN7extensa3ops49_GLOBAL__N__74caa1fa_16_gemv_cu_5c657c1e4kEv"), "anonymous-namespace hash must normalize"
     cuda12 = """Fatbin elf code:
 arch = sm_89
 Resource usage:

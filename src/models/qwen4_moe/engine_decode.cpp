@@ -2094,6 +2094,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                 TreeSpecDesc tree) {
     using S = Qwen4A3BShape;
     if (batch == 0) return true;
+    stats_.chunk_forward_tokens += batch;
     if (batch == 1 && !verify_mode && vision_embs_bf16 == nullptr && d_mrope_pos3d_all == nullptr &&
         !tl_b1_graph_redirect) {
         return forward_token(token_ids[0], compute_last_logits, err);

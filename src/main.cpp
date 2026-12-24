@@ -996,15 +996,23 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
         return 1;
     }
     std::vector<float> row;
+    uint64_t prefill_gpu_total = 0, prefill_chunk_total = 0, prefill_pure_gpu = 0;
     const size_t steps = prefill_stride ? (ids.size() - rows_from) / prefill_stride : ids.size();
     for (size_t i = 0; i < steps; ++i) {
         if (prefill_stride) {
             // Call the cold path of prefill_cached directly, bypassing RAM and disk prefix lookups.
             const auto count = static_cast<uint32_t>(rows_from + (i + 1) * prefill_stride);
+            const uint64_t gpu0 = eng.stats().prefill_gpu_tokens;
+            const uint64_t chunk0 = eng.stats().chunk_forward_tokens;
             if (!eng.reset(err) || !eng.forward_batch(ids.data(), count, /*compute_last_logits=*/true, err)) {
                 std::fprintf(stderr, "prefill error at length %u: %s\n", count, err.c_str());
                 return 1;
             }
+            const uint64_t gpu_d = eng.stats().prefill_gpu_tokens - gpu0;
+            const uint64_t chunk_d = eng.stats().chunk_forward_tokens - chunk0;
+            prefill_gpu_total += gpu_d;
+            prefill_chunk_total += chunk_d;
+            if (gpu_d == count && chunk_d == 0u) ++prefill_pure_gpu;
         } else if (!eng.forward_token(ids[i], /*compute_logits=*/true, err)) {
             std::fprintf(stderr, "forward_token error at %zu: %s\n", i, err.c_str());
             return 1;
@@ -1024,6 +1032,9 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     if (prefill_stride) {
         std::fprintf(stderr, "[extensa] dumped %zu prefill logit rows (%zu floats each, stride=%u, rows_from=%llu) to %s\n",
                      steps, row.size(), prefill_stride, static_cast<unsigned long long>(rows_from), out_path.c_str());
+        std::fprintf(stderr, "[extensa] prefill coverage: %llu/%zu probes fully on GPU prefill; tokens gpu=%llu chunked=%llu\n",
+                     static_cast<unsigned long long>(prefill_pure_gpu), steps,
+                     static_cast<unsigned long long>(prefill_gpu_total), static_cast<unsigned long long>(prefill_chunk_total));
         return 0;
     }
     std::fprintf(stderr, "[extensa] dumped %zu logit rows (%zu floats each, rows %llu..%zu) to %s (slots=%u)\n",

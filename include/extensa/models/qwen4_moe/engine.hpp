@@ -54,6 +54,9 @@ struct LayerJoinStats {
 
 struct EngineStats {
     uint64_t tokens_processed{0};
+    // Prompt-path coverage: tokens that ran a forward_prefill_gpu leaf batch vs tokens that entered forward_chunk.
+    uint64_t prefill_gpu_tokens{0};
+    uint64_t chunk_forward_tokens{0};
     uint64_t expert_cache_hits{0};
     uint64_t expert_cache_misses{0};
     uint64_t decode_expert_hits{0};
