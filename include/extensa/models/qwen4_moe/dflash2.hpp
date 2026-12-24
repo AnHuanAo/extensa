@@ -108,6 +108,11 @@ inline constexpr float kDualShapingBetaGrid[kStochBetaGridSize] = {
 struct SpecCostModel {
     static constexpr uint32_t kMaxSlots = 15u;
     static constexpr uint32_t kTcTileN = 8u;
+    // Wave 5A mode 1: cold-start GPU-MoE slope prior (ms/token) and the hard floor for the online
+    // verify fixed cost. The floor keeps verify_fixed_ms positive so the slope band clamp
+    // [0.10 * verify_fixed_ms, 0.85 * verify_fixed_ms] never sees lo > hi (std::clamp UB).
+    static constexpr float kGpuSlopePriorMs = 0.42f;
+    static constexpr float kVerifyFixedFloorMs = 0.5f;
 
     float sigma[kMaxSlots]{};
     float draft_p_ema[kMaxSlots]{};
@@ -142,6 +147,7 @@ struct SpecCostModel {
     // Wave 5A: engine syncs live expert residency. Seeds the 0.42 ms/token GPU-MoE slope prior on
     // the false->true transition and clears it on true->false (no-op when unchanged).
     void set_all_vram(bool resident);
+    bool all_vram() const { return all_vram_; }
 
     float predict_step_ms(uint32_t W) const;
     float calibrated_slot_prob(uint32_t j, float raw_p) const;

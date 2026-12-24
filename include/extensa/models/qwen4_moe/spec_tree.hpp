@@ -24,6 +24,10 @@ bool stoch_ema_enabled();        // true
 bool draft_shaping_enabled();    // true
 float draft_shaping_scale();     // EXTENSA_DRAFT_TEMP_SCALE, clamped [0.2, 1.5], default 0.6f
 float draft_shaping_top_p();     // EXTENSA_DRAFT_TOP_P, clamped (0, 1], default 0.9f
+// Wave 5A: engine-side shaping resolution gated on all_vram. The env overrides above apply ONLY
+// when all_vram is true; hybrid / RTX 5060 keep the historical 0.60 / 0.90 constants bit-identically.
+float draft_shaping_fixed_mult(bool use_stoch, bool all_vram);
+float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram);
 bool causal_trim_enabled();      // false
 float causal_trim_tau(bool greedy);  // 0.25f greedy / 0.35f sampled
 uint32_t causal_trim_kmin();     // 2u

@@ -39,6 +39,16 @@ float draft_shaping_top_p() {
     }
     return 0.9f;
 }
+// Wave 5A: the env shaping overrides apply ONLY on all_vram large-Blackwell; hybrid / RTX 5060
+// keep the historical 0.60 / 0.90 shaping constants bit-identically even when the env vars are set.
+float draft_shaping_fixed_mult(bool use_stoch, bool all_vram) {
+    if (!use_stoch) return 0.0f;
+    return all_vram ? draft_shaping_scale() : 0.60f;
+}
+float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram) {
+    if (!use_stoch) return 1.0f;
+    return all_vram ? std::min(params_top_p, draft_shaping_top_p()) : std::min(params_top_p, 0.90f);
+}
 bool causal_trim_enabled() { return false; }
 float causal_trim_tau(bool greedy) { return greedy ? 0.25f : 0.35f; }
 uint32_t causal_trim_kmin() { return 2u; }
@@ -139,7 +149,9 @@ uint32_t compute_causal_trim_window(const float* conf,
 }
 
 uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V) {
-    // Wave 5A all_vram ladder: {2,3}->3, {4,5}->5, {6,7,8}->8, clamped to max_V.
+    // Wave 5A all_vram ladder: {2,3}->3, {4,5}->5, {6,7,8}->8. Cap at the largest fitting bucket
+    // BEFORE snapping so a saturated cap (4/6/7) returns 3/5/5 instead of an off-ladder width.
+    static constexpr uint32_t kLadder[3] = {3u, 5u, 8u};
     uint32_t q;
     if (V <= 3u) {
         q = 3u;
@@ -148,7 +160,12 @@ uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V) {
     } else {
         q = 8u;
     }
-    return std::min(q, max_V);
+    if (q <= max_V) return q;
+    // Snapped bucket exceeds the cap: fall back to the largest bucket that fits under max_V.
+    for (uint32_t i = 3u; i-- > 0u;) {
+        if (kLadder[i] <= max_V) return kLadder[i];
+    }
+    return max_V;  // cap below the smallest rung: keep the cap itself
 }
 
 float all_vram_trim_tau(bool greedy) {

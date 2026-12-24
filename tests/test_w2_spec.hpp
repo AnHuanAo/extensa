@@ -288,6 +288,76 @@ inline void test_w5a_adaptive_v() {
         EXTENSA_ASSERT(cm.choose_verify_window(hi, 5u, 3u, false) == 5u);
     }
 
+    // ---- Mode 1 hardening: fast cold round, prior survival, W>8 tile fit, ladder floor ----
+    {
+        const W5aEnvGuard mode("EXTENSA_ALL_VRAM_ADAPTIVE_V", "1");
+
+        // A single fast cold round (W=8 at 0.15 ms) must not drive verify_fixed_ms negative or
+        // invert the slope clamp band (std::clamp lo > hi is UB); repeated fast rounds stay bounded.
+        {
+            SpecCostModel cm;
+            cm.set_all_vram(true);
+            cm.observe_round(8u, 7u, 0u, nullptr, 2.0f, 0.15f, 0.0f, false);
+            EXTENSA_ASSERT(cm.verify_fixed_ms > 0.0f);
+            EXTENSA_ASSERT(cm.gpu_var_unit_ms >= std::min(0.10f * cm.verify_fixed_ms, 0.42f) - 1e-4f);
+            EXTENSA_ASSERT(cm.gpu_var_unit_ms <= 0.85f * cm.verify_fixed_ms + 1e-4f);
+            for (int i = 0; i < 20; ++i) {
+                cm.observe_round(8u, 7u, 0u, nullptr, 2.0f, 0.15f, 0.0f, false);
+                EXTENSA_ASSERT(cm.verify_fixed_ms >= SpecCostModel::kVerifyFixedFloorMs);
+                EXTENSA_ASSERT(cm.gpu_var_unit_ms >= std::min(0.10f * cm.verify_fixed_ms, 0.42f) - 1e-4f);
+                EXTENSA_ASSERT(cm.gpu_var_unit_ms <= 0.85f * cm.verify_fixed_ms + 1e-4f);
+            }
+        }
+
+        // The 0.42 ms/token prior is the slope band floor: a mildly fast round clamps down to the
+        // prior, never below it, so the first observation cannot override it with 0.10 * verify_fixed_ms.
+        {
+            SpecCostModel cm;
+            cm.set_all_vram(true);
+            EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.42f) < 1e-5f);
+            cm.observe_round(3u, 2u, 0u, nullptr, 2.0f, 5.0f, 0.0f, false);
+            EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - 0.42f) < 1e-5f);
+            EXTENSA_ASSERT(cm.verify_fixed_ms > 0.42f);
+        }
+
+        // W > 8 alt-branch rounds are fit WITH the N=8 tile term: a round whose verify_ms matches
+        // verify_fixed_ms * tile_mult + slope * phi leaves both coefficients untouched.
+        {
+            SpecCostModel cm;
+            cm.set_all_vram(true);
+            const float vf0 = cm.verify_fixed_ms;
+            const float s0 = cm.gpu_var_unit_ms;
+            // W=16: n_tiles=2 -> tile_mult=1.65; phi(16) = (16^0.72 - 1) / (8^0.72 - 1).
+            const float phi16 = (std::pow(16.0f, 0.72f) - 1.0f) / (std::pow(8.0f, 0.72f) - 1.0f);
+            cm.observe_round(16u, 15u, 0u, nullptr, 2.0f, vf0 * 1.65f + s0 * phi16, 0.0f, false);
+            EXTENSA_ASSERT(std::fabs(cm.verify_fixed_ms - vf0) < 0.01f);
+            EXTENSA_ASSERT(std::fabs(cm.gpu_var_unit_ms - s0) < 0.01f);
+        }
+
+        // A sampled min_V of 4 must never skip ladder rung 3 nor return an off-ladder 4.
+        {
+            const float lo[7] = {0.10f, 0.08f, 0.06f, 0.05f, 0.04f, 0.03f, 0.03f};
+            SpecCostModel cm;
+            cm.set_all_vram(true);
+            EXTENSA_ASSERT(cm.choose_verify_window(lo, 8u, 4u, false) == 3u);
+            EXTENSA_ASSERT(cm.choose_verify_window(lo, 4u, 4u, false) == 3u);
+            EXTENSA_ASSERT(cm.choose_verify_window(nullptr, 4u, 4u, false) == 3u);
+        }
+    }
+
+    // ---- EXTENSA_ALL_VRAM_ADAPTIVE_V exact mode matching (no atoi coercion) ----
+    {
+        const char* bad[] = {"2x", " 1", "1 ", "01", "+1", "99999999999999999999", "-1", "3"};
+        for (const char* v : bad) {
+            const W5aEnvGuard g("EXTENSA_ALL_VRAM_ADAPTIVE_V", v);
+            EXTENSA_ASSERT(SpecCostModel::adaptive_v_mode() == 0);
+        }
+        {
+            const W5aEnvGuard g("EXTENSA_ALL_VRAM_ADAPTIVE_V", "2");
+            EXTENSA_ASSERT(SpecCostModel::adaptive_v_mode() == 2);
+        }
+    }
+
     // ---- Mode 2: causal trim + {3, 5, 8} snapping + V==3 -> V_B==0 ----
     {
         float conf[8], conf_exp[8];
@@ -306,13 +376,18 @@ inline void test_w5a_adaptive_v() {
         EXTENSA_ASSERT(compute_causal_trim_window(conf, conf_exp, 8u, false, 0.30f, 2u) == 3u);
         EXTENSA_ASSERT(quantize_all_vram_verify_width(3u, 8u) == 3u);
 
-        // Snapping map {2,3}->3, {4,5}->5, {6,7,8}->8, clamped to max_V.
+        // Snapping map {2,3}->3, {4,5}->5, {6,7,8}->8, capped at the largest fitting bucket.
         EXTENSA_ASSERT(quantize_all_vram_verify_width(2u, 8u) == 3u);
         EXTENSA_ASSERT(quantize_all_vram_verify_width(4u, 8u) == 5u);
         EXTENSA_ASSERT(quantize_all_vram_verify_width(6u, 8u) == 8u);
         EXTENSA_ASSERT(quantize_all_vram_verify_width(7u, 8u) == 8u);
         EXTENSA_ASSERT(quantize_all_vram_verify_width(8u, 5u) == 5u);
-        EXTENSA_ASSERT(quantize_all_vram_verify_width(5u, 4u) == 4u);
+        // Saturated caps snap to the largest fitting bucket, never an off-ladder width:
+        // cap 4 -> 3, cap 6 -> 5, cap 7 -> 5.
+        EXTENSA_ASSERT(quantize_all_vram_verify_width(5u, 4u) == 3u);
+        EXTENSA_ASSERT(quantize_all_vram_verify_width(8u, 4u) == 3u);
+        EXTENSA_ASSERT(quantize_all_vram_verify_width(6u, 6u) == 5u);
+        EXTENSA_ASSERT(quantize_all_vram_verify_width(7u, 7u) == 5u);
         EXTENSA_ASSERT(quantize_all_vram_verify_width(3u, 2u) == 2u);
 
         // Dead End #33: choose_stoch_alt_branch_width requires V >= 4, so V==3 forces V_B == 0 even
@@ -377,6 +452,21 @@ inline void test_w5a_adaptive_v() {
         }
     }
 
+    // ---- Shaping overrides are gated on all_vram: hybrid keeps historical 0.60 / 0.90 ----
+    {
+        const W5aEnvGuard ts("EXTENSA_DRAFT_TEMP_SCALE", "1.2");
+        const W5aEnvGuard tp("EXTENSA_DRAFT_TOP_P", "0.5");
+        // Hybrid: env overrides ignored, historical constants preserved bit-identically.
+        EXTENSA_ASSERT(std::fabs(draft_shaping_fixed_mult(true, false) - 0.60f) < 1e-5f);
+        EXTENSA_ASSERT(std::fabs(draft_shaping_eff_top_p(0.95f, true, false) - 0.90f) < 1e-5f);
+        // all_vram: env overrides applied.
+        EXTENSA_ASSERT(std::fabs(draft_shaping_fixed_mult(true, true) - 1.2f) < 1e-5f);
+        EXTENSA_ASSERT(std::fabs(draft_shaping_eff_top_p(0.95f, true, true) - 0.5f) < 1e-5f);
+        // Greedy (use_stoch=false): no shaping at all.
+        EXTENSA_ASSERT(draft_shaping_fixed_mult(false, true) == 0.0f);
+        EXTENSA_ASSERT(draft_shaping_eff_top_p(0.95f, false, true) == 1.0f);
+    }
+
     // ---- 8 GB hybrid invariance: mode 1 env + !all_vram == bit-identical legacy (mode 0) ----
     {
         const float probs[7] = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
@@ -417,8 +507,9 @@ inline void test_w5a_adaptive_v() {
         }
     }
 
-    std::printf("[PASS] w5a_adaptive_v (GPU-MoE slope update+clamp, {3,5,8} ladder, causal trim snap, "
-                "V==3->V_B==0, shaping env overrides, 8 GB hybrid invariance)\n");
+    std::printf("[PASS] w5a_adaptive_v (GPU-MoE slope update+clamp, fast-cold-round floor, prior survival, "
+                "W>8 tile fit, {3,5,8} ladder + min-3 floor, causal trim snap, quantize cap buckets, "
+                "V==3->V_B==0, exact mode matching, shaping env gating, 8 GB hybrid invariance)\n");
 }
 
 inline void run_w2_spec_tests() {
