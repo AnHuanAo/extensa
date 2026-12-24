@@ -543,6 +543,9 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
             }
         } else if (kv_pages_[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
+        } else {
+            err = "KV page missing backing store during checkpoint save";
+            return false;
         }
         cp->kv_page_data[p] = std::move(pg);
     }
@@ -697,6 +700,9 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
             }
         } else if (kv_pages_[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
+        } else {
+            err = "KV page missing backing store during checkpoint save";
+            return false;
         }
         cp->kv_page_data[p] = std::move(pg);
     }

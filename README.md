@@ -45,7 +45,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
 <details>
 <summary>Hardware requirements, Linux distro packages &amp; Windows MSVC build</summary>
 
-- **GPU:** NVIDIA Blackwell (`sm_120a`/`sm_121a`, primary target), Ada/Ampere (`sm_89`/`sm_86`), Turing (`sm_75`), or Pascal (`sm_61` via `__dp4a`, CUDA 12.x), `>= 8 GB` VRAM. Cards with `>= 24 GB` hold all experts in VRAM.
+- **GPU:** NVIDIA Blackwell (`sm_120a`, primary target; `sm_121a` on x86_64 hosts; `sm_100a`/`sm_103a` B200 builds from source), Hopper (`sm_90a` H100 builds from source), Ada/Ampere (`sm_89`/`sm_86`, plus `sm_80` A100 from source), Turing (`sm_75`), or Pascal (`sm_61` via `__dp4a`, CUDA 12.x), `>= 8 GB` VRAM. Cards with `>= 24 GB` hold all experts in VRAM and automatically free the 16.88 GiB host expert arena.
 - **CPU & RAM:** x86_64 with `AVX2` + `FMA` + `F16C` (`AVX-VNNI` auto-detected); 32 GB RAM recommended for 8–16 GB GPUs, or pass `--expert-store mmap` on 16 GB Linux hosts.
 - **Storage:** ~46 GB NVMe free (`~44 GB` target repo + `~2 GB` DFlash2 drafter). Pass `--buffered-ple` on filesystems without `O_DIRECT` (ZFS, overlayfs, tmpfs, WSL2).
 - **Linux build deps** (CUDA 13.0+ for Blackwell source builds — 13.1+ for `sm_120a` release parity — or 12.x for `sm_61`–`sm_89`, `g++` C++20, `python3` for `configure.py` only):

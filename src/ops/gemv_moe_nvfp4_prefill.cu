@@ -340,7 +340,7 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4_tidb(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sA, uint32_t sB) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     if constexpr (TidB == 0) {
         asm volatile(
             "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
@@ -393,7 +393,7 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4_zero_c_tidb(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     uint32_t sA, uint32_t sB) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     const float z = 0.0f;
     if constexpr (TidB == 0) {
         asm volatile(
@@ -498,7 +498,7 @@ __device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1)
     float inv_row_scale,
     uint32_t* dst_u32_2,
     uint8_t& dst_scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     const float gamax = amax * inv_row_scale;
     if (gamax == 0.0f) {
         dst_u32_2[0] = 0u;
@@ -538,7 +538,7 @@ __device__ __forceinline__ void atomic_add_f32x2(float* dst, float v0, float v1)
                                                                  float inv_row_scale,
                                                                  uint32_t* dst_u32_2,
                                                                  uint8_t& dst_scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     const float4 v0 = reinterpret_cast<const float4*>(src16)[0];
     const float4 v1 = reinterpret_cast<const float4*>(src16)[1];
     const float4 v2 = reinterpret_cast<const float4*>(src16)[2];
@@ -997,7 +997,7 @@ nvfp4_grouped_gate_up_fp4_tc_n64_kernel(const uint8_t* const* __restrict__ uniqu
         }
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 #pragma unroll
         for (uint32_t s = 0u; s < 4u; ++s) {
             const uint32_t col0 = base_n + s * 8u + 2u * c;
@@ -1702,7 +1702,7 @@ nvfp4_grouped_gate_up_fp4_tc_n128_kernel(const uint8_t* const* __restrict__ uniq
         }
         __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 #pragma unroll
         for (uint32_t s = 0u; s < 8u; ++s) {
             const uint32_t col0 = base_n + s * 8u + 2u * c;
@@ -2367,7 +2367,7 @@ bool prefill_fp4_tc_enabled() {
     if (const char* env_v = std::getenv("EXTENSA_PREFILL_FP4_TC"); env_v && env_v[0] != '\0') {
         if (std::atoi(env_v) == 0) return false;
     }
-    return detail::current_device_cc() >= 100;
+    return detail::current_device_cc() >= 120;
 #endif
 }
 

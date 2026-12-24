@@ -203,7 +203,9 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
         const uint64_t pool = avail_vram - fixed_vram;
         const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
         const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
-        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page;
+        // Reserve 1,024 scratch slots above experts + KV on 24+ GB GPUs so GPU mega-batch prefill
+        // and vision encoding keep borrowing headroom even after the 16.88 GiB host arena is freed.
+        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page + 1024ull;
         const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(pool / p.expert_slot_bytes, max_pool_slots));
         p.expert_cache_slots = slots;
         p.expert_cache_vram_bytes = static_cast<uint64_t>(slots) * p.expert_slot_bytes;

@@ -923,19 +923,16 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             device_expert_map_dirty_ = false;
         }
         heap_rebuild();
-        // B3: On 24+ GB GPUs with zero SC6 outliers, release the 16.88 GiB host expert arena immediately after
-        // VRAM upload once either >= 1,024 surplus slots exist (huge contexts with host KV spill) or all KV pages
-        // for max_ctx_ fit inside >= 256 surplus slots (e.g. default --ctx 131072), capping VRAM KV pages to
-        // surplus slots so resident experts are never evicted without host backing.
+        // B3: On 24+ GB GPUs with zero SC6 outliers and >= 1,024 surplus slots above all 10,240 experts,
+        // release the 16.88 GiB host expert arena immediately after VRAM upload and cap VRAM KV pages to
+        // (surplus - 1,024) so 1,024 scratch slots stay free for GPU mega-batch prefill and vision encoding
+        // and resident experts are never evicted without host backing.
         const uint32_t slots_pp = kv_slots_per_page();
         const uint32_t surplus_slots =
             (w_->expert_cache_slots > S::kTotalExperts) ? (w_->expert_cache_slots - S::kTotalExperts) : 0u;
-        const bool all_ctx_kv_fits_in_surplus =
-            (surplus_slots >= 256u) &&
-            (static_cast<uint64_t>(surplus_slots) >= static_cast<uint64_t>(max_kv_pages_) * slots_pp);
-        if ((surplus_slots >= 1024u || all_ctx_kv_fits_in_surplus) && w_->sc6_outlier_count == 0u) {
-            const uint32_t surplus_pages = surplus_slots / slots_pp;
-            vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, surplus_pages);
+        if (surplus_slots >= 1024u && w_->sc6_outlier_count == 0u) {
+            const uint32_t kv_surplus_pages = (surplus_slots - 1024u) / slots_pp;
+            vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, kv_surplus_pages);
             w_->pinned_experts.release();
         }
     }
@@ -1517,6 +1514,10 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
     const uint32_t idx_pages_per_chunk = kv_idx_pages_per_chunk();
     const uint32_t idx_slots_per_chunk = kv_idx_slots_per_chunk();
 
+    const uint32_t expert_floor =
+        (w_ != nullptr && w_->pinned_experts.host_base() == nullptr &&
+         w_->expert_cache_slots >= S::kTotalExperts) ? S::kTotalExperts : 0u;
+
     // Phase 13A: Lazy d_idx_scores_ growth ONLY when live context crosses static 128K cap (0 small-job VRAM tax!).
     const uint64_t needed_score_blocks =
         static_cast<uint64_t>(needed_pages) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
@@ -1529,7 +1530,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
         const uint32_t need_slots =
             static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
-        const uint32_t min_keep = (w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
+        const uint32_t min_keep = std::max<uint32_t>((w_->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
         if (cache_base != nullptr && active_expert_slots_ >= min_keep + need_slots) {
             const uint32_t new_active = active_expert_slots_ - need_slots;
             for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
@@ -1567,7 +1568,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
             free_idx_vram_pool_.pop_back();
             return ptr;
         }
-        const uint32_t min_keep = (w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
+        const uint32_t min_keep = std::max<uint32_t>((w_->expert_cache_slots >= 2600u) ? 2400u : 64u, expert_floor);
         if (cache_base == nullptr || active_expert_slots_ < min_keep + idx_slots_per_chunk) return nullptr;
         const uint32_t new_active = active_expert_slots_ - idx_slots_per_chunk;
         for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
@@ -1621,7 +1622,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
     while (allocated_kv_pages_ < needed_pages) {
         const uint32_t p = allocated_kv_pages_;
         if (cache_base != nullptr && vram_kv_pages_ < vram_kv_page_cap_ &&
-            active_expert_slots_ >= slots_per_page + 16u) {
+            active_expert_slots_ >= std::max<uint32_t>(16u, expert_floor) + slots_per_page) {
             const uint32_t new_active = active_expert_slots_ - slots_per_page;
             for (uint32_t s = new_active; s < active_expert_slots_; ++s) {
                 heap_remove(s);

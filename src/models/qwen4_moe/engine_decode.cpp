@@ -434,6 +434,10 @@ bool Qwen4Engine::resolve_and_run_moe(uint32_t layer_idx, std::string& err) {
             ++stats_.expert_cache_hits;
             ++stats_.decode_expert_hits;
         } else {
+            if (host_base == nullptr) {
+                err = "expert cache miss with host expert arena released";
+                return false;
+            }
             miss_slots[n_miss] = host_base + static_cast<uint64_t>(gid) * el.slot_bytes;
             miss_weights[n_miss] = h_router_weights_[k];
             miss_gids[n_miss] = gid;
@@ -1444,6 +1448,10 @@ bool Qwen4Engine::resolve_and_run_moe_batch(uint32_t layer_idx, uint32_t batch, 
         uint32_t total_cpu_pairs = 0u;
 
         for (uint32_t u = 0; u < num_unique_misses; ++u) {
+            if (host_base == nullptr) {
+                err = "expert cache miss with host expert arena released";
+                return false;
+            }
             const uint32_t e = active_miss_exps[u];
             const uint32_t gid = layer_idx * S::kNumExperts + e;
             const uint32_t cnt = miss_cnt[e];
@@ -2052,7 +2060,8 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
 
     // Track D3: Per-layer pre-MoE CUDA Graphs (40 graphs + CUDA 12.8+ IF conditional nodes) +
     // full 40-layer verify graph hook for all_vram (24-96 GB cards).
-    const bool all_vram_g = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts);
+    const bool all_vram_g = (active_expert_slots_ >= S::kTotalExperts && free_slot_cursor_ >= S::kTotalExperts &&
+                             w_->sc6_outlier_count == 0u);
     const bool dev_plan_ready_g = (verify_mode &&
                                    d_expert_to_slot_ != nullptr && w_->expert_cache_vram.base() != nullptr &&
                                    free_slot_cursor_ >= active_expert_slots_ && !device_expert_map_dirty_);

@@ -41,7 +41,7 @@ struct Moe2TermMetaPod {
     float down_weight_scale2;
 };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 
 __device__ __forceinline__ unsigned moe2_smem_addr(const void* ptr) {
     return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
@@ -107,7 +107,7 @@ __device__ __forceinline__ float moe2_swiglu_softcap(float gv, float uv, float g
     return (g_eff * sig) * u_eff;
 }
 
-#endif  // __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#endif  // __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 
 }  // namespace
 
@@ -206,7 +206,7 @@ __device__ __forceinline__ int w2_swz64(int row, int seg16) {
 //    (TM=128 Exact GPU Tile Table + ldmatrix.x4/x2 + Evict::first + redux.sync.max.abs.f32 + opaque)
 // -----------------------------------------------------------------------------
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 
 __device__ __forceinline__ void w2_quant_block16_1term(
     const float (&v)[16], float bmax, float s2,
@@ -236,7 +236,7 @@ quantize_f32_to_nvfp4_1term_kernel(const float* __restrict__ src,
                                    uint8_t* __restrict__ s_out,
                                    float* __restrict__ scale2,
                                    uint32_t cols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     __shared__ float wmax[4];
     const uint32_t row = blockIdx.x;
     const uint32_t tid = threadIdx.x;
@@ -370,7 +370,7 @@ build_moe_tile_table_t128_kernel(const uint32_t* __restrict__ unique_off,
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 constexpr int kOptTM = 128;
 constexpr int kOptTN = 128;
 constexpr int kOptBK = 128;
@@ -405,7 +405,7 @@ inline bool w2_is_sc6_scale_layout(uint32_t hidden_size,
            ((meta_off - down_scale_off) <= dn_sc6_aln);
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 __device__ __forceinline__ uint32_t w2_sc6_load_4_u32(const uint8_t* p3, uint32_t base_u8) {
     const uint32_t w24 = static_cast<uint32_t>(__ldg(p3))
                        | (static_cast<uint32_t>(__ldg(p3 + 1u)) << 8)
@@ -447,7 +447,7 @@ wgemm_nvfp4_1term_gate_up_kernel(const uint8_t* const* __restrict__ unique_slots
                                  uint64_t meta_off,
                                  float gate_softcap,
                                  float up_softcap) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     const uint32_t ntiles_n = inter_size >> 6;  // inter_size / 64
     const uint32_t tile_idx = blockIdx.x / ntiles_n;
     if (tile_idx >= *tiles_n) return;
@@ -721,7 +721,7 @@ wgemm_nvfp4_1term_down_accum_kernel(const uint8_t* const* __restrict__ unique_sl
                                     uint64_t down_data_off,
                                     uint64_t down_scale_off,
                                     uint64_t meta_off) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     const uint32_t ntiles_n = hidden_size >> 7;  // hidden_size / 128
     const uint32_t tile_idx = blockIdx.x / ntiles_n;
     if (tile_idx >= *tiles_n) return;
@@ -1128,7 +1128,7 @@ bool prefill_moe_opt_enabled() {
 #else
     if (const char* env_v = std::getenv("EXTENSA_PREFILL_MOE_OPT"); env_v && env_v[0] != '\0') {
         if (std::atoi(env_v) == 0) return false;
-        return detail::current_device_cc() >= 100;
+        return detail::current_device_cc() >= 120;
     }
     return detail::current_device_cc() >= 120;  // Default ON on Blackwell sm_120a!
 #endif

@@ -1226,6 +1226,14 @@ void run_generation(socket_t fd,
             res.stop_reason = StopReasonKind::Cancelled;
             std::fprintf(stderr, "[extensa-srv] req=%s prompt=%u/%uc cancelled during prefill (%.2fs)\n",
                          params.req_id.c_str(), res.prompt_tokens, res.cached_tokens, res.prefill_sec);
+        } else if (!params.images.empty() && res.prompt_tokens >= engine.max_ctx()) {
+            // Engine rejected multimodal expansion before mutating KV state; return 400 (or stream error) cleanly.
+            if (res.err.empty()) res.err = "prompt exceeds context length after image expansion";
+            if (cb.on_stream_open) {
+                res.stop_reason = StopReasonKind::Error;
+            } else {
+                res.prompt_invalid = true;
+            }
         } else {
             res.prefill_failed = true;
             res.stop_reason = StopReasonKind::Error;

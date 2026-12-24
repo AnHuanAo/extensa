@@ -2167,8 +2167,8 @@ void test_int4_kv_and_fp8_qsa_parity() {
         const auto p_i8 = compute_memory_plan(cfg, fake_24g, 32768u, /*fp8_dense=*/true, /*q4_kv=*/false);
         const auto p_i4 = compute_memory_plan(cfg, fake_24g, 32768u, /*fp8_dense=*/true, /*q4_kv=*/true);
         EXTENSA_ASSERT(!p_i8.q4_kv && p_i4.q4_kv);
-        EXTENSA_ASSERT(p_i8.expert_cache_slots == S::kTotalExperts + 32u * 7u);
-        EXTENSA_ASSERT(p_i4.expert_cache_slots == S::kTotalExperts + 32u * 4u);
+        EXTENSA_ASSERT(p_i8.expert_cache_slots == S::kTotalExperts + 32u * 7u + 1024u);
+        EXTENSA_ASSERT(p_i4.expert_cache_slots == S::kTotalExperts + 32u * 4u + 1024u);
         std::printf("[PASS] int4_kv_memory_plan (INT8=%u slots/1K -> INT4=%u slots/1K, idx_fp8=%.2f MiB/1K)\n",
                     KV::kSlotsPerPage, KV::kQ4SlotsPerPage,
                     static_cast<double>(KV::kIdxFp8PageBytes) / (1024.0 * 1024.0));

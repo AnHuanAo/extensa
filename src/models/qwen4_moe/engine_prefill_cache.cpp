@@ -470,12 +470,17 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
     if (!cuda_stream_sync(stream_, err)) return false;
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
 
-    if (cache_base != nullptr && host_base != nullptr && n_borrow + 64u <= n_slots) {
+    const bool can_borrow_with_host = (host_base != nullptr && n_borrow + 64u <= n_slots);
+    const bool can_borrow_surplus =
+        (host_base == nullptr && n_slots >= Qwen4A3BShape::kTotalExperts &&
+         n_borrow <= n_slots - Qwen4A3BShape::kTotalExperts);
+    if (cache_base != nullptr && (can_borrow_with_host || can_borrow_surplus)) {
         const uint32_t active_slots = n_slots - n_borrow;
         uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * slot_bytes;
         const uint64_t borrow_bytes = static_cast<uint64_t>(n_borrow) * slot_bytes;
 
         const bool ok = run_chunks(borrow_base, borrow_bytes);
+        if (host_base == nullptr) return ok;
 
         // Always restore borrowed tail expert slots so text-only/decode VRAM expert cache is 100% preserved!
         std::string rerr;

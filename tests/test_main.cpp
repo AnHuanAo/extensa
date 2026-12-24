@@ -878,9 +878,11 @@ static void test_agent_setup() {
             EXTENSA_ASSERT(!run_agent_setup(od).ok);
             od.force = true;
             EXTENSA_ASSERT(!run_agent_setup(od).ok);
-            std::ifstream din(dup);
-            std::string dafter((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
-            EXTENSA_ASSERT(dafter == unmanaged);
+            {
+                std::ifstream din(dup);
+                std::string dafter((std::istreambuf_iterator<char>(din)), std::istreambuf_iterator<char>());
+                EXTENSA_ASSERT(dafter == unmanaged);
+            }
             // Using a different --provider succeeds cleanly.
             od.provider_id = "extensa2";
             od.force = false;
