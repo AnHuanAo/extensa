@@ -1045,10 +1045,15 @@ inline void test_w5_spec_fold_qsa_parity() {
         EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_kln, h_kln.data(), h_kln.size() * 4u, err), err.c_str());
 
         // Tree with a non-contiguous winning path so compact + replay both fire.
-        // parents: [0,0,1,2] -> node1 parent0 (root fork), node2 parent1, node3 parent2.
-        const uint8_t parents[4] = {0, 0, 1, 2};
-        const TreeSpecDesc tree = TreeSpecDesc::from_parents(4, parents, 0u);
-        const uint32_t win_leaf = 3u;
+        // parents: [0,0,1,1,3] -> node1 <- root, node2 <- 1, node3 <- 1 (depth-2 fork, slot 1
+        // load mask), node4 <- 3. Winning leaf 4 has root path [0,1,3,4] (skips node 2), so
+        // has_branch() is TRUE and pack_path_to(win_leaf) is non-zero: this is the only shape
+        // that makes the engine's tree commit path (engine_decode_spec.cpp has_branch() branch)
+        // fire. A chain like [0,0,1,2] is NOT a branch tree (parent[t]==t-1 for all t ->
+        // is_linear() -> has_branch() false) and the engine would take the linear/Branch-B path.
+        const uint8_t parents[5] = {0, 0, 1, 1, 3};
+        const TreeSpecDesc tree = TreeSpecDesc::from_parents(5, parents, 0u);
+        const uint32_t win_leaf = 4u;
         const uint64_t path_always = tree.pack_path_to_always(win_leaf);
 
         auto* d_res = static_cast<VerifyAcceptResult*>(arena.alloc(sizeof(VerifyAcceptResult), 256));
@@ -1093,10 +1098,22 @@ inline void test_w5_spec_fold_qsa_parity() {
         kv_ref.pages = reinterpret_cast<uint8_t* const*>(d_kv_ptrs2);
         kv_ref.idx_pages = reinterpret_cast<uint8_t* const*>(d_idx_ptrs2);
 
-        // Unfused reference: compact (tree path) + append replay (tree=empty, path_always).
-        EXTENSA_ASSERT_MSG(qsa_compact_branch_b_kv(nullptr, nullptr, nullptr, nullptr, base_pos, 0u, n_move,
-                                                   h_kv, head_dim, nullptr, err, kv_ref, r.win_path_packed),
-                           err.c_str());
+        // Setup guard: the tree must be a real branch tree with a non-linear winning path, or
+        // this block silently stops mirroring the engine's tree commit path.
+        EXTENSA_ASSERT_MSG(tree.has_branch() && r.win_path_packed != 0ull && path_always != 0ull,
+                           "qsa_compact_append tree setup: need has_branch() + non-zero packed paths");
+
+        // Unfused reference mirroring engine_decode_spec.cpp's tree commit path EXACTLY:
+        // compact ONLY when win_path_packed != 0 (engine_decode_spec.cpp: if (win_path_packed != 0ull)
+        // qsa_compact_branch_b_kv(..., base_pos, 0u, n_move, ..., kv, win_path_packed)), then append
+        // replay from saved row 0 with tree=empty + path_always (qsa_indexer_append_k_window with
+        // TreeSpecDesc{}, path_always). NOTE: a linear tree (has_branch()==false) must NOT use this
+        // shape: the engine replays Branch B from saved row V_A with no path instead.
+        if (r.win_path_packed != 0ull) {
+            EXTENSA_ASSERT_MSG(qsa_compact_branch_b_kv(nullptr, nullptr, nullptr, nullptr, base_pos, 0u, n_move,
+                                                       h_kv, head_dim, nullptr, err, kv_ref, r.win_path_packed),
+                               err.c_str());
+        }
         EXTENSA_ASSERT_MSG(qsa_indexer_append_k_window(
                                d_saved, idx_dim, 0u, d_kln, d_tail_ref, nullptr, base_pos + 1, n_move,
                                idx_dim, n_rot, eps, rope_theta, nullptr, 0, 0, nullptr, err, kv_ref, 0u,
