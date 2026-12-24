@@ -42,6 +42,7 @@ Conventions:
 | `EXTENSA_PREFILL_FP8_TC` | on for `sm_89`+ | `=0` disables FP8 tensor-core prefill GEMMs. Cannot enable them below `sm_89`. | `src/ops/gemm.cu` |
 | `EXTENSA_PREFILL_FP8_FAST_ACCUM` | on | Boolean. Uses cuBLASLt FP8 fast accumulation in prefill. | `src/ops/gemm.cu` |
 | `EXTENSA_PREFILL_FP4_TC` | on for `sm_100`+ | `=0` disables FP4 tensor-core grouped MoE prefill kernels. Needs a CUDA toolkit with FP4 support. | `src/ops/gemv_moe_nvfp4_prefill.cu` |
+| `EXTENSA_DETERMINISTIC_PREFILL` | off (`dump-logits`: on) | Boolean, read at engine init. On all-VRAM GPUs, batched prefill sums routed-expert outputs exactly in fixed point, so repeat runs give identical bits instead of float-atomic order noise. Costs 16 KiB/token of prefill scratch and about 13% prefill speed on the RTX 5090. `dump-logits` enables it unless set to `0`. | `src/models/qwen4_moe/engine_init.cpp`, `src/main.cpp` |
 | `EXTENSA_PREFILL_MOE_OPT` | on for Blackwell | Boolean. Blackwell grouped NVFP4 MoE prefill path; setting it on also enables it on `sm_100`. | `src/ops/gemm_blackwell.cu` |
 | `EXTENSA_GDN_WY_V4` | on for Blackwell | Boolean. Gated DeltaNet chunkwise WY prefill v4 kernel; off falls back to v3. | `include/extensa/models/qwen4_moe/gdn_prefill_v4.cuh` |
 | `EXTENSA_QSA_QMMA_SF` | on for Blackwell | Boolean. `QMMA.SF` scaled tensor-core path for QSA attention. | `src/models/qwen4_moe/ops_qsa_common.cuh` |

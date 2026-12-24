@@ -427,7 +427,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         }
 
         VramArena arena;
-        EXTENSA_ASSERT(arena.init(136ull << 20, err));  // < 150 MiB VRAM!
+        EXTENSA_ASSERT(arena.init(176ull << 20, err));  // < 180 MiB VRAM (32 MiB fixed-point accumulator)
         uint64_t off = 0;
         auto alloc = [&](uint64_t bytes) -> uint8_t* {
             off = align_up(off, 256ull);
@@ -450,6 +450,7 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         auto* d_out_opt = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(kBatch) * kH * sizeof(float)));
         uint8_t* d_x_sc = alloc(nvfp4_opt_act_scratch_bytes(kBatch, kH));
         uint8_t* d_i_sc = alloc(nvfp4_opt_inter_scratch_bytes(total_pairs, kI));
+        auto* d_acc = reinterpret_cast<float*>(alloc(static_cast<uint64_t>(kBatch) * kH * 2u * sizeof(float)));
 
         std::vector<uint8_t> h_blob(static_cast<size_t>(kU) * L.slot_bytes);
         std::vector<const uint8_t*> h_ptrs(kU);
@@ -506,6 +507,66 @@ inline void test_w2_moe_and_dense_prefill_bench() {
         const auto [cos_bo, rel_bo] = calc_err(hb, ho);
         std::printf("[w2-test] moe-1term-opt vs fp4_tc: cos=%.6f rel=%.3e\n", cos_bo, rel_bo);
         EXTENSA_ASSERT(cos_bo > 0.985);
+
+        // Regression: with float atomics, repeat prefills disagreed (KLD 0.07 over the stride-64 gate). The fixed-point
+        // accumulator must give identical bits on every batched-prefill path, and the float sum up to rounding. The
+        // split run feeds two waves (the heavy 16 experts, then the rest, which selects N64) into one accumulator.
+        {
+            constexpr uint32_t kSplitU = 16u;
+            const uint32_t p_split = h_uoff[kSplitU];
+            std::vector<uint32_t> h_uoff2(h_uoff.begin() + kSplitU, h_uoff.end());
+            for (auto& o : h_uoff2) o -= p_split;
+            auto* d_uoff2 = reinterpret_cast<uint32_t*>(alloc(h_uoff2.size() * sizeof(uint32_t)));
+            EXTENSA_ASSERT(cuda_copy_h2d_async(d_uoff2, h_uoff2.data(), h_uoff2.size() * sizeof(uint32_t), stream, err));
+            const char* names[3] = {"f16_n32", "fp4_tc", "opt_1term"};
+            for (int path = 0; path < 3; ++path) {
+                for (int split = 0; split < 2; ++split) {
+                    auto wave = [&](float* acc, bool second) {
+                        const uint32_t u0 = second ? kSplitU : 0u;
+                        const uint32_t nu = split ? (second ? kU - kSplitU : kSplitU) : kU;
+                        const uint32_t p0 = second ? p_split : 0u;
+                        const uint32_t np = split ? (second ? total_pairs - p_split : p_split) : total_pairs;
+                        const uint32_t* uoff = second ? d_uoff2 : d_uoff;
+                        if (path == 2) {
+                            EXTENSA_ASSERT(nvfp4_experts_batch_grouped_opt(
+                                d_slot_ptrs + u0, uoff, d_ucnt + u0, nu, d_ptok + p0, d_pw + p0, d_x, d_out_opt,
+                                kBatch, kH, kI, L.gate_data_off, L.gate_scale_off, L.up_data_off, L.up_scale_off,
+                                L.down_data_off, L.down_scale_off, L.meta_off,
+                                stream, err, !second, 0.0f, 0.0f, d_x_sc, second, d_i_sc, np, acc));
+                        } else {
+                            EXTENSA_ASSERT(nvfp4_experts_batch_grouped(
+                                d_slot_ptrs + u0, uoff, d_ucnt + u0, nu, d_ptok + p0, d_pw + p0, d_x, d_inter_f16,
+                                d_out_opt, kBatch, kH, kI, L.gate_data_off, L.gate_scale_off, L.up_data_off,
+                                L.up_scale_off, L.down_data_off, L.down_scale_off, L.meta_off,
+                                stream, err, !second, d_x_f16, second, nullptr, 0.0f, 0.0f,
+                                path == 1 ? d_x_sc : nullptr, second, path == 1 ? d_i_sc : nullptr, np,
+                                /*wave_has_small_cnt=*/true, /*force_fp4_tc=*/path == 1, acc));
+                        }
+                    };
+                    auto run = [&](bool fixed) {
+                        float* acc = fixed ? d_acc : nullptr;
+                        if (fixed) {
+                            EXTENSA_ASSERT(cuda_memset_zero_async(
+                                d_acc, static_cast<uint64_t>(kBatch) * kH * 2u * sizeof(float), stream, err));
+                        }
+                        wave(acc, false);
+                        if (split) wave(acc, true);
+                        if (fixed) EXTENSA_ASSERT(moe_fixed_acc_add_f32(d_acc, d_out_opt, h_x.size(), stream, err));
+                        std::vector<float> h(h_x.size());
+                        EXTENSA_ASSERT(cuda_copy_d2h_async(h.data(), d_out_opt, h.size() * sizeof(float), stream, err));
+                        EXTENSA_ASSERT(cuda_stream_sync(stream, err));
+                        return h;
+                    };
+                    const auto a = run(true), b = run(true), f = run(false);
+                    const bool same = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+                    const auto [cos_af, rel_af] = calc_err(f, a);
+                    std::printf("[w2-test] moe fixed-point accumulation %s%s: repeat bits %s, vs float atomics rel=%.3e\n",
+                                names[path], split ? " (2 waves)" : "", same ? "identical" : "DIFFER", rel_af);
+                    EXTENSA_ASSERT(same);
+                    EXTENSA_ASSERT(cos_af > 0.9999999 && rel_af < 1e-5);
+                }
+            }
+        }
 
         // Micro-benchmark: steady-state wave (x_ready=true, matching 6 of 7 waves/layer!)
         auto time_wave = [&](auto&& fn) -> double {

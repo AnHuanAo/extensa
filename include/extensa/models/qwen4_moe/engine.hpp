@@ -286,7 +286,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
                                                     bool pf_f32 = false,
                                                     uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes,
-                                                    bool host_released = false);
+                                                    bool host_released = false,
+                                                    bool deterministic_prefill = false);
 
 // Slot count to hand compute_prefill_megabatch_plan(): once the host expert arena is released (24 GB+ all-VRAM)
 // only slots above the 10,240 resident experts are borrowable, so the planner sees exactly that budget (+64).
@@ -626,6 +627,9 @@ public:
     void set_profile(bool enabled) { profile_ = enabled; }
     void set_deterministic_promotions(bool enabled) { deterministic_promotions_ = enabled; }
     bool deterministic_promotions() const { return deterministic_promotions_; }
+    // All-VRAM batched prefill sums routed experts exactly, so repeat runs give identical bits (costs prefill speed).
+    void set_deterministic_prefill(bool enabled) { deterministic_prefill_ = enabled; }
+    bool deterministic_prefill() const { return deterministic_prefill_; }
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
     void set_spec_relaxed(float tau, float min_entropy = 1.2f) {
@@ -854,6 +858,7 @@ private:
     bool commit_pending_{false};
     bool profile_{false};
     bool deterministic_promotions_{false};
+    bool deterministic_prefill_{false};  // EXTENSA_DETERMINISTIC_PREFILL at init; dump-logits turns it on
     uint32_t spec_window_{8};
     SpecRelaxedConfig spec_relaxed_{};
     bool spec_relaxed_override_{false};
@@ -1410,7 +1415,7 @@ inline uint64_t nvfp4_opt_inter_scratch_bytes(uint32_t max_pairs,
 // Compute-bound 1-term Blackwell sm_120a mxf4nvf4 grouped MoE prefill kernel:
 // Exact GPU tile table (0 empty CTAs, handles ALL cnt >= 1 uniformly with 0 F16 fallback),
 // ldmatrix.x4/x2, L2 Evict::first weights, redux.sync.max.abs.f32 quantization, opaque() pin,
-// and coalesced float2 relaxed atomicAdd epilogue.
+// and coalesced float2 relaxed atomicAdd epilogue. fixed_acc_dev has the nvfp4_experts_batch_grouped contract.
 bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      const uint32_t* unique_off_dev,
                                      const uint32_t* unique_cnt_dev,
@@ -1437,7 +1442,8 @@ bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      uint8_t* x_opt_scratch_dev,
                                      bool x_opt_ready,
                                      uint8_t* inter_opt_scratch_dev,
-                                     uint32_t wave_total_pairs);
+                                     uint32_t wave_total_pairs,
+                                     float* fixed_acc_dev = nullptr);
 
 // Full-rate QMMA.SF (2.0x FP8-TC) dense prefill GEMM (M >= 64, long-K, zero-softmax, fused outer-vec scales):
 // Y[batch, rows] = alpha * (X_fp8[batch, cols] @ W_fp8[rows, cols]^T) * w_row_scales[rows] * x_tok_scales[batch].

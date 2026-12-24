@@ -479,6 +479,10 @@ inline uint64_t nvfp4_act_scratch_bytes(uint32_t n_rows, uint32_t cols) {
 // If x_f16_ready is true, skips converting x_dev -> x_f16_dev (reusing shared_expert_fused's x_f16!).
 // When x_fp4_scratch_dev & inter_fp4_scratch_dev are supplied on Blackwell sm_120a with batch >= 1024
 // (or force_fp4_tc = true), high-multiplicity experts (cnt >= 32) run on native mma.m16n8k64 NVFP4 Tensor Cores!
+// With fixed_acc_dev ([batch * hidden * 2] floats, zeroed by the caller) the batched FP16/FP4 tensor-core kernels
+// accumulate there exactly and in any CTA order, so repeat runs match bit for bit; moe_fixed_acc_add_f32 adds it
+// to out_dev after the last wave. Other paths (batch < 64, sm_61, fallbacks) and nonfinite or >= 2^15
+// contributions still use float atomics on out_dev, which keeps zero_out semantics unchanged.
 bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  const uint32_t* unique_off_dev,
                                  const uint32_t* unique_cnt_dev,
@@ -511,7 +515,11 @@ bool nvfp4_experts_batch_grouped(const uint8_t* const* unique_slots_dev,
                                  uint8_t* inter_fp4_scratch_dev = nullptr,
                                  uint32_t wave_total_pairs = 0u,
                                  bool wave_has_small_cnt = true,
-                                 bool force_fp4_tc = false);
+                                 bool force_fp4_tc = false,
+                                 float* fixed_acc_dev = nullptr);
+
+// out[i] += the exact fixed-point sum held in acc[2i], acc[2i + 1], for n (even) routed-MoE outputs.
+bool moe_fixed_acc_add_f32(const float* acc_dev, float* out_dev, size_t n, void* stream, std::string& err);
 
 // sm_61 Pascal dp4a grouped NVFP4 routed experts: same contract as nvfp4_experts_batch_grouped
 // using int8-unpacked E2M1 __dp4a kernels (separate entry so the FP16/FP4 TC path stays untouched).

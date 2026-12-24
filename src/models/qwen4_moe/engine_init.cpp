@@ -577,6 +577,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!spec_relaxed_override_) spec_relaxed_ = spec_relaxed_from_env();
     // Even an empty override disables automatic vocabulary expansion.
     draft_vocab_explicit_ = std::getenv("EXTENSA_DRAFT_VOCAB") != nullptr;
+    if (const char* e = std::getenv("EXTENSA_DETERMINISTIC_PREFILL"); e && e[0] != '\0') {
+        deterministic_prefill_ = std::atoi(e) != 0;
+    }
 
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;

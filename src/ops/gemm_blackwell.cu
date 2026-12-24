@@ -96,10 +96,6 @@ __device__ __forceinline__ uint8_t moe2_cvt_e2m1_pair(float lo, float hi) {
     return static_cast<uint8_t>(packed & 0xffu);
 }
 
-__device__ __forceinline__ void moe2_atomic_add_f32x2(float* addr, float x, float y) {
-    asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};" : : "l"(addr), "f"(x), "f"(y) : "memory");
-}
-
 __device__ __forceinline__ float moe2_swiglu_softcap(float gv, float uv, float gate_softcap, float up_softcap) {
     const float sig = 1.0f / (1.0f + expf(-gv));
     const float g_eff = (gate_softcap > 0.0f) ? (tanhf(gv / gate_softcap) * gate_softcap) : gv;
@@ -716,6 +712,7 @@ wgemm_nvfp4_1term_down_accum_kernel(const uint8_t* const* __restrict__ unique_sl
                                     const uint8_t* __restrict__ inter_s,
                                     const float* __restrict__ inter_s2_blk,
                                     float* __restrict__ out,
+                                    float* __restrict__ fixed_acc,
                                     uint32_t hidden_size,
                                     uint32_t inter_size,
                                     uint64_t down_data_off,
@@ -911,14 +908,14 @@ wgemm_nvfp4_1term_down_accum_kernel(const uint8_t* const* __restrict__ unique_sl
         for (int lt = t_lane; lt < h_n; lt += 4) {
             const uint32_t tok = s_tok[h_off + lt];
             const float2 v = *reinterpret_cast<const float2*>(&smem.epi.out_tile[lt][r2_off]);
-            moe2_atomic_add_f32x2(&out[static_cast<size_t>(tok) * hidden_size + n0 + r2_off], v.x, v.y);
+            detail::moe_out_add2(out, fixed_acc, static_cast<size_t>(tok) * hidden_size + n0 + r2_off, v.x, v.y);
         }
         if (half_idx == 0 && n > 64) __syncthreads();
     }
 #else
     (void) unique_slots; (void) pair_tok; (void) pair_w; (void) tiles; (void) tiles_n;
     (void) inter_c; (void) inter_s; (void) inter_s2_blk;
-    (void) out; (void) hidden_size; (void) inter_size;
+    (void) out; (void) fixed_acc; (void) hidden_size; (void) inter_size;
     (void) down_data_off; (void) down_scale_off; (void) meta_off;
     __trap();
 #endif
@@ -1170,7 +1167,8 @@ bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      uint8_t* x_opt_scratch_dev,
                                      bool x_opt_ready,
                                      uint8_t* inter_opt_scratch_dev,
-                                     uint32_t wave_total_pairs) {
+                                     uint32_t wave_total_pairs,
+                                     float* fixed_acc_dev) {
     auto cs = static_cast<cudaStream_t>(stream);
     if (zero_out) {
         const cudaError_t ze = cudaMemsetAsync(out_dev, 0, static_cast<size_t>(batch) * hidden_size * sizeof(float), cs);
@@ -1268,12 +1266,12 @@ bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
     if (use_sc6) {
         wgemm_nvfp4_1term_down_accum_kernel<true><<<grid_dn, 256u, 0, cs>>>(
             unique_slots_dev, pair_tok_dev, pair_w_dev, tiles_dev, tiles_n_dev,
-            inter_c, inter_s, inter_s2_blk, out_dev, hidden_size, inter_size,
+            inter_c, inter_s, inter_s2_blk, out_dev, fixed_acc_dev, hidden_size, inter_size,
             down_data_off, down_scale_off, meta_off);
     } else {
         wgemm_nvfp4_1term_down_accum_kernel<false><<<grid_dn, 256u, 0, cs>>>(
             unique_slots_dev, pair_tok_dev, pair_w_dev, tiles_dev, tiles_n_dev,
-            inter_c, inter_s, inter_s2_blk, out_dev, hidden_size, inter_size,
+            inter_c, inter_s, inter_s2_blk, out_dev, fixed_acc_dev, hidden_size, inter_size,
             down_data_off, down_scale_off, meta_off);
     }
     ce = cudaGetLastError();

@@ -990,6 +990,10 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
         return 1;
     }
     eng.set_deterministic_promotions(true);
+    // Repeatable fidelity gates: exact routed-MoE sums unless EXTENSA_DETERMINISTIC_PREFILL=0.
+    if (const char* e = std::getenv("EXTENSA_DETERMINISTIC_PREFILL"); !e || e[0] == '\0' || std::atoi(e) != 0) {
+        eng.set_deterministic_prefill(true);
+    }
     std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
     if (!ofs) {
         std::fprintf(stderr, "cannot open --out %s\n", out_path.c_str());
