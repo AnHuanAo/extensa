@@ -15,7 +15,7 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
+// Cached draft-shaping knobs (env-backed) and the causal-trim default tau.
 float draft_shaping_scale();     // EXTENSA_DRAFT_TEMP_SCALE, clamped [0.2, 1.5], default 0.6f
 float draft_shaping_top_p();     // EXTENSA_DRAFT_TOP_P, clamped (0, 1], default 0.9f
 // Wave 5A: engine-side shaping resolution gated on all_vram. The env overrides above apply ONLY

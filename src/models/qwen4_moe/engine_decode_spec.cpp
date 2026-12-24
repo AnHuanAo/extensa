@@ -163,9 +163,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (!ngram_hit && !constrained_active && !has_rep_pen && max_V >= 4u && history_tokens_.size() >= 12u) {
         const size_t n = history_tokens_.size();
         const bool is_stoch_req = (params.temperature > 0.0f);
-        const bool sam_skip_on = SamSkipController::env_enabled();
-        const uint32_t sam_min_match = SamSkipController::env_min_match();
-        const bool sam_min_explicit = SamSkipController::env_min_match_explicit();
         auto& sam_ctrl = drafter_->sam_skip(is_stoch_req);
         if (sam_ctrl.prompt_len == 0u) sam_ctrl.prompt_len = n;
         int32_t match_pos = -1;
@@ -178,13 +175,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             // escalating to V<=16 on proven full-window copy streaks) and backs off immediately to
             // hybrid DFlash2+SAM Branch B if recent SAM-skip acceptance drops below 50%.
             const bool from_prompt = (i < sam_ctrl.prompt_len);
-            if (sam_skip_on && sam_ctrl.should_skip(match_len, sam_min_match, is_stoch_req, n, sam_min_explicit, from_prompt)) {
+            if (sam_skip_on_ && sam_ctrl.should_skip(match_len, sam_min_match_, is_stoch_req, n, sam_min_explicit_, from_prompt)) {
                 const uint32_t min_take = 3u;
                 const uint32_t base_cap = is_stoch_req
                     ? std::min<uint32_t>(max_V, kMaxLogitsRows)
                     : max_V;
                 const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                    match_len, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
+                    match_len, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
                 const uint32_t sam_cap = std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx});
                 if (sam_cap >= min_take + 1u && i + min_take < n) {
                     const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(sam_cap - 1u, n - 1u - i));
@@ -242,12 +239,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                             (sh_prop.match_bytes >= 32u && sh_prop.count >= 4u &&
                               static_cast<float>(sh_prop.count) * 0.70f >
                                   std::max(2.0f, drafter_->cost_model(true).expected_accepted_ema()));
-                        if (sam_skip_on && sh_prop.count >= 3u && stoch_shadow_ok &&
-                            sam_ctrl.should_skip(equiv_match_toks, sam_min_match, is_stoch_req, n,
-                                                 sam_min_explicit, sh_prop.from_prompt)) {
+                        if (sam_skip_on_ && sh_prop.count >= 3u && stoch_shadow_ok &&
+                            sam_ctrl.should_skip(equiv_match_toks, sam_min_match_, is_stoch_req, n,
+                                                 sam_min_explicit_, sh_prop.from_prompt)) {
                             const uint32_t base_cap = is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : max_V;
                             const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                                equiv_match_toks, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow,
+                                equiv_match_toks, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow,
                                 sh_prop.from_prompt);
                             const uint32_t take = std::min<uint32_t>(
                                 sh_prop.count, std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx}) - 1u);
@@ -1855,7 +1852,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
     if (drafter_) {
         const uint32_t cur_lim = drafter_->draft_vocab_limit();
-        if (cur_lim > 0u && !std::getenv("EXTENSA_DRAFT_VOCAB")) {
+        if (cur_lim > 0u && !draft_vocab_explicit_) {
             ++draft_oov_rounds_;
             if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
                 bonus_tok >= static_cast<int32_t>(cur_lim) &&

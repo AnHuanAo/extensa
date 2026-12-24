@@ -564,6 +564,19 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // Wave 5C: read EXTENSA_UNIFIED_SPEC_GRAPH once here (same discipline); never in the loop.
     unified_spec_graph_init();
 
+    // Prime the shared draft settings before either cost model runs.
+    (void) SpecCostModel::adaptive_v_mode();
+    (void) draft_shaping_scale();
+    (void) draft_shaping_top_p();
+    (void) all_vram_trim_tau(false);
+    (void) ReAnchorState::enabled();
+    sam_skip_on_ = SamSkipController::env_enabled();
+    sam_min_match_ = SamSkipController::env_min_match();
+    sam_min_explicit_ = SamSkipController::env_min_match_explicit();
+    if (!spec_relaxed_override_) spec_relaxed_ = spec_relaxed_from_env();
+    // Even an empty override disables automatic vocabulary expansion.
+    draft_vocab_explicit_ = std::getenv("EXTENSA_DRAFT_VOCAB") != nullptr;
+
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
     if (!cuda_stream_create(commit_stream_, err)) return false;

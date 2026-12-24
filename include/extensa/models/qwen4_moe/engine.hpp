@@ -631,7 +631,7 @@ public:
         spec_relaxed_override_ = true;
     }
     SpecRelaxedConfig spec_relaxed() const {
-        return spec_relaxed_override_ ? spec_relaxed_ : spec_relaxed_from_env();
+        return spec_relaxed_;
     }
     CrossRequestSuffixCache& suffix_cache() { return suffix_cache_; }
     const CrossRequestSuffixCache& suffix_cache() const { return suffix_cache_; }
@@ -854,6 +854,10 @@ private:
     uint32_t spec_window_{8};
     SpecRelaxedConfig spec_relaxed_{};
     bool spec_relaxed_override_{false};
+    bool sam_skip_on_{true};
+    uint32_t sam_min_match_{5};
+    bool sam_min_explicit_{false};
+    bool draft_vocab_explicit_{false};
     CrossRequestSuffixCache suffix_cache_{};
     std::vector<int32_t> suffix_req_buf_;
     int32_t suffix_req_last_pos_{-1};

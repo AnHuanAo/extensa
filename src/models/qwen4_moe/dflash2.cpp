@@ -352,14 +352,17 @@ bool SpecCostModel::enabled() {
 }
 
 int SpecCostModel::adaptive_v_mode() {
-    const char* env = std::getenv("EXTENSA_ALL_VRAM_ADAPTIVE_V");
-    if (env != nullptr) {
-        // Exact string match only: atoi would silently coerce malformed ("2x", " 1") or
-        // overflowing values into a valid mode, so every other value falls back to legacy 0.
-        if (std::strcmp(env, "1") == 0) return 1;
-        if (std::strcmp(env, "2") == 0) return 2;
-    }
-    return 0;
+    static const int value = [] {
+        const char* env = std::getenv("EXTENSA_ALL_VRAM_ADAPTIVE_V");
+        if (env != nullptr) {
+            // Exact string match only: atoi would silently coerce malformed ("2x", " 1") or
+            // overflowing values into a valid mode, so every other value falls back to legacy 0.
+            if (std::strcmp(env, "1") == 0) return 1;
+            if (std::strcmp(env, "2") == 0) return 2;
+        }
+        return 0;
+    }();
+    return value;
 }
 
 void SpecCostModel::set_all_vram(bool resident) {
@@ -548,11 +551,14 @@ void SpecCostModel::observe_round(uint32_t W_verified,
 }
 
 bool ReAnchorState::enabled() {
-    const char* env = std::getenv("EXTENSA_DFLASH_REANCHOR");
-    if (env != nullptr && env[0] != '\0') {
-        return std::atoi(env) != 0;
-    }
-    return false;
+    static const bool value = [] {
+        const char* env = std::getenv("EXTENSA_DFLASH_REANCHOR");
+        if (env != nullptr && env[0] != '\0') {
+            return std::atoi(env) != 0;
+        }
+        return false;
+    }();
+    return value;
 }
 
 bool SamSkipController::env_enabled() {
