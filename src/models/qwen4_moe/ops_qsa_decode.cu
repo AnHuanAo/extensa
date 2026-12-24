@@ -274,11 +274,11 @@ __global__ void qsa_prep_qkv_rope_i8_window_kernel(const float* __restrict__ q_f
 }
 
 // Wave 5A F5: Heterogeneous fused QSA prep + MQA indexer K append in ONE PDL-v2 launch.
-// Grid: ((h_q + 2*h_kv)*batch + 1) x 256 (= 20*B+1 x 256 for Qwen4). Blocks [0, (h_q+2*h_kv)*batch) run
-// qsa_prep_qkv_rope_i8_window_body (head = bid % n_prep_heads, b = bid / n_prep_heads); the final block
-// runs the indexer append helper across its 256 threads (threads >= idx_dim are barrier-only participants).
-// Shares 100% of the device bodies with the unfused kernels, so linear/tree/base_pos_dev/INT8/INT4 modes
-// behave identically.
+// Grid: (h_q + 2*h_kv) x (batch + 1) blocks of head_dim threads (= 20 x (B+1) x 256 for Qwen4). Blocks with
+// blockIdx.y < batch run qsa_prep_qkv_rope_i8_window_body (head = blockIdx.x, token = blockIdx.y); the final
+// row (blockIdx.y == batch) runs the indexer append helper in its head-0 block (threads >= idx_dim are
+// barrier-only participants). Shares 100% of the device bodies with the unfused kernels, so
+// linear/tree/base_pos_dev/INT8/INT4 modes behave identically.
 __global__ void qsa_prep_qkv_rope_and_indexer_append_i8_window_kernel(
     const float* __restrict__ q_full_all, const float* __restrict__ k_in_all,
     const float* __restrict__ v_in_all, const float* __restrict__ q_norm,
@@ -1931,6 +1931,10 @@ qsa_dense_splitkv_2tok_i4_tc_kernel(const float* __restrict__ q_all,
     const uint32_t sp = blockIdx.y;
     const uint32_t n_splits = gridDim.y;
     const uint32_t step0 = blockIdx.z * 2u;
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor is
+    // still writing. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (step0 >= batch) return;
     const uint32_t step1 = step0 + 1u;
     const bool has_q1 = (step1 < batch);
@@ -1957,8 +1961,6 @@ qsa_dense_splitkv_2tok_i4_tc_kernel(const float* __restrict__ q_all,
                                ? n_cells
                                : ((sp < eff_splits && idx_lo < n_cells) ? min(n_cells, idx_lo + per_sp) : idx_lo);
     const int32_t n_toks = idx_hi - idx_lo;
-
-    pdl_wait();
 
     if (n_toks <= 0) {
         if constexpr (SingleSplit) {
@@ -2765,7 +2767,6 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
     const uint32_t qh = blockIdx.x;
     const uint32_t step = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    if (tid >= head_dim || n_splits == 0u || n_splits > MaxSplits) return;
 
     __shared__ float s_fac[MaxSplits];
     __shared__ float s_inv_gl;
@@ -2775,7 +2776,11 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
     const float gate_sig = sigmoidf(q_full[static_cast<size_t>(qh) * 2u * head_dim + head_dim + tid]);
 
     const float* base = split_scratch + (static_cast<size_t>(step) * h_q + qh) * n_splits * 258u;
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor is
+    // still writing split_scratch. Guards moved here; the preload above intentionally stays before the wait.
     pdl_wait();
+    if (tid >= head_dim || n_splits == 0u || n_splits > MaxSplits) return;
     // Warp 0 only (tid < 32 is strictly warp-uniform!).
     if (tid < 32u) {
         constexpr uint32_t stripes = MaxSplits / 32u;
@@ -2966,8 +2971,9 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev, const float* k_in_dev,
                       rope_delta, mrope_pos_3d_all_dev, tree, base_pos_dev);
 }
 
-// Wave 5A F5 launcher: fused QSA prep + MQA indexer K append in ONE PDL-v2 launch. Grid ((h_q+2*h_kv)*B+1)
-// x 256 (= 20*B+1 x 256 for Qwen4). Mirrors qsa_prep_qkv_rope_i8_window + qsa_indexer_append_k_window.
+// Wave 5A F5 launcher: fused QSA prep + MQA indexer K append in ONE PDL-v2 launch. Grid (h_q+2*h_kv) x
+// (B+1) blocks of head_dim threads (= 20 x (B+1) x 256 for Qwen4). Mirrors qsa_prep_qkv_rope_i8_window +
+// qsa_indexer_append_k_window.
 bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
     const float* q_full_dev, const float* k_in_dev, const float* v_in_dev,
     const float* q_norm_dev, const float* k_norm_dev, float* q_out_dev,
@@ -2982,9 +2988,9 @@ bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
     EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
     EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
     EXTENSA_ASSERT(!kv.idx_fp8 || (idx_dim == 128u && kv.pages != nullptr));
-    // The fused block is dim3(head_dim); the inlined indexer body keeps normed[128] and treats threads
-    // d >= idx_dim as barrier-only, so it is only valid when idx_dim <= 128 and the block covers it.
-    EXTENSA_ASSERT(idx_dim <= 128u && head_dim >= idx_dim);
+    // The fused block is dim3(head_dim); the shared indexer body sums exactly the four warp partials in
+    // smem[0..3] (steer/Opus round 2), so idx_dim must be exactly 128 and the block must cover it.
+    EXTENSA_ASSERT(idx_dim == 128u && head_dim >= idx_dim);
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     const uint32_t n_prep_heads = h_q + 2u * h_kv;
     // 2D grid: (n_prep_heads, batch+1). Rows [0, batch) run the prep body per head; the final row runs

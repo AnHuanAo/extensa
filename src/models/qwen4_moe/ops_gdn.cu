@@ -47,10 +47,13 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
                                             uint8_t load0_mask,
                                             uint8_t load1_mask) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor is
+    // still writing qkv_in. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (c >= channels) return;
     const float* w = conv_w + static_cast<size_t>(c) * 4u;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    pdl_wait();
     float* h = hist + static_cast<size_t>(c) * 3u;
     float h0 = h[0], h1 = h[1], h2 = h[2];
     float f0[3] = {0.0f, 0.0f, 0.0f};
@@ -3023,6 +3026,11 @@ bool gdn_conv_silu_recurrent_window_f16(uint16_t* state_f16_dev,
     if (batch == 0u || h_v == 0u) return true;
     if (key_dim != h_k * 128u || (qkv_stride % 128u) != 0u) {
         err = "gdn_conv_silu_recurrent_window_f16 requires head_dim==128 and key_dim==h_k*128, qkv_stride%128==0";
+        return false;
+    }
+    // Reject h_k == 0 / h_v % h_k != 0 before the h_v / h_k group computation below (steer/Opus round 2).
+    if (h_k == 0u || h_v % h_k != 0u) {
+        err = "gdn_conv_silu_recurrent_window_f16 requires h_k > 0 and h_v % h_k == 0";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
