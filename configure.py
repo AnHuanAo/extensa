@@ -4,9 +4,11 @@ import argparse
 import glob
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 CORE_CXX = [
     "src/core/json.cpp",
@@ -419,6 +421,18 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
 
 
 def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experimental=()):
+    launcher = cu_launcher = ""
+    if args.launcher == "ccache":
+        root = Path(__file__).resolve().parent
+        home = Path.home()
+        base = args.ccache_base_dir or (home if home in root.parents else root.parent)
+        # Escape for both Ninja variable expansion and the Linux shell.
+        quoted = shlex.quote(str(base.resolve())).replace("$", "$$")
+        launcher = f"CCACHE_BASEDIR={quoted} ccache "
+        # ccache hashes nvcc's working directory even without debug info.
+        # Keep it for -g so cached debug paths point at this checkout.
+        cu_launcher = launcher if args.debug else f"CCACHE_NOHASHDIR=1 {launcher}"
+
     sanitizers = []
     if args.asan:
         sanitizers.append("address")
@@ -466,13 +480,13 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
         "rule cxx",
         "  depfile = $out.d",
         "  deps = gcc",
-        "  command = $cxx $cxxflags -MMD -MF $out.d -c $in -o $out",
+        f"  command = {launcher}$cxx $cxxflags -MMD -MF $out.d -c $in -o $out",
         "  description = CXX $out",
         "",
         "rule cu",
         "  depfile = $out.d",
         "  deps = gcc",
-        "  command = $nvcc $nvccflags -MD -MF $out.d -c $in -o $out",
+        f"  command = {cu_launcher}$nvcc $nvccflags -MD -MF $out.d -c $in -o $out",
         "  description = NVCC $out",
         "",
         "rule link",
@@ -523,6 +537,10 @@ def main():
     ap.add_argument("--models", default="qwen4_moe", help="Comma-separated model modules (default: qwen4_moe)")
     ap.add_argument("--target-os", choices=["auto", "linux", "windows"], default="auto",
                     help="Target OS for generated Ninja rules (default: auto-detect)")
+    ap.add_argument("--launcher", choices=["none", "ccache"], default="none",
+                    help="Compiler launcher for Linux C++ and CUDA builds (default: none)")
+    ap.add_argument("--ccache-base-dir", type=Path,
+                    help="Override the shared base directory for ccache across worktrees")
     ap.add_argument("--out", default="build.ninja", help="Output Ninja file path (default: build.ninja)")
     ap.add_argument("--cuda-arch", default=None,
                     help="CUDA SM architecture: 61 (Pascal), 75 (Turing), 80 (A100), 86 (RTX 30xx), 89 (RTX 40xx), 90a (H100), 100a/103a (B200), 120a (RTX 50xx), 121a (default: auto)")
@@ -545,6 +563,11 @@ def main():
     args = ap.parse_args()
 
     target_os = ("windows" if _is_windows_host() else "linux") if args.target_os == "auto" else args.target_os
+    if args.launcher == "ccache":
+        if target_os == "windows":
+            ap.error("--launcher=ccache is unsupported on Windows (MSVC+nvcc is untested)")
+        if not shutil.which("ccache"):
+            ap.error("--launcher=ccache requires ccache on PATH")
     if args.cuda_path is None:
         args.cuda_path = detect_cuda_path(target_os=target_os)
     if args.cuda_arch is None:
@@ -579,7 +602,7 @@ def main():
 
     with open(args.out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    print(summary)
+    print(f"{summary}, launcher={args.launcher}")
 
 
 if __name__ == "__main__":
