@@ -726,19 +726,21 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // every buffer with align_up(..., 256). All switches off -> 0 B delta (byte-identical budget).
     // F3..F6 reuse existing decode scratch buffers and need no dedicated allocation (see
     // w5_fusions.hpp); the F6 screened lm_head chain fits the already-sized d_logits_ screen scratch.
-    const W5FusionSwitches& w5sw_budget = w5_fusion_switches();
+    const auto& w5sw = w5_fusion_switches();
+    const bool budget_f1 = w5sw.f1 && ops::large_blackwell_decode();
+    const bool budget_f2 = w5sw.f2 && ops::large_blackwell_decode();
     // The expert cache is sized after the runtime arena. Budget from the same
     // estimate as the flat path, then require actual capacity before allocating.
     const bool budget_w5c = unified_spec_graph_enabled() && drafter_ && will_all_vram &&
                             gdn_state_fp16_ && !w_->sc6_outlier_count && ops::large_blackwell_decode();
     const uint64_t w5_scratch_bytes =
-        (w5sw_budget.f1
+        (budget_f1
              ? (align_up(static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), 256) +
                 align_up(static_cast<uint64_t>(S::kHcCount) * sizeof(float), 256) +
                 align_up(8ull * S::kHcStreamDim * sizeof(float), 256) +
                 align_up(8ull * S::kHcCount * sizeof(float), 256))
              : 0ull) +
-        (w5sw_budget.f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull) +
+        (budget_f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull) +
         // Wave 5C: persistent VerifyAcceptParams slot + per-QSA-layer commit descriptors, allocated
         // ONLY when EXTENSA_UNIFIED_SPEC_GRAPH is on (zero VRAM delta when off).
         (budget_w5c
@@ -998,14 +1000,13 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
     // Wave 5B W5 scratch: allocated ONLY when the matching switch is on (zero VRAM delta when all off).
     {
-        const W5FusionSwitches& w5sw = w5_fusion_switches();
-        if (w5sw.f1) {
+        if (budget_f1) {
             d_w5_f1_r_ = alloc_f32(S::kHcStreamDim);
             d_w5_f1_inj_ = alloc_f32(S::kHcCount);
             d_b_w5_f1_r_ = alloc_f32(8ull * S::kHcStreamDim);
             d_b_w5_f1_inj_ = alloc_f32(8ull * S::kHcCount);
         }
-        if (w5sw.f2) {
+        if (budget_f2) {
             // Fused BF16 router retirement counter: the last CTA self-resets it to 0 (graph-replay
             // safe), so it only needs to start at 0. Zero it once at alloc.
             d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
