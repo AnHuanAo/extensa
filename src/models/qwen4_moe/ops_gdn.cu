@@ -1046,6 +1046,10 @@ void gdn_conv_silu_recurrent_window_f16_kernel(
 
     for (uint32_t t = 0u; t < batch; ++t) {
         const uint32_t bit = (t < 8u) ? (1u << t) : 0u;
+        // cv_* (conv-history fork) masks use a full 32-bit token bit: branch_split may reach 31, so a
+        // t<8-only bit would silently drop the conv-history fork load for branch_split >= 8 (steer/Opus
+        // review). Tree save/load masks are 8-bit (kMaxNodes==8) so cbit is a safe superset for them.
+        const uint32_t cbit = (t < 32u) ? (1u << t) : 0u;
         if constexpr (HasBranch) {
             // State fork load (identical to gdn_recurrent_window_f16_kernel).
             if ((tree.load_slot0_mask & bit) != 0u || (tree.load_slot0_mask == 0u && branch_split > 0u && t == branch_split)) {
@@ -1064,13 +1068,13 @@ void gdn_conv_silu_recurrent_window_f16_kernel(
                 }
             }
             // Conv-history fork load (identical to gdn_conv_silu_preprocess_window_kernel).
-            if ((cv_load0 & bit) != 0u) {
+            if ((cv_load0 & cbit) != 0u) {
                 hqa0 = fqa0; hqa1 = fqa1; hqa2 = fqa2;
                 hqb0 = fqb0; hqb1 = fqb1; hqb2 = fqb2;
                 hka0 = fka0; hka1 = fka1; hka2 = fka2;
                 hkb0 = fkb0; hkb1 = fkb1; hkb2 = fkb2;
                 if (tid < Rows) { hv0 = vfa0; hv1 = vfa1; hv2 = vfa2; }
-            } else if ((cv_load1 & bit) != 0u) {
+            } else if ((cv_load1 & cbit) != 0u) {
                 hqa0 = fqa0s; hqa1 = fqa1s; hqa2 = fqa2s;
                 hqb0 = fqb0s; hqb1 = fqb1s; hqb2 = fqb2s;
                 hka0 = fka0s; hka1 = fka1s; hka2 = fka2s;
@@ -1108,14 +1112,14 @@ void gdn_conv_silu_recurrent_window_f16_kernel(
 
         if constexpr (HasBranch) {
             // Conv-history fork save (post-t history; identical to the window fork slots).
-            if ((cv_save0 & bit) != 0u) {
+            if ((cv_save0 & cbit) != 0u) {
                 fqa0 = hqa0; fqa1 = hqa1; fqa2 = hqa2;
                 fqb0 = hqb0; fqb1 = hqb1; fqb2 = hqb2;
                 fka0 = hka0; fka1 = hka1; fka2 = hka2;
                 fkb0 = hkb0; fkb1 = hkb1; fkb2 = hkb2;
                 if (tid < Rows) { vfa0 = hv0; vfa1 = hv1; vfa2 = hv2; }
             }
-            if ((cv_save1 & bit) != 0u) {
+            if ((cv_save1 & cbit) != 0u) {
                 fqa0s = hqa0; fqa1s = hqa1; fqa2s = hqa2;
                 fqb0s = hqb0; fqb1s = hqb1; fqb2s = hqb2;
                 fka0s = hka0; fka1s = hka1; fka2s = hka2;
@@ -1241,23 +1245,66 @@ void gdn_conv_silu_recurrent_window_f16_kernel(
             const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
             reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
         }
-        // Updated conv history: Q/K written by exactly one CTA per Q/K head ((head&1)==0 && vtile==0 for
-        // ratio_v_per_k==2); each CTA writes its own disjoint 16 V channels. Zero races, zero atomics.
-        if ((head & 1u) == 0u && vtile == 0u) {
-            float* hq = conv_hist + static_cast<size_t>(c_qa) * 3u;
-            hq[0] = hqa0; hq[1] = hqa1; hq[2] = hqa2;
-            float* hq2p = conv_hist + static_cast<size_t>(c_qb) * 3u;
-            hq2p[0] = hqb0; hq2p[1] = hqb1; hq2p[2] = hqb2;
-            float* hk = conv_hist + static_cast<size_t>(c_ka) * 3u;
-            hk[0] = hka0; hk[1] = hka1; hk[2] = hka2;
-            float* hk2p = conv_hist + static_cast<size_t>(c_kb) * 3u;
-            hk2p[0] = hkb0; hk2p[1] = hkb1; hk2p[2] = hkb2;
-        }
+        // Updated conv history: each CTA writes its own disjoint 16 V channels (zero races, zero atomics).
+        // Q/K taps are deliberately NOT written here (steer 86e01dd review #1): a single-writer in-kernel
+        // Q/K update raced late-scheduled CTAs that had not yet preloaded the same Q/K head taps. The
+        // launcher commits the final Q/K taps with gdn_conv_hist_qk_update_kernel on the same stream
+        // immediately after this kernel (stream-ordered, zero races, zero allocations, graph-safe).
         if (tid < Rows) {
             float* hv = conv_hist + static_cast<size_t>(c_va) * 3u;
             hv[0] = hv0; hv[1] = hv1; hv[2] = hv2;
         }
     }
+}
+
+// Wave 5A steer fix (Astra review 86e01dd #1): deferred Q/K conv-history commit for
+// gdn_conv_silu_recurrent_window_f16_kernel. That kernel only READS the conv_hist Q/K taps (per-CTA
+// preload before pdl_wait); the old in-kernel single-writer Q/K write raced late-scheduled CTAs that
+// had not yet preloaded the same Q/K head taps. This follow-up kernel replays the identical per-channel
+// history dynamics of the fused loop (fork load -> shift by the raw conv_in tap -> fork save, same mask
+// derivation and full 32-bit token bit as the fused kernel's cbit) and commits the final Q/K taps in
+// place. conv_hist Q/K layout is
+// contiguous (Q taps [0, key_dim), K taps [key_dim, 2*key_dim), 3 floats/channel) with the SAME channel
+// indexing as conv_in rows [0, 2*key_dim), so one thread per channel suffices. Stream-ordered after the
+// fused kernel (pdl_wait-guarded under PDL): zero races, zero atomics, zero allocations, graph-safe.
+// V taps stay in the fused kernel (disjoint per CTA).
+__global__ void gdn_conv_hist_qk_update_kernel(float* __restrict__ conv_hist,
+                                               const float* __restrict__ conv_in,
+                                               uint32_t batch,
+                                               uint32_t qkv_stride,
+                                               uint32_t n_qk_channels,
+                                               uint32_t branch_split,
+                                               TreeSpecDesc tree) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    pdl_wait();
+    if (c >= n_qk_channels) return;
+    float* h = conv_hist + static_cast<size_t>(c) * 3u;
+    float h0 = h[0], h1 = h[1], h2 = h[2];
+    float f00 = 0.0f, f01 = 0.0f, f02 = 0.0f;
+    float f10 = 0.0f, f11 = 0.0f, f12 = 0.0f;
+    // Identical mask derivation to gdn_conv_silu_recurrent_window_f16_kernel.
+    const uint32_t save0_mask = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot0_mask)
+                                                  : ((branch_split > 0u) ? 1u : 0u);
+    const uint32_t save1_mask = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot1_mask) : 0u;
+    const uint32_t load0_mask = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot0_mask)
+                                                  : ((branch_split > 0u && branch_split < 32u) ? (1u << branch_split) : 0u);
+    const uint32_t load1_mask = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot1_mask) : 0u;
+    for (uint32_t t = 0u; t < batch; ++t) {
+        // Full 32-bit token bit: cv_* fork masks must fire for branch_split >= 8 (matches the fused
+        // kernel's cbit and the unfused preprocess kernel's 1u<<t).
+        const uint32_t bit = (t < 32u) ? (1u << t) : 0u;
+        if ((load0_mask & bit) != 0u) {
+            h0 = f00; h1 = f01; h2 = f02;
+        } else if ((load1_mask & bit) != 0u) {
+            h0 = f10; h1 = f11; h2 = f12;
+        }
+        const float v = conv_in[static_cast<size_t>(t) * qkv_stride + c];
+        h0 = h1; h1 = h2; h2 = v;
+        if ((save0_mask & bit) != 0u) { f00 = h0; f01 = h1; f02 = h2; }
+        if ((save1_mask & bit) != 0u) { f10 = h0; f11 = h1; f12 = h2; }
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2;
+    pdl_trigger();
 }
 
 __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
@@ -2999,6 +3046,17 @@ bool gdn_conv_silu_recurrent_window_f16(uint16_t* state_f16_dev,
                     gate_out_dev, beta_out_dev, raw_dst,
                     batch, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_split, tree)) {
         return false;
+    }
+    if (write_state) {
+        // Deferred Q/K conv-history commit (steer 86e01dd review #1): the fused kernel above only READS
+        // the Q/K taps; committing them here (same stream, right after) removes the single-writer race
+        // against late-scheduled CTAs. Stream-ordered + pdl_wait-guarded: zero races, zero allocations.
+        const uint32_t n_qk = 2u * key_dim;
+        if (!pdl_launch("gdn_conv_hist_qk_update", err, gdn_conv_hist_qk_update_kernel,
+                        dim3((n_qk + 127u) / 128u), dim3(128u), 0, cs,
+                        conv_hist_dev, conv_in_dev, batch, qkv_stride, n_qk, branch_split, tree)) {
+            return false;
+        }
     }
     if (apply_norm_gate) {
         return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,

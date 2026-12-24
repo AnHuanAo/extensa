@@ -294,18 +294,20 @@ __global__ void qsa_prep_qkv_rope_and_indexer_append_i8_window_kernel(
     uint32_t idx_dim, uint8_t* __restrict__ snap_base, uint64_t snap_stride_bytes,
     uint64_t idx_tail_small_off_bytes, float* __restrict__ save_k_raw, uint64_t path_packed) {
     if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
-    const uint32_t bid = blockIdx.x;
+    // 2D grid (n_prep_heads, batch+1): blockIdx.x = prep head, blockIdx.y = token row; the final row
+    // (blockIdx.y == batch) runs the MQA indexer append in its head-0 block only. This replaces the old
+    // 1D head=bid%n / b=bid/n split (head varies fastest) with a division-free mapping. Every block runs
+    // pdl_wait/pdl_trigger (no early return), preserving the PDL transitive dependency on all paths.
+    const uint32_t head = blockIdx.x;
+    const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    const uint32_t n_prep_heads = h_q + 2u * h_kv;  // 20 for Qwen4
     pdl_wait();
-    if (bid < n_prep_heads * batch) {
-        const uint32_t head = bid % n_prep_heads;
-        const uint32_t b = bid / n_prep_heads;
+    if (b < batch) {
         qsa_prep_qkv_rope_i8_window_body(head, b, tid, q_full_all, k_in_all, v_in_all, q_norm, k_norm,
                                          q_out_all, k_cache, k_scales, v_cache, v_scales,
                                          base_pos, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv,
                                          branch_split, rope_delta, mrope_pos_3d_all, tree);
-    } else if (bid == n_prep_heads * batch) {
+    } else if (head == 0) {
         qsa_indexer_append_k_window_body(tid, idx_qk, idx_qk_stride, idx_k_off, idx_k_ln, idx_tail,
                                          idx_pooled_k, base_pos, batch, idx_dim, n_rot, eps, theta_scale,
                                          kv, branch_split, save_k_raw, rope_delta, mrope_pos_3d_all, tree,
@@ -2980,11 +2982,16 @@ bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
     EXTENSA_ASSERT(!kv.q4_kv || head_dim == 256u);
     EXTENSA_ASSERT(!kv.q4_kv || kv.pages == nullptr || kv.idx_fp8);
     EXTENSA_ASSERT(!kv.idx_fp8 || (idx_dim == 128u && kv.pages != nullptr));
+    // The fused block is dim3(head_dim); the inlined indexer body keeps normed[128] and treats threads
+    // d >= idx_dim as barrier-only, so it is only valid when idx_dim <= 128 and the block covers it.
+    EXTENSA_ASSERT(idx_dim <= 128u && head_dim >= idx_dim);
     const float theta_scale = qsa_rope_theta_scale_arg(rope_theta, n_rot);
     const uint32_t n_prep_heads = h_q + 2u * h_kv;
+    // 2D grid: (n_prep_heads, batch+1). Rows [0, batch) run the prep body per head; the final row runs
+    // the MQA indexer append in its head-0 block (see kernel comment). Removes the 1D division mapping.
     return pdl_launch("qsa_prep_qkv_rope_and_indexer_append_i8_window", err,
                       qsa_prep_qkv_rope_and_indexer_append_i8_window_kernel,
-                      dim3(n_prep_heads * batch + 1u), dim3(head_dim), 0, static_cast<cudaStream_t>(stream),
+                      dim3(n_prep_heads, batch + 1u), dim3(head_dim), 0, static_cast<cudaStream_t>(stream),
                       q_full_dev, k_in_dev, v_in_dev, q_norm_dev, k_norm_dev, q_out_dev,
                       k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
                       base_pos, batch, h_q, h_kv, head_dim, n_rot, eps, theta_scale, kv, branch_split,

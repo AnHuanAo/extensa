@@ -1051,6 +1051,11 @@ __global__ void qsa_indexer_radix_compact_blocks_kernel(const float* __restrict_
                                                         int32_t budget) {
     const uint32_t step = blockIdx.x;
     const uint32_t seq_len = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step) + 1);
+    // pdl_wait BEFORE the early return (steer/Opus review): a kernel launched with programmatic stream
+    // serialization that returns without synchronizing lets a downstream pdl_wait observe THIS kernel's
+    // completion while the predecessor is still writing block_scores, breaking the transitive dependency
+    // when seq_len <= budget. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (static_cast<int32_t>(seq_len) <= budget) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1067,7 +1072,6 @@ __global__ void qsa_indexer_radix_compact_blocks_kernel(const float* __restrict_
 
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[11];
-    pdl_wait();
     radix_select_and_compact_256<true>(block_scores, n_blocks, need_blocks, seq_len, out_blocks, tid, wid, lane, s_hist, s_meta);
     pdl_trigger();
 }

@@ -118,16 +118,23 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
 
     struct Case { uint32_t b; bool write_state; uint32_t split; TreeSpecDesc tree; };
     std::vector<Case> cases;
-    for (uint32_t b : {1u, 4u, 8u}) {
+    for (uint32_t b : {1u, 4u, 8u, 16u}) {
         for (bool ws : {false, true}) {
             cases.push_back({b, ws, 0u, TreeSpecDesc{}});  // linear (HasBranch=false)
             if (b >= 2u) {
                 cases.push_back({b, ws, 1u, TreeSpecDesc{}});  // 2-branch linear split (HasBranch=true)
+                if (b >= 9u) {
+                    // split=8 with B>8 exercises the cv_* cbit fix: a branch_split>=8 conv-history fork
+                    // load is silently dropped by a t<8-only token bit (steer/Opus review).
+                    cases.push_back({b, ws, 8u, TreeSpecDesc{}});
+                }
                 const uint8_t parents8[] = {0, 0, 1, 1, 3, 0, 5, 6};
                 const uint8_t parents4[] = {0, 0, 1, 1};
-                cases.push_back({b, ws, 0u,
-                                 b == 8u ? TreeSpecDesc::from_parents(8, parents8)
-                                         : TreeSpecDesc::from_parents(4, parents4)});  // tree (HasBranch=true)
+                if (b == 4u || b == 8u) {
+                    cases.push_back({b, ws, 0u,
+                                     b == 8u ? TreeSpecDesc::from_parents(8, parents8)
+                                             : TreeSpecDesc::from_parents(4, parents4)});  // tree (HasBranch=true)
+                }
             }
         }
     }
@@ -137,7 +144,12 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
         auto* conv_in = input(B * STRIDE, 0.1f, 21u + B);
         auto* alpha = input(B * HV, 0.2f, 31u + B);
         auto* beta_in = input(B * HV, 0.5f, 41u + B);
-        auto* hist0 = input(3 * STRIDE, 0.1f, 51u);
+        // hist0 is DEVICE memory (steer review #2); keep the host values for the verify-mode
+        // unchanged-state/history check below.
+        std::vector<float> hist0_v(3 * STRIDE);
+        fill_det(hist0_v, 51u, 0.1f);
+        auto* hist0 = floats(3 * STRIDE);
+        EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d(hist0, hist0_v.data(), 3 * STRIDE * sizeof(float), err), err.c_str());
 
         auto* state_ref = static_cast<uint16_t*>(arena.alloc(state_bytes, 256));
         auto* state_f = static_cast<uint16_t*>(arena.alloc(state_bytes, 256));
@@ -153,8 +165,9 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
 
         EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(state_ref, state0.data(), state_bytes, stream, err), err.c_str());
         EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(state_f, state0.data(), state_bytes, stream, err), err.c_str());
-        EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(hist_ref, hist0, 3 * STRIDE * sizeof(float), stream, err), err.c_str());
-        EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(hist_f, hist0, 3 * STRIDE * sizeof(float), stream, err), err.c_str());
+        // hist0 is a device pointer -> device-to-device copy (steer review #2).
+        EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2d_async(hist_ref, hist0, 3 * STRIDE * sizeof(float), stream, err), err.c_str());
+        EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2d_async(hist_f, hist0, 3 * STRIDE * sizeof(float), stream, err), err.c_str());
 
         // Unfused: preprocess (conv+SiLU+L2norm -> qkv/gate/beta/hist) then recurrent FP16 delta rule.
         EXTENSA_ASSERT_MSG(dflash2_kernels::gdn_conv_silu_preprocess_window(
@@ -197,6 +210,16 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
             const float d_h = max_abs_diff_f32(h_a.data(), h_b.data(), h_a.size());
             EXTENSA_ASSERT_MSG(d_h < 2e-4f, ("F4 conv_hist diff=" + std::to_string(d_h)).c_str());
         } else {
+            // Verify mode (write_state=false): neither path may touch state or conv_hist (steer review #2).
+            std::vector<uint16_t> st_a(HV * 128 * 128), st_b(HV * 128 * 128);
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(st_a.data(), state_ref, state_bytes, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(st_b.data(), state_f, state_bytes, err), err.c_str());
+            EXTENSA_ASSERT_MSG(st_a == state0 && st_b == state0, "F4 verify: state must be unchanged");
+            std::vector<float> h_a(3 * STRIDE), h_b(3 * STRIDE);
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(h_a.data(), hist_ref, h_a.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(h_b.data(), hist_f, h_b.size() * sizeof(float), err), err.c_str());
+            EXTENSA_ASSERT_MSG(h_a == hist0_v && h_b == hist0_v, "F4 verify: conv_hist must be unchanged");
+
             // Verify mode: fused must emit the pre-exp gate / sigmoid beta for the deferred commit replay.
             std::vector<float> g_a(B * HV), g_b(B * HV), be_a(B * HV), be_b(B * HV);
             EXTENSA_ASSERT_MSG(extensa::cuda_copy_d2h(g_a.data(), gate_ref, g_a.size() * sizeof(float), err), err.c_str());
@@ -270,7 +293,11 @@ inline void test_w5_qsa_prep_append_fusion_parity() {
 
         const uint8_t parents8[] = {0, 0, 1, 1, 3, 0, 5, 6};
         const TreeSpecDesc tree = c.tree ? TreeSpecDesc::from_parents(B, parents8) : TreeSpecDesc{};
-        const int32_t base_pos = 4;
+        // base_pos=3 -> the first token lands on slot 3 (pos & 3 == 3), so even B=1 exercises the
+        // indexer's RMSNorm+RoPE+page/pooled write path (steer/Opus review: "F5 test B1 must exercise
+        // indexer page writes (slot 3)"). B=8 still sweeps every slot. Fused and unfused share the
+        // value, so the bit-exact comparison is unaffected.
+        const int32_t base_pos = 3;
 
         // Two identical zeroed KV pages: A = unfused, B = fused.
         kernels::QsaKvView kv_a{};
