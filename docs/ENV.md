@@ -32,7 +32,7 @@ Conventions:
 | `EXTENSA_PIN_CEILING_MIB` | unlimited | Second upper bound on pinned host memory; the lower of this and `EXTENSA_PIN_MAX_MIB` wins. | `src/core/memory.cu` |
 | `EXTENSA_DISABLE_THP_PIN` | off | Boolean. Skips the 2 MiB-aligned transparent-hugepage pinned arena and its host registration. | `src/core/memory.cu` |
 | `EXTENSA_CPU_THP` | on | Boolean. Advises transparent hugepages on the CPU MoE expert arena. | `src/core/memory.cu` |
-| `EXTENSA_PLE_CACHE_MB` | `--ple-cache-mb`, else 64 on hosts with 24 GiB RAM or more, otherwise 8 | Size of the in-RAM PLE row cache in MiB (1–256). Only read when `--ple-cache-mb` is not given. | `src/models/qwen4_moe/engine_init.cpp` |
+| `EXTENSA_PLE_CACHE_MB` | 8, 64 or 256 MiB | In-RAM PLE row cache (1–256 MiB). `--ple-cache-mb` takes precedence. The default is 8 MiB below 24 GiB total RAM and 64 MiB otherwise. With at least 48 GiB total and 32 GiB available RAM, non-mmap experts and buffered reads, the default rises to 256 MiB. `--direct-ple` disables that increase. | `src/models/qwen4_moe/engine_init.cpp` |
 
 ## Prefill and decode
 
@@ -47,7 +47,7 @@ Conventions:
 | `EXTENSA_GDN_WY_V4` | on for Blackwell | Boolean. Gated DeltaNet chunkwise WY prefill v4 kernel; off falls back to v3. | `include/extensa/models/qwen4_moe/gdn_prefill_v4.cuh` |
 | `EXTENSA_QSA_QMMA_SF` | on for Blackwell | Boolean. `QMMA.SF` scaled tensor-core path for QSA attention. | `src/models/qwen4_moe/ops_qsa_common.cuh` |
 | `EXTENSA_PLE_FUSED` | on | `=0` disables the fused PLE prefill path. | `src/models/qwen4_moe/engine_prefill.cpp` |
-| `EXTENSA_DECODE_GRAPH` | auto (Wave 1) | Unset enables graphs for eligible all-VRAM execution (typically 24+ GB) and leaves hybrid execution (including 8 GB laptops) off. `0` forces eager execution. `1` requests graphs subject to runtime eligibility. Full-model replay requires all 10,240 experts resident and no CPU-only SC6 outliers. Before Wave 1, unset defaults to off. | `src/models/qwen4_moe/decode_graph.cpp` |
+| `EXTENSA_DECODE_GRAPH` | auto | On `sm_75` and newer, graphs default on when all 10,240 experts reside in VRAM and no CPU-only SC6 outliers remain. They default off on hybrid setups (including 8 GB laptops) and `sm_61`. Set `0` for eager execution or `1` to request graphs where supported. | `src/models/qwen4_moe/decode_graph.cpp` |
 | `EXTENSA_PDL` | on (only effective on `sm_90`+) | Boolean. Programmatic dependent launch between kernels. | `src/core/memory.cu` |
 | `EXTENSA_MOE_STREAM8` | on for `sm_89`+ | Boolean. Streams decode MoE experts in groups of eight. | `src/ops/gemv_moe_nvfp4_decode.cu` |
 | `EXTENSA_LMHEAD_TOPK_PIPE` | on | Boolean. Pipelined `lm_head` top-k. | `src/ops/gemv_q6_lmhead.cu` |
@@ -56,6 +56,10 @@ Conventions:
 | `EXTENSA_PCORE_SPIN_US` | 35 | Microseconds a P-core busy-spins before a low-power wait. CPU pool: 0–20000; decode device join: clamped to 0–500. | `src/ops/cpu_nvfp4_kernels.cpp`, `src/models/qwen4_moe/engine_decode.cpp` |
 | `EXTENSA_CPU_DOWN_PF16` | on | Boolean. FP16 prefetch for the CPU expert down projection. | `src/ops/cpu_nvfp4.cpp` |
 | `EXTENSA_CPU_HYBRID_AUTO` | on | Boolean. Lets the CPU pool probe P-core/E-core thread counts on hybrid CPUs. | `src/ops/cpu_nvfp4.cpp` |
+
+Eligible single-token (B=1) decode steps use the all-VRAM graph path. Branching verification can replay only dense attention rounds that end within the indexer budget (2,048 tokens by default). Sparse branching rounds run eagerly.
+
+The graph threshold is separate from host memory release. Releasing the host expert arena requires all experts in VRAM, no CPU-only outliers, 1,024 prefill scratch slots and room for at least one hot KV page. That requires 11,271 slots with INT8 KV or 11,268 with INT4 KV. A zero VRAM page cap keeps the host arena.
 
 ## Speculation and DFlash2
 

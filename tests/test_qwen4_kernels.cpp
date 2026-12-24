@@ -3,6 +3,9 @@
 #include "extensa/ops/detail/fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 #include "test_prefill_moe.hpp"
+#include "extensa/models/qwen4_moe/decode_graph.hpp"
+#include "extensa/models/qwen4_moe/spec_tree.hpp"
+#include <limits>
 #endif
 
 namespace extensa::ops {
@@ -4575,6 +4578,62 @@ void test_v08_b3_b7_vram_cache_parity() {
     }
 }
 
+// Use a single cheap device operation per key. A resident key must replay
+// without a new capture even when the other class has churned past capacity.
+static void test_graph_lru_classes(void* stream) {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using Manager = DecodeGraphManager;
+    static_assert(Manager::kMaxCachedBuckets == 16 && Manager::kMaxCachedAllVramBuckets == 32);
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(4096, err), err.c_str());
+    auto* slots = static_cast<uint32_t*>(arena.alloc(64 * sizeof(uint32_t), 256));
+    Manager graphs;
+    EXTENSA_ASSERT_MSG(graphs.init(err), err.c_str());
+    auto touch = [&](bool resident, uint32_t id, bool miss) {
+        const auto before = graphs.total_captures();
+        DecodeGraphKey key{};
+        key.batch = 1u;
+        key.all_vram = resident;
+        key.stream_ptr = stream;
+        key.idx_scores_ptr = slots + id;
+        auto record = [&](std::string& e) {
+            return cuda_memset_zero_async(slots + id, sizeof(uint32_t), stream, e);
+        };
+        if (resident) {
+            Manager::AllVramLayerCallbacks cbs{};
+            cbs.record_pre_qsa = [&](uint32_t, std::string& e) { return record(e); };
+            cbs.record_qsa_body = [](uint32_t, bool, std::string&) { return true; };
+            cbs.record_post_qsa = [](uint32_t, std::string&) { return true; };
+            EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_segment(key, 0, 0, 1, false, cbs, stream, err), err.c_str());
+        } else {
+            LayerPreMoeCallbacks cbs{};
+            cbs.record_pre_branch = record;
+            EXTENSA_ASSERT_MSG(graphs.run_or_capture_layer_pre_moe(key, 0, false, cbs, stream, err), err.c_str());
+        }
+        EXTENSA_ASSERT(graphs.total_captures() == before + (miss ? 1u : 0u));
+    };
+    for (uint32_t i = 0; i < 16; ++i) touch(false, i, true);
+    for (uint32_t i = 0; i < 32; ++i) touch(true, i, true);
+    EXTENSA_ASSERT(graphs.cached_bucket_count() == 48 && graphs.total_evictions() == 0);
+    touch(true, 0, false);  // protect 0, so 1 is the all-VRAM victim
+    touch(true, 32, true);
+    EXTENSA_ASSERT(graphs.total_evictions() == 1);
+    for (uint32_t i = 0; i < 16; ++i) touch(false, i, false);
+    touch(false, 0, false);
+    touch(false, 16, true);
+    EXTENSA_ASSERT(graphs.total_evictions() == 2);
+    for (uint32_t i = 0; i <= 32; ++i) if (i != 1) touch(true, i, false);
+    touch(false, 0, false);
+    touch(false, 1, true);
+    touch(true, 1, true);
+    EXTENSA_ASSERT(graphs.cached_bucket_count() == 48 && graphs.total_evictions() == 4);
+    EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+    graphs.release();
+    std::printf("[PASS] graph_lru_classes (16 hybrid + 32 all-VRAM, independent victims)\n");
+}
+
 void test_blackwell_graph_d3_d5_parity() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
@@ -4902,19 +4961,26 @@ void test_blackwell_graph_d3_d5_parity() {
             return k;
         };
 
-        auto run_round_and_verify = [&](int32_t base_pos, bool is_sparse, uint32_t n_hits, bool all_vram = false) {
+        enum class Path { Hybrid, FullVerify, Verify, Decode, Branch, ZeroHits };
+        auto run_round_and_verify = [&](int32_t base_pos, bool is_sparse, uint32_t n_hits, Path path = Path::Hybrid) {
+            const bool all_vram = path != Path::Hybrid;
+            const uint32_t width = (path == Path::Decode || path == Path::ZeroHits) ? 1u : B;
+            const uint32_t split = path == Path::Branch ? 3u : 0u;
+            const uint8_t parents[] = {0, 0, 1, 0};
+            const auto tree = split ? TreeSpecDesc::from_parents(B, parents, base_pos == 16 ? 2u : 4u)
+                                    : TreeSpecDesc{};
             DecodeGraphParams p{};
             p.base_pos = base_pos;
-            p.n_tok = B;
+            p.n_tok = width;
             p.is_sparse = is_sparse ? 1u : 0u;
             p.has_hits = n_hits > 0u ? 1u : 0u;
             EXTENSA_ASSERT_MSG(graphs.update_round_params(p, stream, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_hits, &n_hits, sizeof(uint32_t), stream, err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_base_e, &base_pos, sizeof(int32_t), stream, err), err.c_str());
             // Poison d_moe_g with non-zero bytes so the hits==0 ELSE branch memset is genuinely tested!
-            std::vector<float> poison(B * H, 123.456f);
-            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_moe_g, poison.data(), B * H * sizeof(float), stream, err), err.c_str());
-            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_moe_e, poison.data(), B * H * sizeof(float), stream, err), err.c_str());
+            std::vector<float> poison(width * H, 123.456f);
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_moe_g, poison.data(), width * H * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_moe_e, poison.data(), width * H * sizeof(float), stream, err), err.c_str());
 
             LayerPreMoeCallbacks cbs{};
             cbs.is_qsa = true;
@@ -4924,54 +4990,73 @@ void test_blackwell_graph_d3_d5_parity() {
             cbs.record_pre_branch = [&](std::string& rerr) {
                 if (!kernels::qsa_prep_qkv_rope_i8_window(
                         d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out,
-                        nullptr, nullptr, nullptr, nullptr, base_pos, B, HQ, HKV, HD, NROT, EPS, THETA,
-                        stream, rerr, kv, 0u, 0, nullptr, TreeSpecDesc{}, d_bp)) return false;
+                        nullptr, nullptr, nullptr, nullptr, base_pos, width, HQ, HKV, HD, NROT, EPS, THETA,
+                        stream, rerr, kv, split, 0, nullptr, tree, d_bp)) return false;
                 return kernels::qsa_indexer_append_k_window(
                     d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail, nullptr,
-                    base_pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv, 0u, nullptr, 0, nullptr, TreeSpecDesc{}, 0ull, d_bp);
+                    base_pos, width, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, rerr, kv, split, nullptr, 0, nullptr, tree, 0ull, d_bp);
             };
             cbs.record_qsa_dense = [&](std::string& rerr) {
                 return kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                    base_pos, B, HQ, HKV, HD, stream, rerr, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
+                    base_pos, width, HQ, HKV, HD, stream, rerr, nullptr, 0, kv, d_split_buf, split, 256u * 1024u, tree, d_bp);
             };
             cbs.record_qsa_sparse = [&](std::string& rerr) {
                 if (!kernels::qsa_indexer_select_window(
                         d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
-                        d_idx_scores, 512u, d_idx_cells, base_pos, B, BUDGET, IH, ID, NROT, EPS, THETA,
+                        d_idx_scores, 512u, d_idx_cells, base_pos, width, BUDGET, IH, ID, NROT, EPS, THETA,
                         stream, rerr, kv, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_bp)) return false;
                 return kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_g,
-                    base_pos, B, HQ, HKV, HD, stream, rerr, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_bp);
+                    base_pos, width, HQ, HKV, HD, stream, rerr, d_idx_cells, BUDGET, kv, d_split_buf, split, 256u * 1024u, tree, d_bp);
             };
             cbs.record_post_qsa_to_shared = [&](std::string& rerr) {
-                if (!cuda_copy_d2h_async(h_pinned_d2h, d_attn_g, B * sizeof(float), stream, rerr)) return false;
+                if (!cuda_copy_d2h_async(h_pinned_d2h, d_attn_g, width * sizeof(float), stream, rerr)) return false;
                 return cuda_event_record_external(ev_router, stream, rerr);
             };
             cbs.record_moe_hits = [&](std::string& rerr) {
-                return kernels::rmsnorm_per_stream(d_moe_in, d_moe_gamma, d_moe_g, H, 1u, EPS, stream, rerr, B);
+                return kernels::rmsnorm_per_stream(d_moe_in, d_moe_gamma, d_moe_g, H, 1u, EPS, stream, rerr, width);
             };
             cbs.record_moe_zero = [&](std::string& rerr) {
-                return cuda_memset_zero_async(d_moe_g, B * H * sizeof(float), stream, rerr);
+                return cuda_memset_zero_async(d_moe_g, width * H * sizeof(float), stream, rerr);
             };
 
-            EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_attn_g, B * HQ * HD * sizeof(float), stream, err), err.c_str());
+            std::vector<float> invalid(width * HQ * HD, std::numeric_limits<float>::quiet_NaN());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(d_attn_g, invalid.data(), invalid.size() * sizeof(float), stream, err), err.c_str());
             auto key = make_key();
             if (all_vram) {
                 key.all_vram = true;
+                key.batch = width;
+                key.verify_mode = path != Path::Decode;
+                key.dense_only = split != 0u;
+                key.branch_split = split;
+                static_assert(sizeof(tree) == sizeof(key.tree_bytes));
+                auto tree_key = tree;
+                tree_key.det_mask = 0u;  // host acceptance changes between rounds
+                std::memcpy(key.tree_bytes.data(), &tree_key, sizeof(tree_key));
                 EXTENSA_ASSERT(!(key == make_key()));
                 DecodeGraphManager::AllVramLayerCallbacks av{};
                 av.is_qsa_layer = [](uint32_t l) { return l == 3u; };
                 av.record_pre_qsa = [&](uint32_t l, std::string& e) {
+                    if (l == 0u) return n_hits ? cbs.record_moe_hits(e) : cbs.record_moe_zero(e);
                     return l != 3u || cbs.record_pre_branch(e);
                 };
                 av.record_qsa_body = [&](uint32_t l, bool sparse, std::string& e) {
+                    EXTENSA_ASSERT(!key.dense_only || !sparse);
                     return l != 3u || (sparse ? cbs.record_qsa_sparse(e) : cbs.record_qsa_dense(e));
                 };
-                av.record_post_qsa = [&](uint32_t l, std::string& e) {
-                    return l != 39u || cbs.record_moe_hits(e);
-                };
-                EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_verify(key, is_sparse, av, stream, err), err.c_str());
+                av.record_post_qsa = [](uint32_t, std::string&) { return true; };
+                if (path == Path::FullVerify) {
+                    EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_verify(
+                        key, is_sparse, av, stream, err), err.c_str());
+                } else {
+                    // Layer 0 writes the RMSNorm marker. The second segment must
+                    // independently overwrite the poisoned attention output.
+                    EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_segment(
+                        key, 0u, 0u, 1u, is_sparse, av, stream, err), err.c_str());
+                    EXTENSA_ASSERT_MSG(graphs.run_or_capture_all_vram_segment(
+                        key, 1u, 1u, 40u, is_sparse, av, stream, err), err.c_str());
+                }
             } else {
                 EXTENSA_ASSERT_MSG(graphs.run_or_capture_layer_pre_moe(key, 3u, is_sparse, cbs, stream, err), err.c_str());
                 EXTENSA_ASSERT_MSG(cuda_event_sync(ev_router, err), err.c_str());
@@ -4981,32 +5066,32 @@ void test_blackwell_graph_d3_d5_parity() {
             // Eager reference using exact same kernels & device base_pos
             EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
                 d_qfull, d_k, d_v, d_q_norm, d_k_norm, d_q_out,
-                nullptr, nullptr, nullptr, nullptr, base_pos, B, HQ, HKV, HD, NROT, EPS, THETA,
-                stream, err, kv, 0u, 0, nullptr, TreeSpecDesc{}, d_base_e), err.c_str());
+                nullptr, nullptr, nullptr, nullptr, base_pos, width, HQ, HKV, HD, NROT, EPS, THETA,
+                stream, err, kv, split, 0, nullptr, tree, d_base_e), err.c_str());
             EXTENSA_ASSERT_MSG(kernels::qsa_indexer_append_k_window(
                 d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, d_idx_tail, nullptr,
-                base_pos, B, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, err, kv, 0u, nullptr, 0, nullptr, TreeSpecDesc{}, 0ull, d_base_e), err.c_str());
+                base_pos, width, ID, NROT, EPS, THETA, nullptr, 0, 0, stream, err, kv, split, nullptr, 0, nullptr, tree, 0ull, d_base_e), err.c_str());
             if (!is_sparse) {
                 EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
-                    base_pos, B, HQ, HKV, HD, stream, err, nullptr, 0, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_base_e), err.c_str());
+                    base_pos, width, HQ, HKV, HD, stream, err, nullptr, 0, kv, d_split_buf, split, 256u * 1024u, tree, d_base_e), err.c_str());
             } else {
                 EXTENSA_ASSERT_MSG(kernels::qsa_indexer_select_window(
                     d_idx_qk, (IH + 1u) * ID, d_idx_q_ln, nullptr,
-                    d_idx_scores, 512u, d_idx_cells, base_pos, B, BUDGET, IH, ID, NROT, EPS, THETA,
+                    d_idx_scores, 512u, d_idx_cells, base_pos, width, BUDGET, IH, ID, NROT, EPS, THETA,
                     stream, err, kv, 0u, 0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_base_e), err.c_str());
                 EXTENSA_ASSERT_MSG(kernels::qsa_gqa_decode_i8_gated_window(
                     d_q_out, nullptr, nullptr, nullptr, nullptr, d_qfull, d_attn_e,
-                    base_pos, B, HQ, HKV, HD, stream, err, d_idx_cells, BUDGET, kv, d_split_buf, 0u, 256u * 1024u, TreeSpecDesc{}, d_base_e), err.c_str());
+                    base_pos, width, HQ, HKV, HD, stream, err, d_idx_cells, BUDGET, kv, d_split_buf, split, 256u * 1024u, tree, d_base_e), err.c_str());
             }
             if (n_hits > 0u) {
-                EXTENSA_ASSERT_MSG(kernels::rmsnorm_per_stream(d_moe_in, d_moe_gamma, d_moe_e, H, 1u, EPS, stream, err, B), err.c_str());
+                EXTENSA_ASSERT_MSG(kernels::rmsnorm_per_stream(d_moe_in, d_moe_gamma, d_moe_e, H, 1u, EPS, stream, err, width), err.c_str());
             } else {
-                EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_moe_e, B * H * sizeof(float), stream, err), err.c_str());
+                EXTENSA_ASSERT_MSG(cuda_memset_zero_async(d_moe_e, width * H * sizeof(float), stream, err), err.c_str());
             }
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
 
-            std::vector<float> ag(B * HQ * HD), ae(B * HQ * HD), mg(B * H), me(B * H);
+            std::vector<float> ag(width * HQ * HD), ae(width * HQ * HD), mg(width * H), me(width * H);
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(ag.data(), d_attn_g, ag.size() * sizeof(float), err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(ae.data(), d_attn_e, ae.size() * sizeof(float), err), err.c_str());
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(mg.data(), d_moe_g, mg.size() * sizeof(float), err), err.c_str());
@@ -5015,12 +5100,13 @@ void test_blackwell_graph_d3_d5_parity() {
             for (float v : mg) EXTENSA_ASSERT(std::isfinite(v));
             EXTENSA_ASSERT_MSG(std::memcmp(ag.data(), ae.data(), ag.size() * sizeof(float)) == 0,
                                "D3 CUDA Graph QSA output not 0.00e+00 bit-exact vs eager");
-            if (graphs.uses_conditional_nodes() || n_hits > 0u) {
+            if (all_vram || graphs.uses_conditional_nodes() || n_hits > 0u) {
                 EXTENSA_ASSERT_MSG(std::memcmp(mg.data(), me.data(), mg.size() * sizeof(float)) == 0,
                                    "D3 CUDA Graph conditional MoE output not 0.00e+00 bit-exact vs eager");
             }
         };
 
+        const auto captures_before = graphs.total_captures();
         // Round 1: dense + hits > 0 (captures graph #1)
         run_round_and_verify(/*base_pos=*/16, /*is_sparse=*/false, /*n_hits=*/4u);
         // Round 2: dense + hits == 0 (tests conditional IF/ELSE hits branch, ZERO recapture!)
@@ -5028,20 +5114,36 @@ void test_blackwell_graph_d3_d5_parity() {
         // Round 3: sparse (> budget=64) + hits > 0 (tests conditional dense->sparse IF branch, ZERO recapture on CUDA 12.8+!)
         run_round_and_verify(/*base_pos=*/128, /*is_sparse=*/true, /*n_hits=*/3u);
         if (graphs.uses_conditional_nodes()) {
-            EXTENSA_ASSERT_MSG(graphs.total_captures() == 1u,
+            EXTENSA_ASSERT_MSG(graphs.total_captures() == captures_before + 1u,
                                "D3 CUDA 12.8+ conditional IF graph should require only 1 capture across dense/sparse + hits/0");
             EXTENSA_ASSERT_MSG(graphs.total_replays() == 3u, "Expected 3 graph replays");
         }
 
-        // Reuse the eager oracle for full-graph capture AND replay with changed positions.
-        const auto replays = graphs.total_replays();
-        run_round_and_verify(16, false, 4u, true);
-        run_round_and_verify(128, true, 4u, true);
-        const auto captures = graphs.total_captures();
-        run_round_and_verify(32, false, 4u, true);
-        run_round_and_verify(136, true, 4u, true);
-        EXTENSA_ASSERT(graphs.total_captures() == captures && graphs.total_replays() == replays + 4u);
-        std::printf("[PASS] all_vram_graph_dense_sparse_replay (QSA and RMSNorm bit-exact vs eager)\n");
+        // A full capture and split captures share a shape but have different
+        // layer ranges. Invalidate before changing the segmentation.
+        const auto full_before = graphs.total_captures();
+        run_round_and_verify(16, false, 4u, Path::FullVerify);
+        run_round_and_verify(128, true, 4u, Path::FullVerify);
+        run_round_and_verify(32, false, 4u, Path::FullVerify);
+        if (graphs.uses_conditional_nodes()) EXTENSA_ASSERT(graphs.total_captures() == full_before + 1u);
+        graphs.invalidate_graphs();
+
+        // A conditional graph captures exactly once per segment across dense/sparse.
+        for (Path path : {Path::Verify, Path::Decode, Path::Branch, Path::ZeroHits}) {
+            const auto replays = graphs.total_replays();
+            const auto before = graphs.total_captures();
+            const uint32_t hits = path == Path::ZeroHits ? 0u : 4u;
+            const bool sparse = path != Path::Branch;
+            run_round_and_verify(16, false, hits, path);
+            EXTENSA_ASSERT(graphs.total_captures() == before + 2u);
+            run_round_and_verify(sparse ? 128 : 20, sparse, hits, path);
+            const auto captures = graphs.total_captures();
+            if (graphs.uses_conditional_nodes() || !sparse) EXTENSA_ASSERT(captures == before + 2u);
+            run_round_and_verify(32, false, hits, path);
+            run_round_and_verify(sparse ? 136 : 36, sparse, hits, path);
+            EXTENSA_ASSERT(graphs.total_captures() == captures && graphs.total_replays() == replays + 8u);
+        }
+        std::printf("[PASS] all_vram_graph_dense_sparse_replay (two segments, B=1, verify, tree, zero hits)\n");
 
         // Simulate --idle-sleep teardown & wake cycle: destroy all graphs, re-init, and verify 0.00e+00 parity!
         graphs.release();
@@ -5052,6 +5154,7 @@ void test_blackwell_graph_d3_d5_parity() {
         run_round_and_verify(/*base_pos=*/132, /*is_sparse=*/true, /*n_hits=*/0u);
         graphs.release();
 
+        test_graph_lru_classes(stream);
         cuda_event_destroy(ev_router);
         cuda_free_pinned_small(h_pinned_d2h);
         std::printf("[PASS] d3_decode_graph_parity (cond_if=%d, dense->sparse + hits>0/0 + all_vram + idle-sleep rebuild: 0.00e+00 bit-exact)\n",

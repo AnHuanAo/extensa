@@ -210,8 +210,9 @@ inline void test_release_memory_plans() {
     using S = Qwen4A3BShape;
     EnvRestore sc6("EXTENSA_SC6_SCALES"), reclaim("EXTENSA_VRAM_RECLAIM"),
                weights("EXTENSA_VRAM_RECLAIM_WEIGHTS"), shared("EXTENSA_SHARED_NVFP4"),
-               hc("EXTENSA_HC_NVFP4"), up("EXTENSA_HC_UP_NVFP4");
-    for (const auto* setting : {&sc6, &reclaim, &weights, &shared, &hc, &up}) {
+               hc("EXTENSA_HC_NVFP4"), up("EXTENSA_HC_UP_NVFP4"),
+               max_slots("EXTENSA_MAX_VRAM_SLOTS");
+    for (const auto* setting : {&sc6, &reclaim, &weights, &shared, &hc, &up, &max_slots}) {
         set_env_local(setting->key.c_str(), nullptr);
     }
 
@@ -250,13 +251,19 @@ inline void test_release_memory_plans() {
     // into the same bytes, so do not equate this capacity with actual slots.
     const uint64_t fixed = desktop.dense_vram_bytes + desktop.gdn_state_vram_bytes +
                            desktop.qsa_kv_vram_bytes + desktop.workspace_vram_bytes + desktop.headroom_vram_bytes;
-    for (uint32_t slots : {10239u, 10240u, 11263u, 11264u}) {
-        dev.vram_free_bytes = fixed + slots * S::kExpertSlotBytes;
-        const auto plan = compute_memory_plan(cfg, dev, 131072u, true, false);
-        EXTENSA_ASSERT(plan.sc6_scales == (slots < 11264u));
-        set_env_local(sc6.key.c_str(), "0");
-        EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, false).expert_cache_slots == slots);
-        set_env_local(sc6.key.c_str(), nullptr);
+    static_assert(all_vram_host_release_min_slots(7u) == 11271u);
+    static_assert(all_vram_host_release_min_slots(4u) == 11268u);
+    EXTENSA_ASSERT(all_vram_prefill_reserve_slots() == 1024u);
+    for (bool q4 : {false, true}) {
+        const uint32_t minimum = q4 ? 11268u : 11271u;
+        for (uint32_t slots : {10239u, 10240u, 11264u, minimum - 1u, minimum}) {
+            dev.vram_free_bytes = fixed + slots * S::kExpertSlotBytes;
+            const auto plan = compute_memory_plan(cfg, dev, 131072u, true, q4);
+            EXTENSA_ASSERT(plan.sc6_scales == (slots < minimum));
+            set_env_local(sc6.key.c_str(), "0");
+            EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, q4).expert_cache_slots == slots);
+            set_env_local(sc6.key.c_str(), nullptr);
+        }
     }
     std::printf("[PASS] release_memory_plans (5060 legacy/SC6 3201/3293, reclaim off/on 3427/3445, "
                 "5090 INT8 40K/128K 11544/12160, SC6 saves 480 MiB)\n");
