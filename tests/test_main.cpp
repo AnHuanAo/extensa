@@ -18,6 +18,7 @@
 #include "test_w2_spec.hpp"
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
+#include "test_w5c_unified_spec.hpp"
 #endif
 
 #include <cstring>
@@ -1616,6 +1617,7 @@ int main(int argc, char** argv) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_dflash2_bounds_cpu();
     extensa::tests::test_w5a_adaptive_v();
+    extensa::tests::test_w5c_unified_spec_cpu();
 #endif
 
     if (cpu_only) {
