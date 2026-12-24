@@ -259,6 +259,10 @@ inline void test_w5_f1_hc_residual_parity() {
         w5_h2d(d_R2, h_R2.data(), B * HC * H * 4);
         void* d_R2b = al.alloc(B * HC * H * 4);
         w5_h2d(d_R2b, h_R2.data(), B * HC * H * 4);
+        // Pristine residual input for the fused calls: gr_post_residual_rmsnorm updates d_R2 / d_R2b
+        // in place, so the fused path must read an untouched copy (it writes R to d_R2out).
+        void* d_R2p = al.alloc(B * HC * H * 4);
+        w5_h2d(d_R2p, h_R2.data(), B * HC * H * 4);
         void* d_R2out = al.alloc(B * HC * H * 4);
         void* d_bo2 = al.alloc(B * H * 4);
         w5_h2d(d_bo2, h_bo2.data(), B * H * 4);
@@ -289,7 +293,7 @@ inline void test_w5_f1_hc_residual_parity() {
                                                                      static_cast<float*>(d_m2ref), B, nullptr, err),
                            err.c_str());
         EXTENSA_ASSERT_MSG(extensa::ops::hc_read_fused_q6_fp8_batch_with_residual(
-                               down, up, static_cast<const float*>(d_R2), static_cast<float*>(d_R2out),
+                               down, up, static_cast<const float*>(d_R2p), static_cast<float*>(d_R2out),
                                static_cast<const float*>(d_bo2), static_cast<const float*>(d_in2),
                                static_cast<const float*>(d_gam2), eps, static_cast<float*>(d_xn2f),
                                static_cast<float*>(d_part2f), static_cast<float*>(d_m2f), B, nullptr, err,
@@ -326,7 +330,7 @@ inline void test_w5_f1_hc_residual_parity() {
                                                                      static_cast<float*>(d_iref2)),
                            err.c_str());
         EXTENSA_ASSERT_MSG(extensa::ops::hc_read_fused_q6_fp8_batch_with_residual(
-                               down, up, static_cast<const float*>(d_R2b), static_cast<float*>(d_R2out),
+                               down, up, static_cast<const float*>(d_R2p), static_cast<float*>(d_R2out),
                                static_cast<const float*>(d_bo2), static_cast<const float*>(d_in2),
                                static_cast<const float*>(d_gam2), eps, static_cast<float*>(d_xn2f),
                                static_cast<float*>(d_part2f), static_cast<float*>(d_m2f), B, nullptr, err,
