@@ -821,6 +821,11 @@ private:
     void* ev_pcie_dma_done_{nullptr};
     void* ev_commit_fork_{nullptr};
     void* ev_commit_done_{nullptr};
+    // Large-Blackwell all_vram only (created iff ops::large_blackwell_decode(); 0 arena VRAM): parallel CUDA graph
+    // branch running the shared expert concurrently with router -> plan -> grouped experts (fork/join per layer).
+    void* moe_aux_stream_{nullptr};
+    void* ev_moe_fork_{nullptr};
+    void* ev_moe_join_{nullptr};
     // Fences the pinned h_b_ple_fp8_ staging buffer: recorded on stream_ after its H2D copy, synced before the next
     // round overwrites it. Cleared only after a sync of that event or a full stream sync in release().
     void* ev_ple_h2d_{nullptr};

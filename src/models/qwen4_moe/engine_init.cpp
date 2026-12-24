@@ -145,6 +145,10 @@ void Qwen4Engine::release() {
         std::string ignore_err;
         (void) cuda_stream_sync(stream_, ignore_err);
     }
+    if (moe_aux_stream_) {
+        std::string ignore_err;
+        (void) cuda_stream_sync(moe_aux_stream_, ignore_err);
+    }
     commit_pending_ = false;
     decode_graphs_.release();
     vision_.release();
@@ -161,6 +165,8 @@ void Qwen4Engine::release() {
     if (ev_pcie_dma_done_) { cuda_event_destroy(ev_pcie_dma_done_); ev_pcie_dma_done_ = nullptr; }
     if (ev_commit_fork_) { cuda_event_destroy(ev_commit_fork_); ev_commit_fork_ = nullptr; }
     if (ev_commit_done_) { cuda_event_destroy(ev_commit_done_); ev_commit_done_ = nullptr; }
+    if (ev_moe_fork_) { cuda_event_destroy(ev_moe_fork_); ev_moe_fork_ = nullptr; }
+    if (ev_moe_join_) { cuda_event_destroy(ev_moe_join_); ev_moe_join_ = nullptr; }
     if (ev_ple_h2d_) { cuda_event_destroy(ev_ple_h2d_); ev_ple_h2d_ = nullptr; }
     ple_h2d_recorded_ = false;  // stream_ was synced above: no H2D from h_b_ple_fp8_ is in flight
     if (ev_arm_start_) { cuda_event_destroy(ev_arm_start_); ev_arm_start_ = nullptr; }
@@ -173,6 +179,7 @@ void Qwen4Engine::release() {
         if (ps.ev_done) { cuda_event_destroy(ps.ev_done); ps.ev_done = nullptr; }
         ps.active = false;
     }
+    if (moe_aux_stream_) { cuda_stream_destroy(moe_aux_stream_); moe_aux_stream_ = nullptr; }
     if (commit_stream_) { cuda_stream_destroy(commit_stream_); commit_stream_ = nullptr; }
     if (copy_stream_) { cuda_stream_destroy(copy_stream_); copy_stream_ = nullptr; }
     if (stream_) {
@@ -413,6 +420,12 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_event_create_disable_timing(ev_pcie_dma_done_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_fork_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_done_, err)) return false;
+    // Shared-expert graph branch stream/events: large Blackwell only (never created on 8 GB hybrid GPUs).
+    if (ops::large_blackwell_decode()) {
+        if (!cuda_stream_create(moe_aux_stream_, err)) return false;
+        if (!cuda_event_create_disable_timing(ev_moe_fork_, err)) return false;
+        if (!cuda_event_create_disable_timing(ev_moe_join_, err)) return false;
+    }
     if (!cuda_event_create_disable_timing(ev_ple_h2d_, err)) return false;
     ple_h2d_recorded_ = false;
     if (!cuda_event_create(ev_arm_start_, err)) return false;

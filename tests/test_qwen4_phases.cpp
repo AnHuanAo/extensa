@@ -2853,6 +2853,162 @@ void test_int4_kv_and_fp8_qsa_parity() {
 #endif  // EXTENSA_MODEL_QWEN4_MOE
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_large_blackwell_hc_router() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    ops::cache_decode_grid_hint();
+    if (!ops::large_blackwell_decode()) return;
+
+    constexpr uint32_t H = 2048, S = 4, D = H * S, L = 256, B = 8;
+    constexpr float eps = 1e-6f;
+    std::string err;
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(16ull << 20, err), err.c_str());
+    auto upload = [&](const auto& v) {
+        using T = typename std::decay_t<decltype(v)>::value_type;
+        auto* p = static_cast<T*>(arena.alloc(v.size() * sizeof(T), 256));
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(p, v.data(), v.size() * sizeof(T), err), err.c_str());
+        return p;
+    };
+    auto floats = [&](size_t n) { return static_cast<float*>(arena.alloc(n * sizeof(float), 256)); };
+    uint32_t seed = 0x51371u;
+    auto random = [&]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    std::vector<float> x(B * D), gamma(D), inject(B * S);
+    for (auto& v : x) v = (int(random() % 97u) - 48) / 32.f;
+    for (auto& v : gamma) v = 0.5f + (random() % 64u) / 64.f;
+    for (auto& v : inject) v = (int(random() % 65u) - 32) / 8.f;
+    auto* dx = upload(x);
+    auto* dg = upload(gamma);
+    auto* di = upload(inject);
+    std::vector<uint16_t> half_x(B * H);
+    for (size_t i = 0; i < half_x.size(); ++i) half_x[i] = ops::detail::f32_to_f16_scalar_rn(x[i]);
+    auto* dx16 = upload(half_x);
+
+    // Every group reaches 31, so Q6 has exact scale 256 and row scale 2^-18.
+    // Dyadic inputs keep even the unreduced router dot exactly representable in FP32.
+    std::vector<float> weights(L * D);
+    std::vector<uint16_t> bf(weights.size());
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const int q = i % 32 == 0 ? 31 : int(random() % 63u) - 31;
+        weights[i] = q / 1024.f;
+        bf[i] = f32_to_bf16(weights[i]);
+    }
+    auto* dbf = upload(bf);
+    auto pack = [&](uint32_t cols) {
+        ops::Q6Matrix w{};
+        w.rows = L;
+        w.cols = cols;
+        w.blocks = static_cast<uint8_t*>(arena.alloc(w.data_bytes(), 256));
+        w.row_scales = floats(L);
+        EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(dbf, w.blocks, w.row_scales, L, cols, err), err.c_str());
+        return w;
+    };
+    const auto down = pack(D);
+    const auto router = pack(H);
+    ops::Fp8Matrix up{};
+    up.rows = D;
+    up.cols = L;
+    std::vector<uint8_t> signs(D * L);
+    for (auto& v : signs) v = random() & 1u ? 0x38u : 0xb8u;  // E4M3 +/-1
+    up.data = upload(signs);
+    up.row_scales = upload(std::vector<float>(D, 1.f / 32.f));
+
+    std::vector<float> mix(B * H), logits(B * L);
+    std::vector<uint16_t> slices(8 * B * L);
+    for (uint32_t b = 0; b < B; ++b) {
+        float lo[L];
+        for (uint32_t r = 0; r < L; ++r) {
+            float sum = 0;
+            for (uint32_t sk = 0; sk < 8; ++sk) {
+                float part = 0;
+                for (uint32_t k = sk * 1024; k < (sk + 1) * 1024; ++k)
+                    part += x[b * D + k] * weights[r * D + k];
+                slices[(sk * B + b) * L + r] = ops::detail::f32_to_f16_scalar_rn(part);
+                sum += part;
+            }
+            lo[r] = (sum / S) / (1.f + std::exp(-sum / S));
+            for (uint32_t k = 0; k < H; ++k) logits[b * L + r] += x[b * H + k] * weights[r * H + k];
+        }
+        for (uint32_t r = 0; r < D; ++r) {
+            float gate = 0;
+            for (uint32_t k = 0; k < L; ++k) gate += signs[r * L + k] == 0x38u ? lo[k] : -lo[k];
+            mix[b * H + r % H] += x[b * D + r] / (S * (1.f + std::exp(-gate / 32.f)));
+        }
+    }
+
+    constexpr size_t scratch = 32768;
+    std::vector<uint32_t> guard(64, 0xdeadbeefu), actual_guard(guard.size());
+    auto* raw = static_cast<uint8_t*>(arena.alloc(scratch + guard.size() * sizeof(uint32_t), 256));
+    EXTENSA_ASSERT_MSG(cuda_copy_h2d(raw + scratch, guard.data(), guard.size() * sizeof(uint32_t), err), err.c_str());
+    auto* dm = floats(B * H);
+    auto* dl = floats(B * L);
+    auto* dr = floats(B * D);
+    auto* dn = floats(B * D);
+    auto* dr_ref = upload(x);
+    auto* dn_ref = floats(B * D);
+    EXTENSA_ASSERT_MSG(kernels::gr_post_residual(dr_ref, dx, di, H, S, nullptr, err, B), err.c_str());
+    EXTENSA_ASSERT_MSG(kernels::rmsnorm_per_stream(dr_ref, dg, dn_ref, H, S, eps, nullptr, err, B), err.c_str());
+    std::vector<float> residual(B * D), norm(B * D);
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(residual.data(), dr_ref, B * D * sizeof(float), err), err.c_str());
+    EXTENSA_ASSERT_MSG(cuda_copy_d2h(norm.data(), dn_ref, B * D * sizeof(float), err), err.c_str());
+
+    void* stream = nullptr;
+    EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
+    auto* dn16 = static_cast<uint16_t*>(arena.alloc(B * D * sizeof(uint16_t), 256));
+    std::vector<uint16_t> norm16(B * D);
+    for (uint32_t batch : {1u, 2u, 3u, 4u, 5u, 7u, 8u}) {
+        std::vector<float> first, observed(batch * (H + L + 2 * D));
+        std::vector<uint16_t> partial(8 * batch * L);
+        for (unsigned rep = 0; rep <= 5; ++rep) {
+            EXTENSA_ASSERT_MSG(ops::hc_read_fused_q6_fp8_batch(
+                down, up, dx, reinterpret_cast<float*>(raw), dm, batch, nullptr, err), err.c_str());
+            EXTENSA_ASSERT_MSG(ops::gemv_q6_batch(router, dx, dl, batch, nullptr, err, rep & 1u ? dx16 : nullptr), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_h2d_async(dr, x.data(), batch * D * sizeof(float), stream, err), err.c_str());
+            const bool dual = (rep & 1u) != 0u;
+            EXTENSA_ASSERT_MSG(kernels::gr_post_residual_rmsnorm(
+                dr, dx, di, dg, dn, H, S, eps, stream, err, batch, dual ? dn16 : nullptr), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(actual_guard.data(), raw + scratch, guard.size() * sizeof(uint32_t), err), err.c_str());
+            EXTENSA_ASSERT(guard == actual_guard);
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(partial.data(), raw, partial.size() * sizeof(uint16_t), err), err.c_str());
+            for (uint32_t sk = 0; sk < 8; ++sk)
+                EXTENSA_ASSERT(std::memcmp(partial.data() + sk * batch * L, slices.data() + sk * B * L,
+                                           batch * L * sizeof(uint16_t)) == 0);
+            size_t offset = 0;
+            auto check = [&](const float* p, const std::vector<float>& ref, uint32_t cols, float tol) {
+                float* out = observed.data() + offset;
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(out, p, batch * cols * sizeof(float), err), err.c_str());
+                for (uint32_t i = 0; i < batch * cols; ++i)
+                    EXTENSA_ASSERT(std::isfinite(out[i]) && std::fabs(out[i] - ref[i]) <= tol);
+                offset += batch * cols;
+            };
+            check(dm, mix, H, 5e-4f);
+            check(dl, logits, L, 0.f);
+            check(dr, residual, D, 1e-6f);
+            check(dn, norm, D, 1e-6f);
+            if (dual) {
+                EXTENSA_ASSERT_MSG(cuda_copy_d2h(norm16.data(), dn16, batch * D * sizeof(uint16_t), err), err.c_str());
+                const float* xn = observed.data() + offset - batch * D;
+                for (uint32_t i = 0; i < batch * D; ++i) {
+                    uint32_t bits;
+                    std::memcpy(&bits, xn + i, sizeof(bits));
+                    bits += 0x7fffu + ((bits >> 16) & 1u);
+                    EXTENSA_ASSERT(norm16[i] == (bits >> 16));
+                }
+            }
+            if (!rep) first = observed;
+            else EXTENSA_ASSERT(std::memcmp(first.data(), observed.data(), observed.size() * sizeof(float)) == 0);
+        }
+    }
+    cuda_stream_destroy(stream);
+    std::printf("[PASS] large Blackwell HC scratch, router and dual residual RMSNorm (B=1,2,3,4,5,7,8; five exact repeats)\n");
+}
+
 void test_phase5_kernel_floor_and_pdl() {
     using namespace extensa;
     using namespace extensa::models::qwen4_moe;
@@ -2874,6 +3030,7 @@ void test_phase5_kernel_floor_and_pdl() {
     pdl_set_override(1);
     EXTENSA_ASSERT(pdl_enabled() == expect_hw_pdl);
     pdl_set_override(-1);
+    test_large_blackwell_hc_router();
 
     // 3. Verify fused DFlash2 kernels (bf16_to_f32_rmsnorm, dyn_conv2_add_rmsnorm, interleaved qk_rope_ring_write,
     //    6-split sliding_window_gqa) match unfused references AND verify PDL=1 vs PDL=0 parity inside CUDA Graph!

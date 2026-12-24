@@ -324,6 +324,16 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t eff_k_cfg = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                    ? static_cast<uint32_t>(params.top_k)
                                    : 64u;
+    // all_vram (every expert VRAM-resident, no SC6 outliers) on large Blackwell: flat dense/sparse decode graphs run
+    // branching verify rounds at every context length with no graph break, so wider trees cost only GPU rows.
+    // Never true on 8 GB hybrid GPUs (expert slots < kTotalExperts) or small GPUs (large_blackwell_decode()).
+    const bool large_all_vram_spec = (active_expert_slots_ >= S::kTotalExperts &&
+                                      free_slot_cursor_ >= S::kTotalExperts && w_->sc6_outlier_count == 0u &&
+                                      ops::large_blackwell_decode());
+    // Lossless stochastic multi-branch drafting (6-template DP + SpecTr-GBV verify): the drafter emits the tree in
+    // node order (draft_ids[c - 1] / draft dists[c - 1] = node c), sized by its own cost DP, so V = tree.n_nodes.
+    bool draft_tree_mode = false;
+    TreeSpecDesc drafted_tree{};
 
     // Pre-prepare sorted unique recent-token penalty counts ONCE for both draft q alignment and target p!
     std::vector<int32_t> base_pen_ids;
@@ -371,6 +381,18 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         DraftTreeConfig draft_cfg{};
         draft_cfg.tree_enabled = 0u;
         draft_cfg.kcand32_enabled = 0u;
+        // 6-template stochastic DP stays opt-in (EXTENSA_STOCH_TREE=1): RTX 5090 A/B/B/A showed the
+        // ~15-20 distinct TreeSpecDesc graph shapes cost +0.70-1.79 ms/r in graph capture churn for +0.02 AL,
+        // while the 2-branch residual tree captures branching gain with only 2-3 graph buckets.
+        const bool stoch_tree_req = large_all_vram_spec && use_stoch && stoch_tree_enabled() && tree_spec_enabled &&
+                                    !has_rep_pen && wait_think_end < 0 && eff_k_cfg >= 4u && eff_k_cfg <= 64u &&
+                                    max_V >= 6u && d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr;
+        if (stoch_tree_req) {
+            const auto& cm = drafter_->cost_model(true);
+            configure_stoch_tree(draft_cfg, std::min<uint32_t>(max_V, TreeSpecDesc::kMaxNodes), 3u,
+                                 cm.sigma, SpecCostModel::kMaxSlots,
+                                 cm.draft_overhead_ms, cm.verify_fixed_ms, cm.verify_var_unit_ms);
+        }
         if (use_stoch && ReAnchorState::enabled()) {
             const auto& ra = drafter_->reanchor_state();
             if (ra.bonus_anchor == anchor_tok && ra.stoch_rej_count > 0u && ra.stoch_rej_tok >= 0) {
@@ -421,10 +443,17 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                              &pos0_alt_prob,
                              /*beta_low_h_p1=*/0.75f,
                              /*beta_high_h_p1=*/0.85f,
-                             use_stoch ? &draft_cfg : nullptr)) {
+                             use_stoch ? &draft_cfg : nullptr,
+                             stoch_tree_req ? &drafted_tree : nullptr)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
+        // The GPU selector is the only path that honours tree_cfg (CPU fallback stays linear).
+        draft_tree_mode = stoch_tree_req && gpu_stoch_used;
+        if (draft_tree_mode) {
+            EXTENSA_ASSERT_MSG(drafted_tree_valid(drafted_tree, std::min<uint32_t>(max_V, TreeSpecDesc::kMaxNodes)),
+                               "speculative_step: drafter emitted an invalid speculation tree");
+        }
         round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
         stats_.prof_dflash_draft_ms += round_draft_ms;
         if (anchor_ple_submitted) {
@@ -432,9 +461,14 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             anchor_ple_wait.io = nullptr;
         }
 
-        const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
-        V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
-            draft_probs, max_V, min_v, has_stochastic_draft);
+        if (draft_tree_mode) {
+            // Tree mode drafts ONLY tree.n_nodes - 1 slots (the rest are -1): the drafter's DP already chose V.
+            V = drafted_tree.n_nodes;
+        } else {
+            const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
+            V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
+                draft_probs, max_V, min_v, has_stochastic_draft);
+        }
         // When JSON grammar is active on free-value spans, pre-prune invalid DFlash2 drafts AND fuse
         // any deterministic schema-forced suffix (e.g. `,"next_key":`) onto the tail of the SAME window!
         if (grammar_active) {
@@ -493,7 +527,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     bool stoch_alt_branch_used = false;
     const DFlash2Drafter::StochAltBranch stoch_alt =
         (drafter_ != nullptr && has_stochastic_draft) ? drafter_->last_stoch_alt() : DFlash2Drafter::StochAltBranch{};
-    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u) {
+    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u && !draft_tree_mode) {
         const uint32_t max_total_V = std::min<uint32_t>({kMaxLogitsRows, rem_ctx, max_V});
         if (!is_greedy && has_stochastic_draft && gpu_stoch_used && eff_k_cfg <= 64u &&
             wait_think_end < 0 &&
@@ -525,7 +559,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         } else if (pos0_alt_tok >= 0 && pos0_alt_tok != draft_ids[0] &&
                    pos0_alt_tok != S::kEosTokenId && pos0_alt_tok != S::kEotTokenId &&
                    max_total_V >= 4u) {
-            if (is_greedy && draft_probs[0] < 0.58f && pos0_alt_prob >= 0.16f) {
+            // all_vram large Blackwell: branching rounds stay inside the flat graph at every context, so a 2nd
+            // pos-0 candidate is cheaper there; greedy Branch B is still accepted only on exact target argmax.
+            const float p0_max = large_all_vram_spec ? 0.68f : 0.58f;
+            const float alt_min = large_all_vram_spec ? 0.14f : 0.16f;
+            if (is_greedy && draft_probs[0] < p0_max && pos0_alt_prob >= alt_min) {
                 // Trade 1 low-value Branch A tail slot (if V_A >= 4) for a high-value pos-0 runner-up!
                 if (V_A >= 4u) --V_A;
                 branch_b_ids[0] = pos0_alt_tok;
@@ -631,6 +669,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             V_B = 0u;
             stoch_alt_branch_used = false;
         }
+    } else if (draft_tree_mode && drafted_tree.has_branch()) {
+        // Drafter tree in node order: verify_ids[c] = node c, Branch-B bookkeeping unused (V_A = n_nodes).
+        EXTENSA_ASSERT(V_B == 0u && V_A == drafted_tree.n_nodes);
+        active_tree = drafted_tree;
     }
     const uint32_t branch_split = (!active_tree.has_branch() && V_B > 0u) ? V_A : 0u;
     const uint32_t n_draft_verify = V_A - 1u;
@@ -654,11 +696,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint32_t greedy_rel_k = 20u;
     const uint32_t lmhead_topk_k = use_greedy_relaxed ? greedy_rel_k : eff_k_cfg;
     const bool use_fused_lmhead_argmax = !constrained_active && is_greedy && !use_greedy_relaxed && (V <= kMaxVerifyWindow);
-    // On large Blackwell use fused sampled verify only when the full 336-CTA grid fits.
+    // Fused sampled verify for every 1 <= V <= 8, 1 <= k <= 64: on large Blackwell gemv_q6_lmhead_topk_batch drops
+    // to its 240-CTA grid when V * k > 256 (scratch <= 1 MiB of d_b_tmp8192_), so T > 0 chat (top_k 40/64) skips the
+    // full 7.58 MiB d_logits_ write + 2-launch topk_batch_f32.
     const bool use_fused_lmhead_topk =
         !constrained_active && !has_rep_pen && (V <= kMaxLogitsRows) &&
-        ((!is_greedy && params.temperature > 0.0f && eff_k_cfg <= 64u &&
-          (V * lmhead_topk_k <= 256u || !ops::large_blackwell_decode())) || use_greedy_relaxed) &&
+        ((!is_greedy && params.temperature > 0.0f && eff_k_cfg <= 64u) || use_greedy_relaxed) &&
         ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
         w_->lm_head.bf16_ref == nullptr;
     auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
@@ -1011,6 +1054,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const bool use_gpu_accept = use_gpu_topk && d_verify_res_ && d_verify_draft_ids_ &&
                                     (!has_stochastic_draft || gpu_stoch_used);
 
+        // Drafter trees are only consumable by the GPU SpecTr-GBV accept (gated in stoch_tree_req above).
+        EXTENSA_ASSERT(!draft_tree_mode || use_gpu_accept);
         if (use_gpu_accept) {
             use_gpu_accept_ran = true;
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);

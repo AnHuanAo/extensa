@@ -546,6 +546,7 @@ __global__ void gr_post_residual_kernel(float* __restrict__ R,
 
 // Fused residual write + next per-stream RMSNorm: Grid (hc, batch), Block 256.
 // Fast register-cached float4 path for hidden==2048 reads R ONCE and optionally emits BF16 in-register!
+template <bool Large>
 __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 const float* __restrict__ block_out,
                                                 const float* __restrict__ inject,
@@ -554,23 +555,41 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 uint16_t* __restrict__ xn_bf16_out,
                                                 uint32_t hidden,
                                                 uint32_t hc,
-                                                float eps) {
+                                                float eps,
+                                                bool vectorized) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
     const size_t gamma_base = static_cast<size_t>(c) * hidden;
     const size_t r_base = (static_cast<size_t>(b) * hc + c) * hidden;
     const size_t bo_base = static_cast<size_t>(b) * hidden;
+    const uint32_t d0 = tid * 4u;
+    const uint32_t d1 = d0 + 1024u;
+    float4 g0, g1;
+    if constexpr (Large) {
+        // Gamma is static; only the residual inputs depend on the previous grid.
+        g0 = __ldg(reinterpret_cast<const float4*>(next_gamma + gamma_base + d0));
+        g1 = __ldg(reinterpret_cast<const float4*>(next_gamma + gamma_base + d1));
+    }
+    using ::extensa::ops::detail::ld_coherent_f4;
+    using ::extensa::ops::detail::ld_coherent_f32;
+    using ::extensa::ops::detail::pdl_coherent;
     pdl_wait();
-    const float w = 2.0f * sigmoidf(inject[static_cast<size_t>(b) * hc + c] / static_cast<float>(hc));
+    const float* inj = inject + static_cast<size_t>(b) * hc + c;
+    const float gate = Large ? ld_coherent_f32(pdl_coherent(inj)) : *inj;
+    const float w = 2.0f * sigmoidf(gate / static_cast<float>(hc));
 
-    if (hidden == 2048u) {
-        const uint32_t d0 = tid * 4u;
-        const uint32_t d1 = d0 + 1024u;
-        const float4 r0 = *reinterpret_cast<const float4*>(R + r_base + d0);
-        const float4 r1 = *reinterpret_cast<const float4*>(R + r_base + d1);
-        const float4 bo0 = *reinterpret_cast<const float4*>(block_out + bo_base + d0);
-        const float4 bo1 = *reinterpret_cast<const float4*>(block_out + bo_base + d1);
+    if (Large || vectorized) {
+        const float* r = R + r_base + d0;
+        const float* bo = block_out + bo_base + d0;
+        if constexpr (Large) {
+            r = pdl_coherent(r);
+            bo = pdl_coherent(bo);
+        }
+        const float4 r0 = Large ? ld_coherent_f4(r) : *reinterpret_cast<const float4*>(r);
+        const float4 r1 = Large ? ld_coherent_f4(r + 1024) : *reinterpret_cast<const float4*>(r + 1024);
+        const float4 bo0 = Large ? ld_coherent_f4(bo) : *reinterpret_cast<const float4*>(bo);
+        const float4 bo1 = Large ? ld_coherent_f4(bo + 1024) : *reinterpret_cast<const float4*>(bo + 1024);
         const float4 rv0 = make_float4(fmaf(bo0.x, w, r0.x), fmaf(bo0.y, w, r0.y), fmaf(bo0.z, w, r0.z), fmaf(bo0.w, w, r0.w));
         const float4 rv1 = make_float4(fmaf(bo1.x, w, r1.x), fmaf(bo1.y, w, r1.y), fmaf(bo1.z, w, r1.z), fmaf(bo1.w, w, r1.w));
         *reinterpret_cast<float4*>(R + r_base + d0) = rv0;
@@ -581,14 +600,23 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
         sum_sq = warp_sum(sum_sq);
         if ((tid & 31u) == 0u) smem[tid >> 5] = sum_sq;
         __syncthreads();
-        float total = (tid < 8u) ? smem[tid] : 0.0f;
-        total = warp_sum(total);
-        __shared__ float inv_rms;
-        if (tid == 0u) inv_rms = rsqrtf(total * (1.0f / 2048.0f) + eps);
-        __syncthreads();
-        const float sc = inv_rms;
-        const float4 g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
-        const float4 g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
+        float sc;
+        if constexpr (Large) {
+            // Replicate the same 4,2,1 XOR tree in every octet, avoiding a second CTA barrier.
+            float total = smem[tid & 7u];
+#pragma unroll
+            for (int off = 4; off; off >>= 1) total += __shfl_xor_sync(0xffffffffu, total, off);
+            sc = rsqrtf(total * (1.0f / 2048.0f) + eps);
+        } else {
+            float total = (tid < 8u) ? smem[tid] : 0.0f;
+            total = warp_sum(total);
+            __shared__ float inv_rms;
+            if (tid == 0u) inv_rms = rsqrtf(total * (1.0f / 2048.0f) + eps);
+            __syncthreads();
+            sc = inv_rms;
+            g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
+            g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
+        }
         const float4 y0 = make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
         const float4 y1 = make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
         *reinterpret_cast<float4*>(xn_out + r_base + d0) = y0;
@@ -3623,9 +3651,14 @@ bool gr_post_residual_rmsnorm(float* R_dev, const float* block_out_dev, const fl
                               const float* next_gamma_dev, float* xn_out_dev,
                               uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err, uint32_t batch,
                               uint16_t* xn_bf16_out_dev) {
-    return pdl_launch("gr_post_residual_rmsnorm", err, gr_post_residual_rmsnorm_kernel,
+    const uintptr_t addresses = reinterpret_cast<uintptr_t>(R_dev) | reinterpret_cast<uintptr_t>(block_out_dev) |
+                                reinterpret_cast<uintptr_t>(next_gamma_dev) | reinterpret_cast<uintptr_t>(xn_out_dev);
+    const bool vectorized = hidden == 2048u && !(addresses & 15u) && !(reinterpret_cast<uintptr_t>(xn_bf16_out_dev) & 7u);
+    const bool large = vectorized && batch <= 8u && ops::large_blackwell_decode();
+    const auto kernel = large ? gr_post_residual_rmsnorm_kernel<true> : gr_post_residual_rmsnorm_kernel<false>;
+    return pdl_launch("gr_post_residual_rmsnorm", err, kernel,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps);
+                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized);
 }
 
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev, float weight_scale, float* out_f32_dev,

@@ -2125,15 +2125,14 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // so the old `free_slot_cursor_ >= active_expert_slots_` test never fired a graph on 24-96 GB GPUs.
     const bool dev_plan_ready_g = ((verify_mode || b1_decode_g) && freeze_map &&
                                    w_->expert_cache_vram.base() != nullptr && !device_expert_map_dirty_);
-    // Branching rounds (2-branch tree or linear branch_split) graph only on all_vram, dense QSA regime only:
-    // the sparse graph-mode indexer (ops_qsa_indexer.cu qsa_indexer_select_window) falls back to host-sized
-    // launches with a baked base_pos when tree.has_branch(), which is not replay-safe.
+    // Branching rounds (2-branch tree or linear branch_split) graph only on all_vram, in BOTH QSA regimes: the
+    // graph-mode indexer (qsa_indexer_select_window with base_pos_dev) and sparse split-KV attention read
+    // *base_pos_dev and take branch_split/tree by value, so sparse branching bodies are replay-safe past 2,048 ctx.
     const bool has_branch_g = (branch_split > 0u || tree.has_branch());
-    const bool dense_round_g = (base_pos + static_cast<int32_t>(batch) <= static_cast<int32_t>(w_->config.indexer_budget));
     // Auto-on only for all_vram on sm_75+; EXTENSA_DECODE_GRAPH=0/1 overrides everywhere (incl. sm_61, hybrid).
     const bool use_decode_graph = (decode_graph_enabled(all_vram_g && !blas_.is_sm61()) && decode_graphs_.is_initialized() &&
                                    dev_plan_ready_g && batch >= 1u && batch <= 8u &&
-                                   (!has_branch_g || (all_vram_g && dense_round_g)) &&
+                                   (!has_branch_g || all_vram_g) &&
                                    !profile_ && !has_nvme_spilled_kv() && vision_embs_bf16 == nullptr &&
                                    d_mrope_pos3d_all == nullptr && rope_delta_ == 0 &&
                                    d_idx_scores_ == d_idx_scores_static_ &&
@@ -2302,14 +2301,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                            qsa_split_buf_g, branch_split, chunk_split_floats_g, tree,
                                                            d_base_pos_g);
         }
-        // Branching graphs are dense-only (DecodeGraphKey::dense_only): never capture the sparse body for them.
-        EXTENSA_ASSERT(!has_branch_g);
+        // Sparse body (> 2,048 ctx): branching shapes are baked by value exactly like the eager sparse path.
         if (!kernels::qsa_indexer_select_window(d_b_tmp512_, S::kIdxProjOut, lw.idx_q_ln, nullptr,
                                                 d_idx_scores_, static_scores_stride_g, d_idx_cells_,
                                                 base_pos, batch, budget_g,
                                                 S::kIdxQHeads, S::kIdxHeadDim, S::kQsaRopeDim,
-                                                eps, w_->config.rope_theta, stream_, rerr, kv, 0u,
-                                                0, nullptr, false, false, nullptr, TreeSpecDesc{}, d_base_pos_g)) {
+                                                eps, w_->config.rope_theta, stream_, rerr, kv, branch_split,
+                                                0, nullptr, false, false, nullptr, tree, d_base_pos_g)) {
             return false;
         }
         return kernels::qsa_gqa_decode_i8_gated_window(d_b_hc_gate_, nullptr, nullptr, nullptr, nullptr,
@@ -2317,10 +2315,51 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                                                        base_pos, batch, S::kQsaQHeads, S::kQsaKvHeads,
                                                        S::kQsaHeadDim, stream_, rerr,
                                                        d_idx_cells_, budget_g, kv,
-                                                       qsa_split_buf_g, 0u, chunk_split_floats_g, TreeSpecDesc{}, d_base_pos_g);
+                                                       qsa_split_buf_g, branch_split, chunk_split_floats_g, tree, d_base_pos_g);
     };
 
-    auto record_post_attn_to_shared = [&](uint32_t l, bool emit_d2h_and_event, std::string& rerr) -> bool {
+    // all_vram flat graphs on large Blackwell: fork the shared expert onto moe_aux_stream_ so it overlaps router ->
+    // plan -> grouped experts (captured as a parallel graph branch, joined before moe_combine). Bit-exact: the two
+    // branches share only READ-ONLY inputs (d_b_mixed_ + the FP16 copy in d_x_bf16_scratch_ written by the MLP HC
+    // read, x_f16_ready=true on both sides) and write disjoint arena buffers:
+    //   main: d_b_small_a_, d_b_router_*, d_g_*, d_num_unique_hits_, d_b_moe_inter_, d_b_block_out_
+    //   aux : d_b_tmp512_ (FP16 inter), d_b_tmp2048_ (shared out), d_b_small_b_ (shared gate scalar)
+    const bool fork_shared_g = (all_vram_g && moe_aux_stream_ != nullptr && ev_moe_fork_ != nullptr &&
+                                ev_moe_join_ != nullptr && ops::large_blackwell_decode() && !use_sm61_q8_g &&
+                                batch <= 8u);
+
+    // Tracks a moe_aux_stream_ fork so every exit path rejoins it onto stream_. During CUDA graph capture an
+    // unjoined aux stream makes cudaStreamEndCapture fail with cudaErrorStreamCaptureUnjoined, so an early `false`
+    // anywhere between the fork and the join must still emit the join (best effort; the original error wins).
+    struct MoeAuxJoinGuard {
+        void* main_stream;
+        void* aux_stream;
+        void* ev_join;
+        bool forked = false;
+        bool join_recorded = false;
+        bool joined = false;
+        MoeAuxJoinGuard(void* main, void* aux, void* ev) : main_stream(main), aux_stream(aux), ev_join(ev) {}
+        MoeAuxJoinGuard(const MoeAuxJoinGuard&) = delete;
+        MoeAuxJoinGuard& operator=(const MoeAuxJoinGuard&) = delete;
+        bool join(std::string& err) {
+            if (!forked || joined) return true;
+            if (!join_recorded) {
+                if (!cuda_event_record(ev_join, aux_stream, err)) return false;
+                join_recorded = true;
+            }
+            if (!cuda_stream_wait_event(main_stream, ev_join, err)) return false;
+            joined = true;
+            return true;
+        }
+        ~MoeAuxJoinGuard() {
+            if (!forked || joined) return;
+            std::string dummy_err;
+            (void) join(dummy_err);
+        }
+    };
+
+    auto record_post_attn_to_shared = [&](uint32_t l, bool emit_d2h_and_event, bool fork_shared,
+                                          std::string& rerr, MoeAuxJoinGuard* aux_join = nullptr) -> bool {
         const auto& lw = w_->layers[l];
         if (lw.is_qsa) {
             if (!ops::gemv_q6_batch(lw.qsa_o, d_b_tmp4096_, d_b_block_out_, batch, stream_, rerr)) return false;
@@ -2330,6 +2369,24 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             return false;
         uint16_t* mlp_mixed_f16 = (!use_sm61_q8_g && batch <= 8u) ? d_x_bf16_scratch_ : nullptr;
         if (!run_hyper_conn_read_batch(lw.mlp_hc, batch, /*has_inject=*/true, rerr, /*xn_ready=*/true, mlp_mixed_f16)) return false;
+        // The fork requires the FP16 activations to be ready so the shared expert never writes d_x_bf16_scratch_.
+        EXTENSA_ASSERT(!fork_shared || mlp_mixed_f16 != nullptr);
+        EXTENSA_ASSERT(!fork_shared || aux_join != nullptr);
+        if (fork_shared) {
+            if (!cuda_event_record(ev_moe_fork_, stream_, rerr)) return false;
+            if (!cuda_stream_wait_event(moe_aux_stream_, ev_moe_fork_, rerr)) return false;
+            aux_join->forked = true;
+            if (!ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
+                                                      lw.shared_expert_gate,
+                                                      d_b_mixed_, d_x_bf16_scratch_,
+                                                      reinterpret_cast<uint16_t*>(d_b_tmp512_),
+                                                      d_b_tmp2048_, d_b_small_b_, batch, moe_aux_stream_, rerr,
+                                                      /*x_f16_ready=*/true)) {
+                return false;
+            }
+            if (!cuda_event_record(ev_moe_join_, moe_aux_stream_, rerr)) return false;
+            aux_join->join_recorded = true;
+        }
         if (lw.router_gate_q6.blocks != nullptr) {
             if (!ops::gemv_q6_batch(lw.router_gate_q6, d_b_mixed_, d_b_small_a_, batch, stream_, rerr, mlp_mixed_f16)) return false;
         } else {
@@ -2374,6 +2431,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
             if (!cuda_event_record_external(ev_router_, stream_, rerr)) return false;
         }
+        if (fork_shared) return true;  // shared expert already queued on moe_aux_stream_ (joined by the caller)
         return ops::shared_expert_fused_mxfp8_batch(lw.shared_gate, lw.shared_up, lw.shared_down,
                                                     lw.shared_expert_gate,
                                                     d_b_mixed_, d_x_bf16_scratch_,
@@ -2449,17 +2507,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                               d_verify_gdn_qkv_,
                               use_gpu_q8_f16_key};
         gkey.verify_mode = verify_mode;
-        gkey.dense_only = has_branch_g;
         gkey.branch_split = branch_split;
         gkey.single_segment = all_vram_g && ple_ram_round;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
-        // det_mask only steers host-side stochastic acceptance and is never read by captured kernels: zero it in the key
-        // so per-round mask changes do not spawn duplicate (otherwise identical) graph buckets.
+        // det_mask only steers the GPU stochastic acceptance pass (verify_accept_stochastic_kernel), which runs outside
+        // the captured forward graph; no forward-pass kernel reads it. Zeroing it in the key is therefore safe and
+        // keeps per-round mask changes from spawning duplicate (otherwise identical) graph buckets.
         TreeSpecDesc tree_key = tree;
         tree_key.det_mask = 0u;
         std::memcpy(gkey.tree_bytes.data(), &tree_key, sizeof(TreeSpecDesc));
-        EXTENSA_ASSERT(!gkey.dense_only || !is_sparse_now_g);
 
         if (all_vram_g) {
             DecodeGraphManager::AllVramLayerCallbacks av_cbs{};
@@ -2471,8 +2528,13 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 return record_qsa_branch(l, sparse, rerr);
             };
             av_cbs.record_post_qsa = [&](uint32_t l, std::string& rerr) -> bool {
-                if (!record_post_attn_to_shared(l, /*emit_d2h_and_event=*/false, rerr)) return false;
+                // The guard rejoins moe_aux_stream_ on every early return so graph capture never ends unjoined.
+                MoeAuxJoinGuard aux_join(stream_, moe_aux_stream_, ev_moe_join_);
+                if (!record_post_attn_to_shared(l, /*emit_d2h_and_event=*/false, fork_shared_g, rerr, &aux_join))
+                    return false;
                 if (!record_moe_hits(rerr)) return false;
+                // Join the shared-expert branch before the combine reads d_b_tmp2048_ / d_b_small_b_.
+                if (!aux_join.join(rerr)) return false;
                 const uint32_t full_mask = (batch >= 32u) ? 0xFFFFFFFFu : ((1u << batch) - 1u);
                 const float* next_gamma = nullptr;
                 if (l + 1u < S::kNumLayers && (l + 1u) != S::kPleLayerIndex) {
@@ -2564,6 +2626,9 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             }
         } else if (verify_topk_ids_dev != nullptr && verify_topk_vals_dev != nullptr &&
                    verify_topk_k > 0u && verify_topk_k <= 64u && batch <= kMaxLogitsRows) {
+            // d_b_tmp8192_ holds >= 262,144 floats (1 MiB): covers the 336- and 240-CTA grids for all V*k <= 512.
+            EXTENSA_ASSERT(ops::gemv_q6_lmhead_topk_scratch_bytes(w_->lm_head.cols, batch, verify_topk_k) <=
+                           262144ull * sizeof(float));
             if (!ops::gemv_q6_lmhead_topk_batch(w_->lm_head, d_b_mixed_, batch, verify_topk_k, d_b_tmp8192_,
                                                 verify_topk_ids_dev, verify_topk_vals_dev, stream_, err)) {
                 return false;
@@ -2594,7 +2659,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!lw.is_qsa) {
                 cbs.record_pre_branch = [&](std::string& rerr) -> bool {
                     if (!record_ple_and_pre_branch(l, rerr)) return false;
-                    return record_post_attn_to_shared(l, /*emit_d2h_and_event=*/true, rerr);
+                    return record_post_attn_to_shared(l, /*emit_d2h_and_event=*/true, /*fork_shared=*/false, rerr);
                 };
             } else {
                 cbs.record_pre_branch = [&](std::string& rerr) -> bool {
@@ -2607,7 +2672,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                     return record_qsa_branch(l, /*sparse=*/true, rerr);
                 };
                 cbs.record_post_qsa_to_shared = [&](std::string& rerr) -> bool {
-                    return record_post_attn_to_shared(l, /*emit_d2h_and_event=*/true, rerr);
+                    return record_post_attn_to_shared(l, /*emit_d2h_and_event=*/true, /*fork_shared=*/false, rerr);
                 };
             }
             cbs.record_moe_hits = record_moe_hits;

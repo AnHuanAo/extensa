@@ -201,7 +201,7 @@ gemv_q6_tc_batch8_large_kernel(const uint8_t* __restrict__ blocks,
 // Shared peeled-preload Q6_32 TC tile body (16 rows/CTA, batch <= 8):
 // Peeling blk=0, p=warp before the loop keeps PDL weight-preload registers out of the main loop
 // so ptxas stays <= 64-72 regs/thread (6-8 CTAs/SM) with 0 stack spills!
-template <bool UseXF16, bool StreamHints, bool PdlV2, bool HalfTile = false>
+template <bool UseXF16, bool StreamHints, bool PdlV2, bool HalfTile = false, bool Router = false>
 __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __restrict__ blocks,
                                                             const float* __restrict__ r_scales,
                                                             const float* __restrict__ x,
@@ -225,13 +225,17 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
     const uint32_t r0_s = r0_ok ? r0 : (rows - 1u);
     const uint32_t r1_s = r1_ok ? r1 : (rows - 1u);
 
-    const uint32_t nblk = cols >> 10;
-    const auto* blk_r0 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r0_s) * nblk * 800ull);
-    const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks + static_cast<size_t>(r1_s) * nblk * 800ull);
+    // Router: two Q6Block1024s per row, eight independent K=128 chunks per block.
+    static_assert(!Router || !HalfTile);
+    const uint32_t nblk = Router ? 2u : cols >> 10;
+    const uint32_t first_blk = Router ? warp >> 3 : 0u;
+    const auto* blk_r0 = reinterpret_cast<const Q6Block1024Pod*>(blocks) + static_cast<size_t>(r0_s) * nblk + first_blk;
+    const auto* blk_r1 = reinterpret_cast<const Q6Block1024Pod*>(blocks) + static_cast<size_t>(r1_s) * nblk + first_blk;
 
     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     auto load_x16 = [&](size_t x_off, uint4& xv0, uint4& xv1) {
+        x_off += first_blk * 1024u;
         if constexpr (UseXF16) {
             if constexpr (PdlV2) {
                 xv0 = ld_coherent_u4(x_f16 + x_off);
@@ -251,43 +255,44 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
     };
 
     uint32_t blk_start = 0u;
-    if constexpr (PdlV2) {
+    if constexpr (PdlV2 || Router) {
         if (nblk > 0u) {
+            const uint32_t p0 = Router ? warp & 7u : warp;
             // Issue first K=64 constant-weight loads BEFORE griddepcontrol.wait to hide GDDR7 latency!
             const uint2 gs0_0 = ld_w_u2<StreamHints>(reinterpret_cast<const uint2*>(blk_r0->gs) + c, pol);
             const uint2 gs1_0 = ld_w_u2_r1<HalfTile, StreamHints>(reinterpret_cast<const uint2*>(blk_r1->gs) + c, pol);
-            const uint2 hi0_0 = ld_w_u2<StreamHints>(blk_r0->hi_pair + warp * 4u + c, pol);
-            const uint2 hi1_0 = ld_w_u2_r1<HalfTile, StreamHints>(blk_r1->hi_pair + warp * 4u + c, pol);
-            const uint2 lo0_a0 = ld_w_u2<StreamHints>(blk_r0->lo + warp * 8u + c, pol);
-            const uint2 lo1_a0 = ld_w_u2_r1<HalfTile, StreamHints>(blk_r1->lo + warp * 8u + c, pol);
+            const uint2 hi0_0 = ld_w_u2<StreamHints>(blk_r0->hi_pair + p0 * 4u + c, pol);
+            const uint2 hi1_0 = ld_w_u2_r1<HalfTile, StreamHints>(blk_r1->hi_pair + p0 * 4u + c, pol);
+            const uint2 lo0_a0 = ld_w_u2<StreamHints>(blk_r0->lo + p0 * 8u + c, pol);
+            const uint2 lo1_a0 = ld_w_u2_r1<HalfTile, StreamHints>(blk_r1->lo + p0 * 8u + c, pol);
 
             ::extensa::pdl_wait();
 
             // Immediately consume preloaded K=0..63 sub-tile (frees 12 regs before the main loop!).
-            const uint32_t src_lane0 = (g << 2) | (warp >> 1);
+            const uint32_t src_lane0 = (g << 2) | (p0 >> 1);
             const uint32_t gs0_p0 = __shfl_sync(0xffffffffu, (warp & 1u) ? gs0_0.y : gs0_0.x, src_lane0);
             uint32_t gs1_p0 = 0u;
             if constexpr (!HalfTile) gs1_p0 = __shfl_sync(0xffffffffu, (warp & 1u) ? gs1_0.y : gs1_0.x, src_lane0);
             {
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                if (g < batch) load_x16(static_cast<size_t>(g) * cols + warp * 128u + c * 16u, xv0, xv1);
+                if (g < batch) load_x16(static_cast<size_t>(g) * cols + p0 * 128u + c * 16u, xv0, xv1);
                 const uint32_t sh = (c >> 1) * 8u;
                 const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p0 >> sh) & 0xFFu))));
                 const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p0 >> sh) & 0xFFu))));
                 mma_q6_tile<HalfTile>(d, lo0_a0, hi0_0.x, sc0, lo1_a0, hi1_0.x, sc1, xv0, xv1);
             }
             {
-                const uint2 lo0_b0 = ld_w_u2<StreamHints>(blk_r0->lo + warp * 8u + 4u + c, pol);
-                const uint2 lo1_b0 = ld_w_u2_r1<HalfTile, StreamHints>(blk_r1->lo + warp * 8u + 4u + c, pol);
+                const uint2 lo0_b0 = ld_w_u2<StreamHints>(blk_r0->lo + p0 * 8u + 4u + c, pol);
+                const uint2 lo1_b0 = ld_w_u2_r1<HalfTile, StreamHints>(blk_r1->lo + p0 * 8u + 4u + c, pol);
                 uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
-                if (g < batch) load_x16(static_cast<size_t>(g) * cols + warp * 128u + 64u + c * 16u, xv0, xv1);
+                if (g < batch) load_x16(static_cast<size_t>(g) * cols + p0 * 128u + 64u + c * 16u, xv0, xv1);
                 const uint32_t sh = (2u + (c >> 1)) * 8u;
                 const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p0 >> sh) & 0xFFu))));
                 const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p0 >> sh) & 0xFFu))));
                 mma_q6_tile<HalfTile>(d, lo0_b0, hi0_0.y, sc0, lo1_b0, hi1_0.y, sc1, xv0, xv1);
             }
             // Second pair of blk 0: p = warp + 4
-            {
+            if constexpr (!Router) {
                 const uint32_t p = warp + 4u;
                 const uint32_t src_lane = (g << 2) | (p >> 1);
                 const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_0.y : gs0_0.x, src_lane);
@@ -316,7 +321,7 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
                     mma_q6_tile<HalfTile>(d, lo0_b, hi0_ab.y, sc0, lo1_b, hi1_ab.y, sc1, xv0, xv1);
                 }
             }
-            blk_start = 1u;
+            blk_start = Router ? nblk : 1u;
         } else {
             ::extensa::pdl_wait();
         }
@@ -375,7 +380,7 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
         ::extensa::pdl_trigger();
     }
 
-    __shared__ float s_red[4][HalfTile ? 8 : 16][8];
+    __shared__ float s_red[Router ? 16 : 4][HalfTile ? 8 : 16][8];
     const uint32_t col0 = 2u * c, col1 = 2u * c + 1u;
     s_red[warp][g][col0] = d[0];
     s_red[warp][g][col1] = d[1];
@@ -385,7 +390,20 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
     }
     __syncthreads();
 
-    if (warp == 0u) {
+    if constexpr (Router) {
+        // One thread per output, reducing the same 16 warp partials in fixed order.
+        const uint32_t b = tid >> 4;
+        const uint32_t r = tid & 15u;
+        if (b < batch) {
+            float sums[4];
+#pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) {
+                sums[i] = (s_red[4*i][r][b] + s_red[4*i+1][r][b]) +
+                          (s_red[4*i+2][r][b] + s_red[4*i+3][r][b]);
+            }
+            y[b * rows + row0 + r] = ((sums[0] + sums[1]) + (sums[2] + sums[3])) * r_scales[row0 + r];
+        }
+    } else if (warp == 0u) {
         if (r0_ok) {
             const float sc0 = r_scales[r0];
             if (col0 < batch)
@@ -412,8 +430,8 @@ __device__ __forceinline__ void gemv_q6_tc_batch8_tile_body(const uint8_t* __res
     }
 }
 
-template <bool UseXF16, bool StreamHints, bool PdlV2, bool HalfTile = false>
-__global__ void __launch_bounds__(128, 6)
+template <bool UseXF16, bool StreamHints, bool PdlV2, bool HalfTile = false, bool Router = false>
+__global__ void __launch_bounds__(Router ? 512 : 128, Router ? 1 : 6)
 gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
                                const float* __restrict__ r_scales,
                                const float* __restrict__ x,
@@ -423,7 +441,7 @@ gemv_q6_tc_batch8_small_kernel(const uint8_t* __restrict__ blocks,
                                uint32_t rows,
                                uint32_t cols) {
     const uint64_t pol = stream_evict_policy<StreamHints>();
-    gemv_q6_tc_batch8_tile_body<UseXF16, StreamHints, PdlV2, HalfTile>(
+    gemv_q6_tc_batch8_tile_body<UseXF16, StreamHints, PdlV2, HalfTile, Router>(
         blocks, r_scales, x, x_f16, y, blockIdx.x * (HalfTile ? 8u : 16u), batch, rows, cols, pol);
 }
 
@@ -691,10 +709,9 @@ gemv_q6_tc_batch8_gather_kernel(const uint8_t* __restrict__ blocks,
 }
 
 // =============================================================================
-// Fused 4-way Split-K Q6_32 hc.down + 52-CTA QMMA.SF / 64-CTA FP16-TC hc.up
+// Fused Q6_32 hc.down: four FP32 or eight FP16 slices share the same scratch budget.
 // =============================================================================
-// HalfTile=true (large Blackwell only): 8 rows/CTA -> 32 row tiles x SplitK=4 = 128 Q6 CTAs (+4 inject).
-// Same partial[sk][b][256] layout and per-row arithmetic as the 16-row path (bit-identical output).
+static_assert(8u * 8u * 256u * sizeof(__half) == 32u * 1024u);
 template <bool StreamHints, bool PdlV2, uint32_t SplitK = 4u, bool HalfTile = false>
 __global__ void __launch_bounds__(128)
 hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
@@ -704,6 +721,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
                             uint32_t batch,
                             const uint16_t* __restrict__ block_inject_bf16,
                             float* __restrict__ inject_out) {
+    static_assert(!(SplitK == 8u && HalfTile), "SplitK=8 FP16 partial path requires HalfTile=false");
     constexpr uint32_t kRows = 256u;
     constexpr uint32_t kCols = 8192u;
     constexpr uint32_t kNblk = 8u;  // 8192 / 1024
@@ -761,7 +779,7 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
     const uint32_t g = lane >> 2;
     const uint32_t c = lane & 3u;
     const uint32_t row0 = (blockIdx.x % kRowTiles) * kTileRows;
-    const uint32_t sk = blockIdx.x / kRowTiles;  // 0..3 (each slice = 2 Q6Block1024 blocks = 2048 cols!)
+    const uint32_t sk = blockIdx.x / kRowTiles;
     const uint32_t r0 = row0 + g;
 
     if constexpr (HalfTile) {
@@ -941,18 +959,14 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
         const float sc0 = r_scales[r0];
         const float sc1 = r_scales[r1];
         const size_t sk_base = static_cast<size_t>(sk) * batch * kRows;
-        if (col0 < batch) {
-            partial[sk_base + static_cast<size_t>(col0) * kRows + r0] =
-                (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0;
-            partial[sk_base + static_cast<size_t>(col0) * kRows + r1] =
-                (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1;
-        }
-        if (col1 < batch) {
-            partial[sk_base + static_cast<size_t>(col1) * kRows + r0] =
-                (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0;
-            partial[sk_base + static_cast<size_t>(col1) * kRows + r1] =
-                (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1;
-        }
+        const auto store = [&](uint32_t b, uint32_t r, float scale) {
+            const size_t idx = sk_base + b * kRows + row0 + r;
+            const float v = (s_red[0][r][b] + s_red[1][r][b] + s_red[2][r][b] + s_red[3][r][b]) * scale;
+            if constexpr (SplitK == 8u) reinterpret_cast<uint16_t*>(partial)[idx] = f32_to_f16_clamped(v);
+            else partial[idx] = v;
+        };
+        if (col0 < batch) { store(col0, g, sc0); store(col0, g + 8u, sc1); }
+        if (col1 < batch) { store(col1, g, sc0); store(col1, g + 8u, sc1); }
     }
 }
 
@@ -981,9 +995,9 @@ hc_down_splitk_q6_tc_kernel(const uint8_t* __restrict__ blocks,
 // One or two full 16-dim tiles per CTA: hc.up + silu(x/4) + pre_gated_mix.
 // OneTile=true (large Blackwell): one full 16-dim tile per CTA (128 CTAs, full m16 MMA utilization,
 // half the partial-reduction overhead of 256 half-tile CTAs).
-template <bool StreamHints, bool PdlV2, bool OneTile>
+template <bool StreamHints, bool PdlV2, bool OneTile, uint32_t SplitK = 4u>
 __global__ void __launch_bounds__(128)
-hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
+hc_up_silu_mix_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
                                  const float* __restrict__ up_scales,
                                  const float* __restrict__ partial,
                                  const float* __restrict__ xn,
@@ -1032,7 +1046,7 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const float* partial_coh = PdlV2 ? pdl_coherent(partial) : partial;
     const float* xn_coh = PdlV2 ? pdl_coherent(xn) : xn;
 
-    // 1. Vectorized float4 (LDG.128) + STS.64 Split-K reduce + silu(x/4) -> FP16 ONCE per CTA.
+    // Reduce four channels per lane in FP32 before rounding SiLU to half.
     alignas(16) __shared__ uint16_t s_lo[8][264];
     auto silu_clamped = [](float sum) -> float {
         const float v = sum * 0.25f;
@@ -1044,18 +1058,29 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
         const uint32_t b = idx >> 6;
         const uint32_t k4 = (idx & 63u) << 2;
         if (b < batch) {
-            const float* p0p = &partial_coh[(static_cast<size_t>(0) * batch + b) * kLo + k4];
-            const float* p1p = &partial_coh[(static_cast<size_t>(1) * batch + b) * kLo + k4];
-            const float* p2p = &partial_coh[(static_cast<size_t>(2) * batch + b) * kLo + k4];
-            const float* p3p = &partial_coh[(static_cast<size_t>(3) * batch + b) * kLo + k4];
-            const float4 p0 = PdlV2 ? ld_coherent_f4(p0p) : *reinterpret_cast<const float4*>(p0p);
-            const float4 p1 = PdlV2 ? ld_coherent_f4(p1p) : *reinterpret_cast<const float4*>(p1p);
-            const float4 p2 = PdlV2 ? ld_coherent_f4(p2p) : *reinterpret_cast<const float4*>(p2p);
-            const float4 p3 = PdlV2 ? ld_coherent_f4(p3p) : *reinterpret_cast<const float4*>(p3p);
-            const __half2 h01 = __floats2half2_rn(silu_clamped(p0.x + p1.x + p2.x + p3.x),
-                                                  silu_clamped(p0.y + p1.y + p2.y + p3.y));
-            const __half2 h23 = __floats2half2_rn(silu_clamped(p0.z + p1.z + p2.z + p3.z),
-                                                  silu_clamped(p0.w + p1.w + p2.w + p3.w));
+            const auto load = [&](uint32_t sk) {
+                const uint32_t off = (sk * batch + b) * kLo + k4;
+                if constexpr (SplitK == 8u) {
+                    const auto* p = reinterpret_cast<const uint64_t*>(partial_coh) + off / 4u;
+                    const uint64_t bits = PdlV2 ? ld_coherent_u64(p) : *p;
+                    const auto* h = reinterpret_cast<const __half*>(&bits);
+                    return make_float4(__half2float(h[0]), __half2float(h[1]), __half2float(h[2]), __half2float(h[3]));
+                } else {
+                    return PdlV2 ? ld_coherent_f4(partial_coh + off) : *reinterpret_cast<const float4*>(partial_coh + off);
+                }
+            };
+            const auto add = [](float4 a, float4 v) {
+                return make_float4(a.x + v.x, a.y + v.y, a.z + v.z, a.w + v.w);
+            };
+            float4 sum;
+            if constexpr (SplitK == 8u) {
+                sum = add(add(add(load(0), load(1)), add(load(2), load(3))),
+                          add(add(load(4), load(5)), add(load(6), load(7))));
+            } else {
+                sum = add(add(add(load(0), load(1)), load(2)), load(3));
+            }
+            const __half2 h01 = __floats2half2_rn(silu_clamped(sum.x), silu_clamped(sum.y));
+            const __half2 h23 = __floats2half2_rn(silu_clamped(sum.z), silu_clamped(sum.w));
             *reinterpret_cast<uint2*>(&s_lo[b][k4]) = make_uint2(
                 *reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
         } else {
@@ -1069,7 +1094,7 @@ hc_up_silu_mix_4sk_fp8_tc_kernel(const uint8_t* __restrict__ up_data,
     const uint32_t col1 = 2u * c + 1u;
     auto sig = [](float x) -> float { return 1.0f / (1.0f + __expf(-x)); };
 
-    // 2. Process one 8-row tile or two consecutive 16-row tiles per CTA.
+    // 2. Process one or two consecutive 16-row tiles per CTA.
     for (uint32_t tile_idx = t_beg; tile_idx < t_end; ++tile_idx) {
         const uint32_t d_tile = tile_idx * kTileRows;
         const uint32_t d0 = d_tile + g;
@@ -1273,6 +1298,7 @@ bool gemv_q6_batch(const Q6Matrix& w,
     const bool is_bp = q6_is_bitplane(w);
     const bool use_pdl_v2 = pdl_v2_enabled();
     const bool half_tile_rows = !is_bp && w.rows >= 1024u && w.rows <= 2048u && large_blackwell_decode();
+    const bool router = !is_bp && w.rows == 256u && w.cols == 2048u && large_blackwell_decode();
     auto cs = static_cast<cudaStream_t>(stream);
     uint32_t off = 0;
     while (off < batch) {
@@ -1295,10 +1321,11 @@ bool gemv_q6_batch(const Q6Matrix& w,
             auto launch_small = [&](auto xf16_tag, auto pdl_tag) -> bool {
                 constexpr bool XF16 = decltype(xf16_tag)::value;
                 constexpr bool PDL = decltype(pdl_tag)::value;
-                const auto kernel = half_tile ? gemv_q6_tc_batch8_small_kernel<XF16, false, PDL, true>
+                const auto kernel = router ? gemv_q6_tc_batch8_small_kernel<XF16, false, PDL, false, true>
+                                  : half_tile ? gemv_q6_tc_batch8_small_kernel<XF16, false, PDL, true>
                                               : gemv_q6_tc_batch8_small_kernel<XF16, false, PDL, false>;
                 return ::extensa::pdl_launch("gemv_q6_batch", err, kernel,
-                                             dim3(grid), dim3(128u), 0, cs,
+                                             dim3(grid), dim3(router ? 512u : 128u), 0, cs,
                                              w.blocks, w.row_scales, xb, xf16_b, yb, b, w.rows, w.cols);
             };
             const bool xf = (xf16_b != nullptr);
@@ -1579,17 +1606,18 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     }
     const bool use_pdl_v2 = pdl_v2_enabled();
     const bool large_bw = large_blackwell_decode();
+    const bool split8 = large_bw && !down.is_nvfp4() && !up.is_nvfp4() && !up.is_q6_256();
     if (down.is_nvfp4()) {
         if (!detail::launch_hc_down_splitk_nvfp4(
                 down.as_nvfp4(), xn_dev, partial_dev, batch, cs, err, block_inject_bf16, inject_out_dev, use_pdl_v2)) {
             return false;
         }
     } else {
-        // Full 16-row m16n8k16 tiles (64 Q6 CTAs + 4 inject) beat 8-row half-tiles on RTX 5090.
-        const uint32_t q6_ctas = 64u;
+        const uint32_t q6_ctas = split8 ? 128u : 64u;
         const uint32_t grid_down = q6_ctas + ((block_inject_bf16 != nullptr && inject_out_dev != nullptr) ? 4u : 0u);
         if (use_pdl_v2) {
-            const auto kernel = hc_down_splitk_q6_tc_kernel<false, true, 4u, false>;
+            const auto kernel = split8 ? hc_down_splitk_q6_tc_kernel<false, true, 8u, false>
+                                       : hc_down_splitk_q6_tc_kernel<false, true, 4u, false>;
             if (!::extensa::pdl_launch("hc_down_splitk_q6", err, kernel,
                                        dim3(grid_down), dim3(128u), 0, cs,
                                        down.blocks, down.row_scales, xn_dev, partial_dev, batch,
@@ -1597,7 +1625,8 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                 return false;
             }
         } else {
-            const auto kernel = hc_down_splitk_q6_tc_kernel<false, false, 4u, false>;
+            const auto kernel = split8 ? hc_down_splitk_q6_tc_kernel<false, false, 8u, false>
+                                       : hc_down_splitk_q6_tc_kernel<false, false, 4u, false>;
             kernel<<<grid_down, 128u, 0, cs>>>(
                 down.blocks, down.row_scales, xn_dev, partial_dev, batch, block_inject_bf16, inject_out_dev);
             const cudaError_t e = cudaGetLastError();
@@ -1619,18 +1648,20 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     // Large Blackwell: one full 16-dim tile per CTA (128 CTAs over 170 SMs); otherwise 2 x 16-dim tiles (64 CTAs).
     const uint32_t grid_up = large_bw ? 128u : 64u;
     if (use_pdl_v2) {
-        const auto kernel = large_bw ? hc_up_silu_mix_4sk_fp8_tc_kernel<false, true, true>
-                                     : hc_up_silu_mix_4sk_fp8_tc_kernel<false, true, false>;
-        return ::extensa::pdl_launch("hc_up_silu_mix_4sk", err, kernel, dim3(grid_up), dim3(128u), 0, cs,
+        const auto kernel = split8 ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 8u>
+                          : large_bw ? hc_up_silu_mix_fp8_tc_kernel<false, true, true>
+                                     : hc_up_silu_mix_fp8_tc_kernel<false, true, false>;
+        return ::extensa::pdl_launch("hc_up_silu_mix_fp8", err, kernel, dim3(grid_up), dim3(128u), 0, cs,
                                      up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     }
-    const auto kernel = large_bw ? hc_up_silu_mix_4sk_fp8_tc_kernel<false, false, true>
-                                 : hc_up_silu_mix_4sk_fp8_tc_kernel<false, false, false>;
+    const auto kernel = split8 ? hc_up_silu_mix_fp8_tc_kernel<false, false, true, 8u>
+                      : large_bw ? hc_up_silu_mix_fp8_tc_kernel<false, false, true>
+                                 : hc_up_silu_mix_fp8_tc_kernel<false, false, false>;
     kernel<<<grid_up, 128u, 0, cs>>>(
         up.data, up.row_scales, partial_dev, xn_dev, mixed_dev, mixed_f16_dev, batch);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        err = std::string("hc_up_silu_mix_4sk launch: ") + cudaGetErrorString(e);
+        err = std::string("hc_up_silu_mix_fp8 launch: ") + cudaGetErrorString(e);
         return false;
     }
     return true;

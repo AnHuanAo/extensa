@@ -5,6 +5,7 @@
 // Targets: sm_61/sm_75/sm_86/sm_89/sm_120a (routes prefill radix12/FP8-TC launches via qsa_internal).
 
 #include "ops_qsa_common.cuh"
+#include "extensa/ops/gemv.hpp"
 
 #include <mutex>
 #include <unordered_map>
@@ -774,7 +775,10 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     float* scores_chunk = block_scores_batch + static_cast<size_t>(y_off) * scores_stride;
     const uint32_t eff_step_off = step_off + y_off;
 
-    const uint32_t max_seq = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(eff_step_off + local_batch));
+    // A tree can only score complete blocks through the anchor. Its descendants
+    // live in physical slots, not in the linear pooled-key sequence.
+    const bool full_tree = tree.has_branch() && eff_step_off + local_batch <= tree.n_nodes;
+    const uint32_t max_seq = static_cast<uint32_t>(orig_base_pos) + (full_tree ? 1u : eff_step_off + local_batch);
     const uint32_t max_blocks = max_seq >> 2;
     const uint32_t n_tiles = (max_blocks + 31u) >> 5;
     if (blockIdx.x >= n_tiles) return;
@@ -891,14 +895,14 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
         const bool is_b = (branch_split > 0u && gs >= branch_split);
         const uint32_t sl = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gs, branch_split, tree));
         valid_lo = (static_cast<int32_t>(sl) > budget);
-        row_blocks_lo = (tree.has_branch() || is_b) ? comm_blocks : (sl >> 2);
+        row_blocks_lo = ((tree.has_branch() && gs < tree.n_nodes) || is_b) ? comm_blocks : (sl >> 2);
     }
     if (bl_hi < local_batch) {
         const uint32_t gs = eff_step_off + bl_hi;
         const bool is_b = (branch_split > 0u && gs >= branch_split);
         const uint32_t sl = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gs, branch_split, tree));
         valid_hi = (static_cast<int32_t>(sl) > budget);
-        row_blocks_hi = (tree.has_branch() || is_b) ? comm_blocks : (sl >> 2);
+        row_blocks_hi = ((tree.has_branch() && gs < tree.n_nodes) || is_b) ? comm_blocks : (sl >> 2);
     }
     const float qsc_lo = (valid_lo && h_loc < idx_heads) ? sm.s_qsc[bl_lo][h_loc] : 0.0f;
     const float qsc_hi = (valid_hi && h_loc < idx_heads) ? sm.s_qsc[bl_hi][h_loc] : 0.0f;
@@ -1072,7 +1076,7 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
     const bool is_tree = (tree.has_branch() && gstep < tree.n_nodes);
     const bool is_b = !is_tree && (branch_split > 0u && gstep >= branch_split);
     const uint32_t seq_len = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
-    if (static_cast<int32_t>(seq_len) <= budget) return;
+    if (budget <= 0 || static_cast<int32_t>(seq_len) <= budget) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
@@ -1084,6 +1088,18 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[11];
     pdl_wait();
+    // No radix threshold exists for rank zero. For tiny budgets discard
+    // complete groups from the oldest end, matching decode's cell count.
+    const int32_t tail = qsa_tree_total_tail(orig_base_pos, gstep, branch_split, tree);
+    if (budget - tail < 4) {
+        const int32_t count = ((budget - tail) & ~3) + tail;
+        if (static_cast<int32_t>(tid) < count) {
+            const int32_t idx = static_cast<int32_t>(seq_len) - count + static_cast<int32_t>(tid);
+            out_cells[tid] = qsa_tree_dense_slot(orig_base_pos, gstep, idx, branch_split, tree);
+        }
+        pdl_trigger();
+        return;
+    }
     if (!is_tree && !is_b) {
         const uint32_t n_blocks = seq_len >> 2;
         const uint32_t tail_len = seq_len & 3u;
@@ -1182,15 +1198,14 @@ __device__ __forceinline__ RadixRowGeom compute_radix_row_geom(int32_t orig_base
         g.n_blocks = seq_len >> 2;
         g.comm_tail_len = seq_len & 3u;
         g.b_tail_len = 0u;
-        g.need_blocks = (static_cast<uint32_t>(budget) - g.comm_tail_len) >> 2;
     } else {
         const uint32_t comm_seq = static_cast<uint32_t>(orig_base_pos + 1);
         g.n_blocks = comm_seq >> 2;
         g.comm_tail_len = comm_seq & 3u;
         g.b_tail_len = is_tree ? static_cast<uint32_t>(tree.depth[gstep]) : (gstep - branch_split + 1u);
-        const uint32_t total_tail = g.comm_tail_len + g.b_tail_len;
-        g.need_blocks = (static_cast<uint32_t>(budget) - total_tail) >> 2;
     }
+    const int32_t tail = static_cast<int32_t>(g.comm_tail_len + g.b_tail_len);
+    g.need_blocks = (budget <= tail || budget - tail < 4) ? 0u : static_cast<uint32_t>(budget - tail) >> 2;
     return g;
 }
 
@@ -2929,9 +2944,9 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
     if (kv.idx_fp8) {
         EXTENSA_ASSERT(idx_heads >= 1u && idx_heads <= 4u && idx_dim == 128u && kv.pages != nullptr);
         const bool qmma_sf = use_qsa_qmma_sf();
-        const uint32_t idx_target_splits = 52u;
-        if (base_pos_dev != nullptr && batch <= 8u && !tree.has_branch()) {
-            // Graph-capture mode: static 26/52-CTA scorer + static b-CTA radix compact reading *base_pos_dev on GPU!
+        const uint32_t idx_target_splits = ops::large_blackwell_decode() ? 168u : 52u;
+        if (base_pos_dev != nullptr && batch <= 8u) {
+            // Replay uses the device position for both scoring and per-node compaction.
             if (!launch_idx_score_fp8tc_window(true, "qsa_indexer_score_fp8tc_window",
                                                dim3(idx_target_splits), cs, err, qmma_sf, true,
                                                idx_qk_batch_dev, idx_qk_stride, idx_q_ln_dev,

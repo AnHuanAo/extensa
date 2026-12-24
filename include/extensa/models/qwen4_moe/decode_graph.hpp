@@ -53,8 +53,9 @@ struct DecodeGraphKey {
     // all_vram decode/verify graph shape: verify (immutable GDN/PLE state) vs B=1 decode (in-place writes),
     // the by-value 64 B TreeSpecDesc bytes baked into tree-aware kernels, and the linear Branch-B split.
     bool verify_mode{true};
-    // Branching rounds (tree or branch_split) capture ONLY the dense QSA body: the sparse graph-mode
-    // indexer is not replay-safe for branching trees (ops_qsa_indexer.cu host-sized fallback).
+    // Legacy opt-in: true = capture ONLY the dense QSA body (sparse rounds must run eager). Production all_vram
+    // rounds keep this false: branching (tree / branch_split) graphs capture both dense and sparse bodies, since the
+    // graph-mode indexer and sparse split-KV attention read *base_pos_dev and bake the tree shape by value.
     bool dense_only{false};
     uint32_t branch_split{0};
     std::array<uint8_t, 64> tree_bytes{};
@@ -108,7 +109,8 @@ public:
     // Hybrid per-layer buckets: covers Causal Verify Trimming widths V=1..8 (+ dense/sparse variants)
     // without LRU thrashing (~8 MiB max driver metadata).
     static constexpr size_t kMaxCachedBuckets = 16u;
-    // all_vram buckets (separate LRU class): linear V=1..8 + 2-branch tree / branch_split shapes + B=1 decode.
+    // all_vram buckets (separate LRU class): linear V=1..8 + tree / branch_split shapes + B=1 decode. Each bucket
+    // holds both dense and sparse exec slots, so sparse branching rounds past 2,048 ctx add no buckets.
     static constexpr size_t kMaxCachedAllVramBuckets = 32u;
     // all_vram graph segments per bucket: [0] = layer 0 (pre-PLE) or full 40L, [1] = layers 1..39.
     static constexpr uint32_t kMaxAllVramSegments = 2u;

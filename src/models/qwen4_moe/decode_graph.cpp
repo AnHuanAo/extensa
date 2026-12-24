@@ -345,7 +345,7 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     EXTENSA_ASSERT(segment < kMaxAllVramSegments);
     EXTENSA_ASSERT(layer_begin < layer_end && layer_end <= kNumLayers);
     EXTENSA_ASSERT(cbs.record_pre_qsa && cbs.record_qsa_body && cbs.record_post_qsa);
-    // Dense-only (branching) graphs never contain the sparse QSA body; callers must route sparse rounds eager.
+    // Legacy dense-only keys never contain the sparse QSA body; callers must route their sparse rounds eager.
     EXTENSA_ASSERT(!(key.dense_only && is_sparse_now));
 
     GraphBucket* bucket = find_or_create_bucket(key, stream, err);

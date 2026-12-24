@@ -1580,18 +1580,18 @@ gdn_conv_silu_preprocess_warp_kernel(float* __restrict__ hist,
     const float4 cw2 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 64u) * 4u);
     const float4 cw3 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 96u) * 4u);
 
-    float* hp0 = hist + static_cast<size_t>(c0 + 0u) * 3u;
-    float* hp1 = hist + static_cast<size_t>(c0 + 32u) * 3u;
-    float* hp2 = hist + static_cast<size_t>(c0 + 64u) * 3u;
-    float* hp3 = hist + static_cast<size_t>(c0 + 96u) * 3u;
+    const bool do_l2 = (wid < n_qk_heads);
+
+    ::extensa::pdl_wait();
+    float* hist_coh = const_cast<float*>(::extensa::ops::detail::pdl_coherent(static_cast<const float*>(hist)));
+    float* hp0 = hist_coh + static_cast<size_t>(c0 + 0u) * 3u;
+    float* hp1 = hist_coh + static_cast<size_t>(c0 + 32u) * 3u;
+    float* hp2 = hist_coh + static_cast<size_t>(c0 + 64u) * 3u;
+    float* hp3 = hist_coh + static_cast<size_t>(c0 + 96u) * 3u;
     float h0_0 = hp0[0], h0_1 = hp0[1], h0_2 = hp0[2];
     float h1_0 = hp1[0], h1_1 = hp1[1], h1_2 = hp1[2];
     float h2_0 = hp2[0], h2_1 = hp2[1], h2_2 = hp2[2];
     float h3_0 = hp3[0], h3_1 = hp3[1], h3_2 = hp3[2];
-
-    const bool do_l2 = (wid < n_qk_heads);
-
-    ::extensa::pdl_wait();
     const float* qin_coh = ::extensa::ops::detail::pdl_coherent(qkv_in);
 
     for (uint32_t t = 0u; t < batch; ++t) {
@@ -1631,13 +1631,172 @@ gdn_conv_silu_preprocess_warp_kernel(float* __restrict__ hist,
         qkv_out[off + 96u] = y3;
     }
 
-    ::extensa::pdl_trigger();
     if constexpr (WriteHist) {
         hp0[0] = h0_0; hp0[1] = h0_1; hp0[2] = h0_2;
         hp1[0] = h1_0; hp1[1] = h1_1; hp1[2] = h1_2;
         hp2[0] = h2_0; hp2[1] = h2_1; hp2[2] = h2_2;
         hp3[0] = h3_0; hp3[1] = h3_1; hp3[2] = h3_2;
     }
+    ::extensa::pdl_trigger();
+}
+
+// Token-parallel variant of gdn_conv_silu_preprocess_warp_kernel for large Blackwell decode (>= 128 SMs):
+// one CTA per head with `batch` warps (2..8), warp t owns token t. The width-4 causal conv has no sequential
+// dependency across tokens once the 3-entry history is known: token t reads x[t-3..t] directly, substituting
+// hist[j + 3] for j < 0. Per-element FMA order and the 32-lane L2-norm warp_sum are identical to the sequential
+// kernel, so outputs are bit-exact. One __syncthreads() separates all qkv_in/hist reads from the qkv_out/hist
+// writes, so in-place qkv_in == qkv_out and the hist update by warp batch-1 are race-free. Linear (no-branch)
+// windows only; the alpha/beta CTA is unchanged (warp 0 of the last CTA).
+__device__ __forceinline__ float df2_gdn_conv_tap(const float* qin, size_t idx, int32_t j,
+                                                  float h0, float h1, float h2) {
+    if (j >= 0) return ::extensa::ops::detail::ld_coherent_f32(qin + idx);
+    return (j == -3) ? h0 : ((j == -2) ? h1 : h2);
+}
+
+template <bool WriteHist>
+__global__ void __launch_bounds__(256)
+gdn_conv_silu_preprocess_tpar_kernel(float* __restrict__ hist,
+                                     const float* qkv_in,
+                                     const float* __restrict__ conv_w,
+                                     float* qkv_out,
+                                     const float* alpha,
+                                     const float* beta_in,
+                                     const float* __restrict__ dt_bias,
+                                     const float* __restrict__ a_negexp,
+                                     float* gate_out,
+                                     float* beta_out,
+                                     uint32_t batch,
+                                     uint32_t qkv_stride,
+                                     uint32_t n_qk_heads,
+                                     uint32_t n_total_heads,
+                                     uint32_t h_v,
+                                     float eps) {
+    const uint32_t wid = blockIdx.x;
+    const uint32_t warp = threadIdx.x >> 5;  // token index t (blockDim.x == 32 * batch)
+    const uint32_t lane = threadIdx.x & 31u;
+
+    if (wid == n_total_heads) {
+        if (warp != 0u) return;
+        float dtb = 0.0f, aneg = 0.0f;
+        if (lane < h_v) {
+            dtb = dt_bias[lane];
+            aneg = a_negexp[lane];
+        }
+        ::extensa::pdl_wait();
+        const float* alpha_coh = ::extensa::ops::detail::pdl_coherent(alpha);
+        const float* beta_coh = ::extensa::ops::detail::pdl_coherent(beta_in);
+        if (h_v <= 32u) {
+            if (lane < h_v) {
+                for (uint32_t t = 0u; t < batch; ++t) {
+                    const size_t idx = static_cast<size_t>(t) * h_v + lane;
+                    const float a = ::extensa::ops::detail::ld_coherent_f32(alpha_coh + idx);
+                    const float b = ::extensa::ops::detail::ld_coherent_f32(beta_coh + idx);
+                    beta_out[idx] = df2_sigmoidf(b);
+                    const float v = a + dtb;
+                    const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                    gate_out[idx] = sp * aneg;
+                }
+            }
+        } else {
+            const uint32_t total_ab = batch * h_v;
+            for (uint32_t idx = lane; idx < total_ab; idx += 32u) {
+                const uint32_t hv = idx % h_v;
+                const float a = ::extensa::ops::detail::ld_coherent_f32(alpha_coh + idx);
+                const float b = ::extensa::ops::detail::ld_coherent_f32(beta_coh + idx);
+                beta_out[idx] = df2_sigmoidf(b);
+                const float v = a + dt_bias[hv];
+                const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+                gate_out[idx] = sp * a_negexp[hv];
+            }
+        }
+        ::extensa::pdl_trigger();
+        return;
+    }
+
+    const uint32_t c0 = wid * 128u + lane;
+    const float4 cw0 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 0u) * 4u);
+    const float4 cw1 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 32u) * 4u);
+    const float4 cw2 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 64u) * 4u);
+    const float4 cw3 = *reinterpret_cast<const float4*>(conv_w + static_cast<size_t>(c0 + 96u) * 4u);
+
+    const int32_t t = static_cast<int32_t>(warp);
+    const bool do_l2 = (wid < n_qk_heads);
+
+    ::extensa::pdl_wait();
+    // Only tokens t < 3 consume history. Read it after pdl_wait() via pdl_coherent: a preceding PDL launch
+    // of this kernel on the same `hist` buffer may still be writing it.
+    float* hist_coh = const_cast<float*>(::extensa::ops::detail::pdl_coherent(static_cast<const float*>(hist)));
+    float* hp0 = hist_coh + static_cast<size_t>(c0 + 0u) * 3u;
+    float* hp1 = hist_coh + static_cast<size_t>(c0 + 32u) * 3u;
+    float* hp2 = hist_coh + static_cast<size_t>(c0 + 64u) * 3u;
+    float* hp3 = hist_coh + static_cast<size_t>(c0 + 96u) * 3u;
+    float h0_0 = 0.0f, h0_1 = 0.0f, h0_2 = 0.0f, h1_0 = 0.0f, h1_1 = 0.0f, h1_2 = 0.0f;
+    float h2_0 = 0.0f, h2_1 = 0.0f, h2_2 = 0.0f, h3_0 = 0.0f, h3_1 = 0.0f, h3_2 = 0.0f;
+    if (t < 3) {
+        h0_0 = hp0[0]; h0_1 = hp0[1]; h0_2 = hp0[2];
+        h1_0 = hp1[0]; h1_1 = hp1[1]; h1_2 = hp1[2];
+        h2_0 = hp2[0]; h2_1 = hp2[1]; h2_2 = hp2[2];
+        h3_0 = hp3[0]; h3_1 = hp3[1]; h3_2 = hp3[2];
+    }
+    const float* qin_coh = ::extensa::ops::detail::pdl_coherent(qkv_in);
+    const size_t off = static_cast<size_t>(t) * qkv_stride + c0;
+    const size_t stride = qkv_stride;
+
+    const float v0 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 0u);
+    const float v1 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 32u);
+    const float v2 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 64u);
+    const float v3 = ::extensa::ops::detail::ld_coherent_f32(qin_coh + off + 96u);
+    // Taps a = x[t-3], b = x[t-2], c = x[t-1] (history substituted for negative indices).
+    const float a0 = df2_gdn_conv_tap(qin_coh, off - 3u * stride + 0u, t - 3, h0_0, h0_1, h0_2);
+    const float b0 = df2_gdn_conv_tap(qin_coh, off - 2u * stride + 0u, t - 2, h0_0, h0_1, h0_2);
+    const float e0 = df2_gdn_conv_tap(qin_coh, off - 1u * stride + 0u, t - 1, h0_0, h0_1, h0_2);
+    const float a1 = df2_gdn_conv_tap(qin_coh, off - 3u * stride + 32u, t - 3, h1_0, h1_1, h1_2);
+    const float b1 = df2_gdn_conv_tap(qin_coh, off - 2u * stride + 32u, t - 2, h1_0, h1_1, h1_2);
+    const float e1 = df2_gdn_conv_tap(qin_coh, off - 1u * stride + 32u, t - 1, h1_0, h1_1, h1_2);
+    const float a2 = df2_gdn_conv_tap(qin_coh, off - 3u * stride + 64u, t - 3, h2_0, h2_1, h2_2);
+    const float b2 = df2_gdn_conv_tap(qin_coh, off - 2u * stride + 64u, t - 2, h2_0, h2_1, h2_2);
+    const float e2 = df2_gdn_conv_tap(qin_coh, off - 1u * stride + 64u, t - 1, h2_0, h2_1, h2_2);
+    const float a3 = df2_gdn_conv_tap(qin_coh, off - 3u * stride + 96u, t - 3, h3_0, h3_1, h3_2);
+    const float b3 = df2_gdn_conv_tap(qin_coh, off - 2u * stride + 96u, t - 2, h3_0, h3_1, h3_2);
+    const float e3 = df2_gdn_conv_tap(qin_coh, off - 1u * stride + 96u, t - 1, h3_0, h3_1, h3_2);
+
+    const float s0 = fmaf(a0, cw0.x, fmaf(b0, cw0.y, fmaf(e0, cw0.z, v0 * cw0.w)));
+    const float s1 = fmaf(a1, cw1.x, fmaf(b1, cw1.y, fmaf(e1, cw1.z, v1 * cw1.w)));
+    const float s2 = fmaf(a2, cw2.x, fmaf(b2, cw2.y, fmaf(e2, cw2.z, v2 * cw2.w)));
+    const float s3 = fmaf(a3, cw3.x, fmaf(b3, cw3.y, fmaf(e3, cw3.z, v3 * cw3.w)));
+
+    float y0 = s0 * df2_sigmoidf(s0);
+    float y1 = s1 * df2_sigmoidf(s1);
+    float y2 = s2 * df2_sigmoidf(s2);
+    float y3 = s3 * df2_sigmoidf(s3);
+    if (do_l2) {
+        float sq = fmaf(y0, y0, fmaf(y1, y1, fmaf(y2, y2, y3 * y3)));
+        sq = warp_sum(sq);
+        const float inv = rsqrtf(sq + eps);
+        y0 *= inv;
+        y1 *= inv;
+        y2 *= inv;
+        y3 *= inv;
+    }
+
+    // All warps have finished reading qkv_in and hist before anyone writes qkv_out or hist.
+    __syncthreads();
+    qkv_out[off + 0u] = y0;
+    qkv_out[off + 32u] = y1;
+    qkv_out[off + 64u] = y2;
+    qkv_out[off + 96u] = y3;
+
+    if constexpr (WriteHist) {
+        if (warp + 1u == batch) {
+            // History after the window = (x[B-3], x[B-2], x[B-1]) = (b, e, v) of the last token.
+            hp0[0] = b0; hp0[1] = e0; hp0[2] = v0;
+            hp1[0] = b1; hp1[1] = e1; hp1[2] = v1;
+            hp2[0] = b2; hp2[1] = e2; hp2[2] = v2;
+            hp3[0] = b3; hp3[1] = e3; hp3[2] = v3;
+        }
+    }
+    // Trigger only after every `hist` store so a dependent launch on the same buffer cannot overlap them.
+    ::extensa::pdl_trigger();
 }
 
 __global__ void __launch_bounds__(128)
@@ -3471,8 +3630,19 @@ bool sliding_window_gqa(const float* q_dev,
         const uint32_t max_fit = (per_sp_floats > 0ull)
                                      ? static_cast<uint32_t>(split_scratch_floats / per_sp_floats)
                                      : 0u;
-        const uint32_t want = (window >= 1024u) ? 26u : 13u;
-        const uint32_t n_splits = (max_fit >= 2u) ? std::min<uint32_t>(want, std::min<uint32_t>(max_fit, 32u)) : 0u;
+        // Large Blackwell (>= 128 SMs): want up to 84 splits so 84 x n_kv(2) = 168 CTAs fills a 170-SM part.
+        // The request is clamped by the scratch budget (max_fit) and by the window's 32-token split granularity
+        // (split_cap = clamp(ceil((window + T) / 32), 32, 128); the kernel and merge cap active splits at
+        // ceil(len / 32) anyway). With ample scratch and T <= 8 that yields window 1024 -> 32 splits (64 CTAs),
+        // 2048 -> 64 splits (128 CTAs), 4096 -> 84 splits (168 CTAs). Smaller GPUs keep the 26/13-split plan.
+        const bool large_bw = ::extensa::ops::large_blackwell_decode();
+        const uint32_t want = (window >= 1024u) ? (large_bw ? 84u : 26u) : 13u;
+        const uint64_t win_chunks = (static_cast<uint64_t>(window) + T + 31ull) >> 5;
+        const uint32_t split_cap =
+            large_bw ? static_cast<uint32_t>(std::max<uint64_t>(32ull, std::min<uint64_t>(128ull, win_chunks)))
+                     : 32u;
+        const uint32_t n_splits =
+            (max_fit >= 2u) ? std::min<uint32_t>(want, std::min<uint32_t>(max_fit, split_cap)) : 0u;
         if (n_splits >= 2u) {
             const dim3 grid(n_kv, n_splits);
             if (use_i8) {
@@ -3728,6 +3898,24 @@ bool gdn_conv_silu_preprocess_window(float* hist_dev,
     const uint32_t n_qk_heads = 2u * h_k;
     const bool has_branch = tree.has_branch() || (branch_split > 0u);
     const bool conv_w_aligned16 = (reinterpret_cast<uintptr_t>(conv_w_dev) & 15u) == 0u;
+    if (!has_branch && conv_w_aligned16 && batch >= 2u && batch <= 8u && ::extensa::ops::large_blackwell_decode()) {
+        // Large Blackwell: 65 CTAs x `batch` warps (one warp per token) instead of 65 single-warp CTAs.
+        const dim3 block(32u * batch);
+        if (write_hist) {
+            return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar_w", err,
+                                         gdn_conv_silu_preprocess_tpar_kernel<true>,
+                                         dim3(n_total_heads + 1u), block, 0, static_cast<cudaStream_t>(stream),
+                                         hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
+                                         alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
+                                         batch, qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
+        }
+        return ::extensa::pdl_launch("gdn_conv_silu_preprocess_tpar", err,
+                                     gdn_conv_silu_preprocess_tpar_kernel<false>,
+                                     dim3(n_total_heads + 1u), block, 0, static_cast<cudaStream_t>(stream),
+                                     hist_dev, qkv_in_dev, conv_w_dev, qkv_out_dev,
+                                     alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev, gate_out_dev, beta_out_dev,
+                                     batch, qkv_stride, n_qk_heads, n_total_heads, h_v, eps);
+    }
     if (!has_branch && conv_w_aligned16) {
         if (write_hist) {
             return ::extensa::pdl_launch("gdn_conv_silu_preprocess_warp_w", err,
@@ -4063,8 +4251,11 @@ df2_nvfp4_gemv_f16in_kernel(const uint8_t* __restrict__ w_data,
     ::extensa::pdl_trigger();
 }
 
-// 1b. Fused conv_a/conv_f NVFP4 GEMV + pre-block dyn_conv2 -> FP16 out (16 CTAs x 8 warps = 4 groups/CTA).
+// 1b. Fused conv_a/conv_f NVFP4 GEMV + pre-block dyn_conv2 -> FP16 out (groups/4 CTAs x 8 warps = 4 groups/CTA).
 // Eliminates 10 kernel launches/round + 10x d_dyn_[:, 0..127] global write+read round-trips!
+// Group is the conv group size (16 or 32): each CTA owns 4 groups = 16 conv_w rows (one full m16n8k16 row tile)
+// and 4*Group channels; the 256 threads cover those channels x (256 / (4*Group)) tokens concurrently.
+template <uint32_t Group>
 __global__ void __launch_bounds__(256, 4)
 df2_nvfp4_conv_dyn_f16in_f16out_kernel(const uint8_t* __restrict__ w_data,
                                        const uint8_t* __restrict__ w_gsc,
@@ -4077,15 +4268,17 @@ df2_nvfp4_conv_dyn_f16in_f16out_kernel(const uint8_t* __restrict__ w_data,
                                        uint16_t* __restrict__ out_f16,
                                        uint32_t batch,
                                        uint32_t H,
-                                       uint32_t group,
                                        uint32_t groups) {
+    static_assert(Group == 16u || Group == 32u, "conv_dyn fused kernel supports conv_group_size 16 or 32");
+    constexpr uint32_t kChans = 4u * Group;        // channels per CTA (64 or 128)
+    constexpr uint32_t kTokLanes = 256u / kChans;  // tokens processed concurrently (4 or 2)
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t g = lane >> 2;
     const uint32_t t = lane & 3u;
 
-    // Each CTA owns 4 contiguous groups (g0..g0+3 -> 16 rows of conv_w, 4*group = 128 channels!).
+    // Each CTA owns 4 contiguous groups (g0..g0+3 -> 16 rows of conv_w, 4*Group channels).
     const uint32_t g0 = blockIdx.x * 4u;
     const uint32_t r0 = (g < 4u) ? (g0 + g) : (groups + g0 + (g - 4u));
     const uint32_t r1 = (g < 4u) ? (2u * groups + g0 + g) : (3u * groups + g0 + (g - 4u));
@@ -4110,8 +4303,8 @@ df2_nvfp4_conv_dyn_f16in_f16out_kernel(const uint8_t* __restrict__ w_data,
     }
     const float sc0 = (warp == 0u) ? w_rsc[r0] : 0.0f;
     const float sc1 = (warp == 0u) ? w_rsc[r1] : 0.0f;
-    const uint32_t c_loc = tid & 127u;
-    const uint32_t c_abs = g0 * group + c_loc;
+    const uint32_t c_loc = tid % kChans;
+    const uint32_t c_abs = g0 * Group + c_loc;
     const float b0_c = base[c_abs];
     const float b1_c = base[H + c_abs];
 
@@ -4170,11 +4363,11 @@ df2_nvfp4_conv_dyn_f16in_f16out_kernel(const uint8_t* __restrict__ w_data,
     }
     __syncthreads();
 
-    // Immediately compute pre-block dyn_conv2 for all 128 channels x batch tokens -> FP16 out!
+    // Immediately compute pre-block dyn_conv2 for all 4*Group channels x batch tokens -> FP16 out!
     const float* xf_coh = ::extensa::ops::detail::pdl_coherent(x_f32);
-    const uint32_t gi = c_loc / group;
-    const uint32_t t_half = tid >> 7;  // 0 or 1 -> 2 tokens concurrently across 256 threads!
-    for (uint32_t ti = t_half; ti < batch; ti += 2u) {
+    const uint32_t gi = c_loc / Group;
+    const uint32_t t_sub = tid / kChans;  // kTokLanes tokens concurrently across 256 threads
+    for (uint32_t ti = t_sub; ti < batch; ti += kTokLanes) {
         const float k0 = b0_c + s_k0[ti][gi];
         float acc = k0 * ::extensa::ops::detail::ld_coherent_f32(xf_coh + static_cast<size_t>(ti) * H + c_abs);
         if (ti > 0u) {
@@ -5282,6 +5475,28 @@ bool df2_nvfp4_gemv_f16in(const ops::Nvfp4Matrix& w,
                                  w.data, w.group_scales, w.row_scales, x_f16_dev, y_dev, batch, w.rows, w.cols);
 }
 
+bool df2_try_alloc_device(void*& out_dev, uint64_t bytes) {
+    out_dev = nullptr;
+    if (bytes == 0u) return false;
+    void* p = nullptr;
+    if (cudaMalloc(&p, static_cast<size_t>(bytes)) != cudaSuccess || p == nullptr) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    out_dev = p;
+    return true;
+}
+
+void df2_free_device(void* dev) {
+    if (dev != nullptr) (void) cudaFree(dev);
+}
+
+// Clears any sticky-free CUDA error left by an opportunistic (soft-fallback) operation so it can never surface
+// from a later, unrelated cudaGetLastError() check.
+void df2_clear_last_error() {
+    (void) cudaGetLastError();
+}
+
 bool df2_nvfp4_conv_dyn_f16in_f16out(const ops::Nvfp4Matrix& conv_w,
                                      const uint16_t* x_f16_dev,
                                      const float* x_f32_dev,
@@ -5296,16 +5511,26 @@ bool df2_nvfp4_conv_dyn_f16in_f16out(const ops::Nvfp4Matrix& conv_w,
                                      std::string& err) {
     if (batch == 0u || H == 0u) return true;
     const uint32_t groups = H / group;
-    if (batch > 8u || (H & 127u) != 0u || group != 32u || (groups & 3u) != 0u ||
-        conv_w.rows != 4u * groups || conv_w.cols != H) {
+    if (batch > 8u || (H & 127u) != 0u || (group != 32u && group != 16u) || (H % group) != 0u ||
+        groups == 0u || (groups & 3u) != 0u || conv_w.rows != 4u * groups || conv_w.cols != H ||
+        ld_dyn < conv_w.rows || base_dev == nullptr || dyn_post_out_dev == nullptr || out_f16_dev == nullptr) {
         err = "df2_nvfp4_conv_dyn_f16in_f16out: unsupported shape";
         return false;
     }
-    return ::extensa::pdl_launch("df2_nvfp4_conv_dyn_f16in_f16out", err, df2_nvfp4_conv_dyn_f16in_f16out_kernel,
-                                 dim3(groups >> 2), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+    auto cs = static_cast<cudaStream_t>(stream);
+    if (group == 16u) {
+        return ::extensa::pdl_launch("df2_nvfp4_conv_dyn_f16in_f16out_g16", err,
+                                     df2_nvfp4_conv_dyn_f16in_f16out_kernel<16u>,
+                                     dim3(groups >> 2), dim3(256u), 0, cs,
+                                     conv_w.data, conv_w.group_scales, conv_w.row_scales,
+                                     x_f16_dev, x_f32_dev, base_dev, dyn_post_out_dev, ld_dyn, out_f16_dev,
+                                     batch, H, groups);
+    }
+    return ::extensa::pdl_launch("df2_nvfp4_conv_dyn_f16in_f16out", err, df2_nvfp4_conv_dyn_f16in_f16out_kernel<32u>,
+                                 dim3(groups >> 2), dim3(256u), 0, cs,
                                  conv_w.data, conv_w.group_scales, conv_w.row_scales,
                                  x_f16_dev, x_f32_dev, base_dev, dyn_post_out_dev, ld_dyn, out_f16_dev,
-                                 batch, H, group, groups);
+                                 batch, H, groups);
 }
 
 bool df2_nvfp4_qkv_fused_f16in(const ops::Nvfp4Matrix& q_w,

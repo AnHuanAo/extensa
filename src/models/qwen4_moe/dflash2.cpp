@@ -14,9 +14,15 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace extensa::models::qwen4_moe {
+namespace dflash2_kernels {
+// Defined in dflash2_ops.cu: discards the last (non-sticky) CUDA error after a soft-fallback failure.
+void df2_clear_last_error();
+}  // namespace dflash2_kernels
 namespace {
 
 inline float bf16_to_f32_host(uint16_t b) {
@@ -638,6 +644,7 @@ void DFlash2Drafter::release() {
         h_succ_cb_mapped_ = nullptr;
         d_succ_cb_mapped_ = nullptr;
     }
+    free_selector_codebook_vram();
     use_gpu_selector_ = false;
     h_emb_ = nullptr;
     h_cand_ids_ = nullptr;
@@ -690,6 +697,61 @@ void DFlash2Drafter::release() {
     kv_ring_int8_ = false;
     nvfp4_all_active_ = false;
     loaded_ = false;
+}
+
+void DFlash2Drafter::free_selector_codebook_vram() {
+    dflash2_kernels::df2_free_device(d_pred_cb_vram_);
+    dflash2_kernels::df2_free_device(d_succ_cb_vram_);
+    d_pred_cb_vram_ = nullptr;
+    d_succ_cb_vram_ = nullptr;
+    cb_vram_bytes_ = 0u;
+}
+
+// Move the mapped-host selector codebooks into owned VRAM on large, roomy GPUs only. Runs after every other
+// drafter allocation so the headroom check sees the drafter's full footprint. DFlash2 loads before the Qwen4
+// engine's init(), so promoting only on >= 24 GiB GPUs with >= 4 GiB free leaves the engine's
+// compute_memory_plan() to see the exact post-DFlash2 free VRAM and budget KV pages / experts around it.
+// Any failure keeps the mapped path (the pinned copies are released only after a successful H2D copy) and
+// clears the CUDA error state so a failed opportunistic promotion never poisons later launches.
+void DFlash2Drafter::promote_selector_codebooks_to_vram(uint64_t cb_bytes) {
+    if (!use_gpu_selector_ || !h_pred_cb_mapped_ || !h_succ_cb_mapped_ || cb_bytes == 0u) return;
+    // Fresh mapped codebooks are present, so any VRAM copy left over from an earlier load() is stale.
+    free_selector_codebook_vram();
+    if (!ops::large_blackwell_decode()) return;
+    constexpr uint64_t kMinTotalVram = 24ull << 30;
+    constexpr uint64_t kMinHeadroom = 4ull << 30;
+    if (cb_bytes > (UINT64_MAX - kMinHeadroom) / 2ull) return;
+    std::string qerr;
+    uint64_t free_b = 0, total_b = 0;
+    if (!query_vram_usage(free_b, total_b, qerr)) {
+        dflash2_kernels::df2_clear_last_error();
+        return;
+    }
+    const uint64_t need = 2ull * cb_bytes;
+    if (total_b < kMinTotalVram || free_b < need + kMinHeadroom) return;
+
+    if (!dflash2_kernels::df2_try_alloc_device(d_pred_cb_vram_, cb_bytes) ||
+        !dflash2_kernels::df2_try_alloc_device(d_succ_cb_vram_, cb_bytes)) {
+        free_selector_codebook_vram();
+        return;
+    }
+    std::string cerr;
+    if (!cuda_copy_h2d(d_pred_cb_vram_, h_pred_cb_mapped_, cb_bytes, cerr) ||
+        !cuda_copy_h2d(d_succ_cb_vram_, h_succ_cb_mapped_, cb_bytes, cerr) || !cuda_sync(cerr)) {
+        free_selector_codebook_vram();
+        dflash2_kernels::df2_clear_last_error();
+        return;
+    }
+    cb_vram_bytes_ = need;
+    std::fprintf(stderr, "[extensa] dflash2: selector codebooks promoted to VRAM (%.1f MiB)\n",
+                 static_cast<double>(need) / (1024.0 * 1024.0));
+    // The GPU selector now reads VRAM only; the pinned host copies are no longer referenced.
+    cuda_free_pinned_small(h_pred_cb_mapped_);
+    cuda_free_pinned_small(h_succ_cb_mapped_);
+    h_pred_cb_mapped_ = nullptr;
+    d_pred_cb_mapped_ = nullptr;
+    h_succ_cb_mapped_ = nullptr;
+    d_succ_cb_mapped_ = nullptr;
 }
 
 void DFlash2Drafter::reset_supplement() {
@@ -1136,6 +1198,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
     if (!cuda_sync(err)) return false;
+    promote_selector_codebooks_to_vram(cb_bytes);
     shadow_sam_.reset();
 
     supp_bitset_.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
@@ -1582,7 +1645,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const auto& L = layers_[l];
 
                 const bool fused_conv_dyn_a =
-                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_a_fp4.rows == 4u * groups);
+                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
+                    (L.conv_a_fp4.rows == 4u * groups);
                 if (fast_tc) {
                     if (fused_conv_dyn_a) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
@@ -1649,7 +1713,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
                 const bool fused_conv_dyn_f =
-                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_f_fp4.rows == 4u * groups);
+                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
+                    (L.conv_f_fp4.rows == 4u * groups);
                 if (fast_tc) {
                     if (fused_conv_dyn_f) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
@@ -1748,8 +1813,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (stochastic) {
                     if (!dflash2_kernels::lazy_sample_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_cand_lse_, d_sel_h_out_,
-                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
-                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            selector_pred_cb_dev(),
+                            selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
                             D1, cand_stride, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, d_draft_dists_, stream, err,
@@ -1763,8 +1828,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 } else {
                     if (!dflash2_kernels::lazy_select_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_sel_h_out_,
-                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
-                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            selector_pred_cb_dev(),
+                            selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, stream, err,
                             reanchor_active ? 2u : 0u, d_out_conf_, d_out_conf_exp_)) {

@@ -3,6 +3,7 @@
 #include "extensa/ops/philox.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,50 @@ bool sam_shadow_view_enabled() { return true; }
 bool moe_tail_mask_enabled() { return false; }
 float moe_tail_mask_tau() { return 0.10f; }
 bool overlap_q8_router_enabled() { return true; }
+
+void configure_stoch_tree(DraftTreeConfig& cfg,
+                          uint32_t max_nodes,
+                          uint32_t min_nodes,
+                          const float* sigma,
+                          uint32_t n_sigma,
+                          float draft_overhead_ms,
+                          float verify_fixed_ms,
+                          float verify_var_unit_ms) {
+    const uint32_t max_n = std::clamp<uint32_t>(max_nodes, 2u, TreeSpecDesc::kMaxNodes);
+    cfg.tree_enabled = 1u;
+    cfg.kcand32_enabled = 0u;
+    cfg.causal_6p2_enabled = 0u;
+    cfg.max_nodes = max_n;
+    cfg.min_nodes = std::clamp<uint32_t>(min_nodes, 2u, max_n);
+    constexpr uint32_t kSigma = static_cast<uint32_t>(sizeof(cfg.sigma) / sizeof(cfg.sigma[0]));
+    if (sigma != nullptr) {
+        for (uint32_t j = 0u; j < kSigma && j < n_sigma; ++j) {
+            if (std::isfinite(sigma[j])) cfg.sigma[j] = std::clamp(sigma[j], 0.05f, 0.99f);
+        }
+    }
+    if (std::isfinite(draft_overhead_ms) && draft_overhead_ms >= 0.0f) cfg.draft_overhead_ms = draft_overhead_ms;
+    if (std::isfinite(verify_fixed_ms) && verify_fixed_ms > 0.0f) cfg.verify_fixed_ms = verify_fixed_ms;
+    if (std::isfinite(verify_var_unit_ms) && verify_var_unit_ms >= 0.0f) cfg.verify_var_unit_ms = verify_var_unit_ms;
+}
+
+bool drafted_tree_valid(const TreeSpecDesc& t, uint32_t max_nodes) {
+    const uint32_t cap = std::min<uint32_t>(max_nodes, TreeSpecDesc::kMaxNodes);
+    const uint32_t n = t.n_nodes;
+    if (n < 2u || n > cap) return false;
+    if (t.parent[0] != 0u || t.depth[0] != 0u || (t.det_mask & 1u) != 0u) return false;
+    if ((t.det_mask >> n) != 0u) return false;
+    uint8_t kids[TreeSpecDesc::kMaxNodes]{};
+    for (uint32_t c = 1u; c < n; ++c) {
+        const uint32_t p = t.parent[c];
+        if (p >= c || t.depth[c] != t.depth[p] + 1u) return false;
+        if (t.anc(c, t.depth[c]) != c || t.anc(c, t.depth[p]) != p) return false;
+        kids[p] = static_cast<uint8_t>(kids[p] | (1u << c));
+    }
+    for (uint32_t u = 0u; u < n; ++u) {
+        if (static_cast<uint8_t>(t.child_mask[u] & ((1u << n) - 1u)) != kids[u]) return false;
+    }
+    return true;
+}
 
 uint32_t compute_moe_tail_mask_window(const float* causal_slot_probs,
                                       uint32_t current_V,

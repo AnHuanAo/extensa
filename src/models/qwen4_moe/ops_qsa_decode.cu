@@ -5,6 +5,7 @@
 // Targets: sm_61 INT8/scalar fallback and sm_75-sm_120a split-KV i4/i8/2tok (owns decode >48 KiB SMEM carveouts).
 
 #include "ops_qsa_common.cuh"
+#include "extensa/ops/gemv.hpp"
 
 #include <mutex>
 
@@ -1359,7 +1360,7 @@ __global__ void qsa_gqa_decode_i8_gated_merge2_kernel(const float* __restrict__ 
 //   - Zero SMEM bank conflicts on s_k (68 words/row: 68%32==4), s_vt_u32 (t4^grp), and s_sc[8][33]
 //   - 4-token __byte_perm register transpose (16 STS.32 vs 64 bank-conflicted STS.U8!)
 //   - 4-warp parallel online softmax (2 Q-heads/warp, 0 idle warps, log2(e) exp2f) overlapped with V loads + PDL!
-// Grid: dim3(h_kv=2, n_splits<=32, batch), Block: 128 (4 warps x 64 dims/warp = 2 Group-32 scales/warp).
+// Grid: dim3(h_kv=2, n_splits, batch), Block: 128 (4 warps x 64 dims/warp = 2 Group-32 scales/warp).
 template <bool SingleSplit = false, bool UseQmmaSf = true>
 __global__ void __launch_bounds__(128, 4)
 qsa_sparse_splitkv_i4_tc_kernel(const float* __restrict__ q_all,
@@ -1829,7 +1830,7 @@ qsa_sparse_splitkv_i4_tc_kernel(const float* __restrict__ q_all,
 // 2-Token Packed m16n8k32 Dense QSA Verify (pos <= 2048) + Optional Single-Split Fused Epilogue!
 // Pairs 2 consecutive verify tokens x 8 GQA heads = 16 full MMA rows (0 wasted TC rows, 2x fewer
 // Q4 KV loads, INT4->FP8 unpacks, __byte_perm V transposes, and QK/PV MMAs!). Exact per-token causal mask!
-// Grid: dim3(h_kv=2, n_splits<=32, (batch+1)/2), Block: 128 (4 warps x 64 dims/warp).
+// Grid: dim3(h_kv=2, n_splits, (batch+1)/2), Block: 128 (4 warps x 64 dims/warp).
 template <bool SingleSplit = false, bool UseQmmaSf = true>
 __global__ void __launch_bounds__(128, 3)
 qsa_dense_splitkv_2tok_i4_tc_kernel(const float* __restrict__ q_all,
@@ -2686,7 +2687,12 @@ qsa_sparse_splitkv_i8_tc_kernel(const float* __restrict__ q_all,
     pdl_trigger();
 }
 
-// Generalized Split-KV Reduce + Fused Sigmoid Gate for n_splits in [1..32] (Grid: (h_q, batch), Block: 256).
+// Each split stores both softmax statistics followed by all 256 output dimensions.
+static_assert(QsaKvView::kSplitStrideFloats == 2u + 256u);
+constexpr uint32_t kMaxDecodeSplits = 128u;
+
+// Warp zero reduces up to four stripes. Keep the original one-stripe path for small grids.
+template <uint32_t MaxSplits>
 __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split_scratch,
                                                  const float* __restrict__ q_full_all,
                                                  float* __restrict__ out_all,
@@ -2696,9 +2702,9 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
     const uint32_t qh = blockIdx.x;
     const uint32_t step = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    if (tid >= head_dim || n_splits == 0u || n_splits > 32u) return;
+    if (tid >= head_dim || n_splits == 0u || n_splits > MaxSplits) return;
 
-    __shared__ float s_fac[32];
+    __shared__ float s_fac[MaxSplits];
     __shared__ float s_inv_gl;
 
     // Preload q_full output gate + sigmoid BEFORE pdl_wait() (written 3+ kernels earlier!).
@@ -2709,13 +2715,25 @@ __global__ void qsa_sparse_splitkv_reduce_kernel(const float* __restrict__ split
     pdl_wait();
     // Warp 0 only (tid < 32 is strictly warp-uniform!).
     if (tid < 32u) {
-        const bool valid = (tid < n_splits);
-        const float m_s = valid ? base[static_cast<size_t>(tid) * 258u + 0u] : -FLT_MAX;
-        const float l_s = valid ? base[static_cast<size_t>(tid) * 258u + 1u] : 0.0f;
-        const float gm = warp_max((l_s > 0.0f) ? m_s : -FLT_MAX);
-        const float f = (valid && l_s > 0.0f) ? exp2f(m_s - gm) : 0.0f;
-        s_fac[tid] = f;
-        const float gl = warp_sum(l_s * f);
+        constexpr uint32_t stripes = MaxSplits / 32u;
+        float m[stripes], l[stripes];
+        float local_max = -FLT_MAX;
+#pragma unroll
+        for (uint32_t i = 0; i < stripes; ++i) {
+            const uint32_t sp = tid + 32u * i;
+            m[i] = sp < n_splits ? base[sp * 258u] : -FLT_MAX;
+            l[i] = sp < n_splits ? base[sp * 258u + 1u] : 0.0f;
+            if (l[i] > 0.0f) local_max = fmaxf(local_max, m[i]);
+        }
+        const float gm = warp_max(local_max);
+        float local_sum = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < stripes; ++i) {
+            const float f = l[i] > 0.0f ? exp2f(m[i] - gm) : 0.0f;
+            s_fac[tid + 32u * i] = f;
+            local_sum += l[i] * f;
+        }
+        const float gl = warp_sum(local_sum);
         if (tid == 0u) s_inv_gl = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
     }
     __syncthreads();
@@ -2751,10 +2769,20 @@ bool qsa_prep_qkv_rope_i8(const float* q_full_dev, const float* k_in_dev, const 
     return check_launch("qsa_prep_qkv_rope_i8", err);
 }
 
+static uint32_t large_decode_splits(uint32_t target, uint32_t groups, uint32_t cells, uint32_t max_fit) {
+    // Two KV heads per group. Avoid subdividing a full 32-token tile.
+    const uint32_t want = (target + groups) / (2u * groups);
+    const uint32_t useful = std::max(1u, cells / 32u);
+    return std::min(std::min(want, kMaxDecodeSplits), std::min(useful, max_fit));
+}
+
 static uint32_t choose_qsa_tc_splits(uint32_t batch, uint32_t h_q, uint32_t max_cells, uint32_t split_scratch_floats) {
     const uint64_t per_split_floats = static_cast<uint64_t>(batch) * h_q * QsaKvView::kSplitStrideFloats;
     if (per_split_floats == 0ull || split_scratch_floats < per_split_floats) return 0u;
     const uint32_t max_fit = static_cast<uint32_t>(split_scratch_floats / per_split_floats);
+    if (batch <= 8u && ops::large_blackwell_decode()) {
+        return large_decode_splits(256u, batch, max_cells, max_fit);
+    }
     uint32_t want = 1u;
     if (batch == 1u) want = 26u;         // 52 CTAs = exact 2 CTAs/SM across 26 SMs
     else if (batch == 2u) want = 20u;    // 80 CTAs (~3 CTAs/SM)
@@ -2841,7 +2869,9 @@ bool qsa_gqa_decode_i8_gated(const float* q_dev, const int8_t* k_cache_i8_dev,
                     return false;
                 }
             }
-            return pdl_launch("qsa_sparse_splitkv_reduce", err, qsa_sparse_splitkv_reduce_kernel,
+            return pdl_launch("qsa_sparse_splitkv_reduce", err,
+                              n_splits <= 32u ? qsa_sparse_splitkv_reduce_kernel<32u>
+                                              : qsa_sparse_splitkv_reduce_kernel<kMaxDecodeSplits>,
                               dim3(h_q, 1u), dim3(head_dim), 0, cs,
                               split_scratch_dev, q_full_dev, out_dev, h_q, head_dim, n_splits);
         }
@@ -2939,7 +2969,7 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
             q_full_dev, out_dev, base_pos, batch, h_q, h_kv, selected_cells_batch, budget, kv, cs, err);
     }
     // 2-Token Packed m16n8k32 Dense QSA Verify (pos <= 2048, BOTH non-graph & CUDA Graph base_pos_dev!)
-    // + 1-Wave 3-CTA/SM split sizing (<= 78 CTAs on 26 SMs) + dynamic eff_splits cap!
+    // Graph replay also caps active splits dynamically at the actual context length.
     if (!is_sm61_qsa() && kv.q4_kv && head_dim == 256u && h_q == 16u && h_kv == 2u &&
         branch_split == 0u && !tree.has_branch() && batch >= 2u && batch < 16u) {
         const bool graph_dense = (base_pos_dev != nullptr && selected_cells_batch == nullptr && budget == 0);
@@ -2948,16 +2978,18 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                                  (base_pos + static_cast<int32_t>(batch) <= budget)) &&
                                 (base_pos + static_cast<int32_t>(batch) >= 48);
         if (graph_dense || host_dense) {
-            const uint32_t max_cells = graph_dense
-                ? 2048u
-                : static_cast<uint32_t>(std::max<int32_t>(1, base_pos + static_cast<int32_t>(batch)));
+            // A short capture must cover every replay in the dense bucket.
+            const uint32_t cells = static_cast<uint32_t>(std::max<int32_t>(1, base_pos + static_cast<int32_t>(batch)));
+            const uint32_t max_cells = graph_dense ? std::max(cells, 2048u) : cells;
             const uint32_t n_pairs = (batch + 1u) >> 1;
             uint32_t n_splits = 1u;
             if (max_cells > 32u && split_scratch_dev != nullptr && split_scratch_floats > 0u) {
                 const uint64_t per_split_floats = static_cast<uint64_t>(batch) * h_q * QsaKvView::kSplitStrideFloats;
                 const uint32_t max_fit = (per_split_floats > 0ull)
                     ? static_cast<uint32_t>(split_scratch_floats / per_split_floats) : 0u;
-                if (max_fit >= 2u) {
+                if (max_fit >= 2u && ops::large_blackwell_decode()) {
+                    n_splits = large_decode_splits(170u, n_pairs, max_cells, max_fit);
+                } else if (max_fit >= 2u) {
                     // Size splits for 1 full wave at 3 CTAs/SM on 26 SMs (<= 78 CTAs total).
                     uint32_t want = 6u;
                     if (n_pairs <= 1u) want = 26u;       // 52 CTAs
@@ -2995,7 +3027,9 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                              split_scratch_dev, base_pos, batch, h_q, h_kv, kv,
                              static_cast<const float*>(nullptr), static_cast<float*>(nullptr), base_pos_dev);
             if (!ok) return false;
-            return pdl_launch("qsa_sparse_splitkv_reduce", err, qsa_sparse_splitkv_reduce_kernel,
+            return pdl_launch("qsa_sparse_splitkv_reduce", err,
+                              n_splits <= 32u ? qsa_sparse_splitkv_reduce_kernel<32u>
+                                              : qsa_sparse_splitkv_reduce_kernel<kMaxDecodeSplits>,
                               dim3(h_q, batch), dim3(head_dim), 0, cs,
                               split_scratch_dev, q_full_dev, out_dev, h_q, head_dim, n_splits);
         }
@@ -3048,7 +3082,9 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev, const int8_t* k_cache_i8
                     return false;
                 }
             }
-            return pdl_launch("qsa_sparse_splitkv_reduce", err, qsa_sparse_splitkv_reduce_kernel,
+            return pdl_launch("qsa_sparse_splitkv_reduce", err,
+                              n_splits <= 32u ? qsa_sparse_splitkv_reduce_kernel<32u>
+                                              : qsa_sparse_splitkv_reduce_kernel<kMaxDecodeSplits>,
                               dim3(h_q, batch), dim3(head_dim), 0, cs,
                               split_scratch_dev, q_full_dev, out_dev, h_q, head_dim, n_splits);
         }
