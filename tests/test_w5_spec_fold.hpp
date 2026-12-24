@@ -572,10 +572,13 @@ inline void test_w5_spec_fold_branch_b_dist_src_parity() {
     const int32_t eos = 999, eot = 998;
     const uint64_t seed = 0xBEEF0010ull;
     // Node c token = drafts[c-1]: A chain nodes 1..5 -> 20..24, B head node 6 -> 25,
-    // B node 7 -> 26. A dies at node 1 (row 0 forces 999, absent from its proposal), so
-    // the walk falls to Branch-B, which must read the SRC-offset slots in the fused path.
+    // B node 7 -> 26. Row 0 scores the ROOT's children (node 1 = A head token 20, node 6 =
+    // B head token 25): force_top1[0]=25 gives the B head all the mass and kills the A head
+    // (p=0), so the walk deterministically visits Branch-B. Row 6 scores node 7 (child of the
+    // B head): force_top1[6]=26 accepts it. qc==0 -> a=0 convention (both walk branches use
+    // (qc > 0.0) ? fmin(...) : 0.0) makes the decoy run reject Branch-B.
     const std::vector<int32_t> drafts = {20, 21, 22, 23, 24, 25, 26};
-    const std::vector<int32_t> force_top1 = {999, 21, 22, 23, 24, 25, 26, 300};
+    const std::vector<int32_t> force_top1 = {25, 21, 22, 23, 24, 25, 26, 300};
 
     auto make_dist = [](int32_t id0, float p0, int32_t id1, float p1, int32_t id2, float p2) {
         DraftPosDist d{};
@@ -672,9 +675,9 @@ inline void test_w5_spec_fold_branch_b_dist_src_parity() {
     const kernels::VerifyAcceptResult expected = w5_host_postprocess(ref, p, drafts);
     w5_assert_res_eq(fused, expected, "branch_b_dist_src");
 
-    // Sanity: the unfused run with the decoys in the copied slots must differ from the
-    // reference whenever Branch-B was actually visited (otherwise every run is trivially
-    // zero and the offset would go unproven).
+    // Sanity (Wave 5B review B4, unconditional): row 0 forces the B head, so the reference
+    // MUST visit Branch-B (win_branch==1, accepted>=3: B head + node 7 + bonus), and the
+    // decoy run (qc==0 -> a=0) MUST reject Branch-B and differ from the reference.
     auto* d_res_dec = static_cast<VerifyAcceptResult*>(arena.alloc(sizeof(VerifyAcceptResult), 256));
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_res_dec, zero.data(), zero.size(), err), err.c_str());
     VerifyAcceptParams p_ref = p;
@@ -687,14 +690,12 @@ inline void test_w5_spec_fold_branch_b_dist_src_parity() {
     EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
     VerifyAcceptResult dec{};
     EXTENSA_ASSERT_MSG(cuda_copy_d2h(&dec, d_res_dec, sizeof(dec), err), err.c_str());
-    if (ref.win_branch == 1u) {
-        EXTENSA_ASSERT_MSG(dec.win_branch != ref.win_branch || dec.accepted != ref.accepted,
-                           "branch_b_dist_src: decoy slots did not change the unfused result");
-        std::printf("[PASS] w5_spec_fold_branch_b_dist_src (SRC=%u, B visited: ref wb=%u acc=%u, decoy wb=%u acc=%u)\n",
-                    SRC, ref.win_branch, ref.accepted, dec.win_branch, dec.accepted);
-    } else {
-        std::printf("[PASS] w5_spec_fold_branch_b_dist_src (SRC=%u, B not visited this seed: parity holds, offset unproven)\n", SRC);
-    }
+    EXTENSA_ASSERT_MSG(ref.win_branch == 1u && ref.accepted >= 3u,
+                       "branch_b_dist_src: Branch-B not visited (expected win_branch==1, accepted>=3)");
+    EXTENSA_ASSERT_MSG(dec.win_branch != ref.win_branch || dec.accepted != ref.accepted,
+                       "branch_b_dist_src: decoy slots did not change the unfused result");
+    std::printf("[PASS] w5_spec_fold_branch_b_dist_src (SRC=%u, B visited: ref wb=%u acc=%u, decoy wb=%u acc=%u)\n",
+                SRC, ref.win_branch, ref.accepted, dec.win_branch, dec.accepted);
 }
 
 // ---------------------------------------------------------------------------
