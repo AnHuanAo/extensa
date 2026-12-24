@@ -42,6 +42,13 @@ struct ServeEngineStats {
     std::optional<uint32_t> kv_page_tokens;
 };
 
+enum class CompactPrefixStatus : uint8_t {
+    Compacted = 0,  // Stripped suffix prefilled & checkpointed (or left clean live on late cancel)
+    Skipped,        // Not eligible (base checkpoint missing, already cached, ctx limit, etc.)
+    Preempted,      // Preempted by incoming request / stop signal
+    Error,          // Engine / CUDA error
+};
+
 // Lightweight request-boundary engine facade (plain function pointers, zero virtual tables,
 // zero dispatch inside any model's forward/layer/token kernels).
 struct ServeEngine {
@@ -63,6 +70,12 @@ struct ServeEngine {
     // No value means no undo record. Failed restoration must override a previous live salvage.
     std::optional<bool> (*finish_undo_fn)(void*, const std::vector<int32_t>&, bool, std::string&){nullptr};
     bool (*salvage_fn)(void*, const std::vector<int32_t>&, const std::vector<int32_t>&, std::string&){nullptr};
+    CompactPrefixStatus (*compact_prefix_fn)(void*,
+                                             const std::vector<int32_t>&,
+                                             const std::vector<int32_t>&,
+                                             CancelCheck,
+                                             bool&,
+                                             std::string&){nullptr};
     bool (*reset_fn)(void*, std::string&){nullptr};
     bool (*is_cuda_healthy_fn)(const void*){nullptr};
     bool (*validate_image_fn)(const void*, RawImagePayload&, std::string&){nullptr};
@@ -99,9 +112,20 @@ struct ServeEngine {
     uint32_t active_expert_slots() const { return active_expert_slots_fn(ctx); }
     bool has_drafter() const { return has_drafter_fn && has_drafter_fn(ctx); }
     bool supports_vision() const { return prefill_multimodal_raw_fn != nullptr; }
+    bool supports_idle_compact() const { return compact_prefix_fn != nullptr; }
     bool is_cuda_healthy() const { return is_cuda_healthy_fn ? is_cuda_healthy_fn(ctx) : true; }
     bool reset(std::string& err) { return reset_fn ? reset_fn(ctx, err) : true; }
     ServeEngineStats stats() const { return get_stats_fn(ctx); }
+
+    CompactPrefixStatus compact_prefix(const std::vector<int32_t>& base_tokens,
+                                       const std::vector<int32_t>& suffix_tokens,
+                                       CancelCheck cancel,
+                                       bool& out_engine_dirty,
+                                       std::string& err) {
+        out_engine_dirty = false;
+        if (!compact_prefix_fn) return CompactPrefixStatus::Skipped;
+        return compact_prefix_fn(ctx, base_tokens, suffix_tokens, cancel, out_engine_dirty, err);
+    }
 
     bool validate_image(RawImagePayload& img, std::string& err) const {
         if (!validate_image_fn) {
@@ -190,6 +214,18 @@ inline ServeEngine bind_serve_engine(EngineT* engine) {
     }) {
         se.finish_undo_fn = [](void* p, const auto& prompt, bool cancelled, std::string& err) {
             return static_cast<EngineT*>(p)->finish_prompt_undo(prompt, cancelled, err);
+        };
+    }
+    if constexpr (requires(EngineT& e, const std::vector<int32_t>& ids, CancelCheck c, bool& dirty, std::string& err) {
+        e.compact_prefix(ids, ids, c, dirty, err);
+    }) {
+        se.compact_prefix_fn = [](void* p,
+                                  const std::vector<int32_t>& base,
+                                  const std::vector<int32_t>& suffix,
+                                  CancelCheck cancel,
+                                  bool& dirty,
+                                  std::string& err) {
+            return static_cast<EngineT*>(p)->compact_prefix(base, suffix, cancel, dirty, err);
         };
     }
     se.is_cuda_healthy_fn = [](const void*) { return extensa::cuda_is_healthy(); };

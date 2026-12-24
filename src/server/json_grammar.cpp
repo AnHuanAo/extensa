@@ -300,10 +300,12 @@ bool JsonSchemaGrammar::step_byte_impl(State& st, uint8_t ch) const {
             const Kind k = node.kind;
             if (k == Kind::AnyValue) {
                 if (ch == '{') {
+                    if (st.stack.size() >= 63u) return false;
                     f.phase = FramePhase::ObjFreeStart;
                     return true;
                 }
                 if (ch == '[') {
+                    if (st.stack.size() >= 63u) return false;
                     f.phase = FramePhase::ArrStart;
                     return true;
                 }
@@ -780,6 +782,17 @@ int32_t JsonGrammarRunner::select_best_allowed_full_vocab_state(const JsonSchema
         }
         return best_id >= 0 ? best_id : eos_id_;
     }
+
+    // Zero-allocation fast path: check greedy argmax token before allocating/sorting 248K candidates.
+    int32_t top1_id = -1;
+    float top1_v = -1e30f;
+    for (uint32_t i = 0; i < vocab_size; ++i) {
+        if (logits[i] > top1_v) {
+            top1_v = logits[i];
+            top1_id = static_cast<int32_t>(i);
+        }
+    }
+    if (top1_id >= 0 && is_token_allowed(st, top1_id)) return top1_id;
 
     // Fast pre-filter: check top-512 candidates by logit first, then full scan only if none valid.
     std::vector<std::pair<float, int32_t>> cand;

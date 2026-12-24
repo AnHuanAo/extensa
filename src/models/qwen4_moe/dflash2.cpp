@@ -14,9 +14,15 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <cstdio>
 #include <vector>
 
 namespace extensa::models::qwen4_moe {
+namespace dflash2_kernels {
+// Defined in dflash2_ops.cu: discards the last (non-sticky) CUDA error after a soft-fallback failure.
+void df2_clear_last_error();
+}  // namespace dflash2_kernels
 namespace {
 
 inline float bf16_to_f32_host(uint16_t b) {
@@ -68,7 +74,8 @@ bool load_dflash2_config(const std::string& dflash_dir, DFlash2Config& out, std:
             out.target_layer_ids.push_back(static_cast<uint32_t>(item.as_i64(0)));
         }
     }
-    if (out.target_layer_ids.empty() || out.block_size < 2 || out.block_size > 16 || out.selector_top_k == 0 ||
+    if (out.target_layer_ids.empty() || out.block_size < 2 || out.block_size > 16 ||
+        out.selector_top_k == 0 || out.selector_top_k > DraftPosDist::kMaxK ||
         out.head_dim != 128 || out.conv_kernel_size != 2 || out.conv_group_size == 0 ||
         (out.hidden_size % out.conv_group_size) != 0) {
         err = "dflash2: unsupported drafter config parameters";
@@ -637,6 +644,7 @@ void DFlash2Drafter::release() {
         h_succ_cb_mapped_ = nullptr;
         d_succ_cb_mapped_ = nullptr;
     }
+    free_selector_codebook_vram();
     use_gpu_selector_ = false;
     h_emb_ = nullptr;
     h_cand_ids_ = nullptr;
@@ -689,6 +697,61 @@ void DFlash2Drafter::release() {
     kv_ring_int8_ = false;
     nvfp4_all_active_ = false;
     loaded_ = false;
+}
+
+void DFlash2Drafter::free_selector_codebook_vram() {
+    dflash2_kernels::df2_free_device(d_pred_cb_vram_);
+    dflash2_kernels::df2_free_device(d_succ_cb_vram_);
+    d_pred_cb_vram_ = nullptr;
+    d_succ_cb_vram_ = nullptr;
+    cb_vram_bytes_ = 0u;
+}
+
+// Move the mapped-host selector codebooks into owned VRAM on large, roomy GPUs only. Runs after every other
+// drafter allocation so the headroom check sees the drafter's full footprint. DFlash2 loads before the Qwen4
+// engine's init(), so promoting only on >= 24 GiB GPUs with >= 4 GiB free leaves the engine's
+// compute_memory_plan() to see the exact post-DFlash2 free VRAM and budget KV pages / experts around it.
+// Any failure keeps the mapped path (the pinned copies are released only after a successful H2D copy) and
+// clears the CUDA error state so a failed opportunistic promotion never poisons later launches.
+void DFlash2Drafter::promote_selector_codebooks_to_vram(uint64_t cb_bytes) {
+    if (!use_gpu_selector_ || !h_pred_cb_mapped_ || !h_succ_cb_mapped_ || cb_bytes == 0u) return;
+    // Fresh mapped codebooks are present, so any VRAM copy left over from an earlier load() is stale.
+    free_selector_codebook_vram();
+    if (!ops::large_blackwell_decode()) return;
+    constexpr uint64_t kMinTotalVram = 24ull << 30;
+    constexpr uint64_t kMinHeadroom = 4ull << 30;
+    if (cb_bytes > (UINT64_MAX - kMinHeadroom) / 2ull) return;
+    std::string qerr;
+    uint64_t free_b = 0, total_b = 0;
+    if (!query_vram_usage(free_b, total_b, qerr)) {
+        dflash2_kernels::df2_clear_last_error();
+        return;
+    }
+    const uint64_t need = 2ull * cb_bytes;
+    if (total_b < kMinTotalVram || free_b < need + kMinHeadroom) return;
+
+    if (!dflash2_kernels::df2_try_alloc_device(d_pred_cb_vram_, cb_bytes) ||
+        !dflash2_kernels::df2_try_alloc_device(d_succ_cb_vram_, cb_bytes)) {
+        free_selector_codebook_vram();
+        return;
+    }
+    std::string cerr;
+    if (!cuda_copy_h2d(d_pred_cb_vram_, h_pred_cb_mapped_, cb_bytes, cerr) ||
+        !cuda_copy_h2d(d_succ_cb_vram_, h_succ_cb_mapped_, cb_bytes, cerr) || !cuda_sync(cerr)) {
+        free_selector_codebook_vram();
+        dflash2_kernels::df2_clear_last_error();
+        return;
+    }
+    cb_vram_bytes_ = need;
+    std::fprintf(stderr, "[extensa] dflash2: selector codebooks promoted to VRAM (%.1f MiB)\n",
+                 static_cast<double>(need) / (1024.0 * 1024.0));
+    // The GPU selector now reads VRAM only; the pinned host copies are no longer referenced.
+    cuda_free_pinned_small(h_pred_cb_mapped_);
+    cuda_free_pinned_small(h_succ_cb_mapped_);
+    h_pred_cb_mapped_ = nullptr;
+    d_pred_cb_mapped_ = nullptr;
+    h_succ_cb_mapped_ = nullptr;
+    d_succ_cb_mapped_ = nullptr;
 }
 
 void DFlash2Drafter::reset_supplement() {
@@ -775,6 +838,7 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     const auto t0 = Clock::now();
 
     if (!load_dflash2_config(dflash_dir, cfg_, err)) return false;
+    ops::cache_decode_grid_hint();
 
     SafeTensorsArchive ar;
     if (!ar.open(dflash_dir, err)) return false;
@@ -1105,30 +1169,36 @@ bool DFlash2Drafter::load(const std::string& dflash_dir, std::string& err) {
     d_out_conf_exp_ = d_out_probs_ + 32;
     d_out_tree_ = reinterpret_cast<TreeSpecDesc*>(d_out_slab + 256);
 
-    if (!cuda_alloc_pinned_small(h_pinned_, 128ull << 10, err)) return false;
+    const DFlash2PinnedLayout lay = compute_dflash2_pinned_layout(B, H, cfg_.selector_rank, kMaxSuppTokens);
+    if (lay.used_bytes > lay.alloc_bytes) {
+        err = "dflash2: pinned staging layout overflow";
+        return false;
+    }
+    if (!cuda_alloc_pinned_small(h_pinned_, lay.alloc_bytes, err)) return false;
     auto* hb = static_cast<uint8_t*>(h_pinned_);
-    h_emb_ = reinterpret_cast<uint16_t*>(hb);                  // 32 KB (8 * 2048 * 2)
-    h_cand_ids_ = reinterpret_cast<int32_t*>(hb + 65536);      // up to 4 KB (16 * 64 * 4)
-    h_cand_lp_ = reinterpret_cast<float*>(hb + 69632);         // up to 4 KB (16 * 64 * 4)
-    h_sel_h_ = reinterpret_cast<float*>(hb + 73728);           // 8 KB (8 * 256 * 4)
-    h_supp_ids_ = reinterpret_cast<int32_t*>(hb + 82176);      // 4352 B (1088 * 4; 5120 B reserved -> 87296)
-    h_supp_count_ = reinterpret_cast<uint32_t*>(hb + 87296);   // 4 bytes
+    h_emb_ = reinterpret_cast<uint16_t*>(hb + lay.off_emb);
+    h_cand_ids_ = reinterpret_cast<int32_t*>(hb + lay.off_cand_ids);
+    h_cand_lp_ = reinterpret_cast<float*>(hb + lay.off_cand_lp);
+    h_sel_h_ = reinterpret_cast<float*>(hb + lay.off_sel_h);
+    h_supp_ids_ = reinterpret_cast<int32_t*>(hb + lay.off_supp_ids);
+    h_supp_count_ = reinterpret_cast<uint32_t*>(hb + lay.off_supp_cnt);
     // Contiguous 512-byte D2H output slab (matches d_out_slab)
-    h_out_draft_ = reinterpret_cast<int32_t*>(hb + 87552);     // 64 bytes
-    h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);// 64 bytes
-    h_out_conf_ = h_out_probs_ + 16;                           // 64 bytes
-    h_out_conf_exp_ = h_out_probs_ + 32;                       // 64 bytes
-    h_out_tree_ = reinterpret_cast<TreeSpecDesc*>(hb + 87552 + 256); // 64 bytes (contiguous with h_out_draft_!)
-    h_cand_lse_ = reinterpret_cast<float*>(hb + 88064);        // 64 bytes
+    h_out_draft_ = reinterpret_cast<int32_t*>(hb + lay.off_out_slab);      // 64 bytes
+    h_out_probs_ = reinterpret_cast<float*>(h_out_draft_ + 16);            // 64 bytes
+    h_out_conf_ = h_out_probs_ + 16;                                       // 64 bytes
+    h_out_conf_exp_ = h_out_probs_ + 32;                                   // 64 bytes
+    h_out_tree_ = reinterpret_cast<TreeSpecDesc*>(hb + lay.off_out_slab + 256); // 64 bytes (contiguous with h_out_draft_!)
+    h_cand_lse_ = reinterpret_cast<float*>(hb + lay.off_cand_lse);
     // Contiguous 1024-byte H2D control slab (matches d_ctrl_slab)
-    h_anchor_pos_ = reinterpret_cast<int32_t*>(hb + 88320);            // +0
-    h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + 88576);  // +256
-    h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + 88832); // +512
-    h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + 89088);      // +768
+    h_anchor_pos_ = reinterpret_cast<int32_t*>(hb + lay.off_ctrl_slab + 0);            // +0
+    h_commit_meta_ = reinterpret_cast<DFlashCommitMeta*>(hb + lay.off_ctrl_slab + 256);// +256
+    h_stoch_params_ = reinterpret_cast<DraftStochParams*>(hb + lay.off_ctrl_slab + 512);// +512
+    h_tree_cfg_ = reinterpret_cast<DraftTreeConfig*>(hb + lay.off_ctrl_slab + 768);    // +768
     pending_commit_ = {};
 
     if (!cuda_memset_zero(d_ring_base_, ring_total_bytes_, err)) return false;
     if (!cuda_sync(err)) return false;
+    promote_selector_codebooks_to_vram(cb_bytes);
     shadow_sam_.reset();
 
     supp_bitset_.assign((cfg_.vocab_size + 7u) / 8u, static_cast<uint8_t>(0));
@@ -1358,7 +1428,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     h_anchor_pos_[1] = anchor_tok;
 
     const bool use_pruned = (draft_vocab_limit_ > 0u && draft_vocab_limit_ < target_w.lm_head.rows &&
-                             target_w.lm_head.rows >= 248108u);
+                             target_w.lm_head.rows >= 248108u &&
+                             target_w.lm_head.bf16_ref == nullptr);
     const uint32_t eff_vocab = use_pruned ? draft_vocab_limit_ : target_w.lm_head.rows;
 
     if (use_pruned && supp_dirty_) {
@@ -1479,7 +1550,7 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 (target_w.lm_head.bf16_ref == nullptr) && !target_w.lm_head.is_nvfp4() &&
                 ((target_w.lm_head.cols & 1023u) == 0u) &&
                 (dflash2_kernels::topk_logprobs_scratch_floats(B, cfg_.vocab_size, DraftPosDist::kMaxK) >=
-                 static_cast<uint64_t>(D1) * 104ull * 34ull);
+                 ops::draft_lmhead_scratch_floats(D1));
 
             // Zero-VRAM FP16 activation aliases reusing unused d_up_ / d_gate_ and in-place FP16 intermediates!
             uint16_t* d_xn_f16 = fast_tc ? reinterpret_cast<uint16_t*>(d_up_) : nullptr;
@@ -1574,7 +1645,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const auto& L = layers_[l];
 
                 const bool fused_conv_dyn_a =
-                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_a_fp4.rows == 4u * groups);
+                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
+                    (L.conv_a_fp4.rows == 4u * groups);
                 if (fast_tc) {
                     if (fused_conv_dyn_a) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
@@ -1641,7 +1713,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 const float* next_ln = is_last ? norm_ : layers_[l + 1u].input_ln;
                 const uint32_t out_row_start = is_last ? 1u : 0u;
                 const bool fused_conv_dyn_f =
-                    fast_tc && (cfg_.conv_group_size == 32u) && ((groups & 3u) == 0u) && (L.conv_f_fp4.rows == 4u * groups);
+                    fast_tc && (cfg_.conv_group_size == 32u || cfg_.conv_group_size == 16u) && ((groups & 3u) == 0u) &&
+                    (L.conv_f_fp4.rows == 4u * groups);
                 if (fast_tc) {
                     if (fused_conv_dyn_f) {
                         if (!dflash2_kernels::df2_nvfp4_conv_dyn_f16in_f16out(
@@ -1740,8 +1813,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 if (stochastic) {
                     if (!dflash2_kernels::lazy_sample_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_cand_lse_, d_sel_h_out_,
-                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
-                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            selector_pred_cb_dev(),
+                            selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, d_stoch_params_, pen_ids_dev, pen_counts_dev,
                             D1, cand_stride, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, d_draft_dists_, stream, err,
@@ -1755,8 +1828,8 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
                 } else {
                     if (!dflash2_kernels::lazy_select_candidate_path(
                             d_cand_ids_, d_cand_lp_, d_sel_h_out_,
-                            static_cast<const uint16_t*>(d_pred_cb_mapped_),
-                            static_cast<const uint16_t*>(d_succ_cb_mapped_),
+                            selector_pred_cb_dev(),
+                            selector_succ_cb_dev(),
                             d_anchor_pos_ + 1, D1, cfg_.selector_top_k, cfg_.selector_rank, cfg_.vocab_size,
                             d_out_draft_, d_out_probs_, stream, err,
                             reanchor_active ? 2u : 0u, d_out_conf_, d_out_conf_exp_)) {
@@ -1906,6 +1979,43 @@ bool DFlash2Drafter::restore_ring_checkpoint(const std::vector<uint8_t>& bytes, 
     }
     if (!cuda_copy_h2d_async(d_ring_base_, bytes.data(), ring_total_bytes_, stream, err)) return false;
     return cuda_stream_sync(stream, err);
+}
+
+DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
+                                                  uint32_t hidden_size,
+                                                  uint32_t selector_rank,
+                                                  uint32_t max_supp_tokens) {
+    DFlash2PinnedLayout lay{};
+    uint64_t off = 0ull;
+    auto reserve = [&](uint64_t bytes) -> uint64_t {
+        off = align_up(off, 256ull);
+        const uint64_t cur = off;
+        off += bytes;
+        return cur;
+    };
+    lay.off_emb = reserve(static_cast<uint64_t>(block_size) * hidden_size * sizeof(uint16_t));
+    lay.off_cand_ids = reserve(static_cast<uint64_t>(block_size) * DraftPosDist::kMaxK * sizeof(int32_t));
+    lay.off_cand_lp = reserve(static_cast<uint64_t>(block_size) * DraftPosDist::kMaxK * sizeof(float));
+    lay.off_sel_h = reserve(static_cast<uint64_t>(block_size) * selector_rank * sizeof(float));
+    lay.off_supp_ids = reserve(static_cast<uint64_t>(max_supp_tokens) * sizeof(int32_t));
+    lay.off_supp_cnt = reserve(sizeof(uint32_t));
+    lay.off_out_slab = reserve(512ull);
+    lay.off_cand_lse = reserve(std::max<uint64_t>(64ull, static_cast<uint64_t>(block_size) * sizeof(float)));
+    lay.off_ctrl_slab = reserve(1024ull);
+    lay.used_bytes = off;
+    lay.alloc_bytes = std::max<uint64_t>(128ull << 10, align_up(off, 4096ull));
+    return lay;
+}
+
+bool pull_gpu_draft_dists_for_host_fallback(DraftPosDist* host_out,
+                                            const DraftPosDist* dev_in,
+                                            uint32_t n_draft_verify,
+                                            uint32_t max_rows,
+                                            void* stream,
+                                            std::string& err) {
+    if (host_out == nullptr || dev_in == nullptr || n_draft_verify == 0u || max_rows == 0u) return true;
+    const uint32_t n_copy = std::min<uint32_t>(n_draft_verify, max_rows);
+    return cuda_copy_d2h_async(host_out, dev_in, static_cast<size_t>(n_copy) * sizeof(DraftPosDist), stream, err);
 }
 
 }  // namespace extensa::models::qwen4_moe

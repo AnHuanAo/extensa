@@ -5,6 +5,7 @@
 #include "extensa/models/qwen4_moe/ops.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
+#include "extensa/server/engine_iface.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
 
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <numeric>
 
 namespace extensa::models::qwen4_moe {
@@ -57,10 +59,17 @@ std::vector<uint32_t> compact_prefill_ckpt_bounds(uint32_t start_off,
 
 namespace {
 
-std::string logit_sidecar_path(const std::string& dir, uint64_t token_hash, size_t token_len) {
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "logits_%016llx_%zu.exlg",
-                  static_cast<unsigned long long>(token_hash), token_len);
+std::string logit_sidecar_path(const std::string& dir,
+                               uint64_t fingerprint,
+                               uint32_t kv_mode,
+                               uint64_t token_hash,
+                               size_t token_len) {
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                  static_cast<unsigned long long>(fingerprint),
+                  static_cast<unsigned int>(kv_mode),
+                  static_cast<unsigned long long>(token_hash),
+                  token_len);
     if (dir.empty()) return std::string(buf);
     const char last = dir.back();
     if (last == '/' || last == '\\') return dir + buf;
@@ -105,6 +114,14 @@ void PrefixLogitCache::store(const std::vector<int32_t>& tokens, const float* lo
     entries_.push_back(std::move(ne));
 }
 
+bool PrefixLogitCache::contains_exact(const std::vector<int32_t>& tokens) const {
+    if (tokens.empty()) return false;
+    const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
+    return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& e) {
+        return e.token_hash == h && e.tokens == tokens;
+    });
+}
+
 const std::vector<float>* PrefixLogitCache::find_exact(const std::vector<int32_t>& tokens) {
     if (tokens.empty()) {
         ++misses_;
@@ -135,13 +152,16 @@ bool PrefixLogitCache::save_to_disk(const std::string& dir,
                                     const std::vector<int32_t>& tokens,
                                     const float* logits,
                                     size_t vocab_size,
-                                    std::string& err) const {
+                                    std::string& err,
+                                    uint32_t kv_mode) const {
     if (dir.empty() || tokens.empty() || logits == nullptr || vocab_size == 0u) return true;
     const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
-    const std::string final_path = logit_sidecar_path(dir, h, tokens.size());
+    const std::string final_path = logit_sidecar_path(dir, fingerprint, kv_mode, h, tokens.size());
     const std::string tmp_path = final_path + ".tmp";
 
     FastHash64 csum(0x517cc1b727220a95ull);
+    csum.update_pod(fingerprint);
+    csum.update_pod(kv_mode);
     csum.update(tokens.data(), tokens.size() * sizeof(int32_t));
     csum.update(logits, vocab_size * sizeof(float));
     const uint64_t checksum = csum.finish();
@@ -151,11 +171,12 @@ bool PrefixLogitCache::save_to_disk(const std::string& dir,
         err = "failed to open logit sidecar for write: " + tmp_path;
         return false;
     }
-    const char magic[8] = {'E', 'X', 'L', 'G', '0', '0', '0', '1'};
+    const char magic[8] = {'E', 'X', 'L', 'G', '0', '0', '0', '2'};
     const uint32_t tok_cnt = static_cast<uint32_t>(tokens.size());
     const uint32_t voc_cnt = static_cast<uint32_t>(vocab_size);
     ofs.write(magic, 8);
     ofs.write(reinterpret_cast<const char*>(&fingerprint), sizeof(fingerprint));
+    ofs.write(reinterpret_cast<const char*>(&kv_mode), sizeof(kv_mode));
     ofs.write(reinterpret_cast<const char*>(&h), sizeof(h));
     ofs.write(reinterpret_cast<const char*>(&tok_cnt), sizeof(tok_cnt));
     ofs.write(reinterpret_cast<const char*>(&voc_cnt), sizeof(voc_cnt));
@@ -182,25 +203,27 @@ bool PrefixLogitCache::load_from_disk(const std::string& dir,
                                       uint64_t fingerprint,
                                       const std::vector<int32_t>& tokens,
                                       size_t expected_vocab,
-                                      std::vector<float>& out_logits) const {
+                                      std::vector<float>& out_logits,
+                                      uint32_t kv_mode) const {
     out_logits.clear();
     if (dir.empty() || tokens.empty() || expected_vocab == 0u) return false;
     const uint64_t h = hash_token_prefix(tokens.data(), tokens.size());
-    const std::string path = logit_sidecar_path(dir, h, tokens.size());
+    const std::string path = logit_sidecar_path(dir, fingerprint, kv_mode, h, tokens.size());
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs.is_open()) return false;
 
     char magic[8]{};
     uint64_t file_fp = 0u, file_h = 0u, file_csum = 0u;
-    uint32_t tok_cnt = 0u, voc_cnt = 0u;
+    uint32_t file_kv_mode = 0u, tok_cnt = 0u, voc_cnt = 0u;
     ifs.read(magic, 8);
     ifs.read(reinterpret_cast<char*>(&file_fp), sizeof(file_fp));
+    ifs.read(reinterpret_cast<char*>(&file_kv_mode), sizeof(file_kv_mode));
     ifs.read(reinterpret_cast<char*>(&file_h), sizeof(file_h));
     ifs.read(reinterpret_cast<char*>(&tok_cnt), sizeof(tok_cnt));
     ifs.read(reinterpret_cast<char*>(&voc_cnt), sizeof(voc_cnt));
     ifs.read(reinterpret_cast<char*>(&file_csum), sizeof(file_csum));
-    if (!ifs || std::memcmp(magic, "EXLG0001", 8) != 0 || file_fp != fingerprint || file_h != h ||
-        tok_cnt != tokens.size() || voc_cnt != expected_vocab) {
+    if (!ifs || std::memcmp(magic, "EXLG0002", 8) != 0 || file_fp != fingerprint || file_kv_mode != kv_mode ||
+        file_h != h || tok_cnt != tokens.size() || voc_cnt != expected_vocab) {
         return false;
     }
     std::vector<int32_t> file_toks(tok_cnt);
@@ -216,6 +239,8 @@ bool PrefixLogitCache::load_from_disk(const std::string& dir,
         return false;
     }
     FastHash64 csum(0x517cc1b727220a95ull);
+    csum.update_pod(file_fp);
+    csum.update_pod(file_kv_mode);
     csum.update(file_toks.data(), file_toks.size() * sizeof(int32_t));
     csum.update(out_logits.data(), out_logits.size() * sizeof(float));
     if (csum.finish() != file_csum) {
@@ -231,6 +256,7 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     disk_cache_.close();
     disk_cache_dir_.clear();
     disk_cache_fingerprint_ = 0ull;
+    disk_cache_kv_mode_ = 0u;
     has_stream_saved_ = false;
     last_stream_save_tokens_ = 0u;
     if (!opts.enabled()) return true;
@@ -245,6 +271,7 @@ bool Qwen4Engine::configure_disk_prefix_cache(const DiskPrefixCacheOptions& opts
     if (!disk_cache_.open(opts, ctx, err)) return false;
     disk_cache_dir_ = opts.dir;
     disk_cache_fingerprint_ = model_fingerprint;
+    disk_cache_kv_mode_ = ctx.kv_mode;
     return true;
 }
 
@@ -297,7 +324,8 @@ bool Qwen4Engine::flush_disk_prefix_cache(std::string& err, uint32_t* out_flushe
             if (le.tokens.size() >= disk_cache_.min_persist_tokens() && !le.logits.empty()) {
                 std::string lerr;
                 (void) prefix_logit_cache_.save_to_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                        le.tokens, le.logits.data(), le.logits.size(), lerr);
+                                                        le.tokens, le.logits.data(), le.logits.size(), lerr,
+                                                        disk_cache_kv_mode_);
             }
         }
     }
@@ -329,7 +357,7 @@ uint32_t Qwen4Engine::kv_spill_pages() const {
 }
 
 bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_flush, bool* out_stream_saved,
-                                        RadixPrefixCache::Role role) {
+                                        RadixPrefixCache::Role role, bool skip_disk_save) {
     using KV = kernels::QsaKvView;
     if (out_stream_saved) *out_stream_saved = false;
     if (has_multimodal_history_ || history_tokens_.empty() || pos_ <= 0) return true;
@@ -364,16 +392,15 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     };
 
     const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
-            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
+    const uint64_t ram_cap = checkpoint_ram_cap_for(hmem);
+    const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(ram_cap);
     radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, make_ram_evict_cb(nullptr));
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
     if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
         if (prompt) disk_cache_.commit_prompt(history_tokens_);
-        radix_cache_.protect(role, existing);
+        radix_cache_.protect(role, existing, protect_cap);
         existing->last_used_seq = radix_cache_.next_lru();
-        if (disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
+        if (!skip_disk_save && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
             existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
             if (!disk_cache_.touch_if_present(existing->tokens)) {
                 std::string derr;
@@ -406,8 +433,19 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
         (new_bytes <= ram_cap) &&
         (hmem.total_bytes == 0 || hmem.available_bytes + hmem.swap_free_bytes >= new_bytes + (512ull << 20));
     auto stream_live = [&]() -> bool {
-        if (prompt && !disk_cache_.enabled() && prefix_logit_cache_enabled() &&
-            !capture_prompt_undo(err)) return false;
+        if (skip_disk_save) return true;
+        if (prompt && !disk_cache_.enabled() && prefix_logit_cache_enabled()) {
+            // Optional recovery must not overwrite a successful prefill's status.
+            prompt_undo_.reset();
+            try {
+                std::string capture_err;
+                if (!capture_prompt_undo(capture_err)) {
+                    std::fprintf(stderr, "[extensa] prompt undo unavailable: capture failed\n");
+                }
+            } catch (const std::bad_alloc&) {
+                std::fprintf(stderr, "[extensa] prompt undo unavailable: allocation failed\n");
+            }
+        }
         if (role != RadixPrefixCache::Role::Optional)
             std::fprintf(stderr, "[extensa] prefix-cache: no RAM admission for checkpoint at %d\n", pos_);
         // Phase 13A + v3: Stream large checkpoints (> 1.5 GiB RAM cap, e.g. 256K-1M!) directly from live
@@ -526,6 +564,9 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
             }
         } else if (kv_pages_[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
+        } else {
+            err = "KV page missing backing store during checkpoint save";
+            return false;
         }
         cp->kv_page_data[p] = std::move(pg);
     }
@@ -533,10 +574,10 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
     if (prompt && stored) disk_cache_.commit_prompt(stored->tokens);
-    radix_cache_.protect(role, stored);
+    radix_cache_.protect(role, stored, protect_cap);
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
-    if (stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
+    if (!skip_disk_save && stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
         stored->tokens.size() >= disk_cache_.min_persist_tokens()) {
         std::string derr;
         if (!disk_cache_.save(*stored, derr)) {
@@ -680,6 +721,9 @@ bool Qwen4Engine::save_multimodal_checkpoint_entry(std::string& err, bool prompt
             }
         } else if (kv_pages_[p].nvme_slot >= 0) {
             if (!read_live_kv_page(p, pg->data(), err)) return false;
+        } else {
+            err = "KV page missing backing store during checkpoint save";
+            return false;
         }
         cp->kv_page_data[p] = std::move(pg);
     }
@@ -704,9 +748,8 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 
     const auto t0 = std::chrono::steady_clock::now();
     const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
-            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
+    const uint64_t ram_cap = checkpoint_ram_cap_for(hmem);
+    const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(ram_cap);
     const uint64_t cand_file_bytes = disk_cache_.find_longest_prefix_file_bytes(prompt, allow_exact);
     const bool use_streaming =
         (cand_file_bytes > ram_cap) ||
@@ -833,7 +876,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, on_ram_evict);
         if (radix_cache_.reserve(*disk_cp, 0, role, kMaxCheckpoints, ram_cap, on_ram_evict)) {
             disk_cp->last_used_seq = radix_cache_.next_lru();
-            radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)));
+            radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)), protect_cap);
         }
     }
     return true;
@@ -869,7 +912,7 @@ bool Qwen4Engine::restore_checkpoint_state(PrefixCheckpoint& cp, std::string& er
 bool Qwen4Engine::capture_prompt_undo(std::string& err) {
     constexpr uint32_t page = kernels::QsaKvView::kPageTokens;
     if (pos_ < 16 || static_cast<size_t>(pos_) != history_tokens_.size() ||
-        !prefix_logit_cache_.find_exact(history_tokens_)) return true;
+        !prefix_logit_cache_.contains_exact(history_tokens_)) return true;
     const uint64_t bytes = state_zero_bytes_ + (pos_ % page ? kv_page_bytes() : 0) +
                            (drafter_ ? drafter_->ring_checkpoint_bytes() : 0) +
                            history_tokens_.size() * sizeof(int32_t);
@@ -903,6 +946,7 @@ std::optional<bool> Qwen4Engine::finish_prompt_undo(const std::vector<int32_t>& 
     if (!undo || !cancelled) return std::nullopt;
     if (has_multimodal_history_ || !cuda_is_healthy()) return false;
     auto& cp = undo->boundary;
+    if (!kv_rewind_safe(kv_pages_, allocated_kv_pages_, cp.pos)) return false;
     if (prompt != cp.tokens || history_tokens_.size() < prompt.size() ||
         !std::equal(prompt.begin(), prompt.end(), history_tokens_.begin()) ||
         pos_ < cp.pos || static_cast<size_t>(pos_) != history_tokens_.size() ||
@@ -985,6 +1029,118 @@ bool Qwen4Engine::restore_checkpoint(std::string& err) {
         return false;
     }
     return restore_checkpoint_entry(*newest, err);
+}
+
+server::CompactPrefixStatus Qwen4Engine::compact_prefix(const std::vector<int32_t>& base_tokens,
+                                                        const std::vector<int32_t>& suffix_tokens,
+                                                        CancelCheck cancel,
+                                                        bool& out_engine_dirty,
+                                                        std::string& err) {
+    using Status = server::CompactPrefixStatus;
+    out_engine_dirty = false;
+    err.clear();
+
+    if (cancel.is_cancelled()) return Status::Preempted;
+    if (has_multimodal_history_ || !cuda_is_healthy() || base_tokens.empty() || suffix_tokens.empty()) {
+        return Status::Skipped;
+    }
+    if (base_tokens.size() >= max_ctx_ || suffix_tokens.size() >= max_ctx_ - base_tokens.size()) {
+        return Status::Skipped;
+    }
+
+    std::vector<int32_t> target_tokens;
+    target_tokens.reserve(base_tokens.size() + suffix_tokens.size());
+    target_tokens.insert(target_tokens.end(), base_tokens.begin(), base_tokens.end());
+    target_tokens.insert(target_tokens.end(), suffix_tokens.begin(), suffix_tokens.end());
+
+    // Already compacted in RAM radix cache or already live at the exact compacted prefix.
+    if (radix_cache_.find_exact(target_tokens) != nullptr) {
+        return Status::Skipped;
+    }
+    if (history_tokens_.size() == target_tokens.size() &&
+        static_cast<size_t>(pos_) == target_tokens.size() &&
+        std::equal(history_tokens_.begin(), history_tokens_.end(), target_tokens.begin())) {
+        return Status::Skipped;
+    }
+
+    PrefixCheckpoint* base_cp = radix_cache_.find_exact(base_tokens);
+    if (!base_cp) {
+        return Status::Skipped;
+    }
+
+    // Park the uncompacted live branch in RAM (deduped against base_cp, ~3 ms, 0 disk writes)
+    // before restoring base_cp so clients that resend reasoning on Turn 2 keep fast radix restore
+    // instead of replaying Turn 1 from base_cp!
+    const bool already_at_base =
+        (history_tokens_.size() == base_tokens.size() &&
+         static_cast<size_t>(pos_) == base_tokens.size() &&
+         std::equal(history_tokens_.begin(), history_tokens_.end(), base_tokens.begin()));
+    if (!already_at_base) {
+        if (!last_req_aborted_ && history_tokens_.size() > base_tokens.size() &&
+            static_cast<size_t>(pos_) == history_tokens_.size()) {
+            std::string perr;
+            if (!save_checkpoint_entry(perr, /*force_streaming_flush=*/false, nullptr,
+                                       RadixPrefixCache::Role::Optional, /*skip_disk_save=*/true)) {
+                err = perr.empty() ? "failed to park live branch before compaction" : perr;
+                last_req_aborted_ = true;
+                out_engine_dirty = true;
+                return Status::Error;
+            }
+            if (cancel.is_cancelled()) {
+                return Status::Preempted;
+            }
+            // If RAM admission declined parking the uncompacted live branch (e.g. low host memory),
+            // keep the live branch intact rather than overwriting it without a RAM fallback.
+            if (radix_cache_.find_exact(history_tokens_) == nullptr) {
+                return Status::Skipped;
+            }
+            base_cp = radix_cache_.find_exact(base_tokens);
+            if (!base_cp) {
+                return Status::Skipped;
+            }
+        }
+        if (!restore_checkpoint_entry(*base_cp, err)) {
+            last_req_aborted_ = true;
+            out_engine_dirty = true;
+            return Status::Error;
+        }
+        last_req_aborted_ = false;
+    }
+
+    // If preempted right after restore, live state is 100% clean at base_tokens (ready for instant continuation!).
+    if (cancel.is_cancelled()) {
+        return Status::Preempted;
+    }
+
+    // Forward ONLY the stripped Turn-2 assistant suffix (exact GDN/QSA/DFlash2 state, no lm_head needed).
+    bool cancelled = false;
+    if (!forward_batch(suffix_tokens.data(), static_cast<uint32_t>(suffix_tokens.size()),
+                       /*compute_last_logits=*/false, err, cancel, &cancelled)) {
+        // Live state may have been partially mutated mid-layer; reset cleanly so no partial state can leak.
+        // The pre-<think> base_cp remains intact and protected in radix_cache_.
+        std::string rerr;
+        if (!reset(rerr)) {
+            last_req_aborted_ = true;
+            out_engine_dirty = true;
+            err = rerr.empty() ? "post-cancel engine reset failed" : ("post-cancel engine reset failed: " + rerr);
+            return Status::Error;
+        }
+        return cancelled ? Status::Preempted : Status::Error;
+    }
+
+    // If a new request arrived just as forward_batch finished, keep the completed live state in VRAM
+    // (Turn 2 gets instant zero-copy live continuation!) and skip D2H checkpointing to minimize latency.
+    if (cancel.is_cancelled()) {
+        return Status::Compacted;
+    }
+
+    // Store as Optional leaf so base_cp stays Role::Prompt-protected while sharing all completed KV pages!
+    if (!save_checkpoint_entry(err, /*force_streaming_flush=*/false, nullptr, RadixPrefixCache::Role::Optional)) {
+        last_req_aborted_ = true;
+        out_engine_dirty = true;
+        return Status::Error;
+    }
+    return Status::Compacted;
 }
 
 bool Qwen4Engine::load_warm_profile(const std::string& path, std::string& err, uint32_t* out_loaded) {
@@ -1837,6 +1993,13 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
     EXTENSA_ASSERT(tokens <= kMaxVerifyWindow);
     batch.misses = 0;
     batch.count = 0;
+    if (w_->ple.is_ram_resident()) {
+        // Page-cache resident table: copy straight from the mapping (0 io_uring syscalls; finish is a no-op).
+        const uint32_t n = tokens * S::kPleNumHeads;
+        w_->ple.fetch_rows_ram(rows, n, dst);
+        stats_.ple_ram_hits += n;
+        return true;
+    }
     for (uint32_t i = 0; i < tokens * S::kPleNumHeads; ++i) {
         const uint32_t idx = ple_cache_layout_.index(rows[i]);
         if (ple_cache_tags_[idx] == rows[i]) {
@@ -1875,6 +2038,7 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
 bool Qwen4Engine::finish_decode_ple(uint8_t* dst, std::string& err) {
     using S = Qwen4A3BShape;
     const auto& batch = *decode_ple_;
+    // RAM-resident rounds (and all-hit rounds) were completed in submit_decode_ple.
     if (!batch.count) return true;
     // Charge only the time on the host critical path, excluding overlapped work.
     const auto t0 = std::chrono::steady_clock::now();
@@ -1898,6 +2062,11 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                                              std::string& err) {
     using S = Qwen4A3BShape;
     const uint32_t total = n_tok * S::kPleNumHeads;
+    if (w_->ple.is_ram_resident()) {
+        w_->ple.fetch_rows_ram(row_ids, total, dst_fp8);
+        stats_.ple_ram_hits += total;
+        return true;
+    }
     std::vector<uint64_t> miss_rows;
     std::vector<uint32_t> miss_pos;
     miss_rows.reserve(total);
@@ -2025,6 +2194,11 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
                                        uint8_t* dst_2048,
                                        std::string& err) {
     using S = Qwen4A3BShape;
+    if (w_->ple.is_ram_resident()) {
+        w_->ple.fetch_rows_ram(row_ids, S::kPleNumHeads, dst_2048);
+        stats_.ple_ram_hits += S::kPleNumHeads;
+        return true;
+    }
     uint64_t miss_rows[S::kPleNumHeads];
     uint32_t miss_heads[S::kPleNumHeads];
     uint32_t n_miss = 0;

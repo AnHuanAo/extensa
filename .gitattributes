@@ -1,0 +1,2 @@
+# Preserve LF line endings on the fixed KLD gate corpus so binary --prompt-file reads yield identical tokens across Windows and Linux checkouts.
+tools/suites/kld_gate_corpus.txt text eol=lf

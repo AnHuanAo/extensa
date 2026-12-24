@@ -264,7 +264,18 @@ def detect_pcre2_windows(pcre2_dir=None, pcre2_static=False, static_crt=False):
 
 
 def detect_cuda_arch():
-    cc_map = {"6.1": "61", "7.5": "75", "8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
+    cc_map = {
+        "6.1": "61",
+        "7.5": "75",
+        "8.0": "80",
+        "8.6": "86",
+        "8.9": "89",
+        "9.0": "90a",
+        "10.0": "100a",
+        "10.3": "103a",
+        "12.0": "120a",
+        "12.1": "121a",
+    }
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
@@ -276,6 +287,11 @@ def detect_cuda_arch():
             cc = out[0].strip()
             if cc in cc_map:
                 return cc_map[cc]
+            print(
+                f"WARNING: unrecognized GPU compute capability '{cc}'; falling back to sm_120a "
+                "(pass --cuda-arch=... explicitly to override)",
+                file=sys.stderr,
+            )
     except Exception:
         pass
     return "120a"
@@ -520,7 +536,7 @@ def main():
                     help="Target OS for generated Ninja rules (default: auto-detect)")
     ap.add_argument("--out", default="build.ninja", help="Output Ninja file path (default: build.ninja)")
     ap.add_argument("--cuda-arch", default=None,
-                    help="CUDA SM architecture: 86 (RTX 30xx), 89 (RTX 40xx), 120a (RTX 50xx), 121a (default: auto)")
+                    help="CUDA SM architecture: 61 (Pascal), 75 (Turing), 80 (A100), 86 (RTX 30xx), 89 (RTX 40xx), 90a (H100), 100a/103a (B200), 120a (RTX 50xx), 121a (default: auto)")
     ap.add_argument("--cuda-path", default=None, help="CUDA toolkit root (default: auto-detect)")
     ap.add_argument("--pcre2-dir", default=None,
                     help="PCRE2 prefix containing include/ and lib/ on Windows (e.g. C:\\vcpkg\\installed\\x64-windows)")

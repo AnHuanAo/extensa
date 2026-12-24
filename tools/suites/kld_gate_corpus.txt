@@ -1,0 +1,198 @@
+### Section 1: C++20 Systems Programming (chat_6prompt coding_1)
+Write a clean C++20 lock-free single-producer single-consumer ring buffer with acquire-release atomics and explain why each memory ordering is sufficient.
+
+```cpp
+#include <atomic>
+#include <cstddef>
+#include <optional>
+#include <type_traits>
+
+template <typename T, std::size_t Capacity>
+class SpscRingBuffer {
+    static_assert((Capacity & (Capacity - 1)) == 0 && Capacity >= 2,
+                  "Capacity must be a power of two >= 2");
+public:
+    bool try_push(const T& value) noexcept(std::is_nothrow_copy_assignable_v<T>) {
+        const std::size_t head = head_.load(std::memory_order_relaxed);
+        const std::size_t next = (head + 1) & kMask;
+        if (next == tail_.load(std::memory_order_acquire)) {
+            return false;  // full
+        }
+        storage_[head] = value;
+        head_.store(next, std::memory_order_release);
+        return true;
+    }
+
+    std::optional<T> try_pop() noexcept(std::is_nothrow_move_constructible_v<T>) {
+        const std::size_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail == head_.load(std::memory_order_acquire)) {
+            return std::nullopt;  // empty
+        }
+        T item = std::move(storage_[tail]);
+        tail_.store((tail + 1) & kMask, std::memory_order_release);
+        return item;
+    }
+
+private:
+    static constexpr std::size_t kMask = Capacity - 1;
+    alignas(64) std::atomic<std::size_t> head_{0};
+    alignas(64) std::atomic<std::size_t> tail_{0};
+    T storage_[Capacity]{};
+};
+```
+
+Why acquire-release suffices: the producer is the sole writer of `head_`, so reading `head_` with `relaxed` always observes its own latest write. Reading `tail_` with `acquire` synchronizes-with the consumer's `release` store to `tail_`, guaranteeing that the consumer has finished moving out of `storage_[head]` before the producer overwrites that slot. Symmetrically, the producer's `release` store to `head_` publishes `storage_[head]` to the consumer's `acquire` load of `head_`. Separating `head_` and `tail_` onto distinct 64-byte cache lines prevents false sharing between producer and consumer cores.
+
+### Section 2: Python Algorithms (chat_6prompt coding_2 & linked-list merge)
+Implement a Python iterator that merges K sorted streams lazily using heapq, handles duplicate keys deterministically, and includes concise type annotations.
+
+```python
+from __future__ import annotations
+import heapq
+from typing import Callable, Iterable, Iterator, TypeVar
+
+T = TypeVar("T")
+K = TypeVar("K")
+
+def merge_sorted_streams(
+    streams: Iterable[Iterable[T]],
+    key: Callable[[T], K] | None = None,
+) -> Iterator[T]:
+    """Lazily merge K sorted iterables with stable tie-breaking by stream index."""
+    heap: list[tuple[K | T, int, T, Iterator[T]]] = []
+    for stream_idx, iterable in enumerate(streams):
+        it = iter(iterable)
+        try:
+            first = next(it)
+        except StopIteration:
+            continue
+        sort_key = key(first) if key is not None else first
+        heapq.heappush(heap, (sort_key, stream_idx, first, it))
+
+    while heap:
+        _, stream_idx, item, it = heapq.heappop(heap)
+        yield item
+        try:
+            nxt = next(it)
+        except StopIteration:
+            continue
+        sort_key = key(nxt) if key is not None else nxt
+        heapq.heappush(heap, (sort_key, stream_idx, nxt, it))
+```
+
+Implement merge(a, b) for two sorted singly linked lists. Reuse nodes, keep equal elements stable, and avoid recursion. Explain the loop invariant.
+```python
+def merge(a, b):
+    dummy = tail = Node(0)
+    while a and b:
+        if a.val <= b.val:
+            tail.next, a = a, a.next
+        else:
+            tail.next, b = b, b.next
+        tail = tail.next
+    tail.next = a or b
+    return dummy.next
+```
+
+Loop invariant: at the start of every iteration, `dummy.next .. tail` forms a sorted chain of all nodes already consumed from the original prefixes of `a` and `b`, every value in that prefix is less than or equal to the heads of the remaining lists `a` and `b`, and relative order among equal keys is preserved because the branch `a.val <= b.val` strictly prefers `a` on ties.
+
+### Section 3: Hardware & Systems Architecture (chat_6prompt tech_qa_1 & tech_qa_2)
+Explain the practical differences between PCIe Gen5 x8 and Gen4 x16 for GPU-CPU expert offloading under memory-bandwidth contention.
+
+Both PCIe Gen5 x8 and PCIe Gen4 x16 provide ~31.5 GB/s raw unidirectional bandwidth (~25-28 GB/s sustained DMA after TLP framing). Under MoE expert offloading they diverge in three practical ways:
+1. Link latency and lane skew: Gen5 x8 uses half the lanes at double the symbol rate (32 GT/s vs 16 GT/s); small scattered transfers per expert tensor are dominated by doorbell and transaction-layer round-trip overhead.
+2. Host DDR5 contention: when AVX-VNNI CPU workers execute cold misses concurrently with H2D promotions, both compete for the same dual-channel DDR5 memory controller (~65-80 GB/s practical aggregate on mobile platforms), increasing tail latency on both paths.
+3. Power sharing: on 115 W mobile platforms, active Gen5 links shift Dynamic Boost headroom unless H2D bursts are paced to actual miss demand.
+
+How does CUDA Programmatic Dependent Launch reduce inter-kernel tail latency, and when can prefetching before the wait hurt performance?
+
+CUDA Programmatic Dependent Launch (PDL, `sm_90+`) lets a dependent kernel execute its prologue (address math, static weight loads, SMEM setup) concurrently with the primary kernel's tail before calling `griddepcontrol.wait`. When the primary kernel calls `griddepcontrol.launch_dependents`, dependent CTAs skip the 3-5 us launch bubble. Prefetching hurts when early weight loads evict hot L2 activations still needed by the primary tail wave, when occupancy pressure starves the primary kernel's final wave, or when the tail is shorter than the prefetch burst.
+
+### Section 4: Quantitative Reasoning & Scheduling (chat_6prompt reasoning_1)
+A scheduler dispatches speculative batches of length V where verification cost is 8 + 1.1*V ms and expected accepted tokens are 1 + 0.7*(V-1) for V <= 4 and 3.1 + 0.3*(V-4) for V > 4. Which integer V from 1 to 8 maximizes tokens per second? Show the arithmetic.
+
+We evaluate throughput R(V) = 1000 * E[tokens](V) / cost_ms(V) for each integer V in {1, ..., 8}:
+- V = 1: E = 1.0, cost = 9.1 ms -> R(1) = 109.89 tok/s
+- V = 2: E = 1.7, cost = 10.2 ms -> R(2) = 166.67 tok/s
+- V = 3: E = 2.4, cost = 11.3 ms -> R(3) = 212.39 tok/s
+- V = 4: E = 3.1, cost = 12.4 ms -> R(4) = 250.00 tok/s
+- V = 5: E = 3.4, cost = 13.5 ms -> R(5) = 251.85 tok/s
+- V = 6: E = 3.7, cost = 14.6 ms -> R(6) = 253.42 tok/s
+- V = 7: E = 4.0, cost = 15.7 ms -> R(7) = 254.78 tok/s
+- V = 8: E = 4.3, cost = 16.8 ms -> R(8) = 255.95 tok/s
+
+Notice why R(V) keeps increasing past the kink at V = 4: the marginal gain per extra unit of V for V > 4 is 0.3 / 1.1 = 0.2727 tok/ms = 272.73 tok/s, which exceeds the average throughput 250.00 tok/s achieved at V = 4. Because the marginal rate stays strictly above the running average all the way through V = 8, the discrete maximum on {1..8} occurs at V = 8 (255.95 tok/s). If the marginal acceptance rate had been below 0.275 tokens per extra draft position (for instance 0.25, giving 227.27 tok/s marginal), then V = 4 would have been the optimum.
+
+### Section 5: Structured Protocol & Configuration Reference
+Below is a representative HTTP metrics and tool-calling contract used to validate JSON serialization, strict schema keys, and error-envelope handling:
+
+```json
+{
+  "status": "awake",
+  "model": "qwen4-35b-a3b",
+  "max_ctx": 131072,
+  "requests_total": 42,
+  "kv_vram_cap_pages": 64,
+  "capabilities": {
+    "version": 1,
+    "kv_vram_cap_pages": 64,
+    "kv_page_tokens": 1024
+  },
+  "cuda_healthy": true,
+  "current_pos": 4096,
+  "tokens_processed": 128450,
+  "prefix_cache_hit_ratio": 0.875
+}
+```
+
+When an upstream client opens a streaming chat completion over Server-Sent Events (SSE), the server emits periodic `: keepalive` comment frames while long prompt prefill runs so reverse proxies and agent harnesses do not time out before the first token arrives. If the client closes the socket mid-prefill, the worker checks its cancellation flag between transformer layers, unwinds borrowed VRAM slots, restores coherent state, and immediately services the next queued request without leaking device memory or leaving stale prefix checkpoints on disk.
+
+### Section 6: Creative Prose & Narrative (chat_6prompt creative_1)
+Write a short, crisp opening scene set in an alpine weather observatory during the first sensor blackout of winter.
+
+At 03:14, the anemometer on the north ridge stopped speaking. Inside the concrete cupola of Station Valais, only the barograph kept ticking, scratching an ink line downward across waxed paper like a slow pulse. Elena leaned over the console, her mug of burnt chicory cooling beside a clipboard of hourly readings. One by one, the green LEDs along the telemetry rack blinked amber, then dark: ridge temperature, snowpack pressure, solar radiometer, wind vane. Only the indoor thermometer remained lit, glowing a stubborn 11.4 degrees.
+
+"Grid telemetry is clean," Tomas called from the stairwell. "Battery holds thirty-six hours. Whatever took the mast didn't touch the line."
+
+Elena tapped the barograph glass; the nib had dropped four hectopascals in twenty minutes. "Then the cable didn't snap," she said, reaching for her harness. "Something climbed the ridge and bent the boom—and in seventy knots, we won't have a mast left by dawn."
+
+### Section 7: Extended Numerical Analysis & Long-Context Tail
+To test logit stability across dense and sparse attention regimes (past the 2048-token indexer window), consider log-sum-exp stabilization for Kullback-Leibler divergence over a vocabulary of size V.
+
+Given a reference logit vector p_raw and a candidate logit vector q_raw, shift each vector by its maximum entry:
+  p_i = p_raw[i] - max_j p_raw[j]
+  q_i = q_raw[i] - max_j q_raw[j]
+Let Z_p = sum_i exp(p_i) and Z_q = sum_i exp(q_i). The reference distribution is P(i) = exp(p_i) / Z_p and the candidate distribution is Q(i) = exp(q_i) / Z_q. Then the forward KL divergence from Q to P is:
+  D_KL(P || Q) = sum_i P(i) * (log P(i) - log Q(i))
+               = sum_i P(i) * (p_i - q_i) + (log Z_q - log Z_p).
+Evaluating in IEEE-754 float64 after shifting by the row maximum eliminates overflow and catastrophic cancellation even when logits span tens of nats. Because KL divergence is non-negative by Gibbs' inequality and equals zero if and only if P and Q coincide identically, any non-zero value measures the exact expected excess cross-entropy (in nats per token) incurred when predicting from Q instead of P.
+
+Finally, consider a compact Python implementation of a deterministic LRU cache with O(1) lookup and eviction:
+```python
+from collections import OrderedDict
+from typing import Generic, TypeVar
+
+K = TypeVar("K")
+V = TypeVar("V")
+
+class LruCache(Generic[K, V]):
+    def __init__(self, capacity: int) -> None:
+        if capacity <= 0:
+            raise ValueError("capacity must be positive")
+        self._cap = capacity
+        self._data: OrderedDict[K, V] = OrderedDict()
+
+    def get(self, key: K) -> V | None:
+        if key not in self._data:
+            return None
+        self._data.move_to_end(key)
+        return self._data[key]
+
+    def put(self, key: K, value: V) -> None:
+        if key in self._data:
+            self._data.move_to_end(key)
+        self._data[key] = value
+        if len(self._data) > self._cap:
+            self._data.popitem(last=False)
+```
+Edge cases: calling `put` on an existing key updates both its value and its recency without evicting another entry; setting `capacity = 1` keeps only the most recently accessed key; passing `capacity <= 0` raises `ValueError` immediately at construction time.

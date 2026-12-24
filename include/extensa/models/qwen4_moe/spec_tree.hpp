@@ -396,6 +396,24 @@ struct alignas(16) DraftTreeConfig {
 };
 static_assert(sizeof(DraftTreeConfig) <= 256u, "DraftTreeConfig must fit in 256-byte pinned staging slot");
 
+// Wave 3 (all_vram large Blackwell): arm the stochastic 6-template DP + SpecTr-GBV tree for one draft round.
+// Bounds the tree to [min_nodes, max_nodes] (max_nodes already clamped by max_V = min(B, max_new_tokens, rem_ctx))
+// and seeds the DP with the live SpecCostModel per-depth sigma[] + measured step costs. Leaves the ReAnchor and
+// SAM fields untouched so callers may set them before or after.
+void configure_stoch_tree(DraftTreeConfig& cfg,
+                          uint32_t max_nodes,
+                          uint32_t min_nodes,
+                          const float* sigma,
+                          uint32_t n_sigma,
+                          float draft_overhead_ms,
+                          float verify_fixed_ms,
+                          float verify_var_unit_ms);
+
+// Host invariant check on a drafter-emitted tree before it drives verify_ids, SpecTr-GBV verify and the tree
+// commit: 2 <= n_nodes <= min(max_nodes, kMaxNodes), strict topological parents, consistent depth / child_mask /
+// ancestor chains, and det_mask confined to real non-root nodes.
+bool drafted_tree_valid(const TreeSpecDesc& t, uint32_t max_nodes);
+
 // Wave 2: Strictly causal entropy-gated asymmetric 5+2 SpecTr-GBV tree selector (identical on GPU and CPU!).
 // Computed from pre-draw slot-0 entropy H0 ONLY -> 0% TVD drift!
 // - H0 <= thresh (coding & sharp tech): pure linear V=max_n (100% identical to baseline!)

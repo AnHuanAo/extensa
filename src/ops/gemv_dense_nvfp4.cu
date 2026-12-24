@@ -19,7 +19,7 @@ namespace {
 //       AND simultaneously writes x_f16_out [batch, hidden_size] (if non-null) for zero-launch-cost MoE reuse!
 // Decode 1x32-bit NVFP4 word (8 E2M1 weights -> 4 packed FP16x2 registers) using native sm_100+ hardware cvt.
 __device__ __forceinline__ void dense_f16x2_from_e2m1x4(uint32_t w, uint32_t (&o)[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -1029,7 +1029,7 @@ bool hc_read_fused_nvfp4_batch(const Nvfp4Matrix& down,
 
 namespace {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
 
 __device__ __forceinline__ float dnv_warp_max_abs(float v) {
     const uint32_t bits = __float_as_uint(v) & 0x7fffffffu;
@@ -1099,7 +1099,7 @@ dnv_quantize_f32_to_nvfp4_kernel(const float* __restrict__ src,
                                  uint8_t* __restrict__ dst_s,
                                  float* __restrict__ dst_s2,
                                  uint32_t cols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     __shared__ float wmax[4];
     const uint32_t row = blockIdx.x;
     const uint32_t tid = threadIdx.x;
@@ -1170,7 +1170,7 @@ gemm_nvfp4_prefill_tc_kernel(const uint8_t* __restrict__ w_data,
                              uint32_t batch,
                              uint32_t rows,
                              uint32_t cols) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && EXTENSA_HAVE_CUDA_FP4
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && EXTENSA_HAVE_CUDA_FP4
     const uint32_t m0 = blockIdx.y * 128u;
     const uint32_t n0 = blockIdx.x * 128u;
     if (m0 >= batch || n0 >= rows) return;
@@ -1365,8 +1365,8 @@ bool gemm_nvfp4_prefill_tc(const Nvfp4Matrix& w,
     int dev = 0, major = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        major < 10) {
-        err = "gemm_nvfp4_prefill_tc requires sm_100+";
+        major < 12) {
+        err = "gemm_nvfp4_prefill_tc requires sm_120+";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);

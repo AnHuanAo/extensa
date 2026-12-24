@@ -26,6 +26,7 @@
 #include <vector>
 
 namespace extensa::server {
+enum class CompactPrefixStatus : uint8_t;
 class JsonGrammarRunner;
 class ToolChoiceRunner;
 }
@@ -228,6 +229,19 @@ inline bool should_pcie_split_decode_miss(uint32_t miss_cnt,
 // Choose smart default PLE cache size (64 MiB when host RAM >= 24 GiB, else 8 MiB).
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes);
 
+// A rewind makes the partial tail and every later allocated page writable.
+// ensure_kv_pages can return early for these pages without paging them in.
+template <typename Page>
+inline bool kv_rewind_safe(const std::vector<Page>& pages, uint32_t allocated, int32_t pos) {
+    if (pos <= 0 || allocated > pages.size()) return false;
+    constexpr uint32_t page = kernels::QsaKvView::kPageTokens;
+    if ((static_cast<uint32_t>(pos) - 1u) / page >= allocated) return false;
+    for (uint32_t i = static_cast<uint32_t>(pos) / page; i < allocated; ++i) {
+        if (pages[i].nvme_slot >= 0) return false;
+    }
+    return true;
+}
+
 inline bool should_auto_park(size_t live_tokens, bool last_req_aborted) {
     return live_tokens >= 16u && !last_req_aborted;
 }
@@ -241,7 +255,7 @@ inline bool matches_decode_history(const std::vector<int32_t>& history, const st
 }
 
 // Phase 13A: Decide whether allocating another pinned host KV page should spill the oldest
-// cold host KV page to NVMe to preserve OS RAM headroom (>= 4 GiB by default).
+// cold host KV page to NVMe to preserve OS RAM headroom (>= 2.5 GiB + 1 page by default).
 // Never triggers below 512K on 32 GB hosts unless EXTENSA_KV_HOST_CAP_PAGES forces a tighter cap.
 inline bool should_spill_kv_page_to_nvme(uint32_t current_host_pages,
                                          uint32_t explicit_host_cap,
@@ -282,7 +296,17 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     bool hybrid_cpu_enabled = false,
                                                     uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
                                                     bool pf_f32 = false,
-                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes);
+                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes,
+                                                    bool host_released = false);
+
+// Slot count to hand compute_prefill_megabatch_plan(): once the host expert arena is released (24 GB+ all-VRAM)
+// only slots above the 10,240 resident experts are borrowable, so the planner sees exactly that budget (+64).
+uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released);
+// One-shot stderr warning when a GPU-eligible prefill degrades to 16-token chunks.
+void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch);
+// True on >= 48 GiB RAM hosts (with >= 32 GiB available) whose experts are RAM-resident (not mmap/file-backed):
+// selects buffered PLE reads and the 256 MiB PLE row cache by default.
+bool high_ram_ple_host(bool experts_file_backed);
 
 struct PrefillMoeSplit {
     uint32_t cpu_experts{0u};
@@ -380,6 +404,7 @@ public:
 
     void clear();
     void store(const std::vector<int32_t>& tokens, const float* logits, size_t vocab_size);
+    bool contains_exact(const std::vector<int32_t>& tokens) const;
     const std::vector<float>* find_exact(const std::vector<int32_t>& tokens);
 
     bool save_to_disk(const std::string& dir,
@@ -387,12 +412,14 @@ public:
                       const std::vector<int32_t>& tokens,
                       const float* logits,
                       size_t vocab_size,
-                      std::string& err) const;
+                      std::string& err,
+                      uint32_t kv_mode = 0u) const;
     bool load_from_disk(const std::string& dir,
                         uint64_t fingerprint,
                         const std::vector<int32_t>& tokens,
                         size_t expected_vocab,
-                        std::vector<float>& out_logits) const;
+                        std::vector<float>& out_logits,
+                        uint32_t kv_mode = 0u) const;
 
     size_t size() const { return entries_.size(); }
     uint64_t ram_bytes() const;
@@ -433,7 +460,8 @@ public:
               DFlash2Drafter* drafter = nullptr,
               uint64_t vram_headroom_mib = 64,
               uint32_t ple_cache_mb = 0,
-              bool q4_kv = false);
+              bool q4_kv = false,
+              bool direct_ple_explicit = false);
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -442,6 +470,15 @@ public:
     std::optional<bool> finish_prompt_undo(const std::vector<int32_t>& prompt, bool cancelled, std::string& err);
     bool salvage_decode_abort(const std::vector<int32_t>& prompt, const std::vector<int32_t>& generated,
                               std::string& err);
+
+    // Idle <think>-strip prefix compaction: restores the pre-<think> RAM checkpoint (`base_tokens`),
+    // prefills only the Turn-2 stripped assistant tail (`suffix_tokens`) with preemptible cancellation,
+    // and checkpoints the compacted state into the Radix Prefix Cache (leaving it live in VRAM).
+    server::CompactPrefixStatus compact_prefix(const std::vector<int32_t>& base_tokens,
+                                               const std::vector<int32_t>& suffix_tokens,
+                                               CancelCheck cancel,
+                                               bool& out_engine_dirty,
+                                               std::string& err);
 
     // Run one token through all 40 layers at position `pos` (advances internal state & n-gram history).
     // When `compute_logits` is true, runs final_hc_mixer + lm_head into device logits buffer.
@@ -517,6 +554,19 @@ public:
                      std::string& err,
                      const server::JsonGrammarRunner* grammar = nullptr,
                      server::ToolChoiceRunner* tool_choice = nullptr);
+
+    // forward_token(token_id, true) + sample_next(...) in one call (non-speculative B=1 decode loops).
+    // Plain greedy requests (T <= 0, repetition_penalty == 1, no active grammar / constraining tool_choice) on the
+    // all_vram B=1 graph run final_hc_mixer + a fused (screened) lm_head argmax inside the flat 40-layer graph and
+    // copy back only the 4-byte token id; d_logits_ is then scratch, NOT logits. Everything else is exactly
+    // forward_token() + sample_next(). Callers that read d_logits_ (dump-logits) must use forward_token().
+    bool forward_token_and_sample(int32_t token_id,
+                                  const SamplingParams& params,
+                                  const std::vector<int32_t>& recent_tokens,
+                                  int32_t& out_token,
+                                  std::string& err,
+                                  const server::JsonGrammarRunner* grammar = nullptr,
+                                  server::ToolChoiceRunner* tool_choice = nullptr);
 
     // Run one lossless DFlash2 draft + target verify + fast GPU rollback + commit round.
     // `anchor_tok` is the already-sampled token sitting at `pos_` (not yet forwarded through target).
@@ -654,6 +704,21 @@ private:
                              uint32_t vision_emb_count = 0u,
                              const int32_t* d_mrope_pos3d_all = nullptr,
                              bool defer_restore = false);
+    // forward_prefill_gpu body; the public wrapper flushes deferred borrowed slots on every failed exit.
+    bool forward_prefill_gpu_impl(const int32_t* token_ids,
+                                  uint32_t batch,
+                                  bool compute_last_logits,
+                                  std::string& err,
+                                  CancelCheck cancel,
+                                  bool* out_cancelled,
+                                  const uint16_t* vision_embs_bf16,
+                                  uint32_t* vision_cursor,
+                                  uint32_t vision_emb_count,
+                                  const int32_t* d_mrope_pos3d_all,
+                                  bool defer_restore);
+    // Expert slots that would remain active after ensure_kv_pages(needed_tokens) carves new VRAM KV pages
+    // (simulates the VRAM page branch only; idx_scores growth is re-checked after the real allocation).
+    uint32_t estimate_active_slots_after_kv(uint32_t needed_tokens) const;
     // Safety net for >4K chunked prefill: restores any deferred low-water tail slots from host
     // so cancellation, error, reset, or tiny-VRAM fallback exits never leave corrupted resident experts.
     bool flush_deferred_borrowed_slots(std::string& err);
@@ -725,7 +790,8 @@ private:
 
     // Multi-branch deduplicated Radix Tree prefix cache (shares immutable 1,024-token KV pages across branches!)
     bool save_checkpoint_entry(std::string& err, bool force_streaming_flush = false, bool* out_stream_saved = nullptr,
-                               RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional);
+                               RadixPrefixCache::Role role = RadixPrefixCache::Role::Optional,
+                               bool skip_disk_save = false);
     bool restore_checkpoint_entry(PrefixCheckpoint& cp, std::string& err);
     bool try_restore_disk_prefix(const std::vector<int32_t>& prompt,
                                  bool allow_exact,
@@ -742,7 +808,18 @@ private:
     static constexpr uint32_t kMaxMultimodalCheckpoints = 4;
     static constexpr uint32_t kMaxVisionEmbCacheEntries = 64;
     static constexpr uint64_t kMaxVisionEmbCacheBytes = 256ull << 20;  // 256 MiB RAM cap for BF16 vision embeddings
-    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
+    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;      // 1.5 GiB default cap (laptop-safe)
+    static constexpr uint64_t kMaxHighMemCheckpointRamBytes = 8192ull << 20;  // up to 8 GiB on 64 GB+ servers
+    static uint64_t checkpoint_ram_cap_for(const HostMemInfo& hmem) {
+        if (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) {
+            return RadixPrefixCache::kLowMemoryCap;
+        }
+        if (hmem.available_bytes >= (16ull << 30)) {
+            return std::clamp<uint64_t>(hmem.available_bytes / 4ull, kMaxCheckpointRamBytes,
+                                        kMaxHighMemCheckpointRamBytes);
+        }
+        return kMaxCheckpointRamBytes;
+    }
     static constexpr uint32_t kLazyStreamMinNewTokens = 16384u;
     static constexpr int64_t kLazyStreamMinIntervalSec = 60;
     struct VisionEmbCacheEntry {
@@ -764,6 +841,7 @@ private:
     PrefixLogitCache prefix_logit_cache_{kMaxCheckpoints};
     std::string disk_cache_dir_;
     uint64_t disk_cache_fingerprint_{0ull};
+    uint32_t disk_cache_kv_mode_{0u};
     bool has_stream_saved_{false};
     uint32_t last_stream_save_tokens_{0u};
     std::chrono::steady_clock::time_point last_stream_save_time_{};
@@ -782,6 +860,15 @@ private:
     void* ev_pcie_dma_done_{nullptr};
     void* ev_commit_fork_{nullptr};
     void* ev_commit_done_{nullptr};
+    // Large-Blackwell all_vram only (created iff ops::large_blackwell_decode(); 0 arena VRAM): parallel CUDA graph
+    // branch running the shared expert concurrently with router -> plan -> grouped experts (fork/join per layer).
+    void* moe_aux_stream_{nullptr};
+    void* ev_moe_fork_{nullptr};
+    void* ev_moe_join_{nullptr};
+    // Fences the pinned h_b_ple_fp8_ staging buffer: recorded on stream_ after its H2D copy, synced before the next
+    // round overwrites it. Cleared only after a sync of that event or a full stream sync in release().
+    void* ev_ple_h2d_{nullptr};
+    bool ple_h2d_recorded_{false};
     void* ev_arm_start_{nullptr};
     void* ev_arm_end_{nullptr};
     bool arm_probe_pending_{false};
@@ -951,6 +1038,9 @@ private:
     uint8_t* d_miss_staging_{nullptr};  // fallback if cache_slots < 8
 
     float* d_logits_{nullptr};
+    // Bytes actually reserved for d_logits_ (>= rows * kVocabSize * 4). Large-Blackwell all_vram no-drafter builds
+    // widen the 1-row buffer to the B=1 screened lm_head scratch; every other configuration keeps the exact size.
+    size_t logits_alloc_bytes_{0};
     int32_t* d_argmax_id_{nullptr};
 
     // DFlash2 + Stage 6A SAM verify rollback buffers (Stage 4 R4 immutable GDN state/conv/PLE -> V=16 fits cleanly!)

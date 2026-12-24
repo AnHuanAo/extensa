@@ -8,18 +8,20 @@ Clients should ignore JSON keys they do not recognise. Extensa may add keys to a
 
 ### CLI
 
-These verbs, and the flags each one shows in `extensa --help`, keep their names and meanings:
+These verbs, and the flags listed in the table below, keep their names and meanings. The table is authoritative: flags shown in `extensa --help` that do not appear in this table (such as `--spec-relaxed` and `--deterministic-promotions`) are experimental and listed under **Experimental and unstable**.
 
 | Verb | Frozen flags |
 |---|---|
 | `inspect <model_dir>` | `--ctx`, `--kv-mode auto\|int8\|int4` |
 | `tokenize <model_dir>` | `--prompt`, `--prompt-file`, `--effort` |
-| `load-test <model_dir>` | `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--buffered-ple` |
-| `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
+| `load-test <model_dir>` | `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--buffered-ple`, `--direct-ple` |
+| `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--direct-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
 | `dump-logits <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--out`, `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--ple-cache-mb`, `--rows-from` |
-| `serve <model_dir>` | `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--host`, `--port`, `--model-name`, `--api-key-file`, `--cors-origin`, `--idle-sleep`, `--temp`, `--top-p`, `--top-k`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--effort`, `--buffered-ple`, `--prefix-cache-dir`, `--prefix-cache-disk-mib` |
-| `setup` | `--list`, `<agent>` (`pi`, `omp`, `claude-code`, `codex`, `opencode`), `--dry-run`, `--apply`, `--check`, `--uninstall`, `--force`, `--url`, `--model`, `--provider` |
+| `serve <model_dir>` | `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--host`, `--port`, `--model-name`, `--api-key-file`, `--cors-origin`, `--idle-sleep`, `--sse-keepalive-ms`, `--temp`, `--top-p`, `--top-k`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--effort`, `--buffered-ple`, `--direct-ple`, `--prefix-cache-dir`, `--prefix-cache-disk-mib` |
+| `setup` | `--list`, `<agent>` (`pi`, `omp`, `claude-code`, `codex`, `opencode`), `--dry-run`, `--apply`, `--check`, `--uninstall`, `--force`, `--url`, `--model`, `--provider`, `--api-key`, `--ctx`, `--config-path` |
 | `--help`, `--version` | |
+
+`--buffered-ple` selects buffered PLE reads and `--direct-ple` selects direct reads. Without an explicit mode, Qwen4 uses buffered reads for RAM-backed experts on hosts with at least 48 GiB total and 32 GiB available RAM. These hosts default to a 256 MiB row cache when eligible. Direct reads use the standard 8 or 64 MiB default. An explicit `--ple-cache-mb` overrides automatic sizing. `dump-logits` retains direct reads by default for fidelity comparisons.
 
 Also frozen:
 
@@ -94,6 +96,6 @@ Consequences:
 
 - A change that alters batched prefill numerics can pass the KLD gate unchanged.
 - In real `generate` and `serve` runs, the prompt goes through batched prefill and only the generated tokens go through decode. The gate measures the second half of that path.
-- Prefill kernels are covered by GPU parity unit tests in `extensa-test` against reference implementations, but not by an end-to-end KLD check against BF16 gold logits.
+- On supported GPUs, `extensa-test` compares batched INT8 QSA prefill against both an independent FP64 attention reference and the decode kernel. It covers 16- and 17-token batches, contiguous and paged KV, and dense and sparse attention. Separate tests check INT4 attention and fused hyper-connection (HC) prefill operations. These kernel tests do not measure end-to-end prefill KLD against BF16 gold logits.
 
 Until a prefill-logits gate exists, PRs that touch prefill code must say so and include their own evidence, such as parity-test results and generation comparisons (see [CONTRIBUTING.md](../CONTRIBUTING.md)). Closing this gap is planned before the gate is treated as covering the whole inference path.

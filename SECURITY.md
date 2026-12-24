@@ -22,7 +22,7 @@ On POSIX systems:
 
 - Cache directories Extensa creates (the disk prefix cache, the KV spill directory, the NPU vision cache) are set to `0700`. Directories you already created keep their permissions.
 - Cache, spill and lock files are created `0600`, with `O_NOFOLLOW` where a path could be swapped for a symlink. Writes go to a temporary file that is then renamed into place.
-- `extensa setup --apply` writes agent configuration files atomically with mode `0600`, and refuses to overwrite a conflicting URL unless `--force` is given.
+- `extensa setup --apply` writes agent configuration files atomically with mode `0600`, and refuses to overwrite conflicting existing entries unless `--force` is given.
 
 The prefix cache and KV spill files hold token data derived from your prompts. Delete the cache directory (by default under `$XDG_CACHE_HOME/extensa/`, else `~/.cache/extensa/`) to remove it.
 

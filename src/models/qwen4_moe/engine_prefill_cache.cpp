@@ -88,7 +88,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     constexpr uint32_t gpu_prefill_min = 96u;
     const bool all_vram_prefill_ok =
         (w_->pinned_experts.host_base() == nullptr &&
-         active_expert_slots_ >= Qwen4A3BShape::kTotalExperts + 1024u &&
+         active_expert_slots_ > Qwen4A3BShape::kTotalExperts &&
          free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
     if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk() rather than
@@ -109,8 +109,10 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
             const bool hybrid_cpu = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
                                     !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
-                rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
+                rem, prefill_plan_slots(active_expert_slots_, w_->pinned_experts.host_base() == nullptr),
+                static_cast<uint32_t>(pos_), w_->config.indexer_budget,
+                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes,
+                w_->pinned_experts.host_base() == nullptr);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
@@ -121,6 +123,9 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                     return false;
                 }
             } else {
+                warn_chunked_prefill_fallback_once(active_expert_slots_, chunk);
+                // forward_chunk reuses the expert slots a deferred GPU sub-batch left as scratch: restore them first.
+                if (!flush_deferred_borrowed_slots(err)) return false;
                 uint32_t sub = 0;
                 while (sub < chunk) {
                     if (check_cancelled()) return false;
@@ -135,6 +140,10 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
         return true;
     }
 
+    if (count >= gpu_prefill_min && w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots > 0u) {
+        warn_chunked_prefill_fallback_once(active_expert_slots_, count);
+    }
+    if (!flush_deferred_borrowed_slots(err)) return false;  // no-op unless a GPU prefill left a deferred tail
     uint32_t off = 0;
     while (off < count) {
         if (check_cancelled()) return false;
@@ -154,7 +163,8 @@ void Qwen4Engine::begin_prefix_lookup(const std::vector<int32_t>& ids, uint32_t 
     }
     if (hint >= 8 && hint < ids.size()) {
         const std::vector<int32_t> head(ids.begin(), ids.begin() + hint);
-        radix_cache_.protect(RadixPrefixCache::Role::System, radix_cache_.find_exact(head));
+        const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(checkpoint_ram_cap_for(query_host_mem_info()));
+        radix_cache_.protect(RadixPrefixCache::Role::System, radix_cache_.find_exact(head), protect_cap);
     }
 }
 
@@ -216,7 +226,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             !disk_cache_dir_.empty() && prompt_ids.size() >= disk_cache_.min_persist_tokens()) {
             std::string lerr;
             if (!prefix_logit_cache_.save_to_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                  prompt_ids, h_logits_.data(), vocab, lerr)) {
+                                                  prompt_ids, h_logits_.data(), vocab, lerr,
+                                                  disk_cache_kv_mode_)) {
                 std::fprintf(stderr, "[extensa] prefix-cache logit sidecar save warning: %s\n", lerr.c_str());
             }
         }
@@ -279,7 +290,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
         if (disk_cache_.enabled() && !disk_cache_dir_.empty()) {
             std::vector<float> disk_logits;
             if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits,
+                                                   disk_cache_kv_mode_)) {
                 prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
                 if (!upload_cached_logits(disk_logits.data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
@@ -311,7 +323,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             std::vector<float> disk_logits;
             if (cached_logits == nullptr && disk_cache_.enabled() && !disk_cache_dir_.empty()) {
                 if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                       prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                                                       prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits,
+                                                       disk_cache_kv_mode_)) {
                     prefix_logit_cache_.store(prompt_ids, disk_logits.data(), disk_logits.size());
                     cached_logits = &disk_logits;
                 }
@@ -319,7 +332,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             if (cached_logits != nullptr && cached_logits->size() == Qwen4A3BShape::kVocabSize) {
                 if (!restore_checkpoint_entry(*exact_cp, err)) return false;
                 track_disk_prompt(disk_cache_, prompt_ids);
-                radix_cache_.protect(Role::Prompt, exact_cp);
+                const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(checkpoint_ram_cap_for(query_host_mem_info()));
+                radix_cache_.protect(Role::Prompt, exact_cp, protect_cap);
                 if (!upload_cached_logits(cached_logits->data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
                 radix_cache_.record_hit(out_cached_tokens);
@@ -329,7 +343,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
                    disk_cache_.find_longest_prefix_len(prompt_ids, /*allow_exact=*/true) == prompt_ids.size()) {
             std::vector<float> disk_logits;
             if (prefix_logit_cache_.load_from_disk(disk_cache_dir_, disk_cache_fingerprint_,
-                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits)) {
+                                                   prompt_ids, Qwen4A3BShape::kVocabSize, disk_logits,
+                                                   disk_cache_kv_mode_)) {
                 uint32_t disk_toks = 0u;
                 err.clear();
                 const uint32_t min_excl = (prompt_ids.size() > 0u) ? static_cast<uint32_t>(prompt_ids.size() - 1u) : 0u;
@@ -465,12 +480,17 @@ bool Qwen4Engine::encode_images(const std::vector<PreprocessedImage>& images,
     if (!cuda_stream_sync(stream_, err)) return false;
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
 
-    if (cache_base != nullptr && host_base != nullptr && n_borrow + 64u <= n_slots) {
+    const bool can_borrow_with_host = (host_base != nullptr && n_borrow + 64u <= n_slots);
+    const bool can_borrow_surplus =
+        (host_base == nullptr && n_slots >= Qwen4A3BShape::kTotalExperts &&
+         n_borrow <= n_slots - Qwen4A3BShape::kTotalExperts);
+    if (cache_base != nullptr && (can_borrow_with_host || can_borrow_surplus)) {
         const uint32_t active_slots = n_slots - n_borrow;
         uint8_t* borrow_base = cache_base + static_cast<uint64_t>(active_slots) * slot_bytes;
         const uint64_t borrow_bytes = static_cast<uint64_t>(n_borrow) * slot_bytes;
 
         const bool ok = run_chunks(borrow_base, borrow_bytes);
+        if (host_base == nullptr) return ok;
 
         // Always restore borrowed tail expert slots so text-only/decode VRAM expert cache is 100% preserved!
         std::string rerr;
@@ -565,7 +585,7 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
     bool ok = true;
     const bool all_vram_prefill_ok =
         (w_->pinned_experts.host_base() == nullptr &&
-         active_expert_slots_ >= Qwen4A3BShape::kTotalExperts + 1024u &&
+         active_expert_slots_ > Qwen4A3BShape::kTotalExperts &&
          free_slot_cursor_ >= Qwen4A3BShape::kTotalExperts);
     if (count >= gpu_prefill_min && (w_->pinned_experts.host_base() != nullptr || all_vram_prefill_ok) && active_expert_slots_ >= 320u) {
         // Phase 13B: Allocate KV pages per chunk inside forward_prefill_gpu() / forward_chunk()!
@@ -586,8 +606,10 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
             const bool hybrid_cpu = (env_cpu_share != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
                                     !(env_cpu_share < 0.0f && pinned_fp4_tc && rem >= 1024u);
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
-                rem, active_expert_slots_, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
+                rem, prefill_plan_slots(active_expert_slots_, w_->pinned_experts.host_base() == nullptr),
+                static_cast<uint32_t>(pos_), w_->config.indexer_budget,
+                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes,
+                w_->pinned_experts.host_base() == nullptr);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
@@ -600,6 +622,9 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                     break;
                 }
             } else {
+                warn_chunked_prefill_fallback_once(active_expert_slots_, chunk);
+                // forward_chunk reuses the expert slots a deferred GPU sub-batch left as scratch: restore them first.
+                if (!flush_deferred_borrowed_slots(err)) { ok = false; break; }
                 uint32_t sub = 0;
                 while (sub < chunk) {
                     if (check_cancelled()) { ok = false; break; }
@@ -617,8 +642,12 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
             off += chunk;
         }
     } else {
+        if (count >= gpu_prefill_min && w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots > 0u) {
+            warn_chunked_prefill_fallback_once(active_expert_slots_, count);
+        }
+        if (!flush_deferred_borrowed_slots(err)) ok = false;  // no-op unless a GPU prefill left a deferred tail
         uint32_t off = 0;
-        while (off < count) {
+        while (ok && off < count) {
             if (check_cancelled()) { ok = false; break; }
             const uint32_t chunk = std::min<uint32_t>(kMaxDecodeChunk, count - off);
             const bool is_last = (off + chunk == count);

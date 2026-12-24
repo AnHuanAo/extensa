@@ -84,6 +84,8 @@ void test_p1_iouring_timeout_and_pread_fallback();
 void test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_p1_ple_cache_layout();
+void test_idle_think_compact_gpu();
+void test_real_qwen4_idle_think_compact();
 #endif
 void test_platform_compat_and_async_store();
 void test_mxfp8_shared_expert_gpu();
@@ -98,6 +100,8 @@ void test_phase2_kernels_parity();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_phase4_dflash2_kernels();
+void test_dflash2_bounds_cpu();
+void test_dflash2_host_fallback_d2h_gpu();
 #endif
 #ifdef EXTENSA_MODEL_QWEN4_MOE
 void test_phase6_kernels();

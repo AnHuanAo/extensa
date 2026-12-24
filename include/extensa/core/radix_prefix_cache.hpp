@@ -129,8 +129,13 @@ public:
 
     enum class Role { System, Prompt, Optional };
     static constexpr uint64_t kLowMemoryCap = 384ull << 20;
+    static constexpr uint64_t protect_cap_for(uint64_t ram_cap) {
+        const uint64_t half = ram_cap / 2u;
+        const uint64_t floor_cap = half > kLowMemoryCap ? half : kLowMemoryCap;
+        return floor_cap < ram_cap ? floor_cap : ram_cap;
+    }
     using Protected = std::array<const PrefixCheckpoint*, 4>;
-    void protect(Role role, const PrefixCheckpoint* cp);
+    void protect(Role role, const PrefixCheckpoint* cp, uint64_t protect_cap = kLowMemoryCap);
     // Find the deepest checkpoint whose token sequence is a strict prefix of `prompt` (or exact match if allow_exact).
     PrefixCheckpoint* find_longest_prefix(const std::vector<int32_t>& prompt, bool allow_exact = false) {
         if (!root_ || prompt.empty()) return nullptr;
@@ -500,13 +505,14 @@ bool resolve_prefix_cache_options(const std::string& cli_dir,
                                   DiskPrefixCacheOptions& out,
                                   std::string& err);
 
-// Computes a deterministic 64-bit fingerprint for a model checkpoint (+ optional LoRA, DFlash2, dense mode).
+// Computes a deterministic 64-bit fingerprint for a model checkpoint (+ optional LoRA, DFlash2, dense mode/policy).
 uint64_t compute_model_fingerprint(const std::string& arch,
                                    const std::string& model_dir,
                                    const std::string& lora_dir,
                                    float lora_scale,
                                    const std::string& dflash_dir,
-                                   bool dense_bf16);
+                                   bool dense_bf16,
+                                   uint32_t dense_policy_bits = 0u);
 
 // Lightweight metadata view for direct-to-disk streaming checkpoint saves (> 1.5 GiB without doubling RAM).
 struct DiskCheckpointMeta {

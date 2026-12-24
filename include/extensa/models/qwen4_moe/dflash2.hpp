@@ -391,7 +391,8 @@ public:
     bool is_loaded() const { return loaded_; }
     uint32_t block_size() const { return cfg_.block_size; }
     uint32_t num_draft_tokens() const { return cfg_.block_size > 0 ? cfg_.block_size - 1u : 0u; }
-    uint64_t vram_bytes() const { return weights_vram_.used() + runtime_vram_.used(); }
+    uint64_t vram_bytes() const { return weights_vram_.used() + runtime_vram_.used() + cb_vram_bytes_; }
+    bool selector_codebooks_in_vram() const { return d_pred_cb_vram_ != nullptr && d_succ_cb_vram_ != nullptr; }
     double load_sec() const { return load_sec_; }
 
     static constexpr uint32_t kMaxTapBatch = 32;
@@ -445,6 +446,20 @@ private:
     void* h_succ_cb_mapped_{nullptr};
     void* d_succ_cb_mapped_{nullptr};
     bool use_gpu_selector_{false};
+    // Large Blackwell (>= 128 SMs) with >= 24 GiB VRAM and >= 4 GiB headroom after the drafter loads: the codebooks
+    // are promoted from mapped host RAM into owned device buffers (freed in release()), removing the selector's
+    // serial PCIe round-trips. Never used on smaller GPUs; any failure keeps the mapped host path.
+    void* d_pred_cb_vram_{nullptr};
+    void* d_succ_cb_vram_{nullptr};
+    uint64_t cb_vram_bytes_{0};
+    void promote_selector_codebooks_to_vram(uint64_t cb_bytes);
+    void free_selector_codebook_vram();
+    const uint16_t* selector_pred_cb_dev() const {
+        return static_cast<const uint16_t*>(d_pred_cb_vram_ ? d_pred_cb_vram_ : d_pred_cb_mapped_);
+    }
+    const uint16_t* selector_succ_cb_dev() const {
+        return static_cast<const uint16_t*>(d_succ_cb_vram_ ? d_succ_cb_vram_ : d_succ_cb_mapped_);
+    }
     std::vector<uint16_t> host_pred_cb_;  // Fallback BF16 [vocab, rank]
     std::vector<uint16_t> host_succ_cb_;  // Fallback BF16 [vocab, rank]
 
@@ -871,6 +886,10 @@ bool df2_nvfp4_gemv_f16in(const ops::Nvfp4Matrix& w,
                           std::string& err);
 
 // Fused conv_a/conv_f NVFP4 GEMV + pre-block dyn_conv2 -> FP16 out (eliminates 10 launches/round!).
+// Optional device allocation: returns false (and clears the non-sticky CUDA OOM error) instead of failing hard.
+bool df2_try_alloc_device(void*& out_dev, uint64_t bytes);
+void df2_free_device(void* dev);
+
 bool df2_nvfp4_conv_dyn_f16in_f16out(const ops::Nvfp4Matrix& conv_w,
                                      const uint16_t* x_f16_dev,
                                      const float* x_f32_dev,
@@ -968,5 +987,34 @@ void dflash2_select_candidate_path_cpu(const int32_t* cand_ids,
                                        float* out_probs = nullptr,
                                        float* out_conf = nullptr,
                                        float* out_conf_exp = nullptr);
+
+// Checked dynamic offsets for DFlash2Drafter's pinned host staging slab (256-byte aligned).
+struct DFlash2PinnedLayout {
+    uint64_t off_emb{0};
+    uint64_t off_cand_ids{0};
+    uint64_t off_cand_lp{0};
+    uint64_t off_sel_h{0};
+    uint64_t off_supp_ids{0};
+    uint64_t off_supp_cnt{0};
+    uint64_t off_out_slab{0};   // Contiguous 512-byte D2H output slab
+    uint64_t off_cand_lse{0};
+    uint64_t off_ctrl_slab{0};  // Contiguous 1024-byte H2D control slab
+    uint64_t used_bytes{0};
+    uint64_t alloc_bytes{0};
+};
+
+DFlash2PinnedLayout compute_dflash2_pinned_layout(uint32_t block_size,
+                                                  uint32_t hidden_size,
+                                                  uint32_t selector_rank,
+                                                  uint32_t max_supp_tokens = DFlash2Drafter::kMaxSuppTokens);
+
+// Pulls device-produced stochastic DraftPosDist rows D2H before CPU verification fallback so
+// host rejection sampling uses the true draft distribution q(·) instead of zeroed host memory.
+bool pull_gpu_draft_dists_for_host_fallback(DraftPosDist* host_out,
+                                            const DraftPosDist* dev_in,
+                                            uint32_t n_draft_verify,
+                                            uint32_t max_rows,
+                                            void* stream,
+                                            std::string& err);
 
 }  // namespace extensa::models::qwen4_moe

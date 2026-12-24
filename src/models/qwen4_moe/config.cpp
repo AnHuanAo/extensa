@@ -7,6 +7,12 @@
 
 namespace extensa::models::qwen4_moe {
 
+// Single source of truth for the 24 GB+ all-VRAM prefill/vision scratch reserve: expert slots kept free above all
+// 10,240 experts + hot KV pages once the host expert arena is released. The worst-case mega-batch layout
+// (B=16,384 with sparse QSA scores at 1M context) borrows ~810 slots, so 1,024 keeps >= 350 MiB of margin.
+// Never consulted on 8-16 GB GPUs because the VRAM-limited slot count never exceeds kTotalExperts there.
+uint32_t all_vram_prefill_reserve_slots() { return kAllVramPrefillReserveSlots; }
+
 bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& err) {
     const auto parsed = json::parse_file(model_dir + "/config.json");
     if (!parsed.ok || !parsed.value.is_object()) {
@@ -85,17 +91,18 @@ DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf
     if (dense_bf16) return pol;
     // Keep sm_61 Pascal (and unknown cc_major == 0 synthetic plans without explicit Blackwell) safe on Q6/MXFP8/FP8.
     if (dev.cc_major > 0 && dev.cc_major < 7) return pol;
-    const bool default_shared_nvfp4 = (dev.cc_major >= 8);
     auto read_toggle = [](const char* env_name, bool def_val) -> bool {
         if (const char* v = std::getenv(env_name); v != nullptr && v[0] != '\0') {
             return std::atoi(v) != 0;
         }
         return def_val;
     };
-    pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", default_shared_nvfp4);
-    const bool default_hc_up_nvfp4 = default_shared_nvfp4 && vram_reclaim_enabled();
+    // Keep dense weights at >= 6-8 bits (Q6_32 / MXFP8 / FP8) by default so INT8 KV passes
+    // the v1.0.0 KLD <= 0.025 gate across dense and sparse positions (and INT4 KV passes the
+    // 3,321-row full-corpus mean). Opt-in NVFP4 dense packings remain available via env toggles.
+    pol.shared_nvfp4 = read_toggle("EXTENSA_SHARED_NVFP4", false);
     pol.hc_nvfp4 = read_toggle("EXTENSA_HC_NVFP4", false);
-    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", default_hc_up_nvfp4);
+    pol.hc_up_nvfp4 = read_toggle("EXTENSA_HC_UP_NVFP4", false);
     return pol;
 }
 
@@ -117,9 +124,9 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
 
     // Exact dense weight bytes:
     //   - GDN (30L), PLE & lm_head: ALWAYS Q6_32 (25/32 B/w = 0.78125 B/w; NEVER 4-bit!)
-    //   - shared_expert (40L): NVFP4 (9/16 B/w + row_scales, -55.78 MiB = +33 slots) on Blackwell when EXTENSA_SHARED_NVFP4=1,
-    //     else Block-32 MXFP8 (33/32 B/w = 1.03125 B/w).
-    //   - QSA uses Q6_32, HC uses Q6_32 down and FP8 or reclaimed Q6_256 up.
+    //   - shared_expert (40L): Block-32 MXFP8 (33/32 B/w = 1.03125 B/w) by default, or opt-in NVFP4
+    //     (9/16 B/w + row_scales, -55.78 MiB = +33 slots) when EXTENSA_SHARED_NVFP4=1.
+    //   - QSA uses Q6_32, HC uses Q6_32 down and FP8 (or opt-in NVFP4 / reclaimed Q6_256) up.
     const uint64_t q6_num = fp8_dense ? 25ull : 64ull;
     const uint64_t q6_den = 32ull;
     const uint64_t mxfp8_num = fp8_dense ? 33ull : 64ull;
@@ -184,18 +191,30 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     // (-3.38 MiB, expanding staging 2 -> 4 slots for free) and trims runtime_vram_ scratch slack (-1.50 MiB).
     p.workspace_vram_bytes = reclaim ? (19ull << 20) : (48ull << 20);
 
-    const bool use_sc6 = sc6_scales_enabled() && (dev.cc_major == 0 || dev.cc_major >= 7);
-    p.sc6_scales = use_sc6;
-    p.expert_slot_bytes = use_sc6 ? S::kSc6ExpertSlotBytes : S::kExpertSlotBytes;
-
     const uint64_t fixed_vram = p.dense_vram_bytes + p.gdn_state_vram_bytes + p.qsa_kv_vram_bytes +
                                 p.workspace_vram_bytes + p.headroom_vram_bytes;
     const uint64_t avail_vram = dev.vram_free_bytes > 0 ? dev.vram_free_bytes : dev.vram_total_bytes;
+    const int sc6_env = sc6_scales_env_override();
+    const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
+    // On 24+ GB GPUs where all 10,240 legacy 8-bit experts plus the prefill reserve and >= 1 KV page
+    // already fit in VRAM (the same boundary engine_init uses to release the host arena), auto-disable
+    // SC6 so the 5 CPU-only outlier experts never block the zero-sync all_vram decode path or keep the
+    // 16.41 GiB host expert arena pinned. Explicit EXTENSA_SC6_SCALES overrides.
+    const bool all_u8_fit_with_surplus =
+        (avail_vram > fixed_vram) &&
+        ((avail_vram - fixed_vram) / S::kExpertSlotBytes >=
+         all_vram_host_release_min_slots(static_cast<uint32_t>(slots_per_kv_page)));
+    const bool use_sc6 = (dev.cc_major == 0 || dev.cc_major >= 7) &&
+                         (sc6_env >= 0 ? (sc6_env != 0) : !all_u8_fit_with_surplus);
+    p.sc6_scales = use_sc6;
+    p.expert_slot_bytes = use_sc6 ? S::kSc6ExpertSlotBytes : S::kExpertSlotBytes;
     if (avail_vram > fixed_vram) {
         const uint64_t pool = avail_vram - fixed_vram;
         const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
-        const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
-        const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page;
+        // Reserve 1,024 scratch slots above experts + KV on 24+ GB GPUs so GPU mega-batch prefill
+        // and vision encoding keep borrowing headroom even after the 16.88 GiB host arena is freed.
+        const uint64_t max_pool_slots =
+            S::kTotalExperts + max_kv_pages * slots_per_kv_page + all_vram_prefill_reserve_slots();
         const uint32_t slots = static_cast<uint32_t>(std::min<uint64_t>(pool / p.expert_slot_bytes, max_pool_slots));
         p.expert_cache_slots = slots;
         p.expert_cache_vram_bytes = static_cast<uint64_t>(slots) * p.expert_slot_bytes;

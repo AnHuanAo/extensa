@@ -421,6 +421,7 @@ def wait_for_gpu_ready(
     max_mem_mib: int,
     timeout_s: float,
     min_pause_s: float,
+    allow_busy_gpu: bool = False,
 ) -> Tuple[Optional[int], Optional[int]]:
     if min_pause_s > 0.0:
         time.sleep(min_pause_s)
@@ -438,6 +439,11 @@ def wait_for_gpu_ready(
         if temp_ok and mem_ok:
             return temp_c, mem_mib
         if time.monotonic() >= deadline:
+            if len(pids) > 0 and not allow_busy_gpu:
+                raise RuntimeError(
+                    f"[bench_ab] GPU remained busy past cooldown timeout "
+                    f"(temp={temp_c}C, mem={mem_mib}MiB, apps={pids}); stop competing GPU apps or pass --allow-busy-gpu"
+                )
             print(
                 f"[bench_ab] warning: cooldown timeout reached "
                 f"(temp={temp_c}C, mem={mem_mib}MiB, apps={pids}); proceeding",
@@ -545,11 +551,13 @@ def run_once(
             args.max_gpu_mem_mib,
             args.cooldown_timeout_s,
             args.cooldown_sec if run_idx > 0 else 0.0,
+            allow_busy_gpu=getattr(args, "allow_busy_gpu", False),
         )
 
     telemetry_pre = query_gpu_telemetry() if not args.no_gpu_wait else None
 
-    env = os.environ.copy()
+    # Strip ambient EXTENSA_* variables so shell state cannot silently contaminate A/B runs.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EXTENSA_")}
     if args.cuda_lib_dir and os.path.isdir(args.cuda_lib_dir):
         cur_ld = env.get("LD_LIBRARY_PATH", "")
         parts = [p for p in cur_ld.split(":") if p]
@@ -1205,6 +1213,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--cooldown-timeout-s", type=float, default=90.0, help="Max wait seconds for GPU cooldown")
     ap.add_argument("--cooldown-sec", type=float, default=3.0, help="Min pause seconds between runs")
     ap.add_argument("--no-gpu-wait", action="store_true", help="Skip nvidia-smi cooldown/idle wait")
+    ap.add_argument(
+        "--allow-busy-gpu",
+        action="store_true",
+        help="Proceed with a warning instead of failing if compute apps still hold GPU memory after cooldown timeout",
+    )
     ap.add_argument("--cuda-lib-dir", default="/opt/cuda/lib64", help="Prepended to LD_LIBRARY_PATH if present")
     ap.add_argument("--env-a", action="append", default=[], help="Extra KEY=VAL env for A (repeatable)")
     ap.add_argument("--env-b", action="append", default=[], help="Extra KEY=VAL env for B (repeatable)")

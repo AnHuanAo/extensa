@@ -122,8 +122,10 @@ bool gemv_q6_lmhead_argmax_batch(const Q6Matrix& w,
                                  void* stream,
                                  std::string& err);
 
-// Persistent 104-CTA fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64, zero logits round-trip!).
-// `scratch_dev` needs >= batch * cols * 2 + 104 * batch * top_k * 8 bytes (~458 KB for batch=8, top_k=64, cols=2048).
+// Persistent fused Q6_32 lm_head + exact top-K (1 <= batch <= 8, 1 <= top_k <= 64).
+// Full-grid workspace: 104 CTAs, or on large Blackwell 336 for K <= 32 and batch*K <= 256,
+// 240 otherwise. Small vocabularies launch at most ceil(rows / 16) CTAs.
+uint64_t gemv_q6_lmhead_topk_scratch_bytes(uint32_t cols, uint32_t batch, uint32_t top_k);
 bool gemv_q6_lmhead_topk_batch(const Q6Matrix& w,
                                const float* x_dev,
                                uint32_t batch,
@@ -147,6 +149,26 @@ void q6_clear_bitplane_registry(bool free_device_mem = true);
 
 // Phase 9A bit-exact screened lm_head (always enabled for greedy T==0 on non-sm_61 bitplane matrices).
 bool screened_lmhead_enabled();
+
+// Prime the per-device grid hint at model load. Unprimed devices use the small grids.
+void cache_decode_grid_hint();
+bool large_blackwell_decode();
+
+inline uint32_t lmhead_screen_ctas() {
+    return large_blackwell_decode() ? 336u : 104u;
+}
+
+// Each finalizer warp merges two 16-lane lists. All eight lists need equal trip counts.
+inline uint32_t draft_lmhead_ctas() {
+    constexpr uint32_t small = 104u, large = 336u;
+    static_assert(small % 8u == 0u && large % 8u == 0u);
+    return large_blackwell_decode() ? large : small;
+}
+
+inline uint64_t draft_lmhead_scratch_floats(uint32_t batch) {
+    // 16 uint64 keys plus the FP32 maximum and sum per row and CTA.
+    return static_cast<uint64_t>(batch) * draft_lmhead_ctas() * 34u;
+}
 
 // Runtime overrides for Blackwell sm_120a dense/MoE/lm_head optimizations (used by internal parity tests):
 bool q6_fuse_inputs_enabled();
@@ -192,6 +214,13 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
                                 const uint16_t* block_inject_bf16 = nullptr,
                                 float* inject_out_dev = nullptr,
                                 uint16_t* mixed_f16_dev = nullptr);
+
+// Convert `n` contiguous FP32 values to IEEE FP16 on device.
+bool convert_f32_to_f16(const float* src_dev,
+                        uint16_t* dst_dev,
+                        uint32_t n,
+                        void* stream,
+                        std::string& err);
 
 // Fused Split-K Hyper-Connection Read (2 kernels total instead of 5: eliminates gr_down_silu, gr_pre_gated_mix,
 // and fixes hc.down's 16-block SM under-utilization -> 128 blocks!):

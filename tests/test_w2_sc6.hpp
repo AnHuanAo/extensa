@@ -163,8 +163,8 @@ inline bool convert_legacy_to_sc6_slot(const uint8_t* src_u8,
     return packed;
 }
 
-inline bool test_sc6_pack_unpack_and_slot_gain() {
-    std::printf("[w2_sc6] 1. SC6 pack/unpack bit-exactness + outlier + RTX 5060 slot gain...\n");
+inline bool test_sc6_pack_unpack() {
+    std::printf("[w2_sc6] 1. SC6 pack/unpack bit-exactness + outlier...\n");
     // Exhaustive sliding 64-value windows across ALL 128 UE4M3 values [0x00..0x7F].
     for (uint32_t base = 0; base <= 64u; ++base) {
         uint8_t src[64], packed[48], unpacked[64];
@@ -200,44 +200,73 @@ inline bool test_sc6_pack_unpack_and_slot_gain() {
         }
     }
 
-    // Exact RTX 5060 8 GB slot gain check via compute_memory_plan().
-    {
-        using S = models::qwen4_moe::Qwen4A3BShape;
-        models::qwen4_moe::Qwen4Config cfg{};
-        DeviceInfo dev{};
-        dev.name = "RTX 5060 Laptop (sim)";
-        dev.cc_major = 12;
-        dev.cc_minor = 0;
-        dev.sm_count = 26;
-        dev.vram_total_bytes = 8151ull << 20;
-        dev.vram_free_bytes = 7550ull << 20;
+    return true;
+}
 
-        EnvRestore er("EXTENSA_SC6_SCALES");
-        set_env_local("EXTENSA_SC6_SCALES", "0");
-        const auto plan_u8 = models::qwen4_moe::compute_memory_plan(cfg, dev, 16384u, true, false);
-        set_env_local("EXTENSA_SC6_SCALES", "1");
-        const auto plan_sc6 = models::qwen4_moe::compute_memory_plan(cfg, dev, 16384u, true, false);
+// Pure host fixtures. Keep the planner's 256 MiB default headroom distinct from
+// generate's runtime allocation after loading weights, BLAS and the drafter.
+inline void test_release_memory_plans() {
+    using namespace models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    EnvRestore sc6("EXTENSA_SC6_SCALES"), reclaim("EXTENSA_VRAM_RECLAIM"),
+               weights("EXTENSA_VRAM_RECLAIM_WEIGHTS"), shared("EXTENSA_SHARED_NVFP4"),
+               hc("EXTENSA_HC_NVFP4"), up("EXTENSA_HC_UP_NVFP4"),
+               max_slots("EXTENSA_MAX_VRAM_SLOTS");
+    for (const auto* setting : {&sc6, &reclaim, &weights, &shared, &hc, &up, &max_slots}) {
+        set_env_local(setting->key.c_str(), nullptr);
+    }
 
-        const int64_t slot_gain = static_cast<int64_t>(plan_sc6.expert_cache_slots) -
-                                  static_cast<int64_t>(plan_u8.expert_cache_slots);
-        const int64_t ram_saved_mib = static_cast<int64_t>(plan_u8.pinned_experts_ram_bytes -
-                                                           plan_sc6.pinned_experts_ram_bytes) >> 20;
-        std::printf("  8 GB RTX 5060 plan: legacy=%u slots (%llu B/slot) -> SC6=%u slots (%llu B/slot), gain=+%lld slots, host RAM -%lld MiB\n",
-                    plan_u8.expert_cache_slots,
-                    static_cast<unsigned long long>(plan_u8.expert_slot_bytes),
-                    plan_sc6.expert_cache_slots,
-                    static_cast<unsigned long long>(plan_sc6.expert_slot_bytes),
-                    static_cast<long long>(slot_gain),
-                    static_cast<long long>(ram_saved_mib));
-        if (plan_u8.expert_slot_bytes != S::kExpertSlotBytes ||
-            plan_sc6.expert_slot_bytes != S::kSc6ExpertSlotBytes ||
-            slot_gain < 85 || ram_saved_mib != 480) {
-            std::fprintf(stderr, "FAIL: unexpected slot gain=%lld or ram_saved=%lld MiB\n",
-                         static_cast<long long>(slot_gain), static_cast<long long>(ram_saved_mib));
-            return false;
+    Qwen4Config cfg{};
+    DeviceInfo dev{};
+    dev.cc_major = 12;
+    dev.sm_count = 26;
+    dev.vram_total_bytes = 8151ull << 20;
+    dev.vram_free_bytes = 7550ull << 20;
+    const auto laptop = compute_memory_plan(cfg, dev, 16384u, true, false);
+    EXTENSA_ASSERT(laptop.sc6_scales && laptop.expert_slot_bytes == S::kSc6ExpertSlotBytes);
+    EXTENSA_ASSERT(laptop.expert_cache_slots == 3293u);
+    EXTENSA_ASSERT(laptop.workspace_vram_bytes == (19ull << 20));
+    set_env_local(sc6.key.c_str(), "0");
+    const auto legacy = compute_memory_plan(cfg, dev, 16384u, true, false);
+    EXTENSA_ASSERT(!legacy.sc6_scales && legacy.expert_slot_bytes == S::kExpertSlotBytes);
+    EXTENSA_ASSERT(legacy.expert_cache_slots == 3201u);
+    EXTENSA_ASSERT(legacy.pinned_experts_ram_bytes == laptop.pinned_experts_ram_bytes + (480ull << 20));
+
+    set_env_local(sc6.key.c_str(), nullptr);
+    dev.vram_total_bytes = 8ull << 30;
+    dev.vram_free_bytes = 7800ull << 20;
+    EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, true).expert_cache_slots == 3445u);
+    set_env_local(reclaim.key.c_str(), "0");
+    EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, true).expert_cache_slots == 3427u);
+    set_env_local(reclaim.key.c_str(), nullptr);
+
+    dev.sm_count = 170;
+    dev.vram_total_bytes = 32607ull << 20;
+    dev.vram_free_bytes = 31500ull << 20;
+    const auto desktop = compute_memory_plan(cfg, dev, 131072u, true, false);
+    EXTENSA_ASSERT(!desktop.sc6_scales && desktop.expert_cache_slots == 12160u);
+    EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 40960u, true, false).expert_cache_slots == 11544u);
+
+    // Probe the auto policy in legacy-slot units. SC6 packs more experts
+    // into the same bytes, so do not equate this capacity with actual slots.
+    const uint64_t fixed = desktop.dense_vram_bytes + desktop.gdn_state_vram_bytes +
+                           desktop.qsa_kv_vram_bytes + desktop.workspace_vram_bytes + desktop.headroom_vram_bytes;
+    static_assert(all_vram_host_release_min_slots(7u) == 11271u);
+    static_assert(all_vram_host_release_min_slots(4u) == 11268u);
+    EXTENSA_ASSERT(all_vram_prefill_reserve_slots() == 1024u);
+    for (bool q4 : {false, true}) {
+        const uint32_t minimum = q4 ? 11268u : 11271u;
+        for (uint32_t slots : {10239u, 10240u, 11264u, minimum - 1u, minimum}) {
+            dev.vram_free_bytes = fixed + slots * S::kExpertSlotBytes;
+            const auto plan = compute_memory_plan(cfg, dev, 131072u, true, q4);
+            EXTENSA_ASSERT(plan.sc6_scales == (slots < minimum));
+            set_env_local(sc6.key.c_str(), "0");
+            EXTENSA_ASSERT(compute_memory_plan(cfg, dev, 131072u, true, q4).expert_cache_slots == slots);
+            set_env_local(sc6.key.c_str(), nullptr);
         }
     }
-    return true;
+    std::printf("[PASS] release_memory_plans (5060 legacy/SC6 3201/3293, reclaim off/on 3427/3445, "
+                "5090 INT8 40K/128K 11544/12160, SC6 saves 480 MiB)\n");
 }
 
 inline bool test_sc6_cpu_avx2_parity() {
@@ -366,6 +395,13 @@ inline bool test_sc6_gpu_parity_and_bench() {
     if (!query_device_info(0, dev, err)) {
         std::fprintf(stderr, "FAIL: query_device_info: %s\n", err.c_str());
         return false;
+    }
+    // SC6 scale slots are only selected for cc >= 7 (config.cpp), so the legacy sm_61
+    // fallback kernels do not implement the SC6 layout.
+    if (dev.cc_major < 7) {
+        std::printf("[SKIP] w2_sc6 GPU parity (cc %d.%d < 7: SC6 disabled on pre-Volta)\n",
+                    dev.cc_major, dev.cc_minor);
+        return true;
     }
 
     const uint32_t H = 2048u;
@@ -680,7 +716,7 @@ inline bool test_thp() {
 }
 
 inline bool run_all_w2_sc6_tests() {
-    if (!test_sc6_pack_unpack_and_slot_gain()) return false;
+    if (!test_sc6_pack_unpack()) return false;
     if (!test_sc6_cpu_avx2_parity()) return false;
     if (!test_sc6_gpu_parity_and_bench()) return false;
     if (!test_thp()) return false;

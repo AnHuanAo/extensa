@@ -15,15 +15,308 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <unordered_map>
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace extensa::models::qwen4_moe {
+
+bool high_ram_ple_policy(uint64_t mem_total_bytes, uint64_t mem_avail_bytes, bool experts_file_backed) {
+    constexpr uint64_t kHighRamPleTotalBytes = 48ull << 30;
+    constexpr uint64_t kHighRamPleAvailBytes = 32ull << 30;
+    if (experts_file_backed) return false;
+    return mem_total_bytes >= kHighRamPleTotalBytes && mem_avail_bytes >= kHighRamPleAvailBytes;
+}
+
+static bool high_ram_ple_host_now(bool experts_file_backed) {
+    uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
+    compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
+    return high_ram_ple_policy(mem_tot, mem_avail, experts_file_backed);
+}
+
+bool ple_ram_warm_mem_ok(uint64_t total_bytes, uint64_t mem_avail_bytes) {
+    constexpr uint64_t kRealTableBytes = 1ull << 30;
+    constexpr uint64_t kHeadroomBytes = 8ull << 30;
+    if (total_bytes < kRealTableBytes) return true;
+    if (total_bytes > UINT64_MAX - kHeadroomBytes) return false;
+    return mem_avail_bytes >= total_bytes + kHeadroomBytes;
+}
+
+// Read-only page-cache mappings of the PLE shard files plus the background warmer. Owned through a unique_ptr so
+// PleTableStore destruction joins the thread before the mappings and the resident flag go away.
+struct PleTableStore::RamState {
+    struct Map {
+        int fd{-1};
+        const uint8_t* base{nullptr};
+        uint64_t size{0};
+    };
+    std::vector<Map> maps;  // indexed by PleShardLoc::io_file_index
+    std::thread warm_thread_;
+    std::atomic<bool> stop_warm_{false};
+    std::atomic<bool> warm_done_{false};  // set by the warmer on every exit path; join before respawning
+};
+
+PleTableStore::PleTableStore() = default;
+
+PleTableStore::~PleTableStore() { close_ram_mappings(); }
+
+bool PleTableStore::has_ram_mappings() const { return ram_ && !ram_->maps.empty(); }
+
+bool PleTableStore::ram_warm_running() const {
+    return ram_ && ram_->warm_thread_.joinable() && !ram_->warm_done_.load(std::memory_order_acquire);
+}
+
+void PleTableStore::stop_ram_warm() {
+    if (!ram_) return;
+    ram_->stop_warm_.store(true, std::memory_order_release);
+    if (ram_->warm_thread_.joinable()) ram_->warm_thread_.join();
+}
+
+void PleTableStore::close_ram_mappings() {
+    stop_ram_warm();
+    ram_warm_.store(false, std::memory_order_release);
+    if (!ram_) return;
+#ifndef _WIN32
+    for (auto& m : ram_->maps) {
+        if (m.base != nullptr) ::munmap(const_cast<uint8_t*>(m.base), static_cast<size_t>(m.size));
+        if (m.fd >= 0) ::close(m.fd);
+    }
+#endif
+    ram_.reset();
+}
+
+void PleTableStore::close() {
+    close_ram_mappings();
+    io.close();
+}
+
+#ifdef _WIN32
+
+bool PleTableStore::open_ram_mappings(const std::vector<std::string>& /*paths*/, std::string& err) {
+    err = "RAM-resident PLE is not supported on Windows";
+    return false;
+}
+
+void PleTableStore::start_ram_warm() {}
+
+bool PleTableStore::probe_ram_residency(uint32_t& sampled, uint32_t& resident) const {
+    sampled = 0;
+    resident = 0;
+    return false;
+}
+
+#else
+
+bool PleTableStore::open_ram_mappings(const std::vector<std::string>& shard_paths, std::string& err) {
+    using S = Qwen4A3BShape;
+    if (has_ram_mappings()) return true;
+    if (shard_paths.empty() || rows_per_shard == 0u) {
+        err = "PLE RAM mapping: store not initialized";
+        return false;
+    }
+    auto state = std::make_unique<RamState>();
+    auto fail = [&](const std::string& msg) -> bool {
+        for (auto& m : state->maps) {
+            if (m.base != nullptr) ::munmap(const_cast<uint8_t*>(m.base), static_cast<size_t>(m.size));
+            if (m.fd >= 0) ::close(m.fd);
+        }
+        err = msg;
+        return false;
+    };
+    state->maps.reserve(shard_paths.size());
+    for (const auto& path : shard_paths) {
+        RamState::Map m{};
+        m.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (m.fd < 0) return fail("PLE RAM mapping: open failed: " + path + ": " + std::strerror(errno));
+        struct stat st {};
+        if (::fstat(m.fd, &st) != 0 || st.st_size <= 0) {
+            ::close(m.fd);
+            return fail("PLE RAM mapping: fstat failed: " + path);
+        }
+        m.size = static_cast<uint64_t>(st.st_size);
+        void* p = ::mmap(nullptr, static_cast<size_t>(m.size), PROT_READ, MAP_SHARED, m.fd, 0);
+        if (p == MAP_FAILED) {
+            ::close(m.fd);
+            return fail("PLE RAM mapping: mmap failed: " + path + ": " + std::strerror(errno));
+        }
+        // Rows are 128 B random reads: never let a stray fault pull in readahead.
+        (void)::madvise(p, static_cast<size_t>(m.size), MADV_RANDOM);
+        m.base = static_cast<const uint8_t*>(p);
+        state->maps.push_back(m);
+    }
+    for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
+        const auto& sl = shards[s];
+        if (sl.rows == 0u) continue;
+        // Overflow-safe: never form file_offset + rows * kPleRowDim, which can wrap for corrupt headers.
+        if (sl.io_file_index >= state->maps.size()) {
+            return fail("PLE RAM mapping: shard " + std::to_string(s) + " has no file");
+        }
+        const uint64_t fsz = state->maps[sl.io_file_index].size;
+        if (sl.file_offset > fsz || sl.rows > (fsz - sl.file_offset) / S::kPleRowDim) {
+            return fail("PLE RAM mapping: shard " + std::to_string(s) + " exceeds its file");
+        }
+    }
+    ram_warm_.store(false, std::memory_order_release);
+    ram_ = std::move(state);
+    return true;
+}
+
+bool PleTableStore::probe_ram_residency(uint32_t& sampled, uint32_t& resident) const {
+    using S = Qwen4A3BShape;
+    sampled = 0;
+    resident = 0;
+    if (!has_ram_mappings()) return false;
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) return false;
+    const uint64_t page = static_cast<uint64_t>(ps);
+    constexpr uint64_t kN = kRamProbePagesPerShard;
+    for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
+        const auto& sl = shards[s];
+        if (sl.rows == 0u) continue;
+        const auto& m = ram_->maps[sl.io_file_index];
+        const uint64_t len = sl.rows * S::kPleRowDim;  // bounded by the file size (open_ram_mappings)
+        for (uint64_t j = 0; j < kN; ++j) {
+            // Midpoints of kN equal slices: (2j + 1) / (2 kN) of the shard, rounded down to a page boundary.
+            const uint64_t off = (sl.file_offset + (len * (2u * j + 1u)) / (2u * kN)) & ~(page - 1u);
+            unsigned char vec = 0;
+            ++sampled;
+            if (::mincore(const_cast<uint8_t*>(m.base) + off, static_cast<size_t>(page), &vec) == 0 &&
+                (vec & 1u) != 0u) {
+                ++resident;
+            }
+        }
+    }
+    return sampled > 0u;
+}
+
+void PleTableStore::start_ram_warm() {
+    if (!has_ram_mappings() || is_ram_resident()) return;
+    if (ram_->warm_thread_.joinable()) {
+        // Still running: no-op. Finished (aborted, I/O error, unverified): join so a retry can respawn it.
+        if (!ram_->warm_done_.load(std::memory_order_acquire)) return;
+        ram_->warm_thread_.join();
+    }
+    ram_->stop_warm_.store(false, std::memory_order_release);
+    ram_->warm_done_.store(false, std::memory_order_release);
+
+    // a. mincore() fast path: every one of the 32 sampled pages per shard must already be resident.
+    if (!ram_warm_skip_probe) {
+        uint32_t sampled = 0, resident = 0;
+        if (probe_ram_residency(sampled, resident) && resident == sampled) {
+            ram_warm_.store(true, std::memory_order_release);
+            if (total_bytes >= (1ull << 30)) {
+                std::fprintf(stderr, "[extensa] PLE: RAM-resident (page-cache hit, %u/%u sampled pages)\n",
+                             resident, sampled);
+            }
+            return;
+        }
+    }
+
+    // b. Host memory gate: never start a warm that would thrash earlier shards back out of the page cache.
+    if (total_bytes >= (1ull << 30)) {
+        uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
+        compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
+        if (!ple_ram_warm_mem_ok(total_bytes, mem_avail)) {
+            std::fprintf(stderr, "[extensa] PLE: RAM warm skipped (%.1f GiB available for a %.2f GiB table); "
+                                 "staying on io_uring reads\n",
+                         static_cast<double>(mem_avail) / static_cast<double>(1ull << 30),
+                         static_cast<double>(total_bytes) / static_cast<double>(1ull << 30));
+            return;
+        }
+    }
+
+    // c. Background warmer: sequential pread through the page cache into one 4 MiB scratch buffer, then a
+    //    post-warm mincore() verification before the table is marked resident.
+    RamState* st = ram_.get();
+    const uint64_t min_avail = ram_warm_min_avail_bytes;
+    st->warm_thread_ = std::thread([this, st, min_avail]() {
+        using S = Qwen4A3BShape;
+        struct DoneGuard {
+            std::atomic<bool>& done;
+            ~DoneGuard() { done.store(true, std::memory_order_release); }
+        } done_guard{st->warm_done_};
+        constexpr uint64_t kChunk = 4ull << 20;
+        constexpr uint64_t kMemCheckEvery = 256ull << 20;
+        std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[kChunk]);
+        if (!scratch) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t since_check = kMemCheckEvery;  // check before the first chunk
+        uint64_t warmed = 0;
+        for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
+            const auto& sl = shards[s];
+            if (sl.rows == 0u) continue;
+            const int fd = st->maps[sl.io_file_index].fd;
+            uint64_t off = sl.file_offset;
+            const uint64_t end = sl.file_offset + sl.rows * S::kPleRowDim;
+            while (off < end) {
+                if (st->stop_warm_.load(std::memory_order_acquire)) return;
+                if (since_check >= kMemCheckEvery) {
+                    since_check = 0;
+                    uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
+                    compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
+                    if (mem_avail < min_avail) {
+                        std::fprintf(stderr, "[extensa] PLE: RAM warm aborted (%.1f GiB available); "
+                                             "staying on io_uring reads\n",
+                                     static_cast<double>(mem_avail) / static_cast<double>(1ull << 30));
+                        return;
+                    }
+                }
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunk, end - off));
+                const ssize_t got = ::pread(fd, scratch.get(), n, static_cast<off_t>(off));
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) return;  // I/O error or unexpected EOF: never mark resident
+                off += static_cast<uint64_t>(got);
+                since_check += static_cast<uint64_t>(got);
+                warmed += static_cast<uint64_t>(got);
+            }
+        }
+        if (st->stop_warm_.load(std::memory_order_acquire)) return;
+        // Verify: the kernel may have evicted earlier shards while later ones streamed in.
+        uint32_t sampled = 0, resident = 0;
+        if (!probe_ram_residency(sampled, resident) ||
+            static_cast<uint64_t>(resident) * 100u < static_cast<uint64_t>(sampled) * 99u) {
+            std::fprintf(stderr, "[extensa] PLE: RAM warm unverified (%u/%u sampled pages resident); "
+                                 "staying on io_uring reads\n", resident, sampled);
+            return;
+        }
+        if (st->stop_warm_.load(std::memory_order_acquire)) return;
+        ram_warm_.store(true, std::memory_order_release);
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[extensa] PLE: RAM-resident (warmed %.2f GiB in %.1f s)\n",
+                     static_cast<double>(warmed) / static_cast<double>(1ull << 30), sec);
+    });
+}
+
+#endif  // _WIN32
+
+void PleTableStore::fetch_row_ram(uint64_t gid, uint8_t* dst_128) const {
+    using S = Qwen4A3BShape;
+    EXTENSA_ASSERT(is_ram_resident() && ram_ != nullptr);
+    EXTENSA_ASSERT_MSG(gid < total_rows, "PLE global row index out of bounds");
+    const uint64_t shard_idx = gid / rows_per_shard;
+    EXTENSA_ASSERT(shard_idx < S::kPleNumShards);
+    const uint64_t local_row = gid - shard_idx * rows_per_shard;
+    const auto& sl = shards[shard_idx];
+    EXTENSA_ASSERT(local_row < sl.rows);
+    EXTENSA_ASSERT(sl.io_file_index < ram_->maps.size());
+    const auto& m = ram_->maps[sl.io_file_index];
+    const uint64_t off = sl.file_offset + local_row * S::kPleRowDim;
+    EXTENSA_ASSERT(off + S::kPleRowDim <= m.size);
+    std::memcpy(dst_128, m.base + off, S::kPleRowDim);
+}
+
+void PleTableStore::fetch_rows_ram(const uint64_t* global_row_ids, size_t count, uint8_t* dst_fp8) const {
+    for (size_t i = 0; i < count; ++i) {
+        fetch_row_ram(global_row_ids[i], dst_fp8 + i * Qwen4A3BShape::kPleRowDim);
+    }
+}
 
 bool PleTableStore::fetch_rows(const uint64_t* global_row_ids, size_t count, uint8_t* dst_fp8, std::string& err) {
     if (count == 0) return true;
@@ -976,6 +1269,10 @@ bool init_ple_store(const SafeTensorsArchive& ar, bool direct_io_ple, PleTableSt
     using S = Qwen4A3BShape;
     std::vector<std::string> ple_paths;
     std::unordered_map<uint32_t, uint32_t> shard_to_io_idx;
+    ple.close_ram_mappings();
+    // Reset to the safe default first so a failed re-init never leaves stale paths or a mappable store behind.
+    ple.direct_io_requested = true;
+    ple.paths.clear();
     ple.total_rows = 0;
     ple.total_bytes = 0;
     for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
@@ -1036,6 +1333,8 @@ bool init_ple_store(const SafeTensorsArchive& ar, bool direct_io_ple, PleTableSt
             return false;
         }
     }
+    ple.direct_io_requested = direct_io_ple;
+    ple.paths = ple_paths;
     return ple.io.init(ple_paths, /*queue_depth=*/128, direct_io_ple, err);
 }
 
@@ -1111,6 +1410,7 @@ struct Qwen4Weights::PreloadState {
 Qwen4Weights::Qwen4Weights() = default;
 
 Qwen4Weights::~Qwen4Weights() {
+    ple.stop_ram_warm();
     // Remove layout metadata before dense_vram frees the allocation.
     ops::q6_unregister_bitplane(lm_head.blocks);
     for (const auto& lw : layers) {
@@ -1323,7 +1623,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
     const bool dense_bf16 =
         (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
-    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/false);
+    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/q4_kv);
     const bool use_sc6 = (expert_store.mode != ExpertStoreMode::Mmap) && plan.sc6_scales;
     // A changed device plan invalidates the slot format even on the same model.
     if (resumed_host && (!use_fast_load || expert_store.mode == ExpertStoreMode::Mmap ||
@@ -1564,8 +1864,18 @@ bool Qwen4Weights::load(const std::string& model_dir,
                              lora_merged_pairs, lora_total_pairs, lora_merge_sec);
             }
         }
+        const bool keep_ple_cache = !ple.direct_io_requested &&
+                                    high_ram_ple_host_now(expert_store.mode == ExpertStoreMode::Mmap);
+        auto is_ple_shard = [&](uint32_t s) -> bool {
+            if (!keep_ple_cache || s >= ar.shards().size()) return false;
+            const std::string& sp = ar.shards()[s].path;
+            for (const auto& pp : ple.paths) {
+                if (pp == sp) return true;
+            }
+            return false;
+        };
         for (uint32_t s = 0; s < ar.shards().size(); ++s) {
-            ar.unmap_shard(s);
+            ar.unmap_shard(s, /*evict_page_cache=*/!is_ple_shard(s));
         }
         dense_load_sec = std::chrono::duration<double>(Clock::now() - t_dense0).count();
 
@@ -1920,7 +2230,16 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
                 if (io_pack_thread.joinable()) io_pack_thread.join();
                 if (!have_dense_buf) {
-                    ar.unmap_shard(s, /*evict_page_cache=*/true);
+                    bool evict_shard = true;
+                    if (!ple.direct_io_requested &&
+                        high_ram_ple_host_now(expert_store.mode == ExpertStoreMode::Mmap) &&
+                        s < ar.shards().size()) {
+                        const std::string& sp = ar.shards()[s].path;
+                        for (const auto& pp : ple.paths) {
+                            if (pp == sp) { evict_shard = false; break; }
+                        }
+                    }
+                    ar.unmap_shard(s, /*evict_page_cache=*/evict_shard);
                 }
                 const double sh_ms = std::chrono::duration<double, std::milli>(Clock::now() - ts_sh0).count();
                 if (load_profile_enabled()) {
@@ -2080,8 +2399,17 @@ bool Qwen4Weights::pack_experts_in_ram(SafeTensorsArchive& ar, uint64_t arena_by
             pack_sc6_scale_ops_parallel(sops, shard_base, nullptr, exp_base, sc6_accum, num_threads);
         }
 
-        // Immediately evict this shard from OS page cache before mapping the next shard!
-        ar.unmap_shard(s);
+        // Immediately evict this shard from OS page cache before mapping the next shard (preserve PLE shards on high-RAM hosts)!
+        bool evict_shard = true;
+        if (!ple.direct_io_requested &&
+            high_ram_ple_host_now(expert_store.mode == ExpertStoreMode::Mmap) &&
+            s < ar.shards().size()) {
+            const std::string& sp = ar.shards()[s].path;
+            for (const auto& pp : ple.paths) {
+                if (pp == sp) { evict_shard = false; break; }
+            }
+        }
+        ar.unmap_shard(s, /*evict_page_cache=*/evict_shard);
     }
 
     if (use_sc6) {
@@ -2160,10 +2488,12 @@ bool Qwen4Weights::allocate_expert_cache(uint32_t ctx_tokens,
         return true;
     }
     const uint64_t cache_pool = free_now - headroom_bytes;
-    // Allow surplus slots above kTotalExperts for elastic KV pages on 24-32 GB+ GPUs (0 expert evictions!).
+    // Allow surplus slots above kTotalExperts for elastic KV pages + 1,024 prefill/vision scratch slots
+    // on 24-32 GB+ GPUs (0 expert evictions even after releasing the 16.88 GiB host expert arena!).
     const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
     const uint64_t slots_per_kv_page = (q4_kv || q4_kv_override) ? 4ull : 7ull;
-    const uint64_t max_pool_slots = S::kTotalExperts + max_kv_pages * slots_per_kv_page;
+    const uint64_t max_pool_slots =
+        S::kTotalExperts + max_kv_pages * slots_per_kv_page + all_vram_prefill_reserve_slots();
     uint32_t target_slots = static_cast<uint32_t>(std::min<uint64_t>(cache_pool / slot_bytes, max_pool_slots));
     if (const char* env_max = std::getenv("EXTENSA_MAX_VRAM_SLOTS")) {
         const int v = std::atoi(env_max);

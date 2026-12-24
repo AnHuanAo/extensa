@@ -53,7 +53,7 @@ VALUE_FLAGS = frozenset((
     "--idle-sleep", "--vram-headroom", "--ple-cache-mb", "--expert-store", "--expert-store-path",
     "--prefix-cache-dir", "--prefix-cache-disk-mib", "--kv-mode", "--json-schema",
     "--sse-keepalive-ms", "--rows-from"))
-BOOL_FLAGS = frozenset(("--buffered-ple", "--json-object", "--profile", "--raw"))
+BOOL_FLAGS = frozenset(("--buffered-ple", "--direct-ple", "--json-object", "--profile", "--raw"))
 PROFILE_MAGIC = b"EXWP0001"  # + u32 experts + u64 samples + experts x f32 (engine_cache.cpp)
 
 
@@ -112,6 +112,8 @@ def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx, frozen_
         if {"--prefix-cache-disk-mib", "--prefix-cache-dir"} & opts:
             raise ValueError("--frozen-profile owns the disk prefix cache; drop it from flags")
         isolation = ["--expert-profile", str(frozen_profile), "--prefix-cache-disk-mib", "0"]
+    elif not ({"--prefix-cache-disk-mib", "--prefix-cache-dir"} & opts):
+        isolation = ["--prefix-cache-disk-mib", "0"]
     cmd = [binary, "generate", model, *extra, *fixed, *isolation]
     prefix = f"Extensa version={version} quant={quant} GPU={gpu} clocks={clocks} "
     return cmd, prefix + f"flags={shlex.join(cmd)}", prefix
@@ -277,6 +279,8 @@ def markdown(report):
 
 
 def self_test():
+    assert parse_flags(["--direct-ple", "--kv-mode", "int8"]) == [
+        (0, "--direct-ple", None), (1, "--kv-mode", "int8")]
     args = ("model", "abc", "NVFP4", "--kv-mode int4", "test GPU", "2000/3000 MHz", 42, 16384)
     a, b = engine("new", *args), engine("old", *args)
 

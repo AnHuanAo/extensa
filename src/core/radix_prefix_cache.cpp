@@ -61,14 +61,15 @@ static uint64_t retained_bytes(const PrefixCheckpoint& pending, const PrefixChec
     return bytes;
 }
 
-void RadixPrefixCache::protect(Role role, const PrefixCheckpoint* cp) {
+void RadixPrefixCache::protect(Role role, const PrefixCheckpoint* cp, uint64_t protect_cap) {
     if (role == Role::Optional || !cp) return;
     const size_t slot = static_cast<size_t>(role);
-    if (retained_bytes(*cp, pins_[1 - slot]) <= kLowMemoryCap) {
+    if (retained_bytes(*cp, pins_[1 - slot]) <= protect_cap) {
         pins_[slot] = cp;
     } else {
-        std::fprintf(stderr, "[extensa] prefix-cache: cannot protect %s at %zu tokens within 384 MiB\n",
-                     role == Role::System ? "system" : "prompt", cp->tokens.size());
+        std::fprintf(stderr, "[extensa] prefix-cache: cannot protect %s at %zu tokens within %.0f MiB\n",
+                     role == Role::System ? "system" : "prompt", cp->tokens.size(),
+                     static_cast<double>(protect_cap) / (1024.0 * 1024.0));
     }
 }
 
@@ -76,10 +77,11 @@ bool RadixPrefixCache::reserve(const PrefixCheckpoint& pending, uint64_t unalloc
                                uint32_t max_ckpts, uint64_t cap, const EvictCallback& on_evict) {
     if (!max_ckpts || unallocated > cap) return false;
     auto keep = pins_;
+    const uint64_t protect_cap = protect_cap_for(cap);
     if (role != Role::Optional) {
         const size_t slot = static_cast<size_t>(role);
-        if (unallocated <= kLowMemoryCap &&
-            retained_bytes(pending, keep[1 - slot]) <= kLowMemoryCap - unallocated)
+        if (unallocated <= protect_cap &&
+            retained_bytes(pending, keep[1 - slot]) <= protect_cap - unallocated)
             keep[slot] = nullptr;  // supersede only when the replacement fits the floor
     }
     const uint32_t retained = (keep[0] != nullptr) + (keep[1] && keep[1] != keep[0]);
@@ -715,7 +717,8 @@ uint64_t compute_model_fingerprint(const std::string& arch,
                                    const std::string& lora_dir,
                                    float lora_scale,
                                    const std::string& dflash_dir,
-                                   bool dense_bf16) {
+                                   bool dense_bf16,
+                                   uint32_t dense_policy_bits) {
     FastHash64 fh(0xA0761D6478BD642Full);
     fh.update(arch.data(), arch.size());
     hash_dir_files(fh, "model:", model_dir, /*include_adapter_cfg=*/false);
@@ -728,6 +731,8 @@ uint64_t compute_model_fingerprint(const std::string& arch,
     hash_dir_files(fh, "dflash:", dflash_dir, /*include_adapter_cfg=*/false);
     const uint8_t bf16_flag = dense_bf16 ? 1u : 0u;
     fh.update_pod(bf16_flag);
+    fh.update("dpol:", 5);
+    fh.update_pod(dense_policy_bits);
     return fh.finish();
 }
 

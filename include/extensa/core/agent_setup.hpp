@@ -36,11 +36,13 @@ struct SetupOptions {
     std::string config_path_override;  // optional explicit target file (used in tests/custom setups)
     Mode mode{Mode::DryRun};
     bool force{false};                 // allow overwriting/removing conflicting non-Extensa entries
+    bool api_key_explicit{false};      // true when caller explicitly passed --api-key
 };
 
 struct SetupResult {
     bool ok{false};
     bool configured{false};  // for --check: true if expected entry is present
+    bool usage_error{false}; // true when options/arguments are invalid (CLI exits 2)
     std::string target_path;
     std::string preview;     // redacted preview or status summary
     std::string message;

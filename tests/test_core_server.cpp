@@ -1,4 +1,7 @@
 #include "test_common.hpp"
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "test_w2_sc6.hpp"
+#endif
 #include "../src/core/cache_paths.hpp"
 #include "../src/ops/cpu_nvfp4_internal.hpp"
 #include <atomic>
@@ -456,6 +459,9 @@ void test_top3_radix_prefix_cache() {
         ram.protect(Role::Prompt, ram.insert(std::move(next)));
         EXTENSA_ASSERT(ram.find_exact({1, 2, 3, 7}) && !ram.find_exact({1, 2, 3, 4, 5}));
         EXTENSA_ASSERT(ram.stats().unique_ram_bytes <= cap);
+        // Dynamic protect_cap scales on high-RAM budgets while preserving 384 MiB low-memory floor.
+        EXTENSA_ASSERT(RadixPrefixCache::protect_cap_for(cap) == cap);
+        EXTENSA_ASSERT(RadixPrefixCache::protect_cap_for(8192ull << 20) == (4096ull << 20));
         std::printf("[PASS] 100 radix branch/trim cycles under 384 MiB\n");
     }
 
@@ -591,10 +597,102 @@ void test_phase6_disk_prefix_cache() {
         const uint64_t fp_bf16 = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", true);
         const uint64_t fp_lora = compute_model_fingerprint("qwen4_moe", mdir.string(), (root / "lora").string(), 1.0f, "", false);
         const uint64_t fp_dflash = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, (root / "dflash").string(), false);
+        const uint64_t fp_pol_sh = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false, (1u << 1));
+        const uint64_t fp_pol_hcup = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false, (1u << 3));
+        const uint64_t fp_pol_both = compute_model_fingerprint("qwen4_moe", mdir.string(), "", 1.0f, "", false, (1u << 1) | (1u << 3));
         EXTENSA_ASSERT(fp_base == fp_same);
         EXTENSA_ASSERT(fp_base != fp_bf16);
         EXTENSA_ASSERT(fp_base != fp_lora);
         EXTENSA_ASSERT(fp_base != fp_dflash);
+        EXTENSA_ASSERT(fp_base != fp_pol_sh);
+        EXTENSA_ASSERT(fp_base != fp_pol_hcup);
+        EXTENSA_ASSERT(fp_pol_sh != fp_pol_hcup);
+        EXTENSA_ASSERT(fp_pol_sh != fp_pol_both);
+        EXTENSA_ASSERT(fp_pol_hcup != fp_pol_both);
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+        {
+            auto set_env_var = [](const char* k, const char* v) {
+#ifdef _WIN32
+                _putenv_s(k, v ? v : "");
+#else
+                if (v) setenv(k, v, 1);
+                else unsetenv(k);
+#endif
+            };
+            auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+                const char* v = std::getenv(k);
+                return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string());
+            };
+            const auto prev_sh = save_env("EXTENSA_SHARED_NVFP4");
+            const auto prev_hc = save_env("EXTENSA_HC_NVFP4");
+            const auto prev_hcup = save_env("EXTENSA_HC_UP_NVFP4");
+            const auto prev_vr = save_env("EXTENSA_VRAM_RECLAIM");
+            const auto prev_vrw = save_env("EXTENSA_VRAM_RECLAIM_WEIGHTS");
+            set_env_var("EXTENSA_SHARED_NVFP4", nullptr);
+            set_env_var("EXTENSA_HC_NVFP4", nullptr);
+            set_env_var("EXTENSA_HC_UP_NVFP4", nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM", nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", nullptr);
+
+            DeviceInfo d120{};
+            d120.cc_major = 12;
+            d120.cc_minor = 0;
+            DeviceInfo d61{};
+            d61.cc_major = 6;
+            d61.cc_minor = 1;
+
+            const auto pol_def = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(!pol_def.any());
+            const uint32_t b_def = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            const uint32_t b_bf16 = models::qwen4_moe::dense_packing_fingerprint_bits(d120, true);
+            EXTENSA_ASSERT(b_def != b_bf16);
+
+            set_env_var("EXTENSA_SHARED_NVFP4", "1");
+            const auto pol_sh = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(pol_sh.shared_nvfp4 && !pol_sh.hc_up_nvfp4 && !pol_sh.hc_nvfp4);
+            EXTENSA_ASSERT(!models::qwen4_moe::resolve_dense_nvfp4_policy(d61, false).any());
+            EXTENSA_ASSERT(!models::qwen4_moe::resolve_dense_nvfp4_policy(d120, true).any());
+            const uint32_t b_sh = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_sh != b_def);
+
+            set_env_var("EXTENSA_HC_UP_NVFP4", "1");
+            const auto pol_both = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(pol_both.shared_nvfp4 && pol_both.hc_up_nvfp4 && !pol_both.hc_nvfp4);
+            const uint32_t b_both = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_both != b_sh && b_both != b_def);
+
+            set_env_var("EXTENSA_HC_UP_NVFP4", "0");
+            set_env_var("EXTENSA_HC_NVFP4", "1");
+            const auto pol_hc = models::qwen4_moe::resolve_dense_nvfp4_policy(d120, false);
+            EXTENSA_ASSERT(pol_hc.hc_nvfp4 && !pol_hc.hc_up_nvfp4);
+            models::qwen4_moe::Qwen4Config cfg_hc{};
+            DeviceInfo d120_mem = d120;
+            d120_mem.vram_total_bytes = 8ull << 30;
+            d120_mem.vram_free_bytes = 7800ull << 20;
+            const auto plan_hc = models::qwen4_moe::compute_memory_plan(cfg_hc, d120_mem, 131072u, true, true);
+            const uint32_t b_hc = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT((b_hc & (1u << 2)) != 0u && b_hc != b_both && b_hc != b_sh);
+            set_env_var("EXTENSA_HC_NVFP4", "0");
+            const auto plan_sh_only = models::qwen4_moe::compute_memory_plan(cfg_hc, d120_mem, 131072u, true, true);
+            EXTENSA_ASSERT(plan_hc.expert_cache_slots > plan_sh_only.expert_cache_slots + 40u);
+            set_env_var("EXTENSA_HC_UP_NVFP4", "1");
+
+            set_env_var("EXTENSA_VRAM_RECLAIM", "0");
+            const uint32_t b_norec = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_norec != b_both);
+
+            set_env_var("EXTENSA_VRAM_RECLAIM", "1");
+            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", "1");
+            const uint32_t b_recw = models::qwen4_moe::dense_packing_fingerprint_bits(d120, false);
+            EXTENSA_ASSERT(b_recw != b_both);
+
+            set_env_var("EXTENSA_SHARED_NVFP4", prev_sh.first ? prev_sh.second.c_str() : nullptr);
+            set_env_var("EXTENSA_HC_NVFP4", prev_hc.first ? prev_hc.second.c_str() : nullptr);
+            set_env_var("EXTENSA_HC_UP_NVFP4", prev_hcup.first ? prev_hcup.second.c_str() : nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM", prev_vr.first ? prev_vr.second.c_str() : nullptr);
+            set_env_var("EXTENSA_VRAM_RECLAIM_WEIGHTS", prev_vrw.first ? prev_vrw.second.c_str() : nullptr);
+        }
+#endif
     }
 
     auto make_cp = [](const std::vector<int32_t>& toks,
@@ -691,9 +789,16 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT(!saved && disk.saves_count() == 2);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
             models::qwen4_moe::PrefixLogitCache logits;
+            const uint32_t kv_int8 = 0x100u;
+            const uint32_t kv_int4 = 0x101u;
+            const uint32_t kv_gdn_fp32 = 0x000u;
             const std::vector<float> boundary{1.25f, -2.0f, 3.75f};
+            const std::vector<float> boundary_int4{-9.5f, 4.25f, 0.5f};
             EXTENSA_ASSERT_MSG(logits.save_to_disk(opts.dir, ctx.model_fingerprint, prompt,
-                                                   boundary.data(), boundary.size(), err), err.c_str());
+                                                   boundary.data(), boundary.size(), err, kv_int8), err.c_str());
+            // Saving INT4 logits for the same prompt & fingerprint in the same cache dir must not clobber INT8!
+            EXTENSA_ASSERT_MSG(logits.save_to_disk(opts.dir, ctx.model_fingerprint, prompt,
+                                                   boundary_int4.data(), boundary_int4.size(), err, kv_int4), err.c_str());
 #endif
             open_cache(name);
             std::unique_ptr<PrefixCheckpoint> restored;
@@ -707,9 +812,29 @@ void test_phase6_disk_prefix_cache() {
             EXTENSA_ASSERT(restored->tokens == prompt);
 #ifdef EXTENSA_MODEL_QWEN4_MOE
             std::vector<float> retry;
-            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry));
+            // INT8 -> INT4 -> INT8 isolation in a shared cache directory.
+            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int8));
             EXTENSA_ASSERT(retry == boundary);
-            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, other, boundary.size(), retry));
+            EXTENSA_ASSERT(logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int4));
+            EXTENSA_ASSERT(retry == boundary_int4);
+            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_gdn_fp32));
+            EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, other, boundary.size(), retry, kv_int8));
+            // Swapping an INT4 sidecar file onto the INT8 path must still be rejected by header kv_mode + checksum.
+            {
+                const uint64_t th = hash_token_prefix(prompt.data(), prompt.size());
+                char f_int8[96], f_int4[96];
+                std::snprintf(f_int8, sizeof(f_int8), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                              static_cast<unsigned long long>(ctx.model_fingerprint), kv_int8,
+                              static_cast<unsigned long long>(th), prompt.size());
+                std::snprintf(f_int4, sizeof(f_int4), "logits_%016llx_%08x_%016llx_%zu.exlg",
+                              static_cast<unsigned long long>(ctx.model_fingerprint), kv_int4,
+                              static_cast<unsigned long long>(th), prompt.size());
+                const fs::path p_int8 = fs::path(opts.dir) / f_int8;
+                const fs::path p_int4 = fs::path(opts.dir) / f_int4;
+                EXTENSA_ASSERT(fs::exists(p_int8) && fs::exists(p_int4));
+                fs::copy_file(p_int4, p_int8, fs::copy_options::overwrite_existing);
+                EXTENSA_ASSERT(!logits.load_from_disk(opts.dir, ctx.model_fingerprint, prompt, boundary.size(), retry, kv_int8));
+            }
 #endif
             // Equal length does not imply identity. Rotation releases the old prompt.
             track_disk_prompt(disk, prompt);
@@ -2235,6 +2360,19 @@ void test_top3_json_schema_grammar() {
         EXTENSA_ASSERT(!g.step_bytes(bad, R"([1, 2, 3])"));  // must be object, not array
         auto bad2 = g.initial_state();
         EXTENSA_ASSERT(!g.step_bytes(bad2, R"({"a": 01})"));  // leading zero illegal in JSON
+
+        // Deep nesting cap: opening a 63rd nested container is disallowed so scalars + clean close still succeed.
+        auto deep = g.initial_state();
+        std::string prefix = "{\"k\":";
+        for (int i = 0; i < 61; ++i) prefix += "[";
+        EXTENSA_ASSERT(g.step_bytes(deep, prefix));
+        EXTENSA_ASSERT(!g.step_bytes(deep, "["));
+        EXTENSA_ASSERT(!g.step_bytes(deep, "{"));
+        std::string close_tail = "1";
+        for (int i = 0; i < 61; ++i) close_tail += "]";
+        close_tail += "}";
+        EXTENSA_ASSERT(g.step_bytes(deep, close_tail));
+        EXTENSA_ASSERT(deep.is_complete());
     }
 
     // 2. Strict JSON Schema with nested object, enum, array, nullable + forced_literal() jumps!
@@ -4149,7 +4287,7 @@ void test_p1_iouring_timeout_and_pread_fallback() {
 }
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
-void test_p1_ple_cache_layout() {
+static void test_ple_cache_layout_cases() {
     using namespace extensa::models::qwen4_moe;
 
     // Clamping and power-of-2 floor rounding across [0 .. 1024] MiB
@@ -4200,6 +4338,258 @@ void test_p1_ple_cache_layout() {
     }
 
     std::printf("[PASS] p1_ple_cache_layout (power-of-2 rounding 1..256 MiB, full-width hash shift & mask)\n");
+}
+
+static void test_host_released_prefill_plan() {
+    using namespace extensa::models::qwen4_moe;
+    EXTENSA_ASSERT(!high_ram_ple_host(/*experts_file_backed=*/true));
+    EXTENSA_ASSERT(prefill_plan_slots(3293u, false) == 3293u);
+    const uint32_t slots = prefill_plan_slots(11264u, true);
+    const auto plan = compute_prefill_megabatch_plan(16384u, slots, 0u, 2048u, 0u, 0u,
+        false, 16384u, false, Qwen4A3BShape::kExpertSlotBytes, /*host_released=*/true);
+    EXTENSA_ASSERT(plan.mega_batch >= 96u && plan.n_borrow_slots <= 1024u);
+    std::printf("[PASS] host_released_prefill_plan (1024 scratch slots)\n");
+}
+
+// High-RAM policy gate: laptops (16-32 GiB), pressured 64 GiB hosts and file-backed experts never map or warm PLE.
+static void test_ple_ram_policy_and_graph_key() {
+    using namespace extensa::models::qwen4_moe;
+    constexpr uint64_t G = 1ull << 30;
+    EXTENSA_ASSERT(!high_ram_ple_host(/*experts_file_backed=*/true));
+    EXTENSA_ASSERT(!high_ram_ple_policy(32 * G, 28 * G, false));   // RTX 5060 laptop, 32 GiB
+    EXTENSA_ASSERT(!high_ram_ple_policy(16 * G, 12 * G, false));   // 16 GiB laptop
+    EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 20 * G, false));   // 64 GiB host under memory pressure
+    EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 51 * G, true));    // --expert-store mmap
+    EXTENSA_ASSERT(!high_ram_ple_policy(47 * G, 40 * G, false));   // just below the 48 GiB total floor
+    EXTENSA_ASSERT(high_ram_ple_policy(60 * G + G / 2, 51 * G, false));  // Electra (60.5 GiB / 51 GiB)
+    EXTENSA_ASSERT(high_ram_ple_policy(48 * G, 32 * G, false));    // inclusive thresholds
+
+    // Warmer pre-spawn gate: real tables need MemAvailable >= table + 8 GiB; synthetic (< 1 GiB) tables always pass.
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(4ull << 20, 0));                   // synthetic test table
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(G - 1u, 0));                       // just below the real-table floor
+    EXTENSA_ASSERT(!ple_ram_warm_mem_ok(G, 8 * G));                       // 1 GiB table needs 9 GiB
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(G, 9 * G));                        // inclusive
+    EXTENSA_ASSERT(!ple_ram_warm_mem_ok(10 * G, 17 * G));                 // 48 GiB hybrid host, experts resident
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(10 * G, 51 * G));                  // Electra
+    EXTENSA_ASSERT(!ple_ram_warm_mem_ok(UINT64_MAX - G, UINT64_MAX));     // no overflow in table + headroom
+
+    // A default-constructed store is never RAM resident and has no mapping/warmer.
+    PleTableStore idle{};
+    EXTENSA_ASSERT(idle.direct_io_requested && !idle.is_ram_resident() && !idle.has_ram_mappings());
+    idle.start_ram_warm();  // no mappings: no-op
+    EXTENSA_ASSERT(!idle.ram_warm_running() && !idle.is_ram_resident());
+    uint32_t idle_sampled = 7u, idle_resident = 7u;
+    EXTENSA_ASSERT(!idle.probe_ram_residency(idle_sampled, idle_resident) && idle_sampled == 0u && idle_resident == 0u);
+    idle.stop_ram_warm();
+    idle.close();
+
+    DecodeGraphKey a{};
+    a.batch = 4u;
+    a.all_vram = true;
+    DecodeGraphKey b = a;
+    EXTENSA_ASSERT(!a.single_segment && a == b);
+    b.single_segment = true;
+    EXTENSA_ASSERT(!(a == b));
+    a.single_segment = true;
+    EXTENSA_ASSERT(a == b);
+    std::printf("[PASS] ple_ram_policy_and_graph_key (laptop/pressure/mmap gates, warm mem gate, single_segment keying)\n");
+}
+
+// Synthetic two-file PLE table: page-cache mapping, mincore/warmer detection, bit-exact parity vs io_uring reads,
+// pressure abort and 10 start/stop/close lifecycle cycles.
+static void test_ple_ram_resident_store() {
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("extensa-ple-ram-test-" + std::to_string(extensa::compat::current_pid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+
+    constexpr uint64_t kRows = 32;  // rows per shard (4 KiB per shard)
+    constexpr uint32_t kShardsPerFile = S::kPleNumShards / 2u;
+    const uint64_t pads[2] = {1000u, 4096u + 64u};  // unaligned + page-crossing tensor offsets
+    std::vector<std::string> paths;
+    std::vector<std::vector<uint8_t>> files(2);
+    for (uint32_t f = 0; f < 2u; ++f) {
+        auto& bytes = files[f];
+        bytes.resize(pads[f] + kShardsPerFile * kRows * S::kPleRowDim + 777u);
+        uint32_t x = 0x9E3779B9u ^ (f * 0x85EBCA6Bu);
+        for (auto& v : bytes) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            v = static_cast<uint8_t>(x);
+        }
+        const fs::path path = dir / ("ple-" + std::to_string(f) + ".safetensors");
+        FILE* fp = std::fopen(path.string().c_str(), "wb");
+        EXTENSA_ASSERT(fp != nullptr);
+        EXTENSA_ASSERT(std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size());
+        std::fclose(fp);
+        paths.push_back(path.string());
+    }
+
+    {
+        PleTableStore ple{};
+        ple.rows_per_shard = kRows;
+        for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
+            const uint32_t f = s / kShardsPerFile;
+            ple.shards[s] = {f, pads[f] + (s % kShardsPerFile) * kRows * S::kPleRowDim, kRows};
+        }
+        ple.total_rows = kRows * S::kPleNumShards;
+        ple.total_bytes = ple.total_rows * S::kPleRowDim;
+        ple.paths = paths;
+        ple.direct_io_requested = false;
+        std::string err;
+        EXTENSA_ASSERT_MSG(ple.io.init(paths, 128, /*use_direct_io=*/false, err), err.c_str());
+
+        auto expected_row = [&](uint64_t gid) -> const uint8_t* {
+            const uint64_t s = gid / kRows;
+            const auto& sl = ple.shards[s];
+            return files[sl.io_file_index].data() + sl.file_offset + (gid - s * kRows) * S::kPleRowDim;
+        };
+        auto wait_resident = [&]() {
+            for (int i = 0; i < 2000 && !ple.is_ram_resident(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            EXTENSA_ASSERT_MSG(ple.is_ram_resident(), "PLE RAM warmer never completed");
+        };
+        auto check_parity = [&](uint32_t n, uint32_t seed) {
+            std::vector<uint64_t> gids(n);
+            uint32_t x = seed;
+            for (auto& g : gids) {
+                x = x * 1664525u + 1013904223u;
+                g = x % ple.total_rows;
+            }
+            gids[0] = 0;
+            gids[n - 1] = ple.total_rows - 1;  // first and last rows
+            std::vector<uint8_t> via_io(static_cast<size_t>(n) * S::kPleRowDim);
+            std::vector<uint8_t> via_ram(via_io.size(), 0);
+            for (uint32_t off = 0; off < n; off += 128u) {
+                const uint32_t cnt = std::min<uint32_t>(128u, n - off);
+                EXTENSA_ASSERT_MSG(ple.fetch_rows(gids.data() + off, cnt, via_io.data() + off * S::kPleRowDim, err),
+                                   err.c_str());
+            }
+            ple.fetch_rows_ram(gids.data(), n, via_ram.data());
+            EXTENSA_ASSERT(std::memcmp(via_io.data(), via_ram.data(), via_io.size()) == 0);
+            uint8_t one[S::kPleRowDim];
+            for (uint32_t i = 0; i < n; ++i) {
+                EXTENSA_ASSERT(std::memcmp(via_ram.data() + i * S::kPleRowDim, expected_row(gids[i]), S::kPleRowDim) == 0);
+            }
+            ple.fetch_row_ram(gids[n / 2], one);
+            EXTENSA_ASSERT(std::memcmp(one, expected_row(gids[n / 2]), S::kPleRowDim) == 0);
+        };
+
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.has_ram_mappings());
+#ifdef _WIN32
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err));
+        ple.start_ram_warm();
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.ram_warm_running());
+        (void)wait_resident;
+        (void)check_parity;
+#else
+        // 1. Freshly written files sit in the page cache: the mincore probe marks them resident (or, on a host that
+        //    already dropped them, the warmer finishes in milliseconds).
+        EXTENSA_ASSERT_MSG(ple.open_ram_mappings(paths, err), err.c_str());
+        EXTENSA_ASSERT(ple.has_ram_mappings() && !ple.is_ram_resident());
+        EXTENSA_ASSERT(ple.open_ram_mappings(paths, err));  // idempotent
+        {
+            // Dense probe: 32 pages per shard over all 128 shards (4,096 samples), freshly written so resident.
+            uint32_t sampled = 0, resident = 0;
+            EXTENSA_ASSERT(ple.probe_ram_residency(sampled, resident));
+            EXTENSA_ASSERT(sampled == S::kPleNumShards * PleTableStore::kRamProbePagesPerShard && sampled == 4096u);
+            EXTENSA_ASSERT(resident <= sampled);
+        }
+        ple.ram_warm_min_avail_bytes = 0;
+        ple.start_ram_warm();
+        wait_resident();
+        ple.stop_ram_warm();
+        EXTENSA_ASSERT(ple.is_ram_resident() && !ple.ram_warm_running());  // stop keeps the resident state
+        {
+            // After a completed warm (or the 100% fast path) every sampled page is in the page cache.
+            uint32_t sampled = 0, resident = 0;
+            EXTENSA_ASSERT(ple.probe_ram_residency(sampled, resident) && sampled == 4096u);
+            EXTENSA_ASSERT(static_cast<uint64_t>(resident) * 100u >= static_cast<uint64_t>(sampled) * 99u);
+        }
+        check_parity(2048u, 7u);
+
+        // 2. Memory pressure aborts the warmer and leaves the store on io_uring reads.
+        ple.close_ram_mappings();
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.has_ram_mappings());
+        EXTENSA_ASSERT(ple.open_ram_mappings(paths, err));
+        ple.ram_warm_skip_probe = true;
+        ple.ram_warm_min_avail_bytes = UINT64_MAX;
+        ple.start_ram_warm();
+        ple.stop_ram_warm();
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.ram_warm_running());
+
+        // 2b. Retry after an abort: let the warmer abort on its own (finished but still joinable), then a second
+        //     start_ram_warm with the pressure floor lifted joins it, respawns and completes.
+        ple.start_ram_warm();
+        for (int i = 0; i < 2000 && ple.ram_warm_running(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXTENSA_ASSERT(!ple.ram_warm_running() && !ple.is_ram_resident());
+        ple.ram_warm_min_avail_bytes = 0;
+        ple.start_ram_warm();
+        wait_resident();
+        EXTENSA_ASSERT(ple.is_ram_resident());
+        check_parity(256u, 42u);
+
+        // 3. A shard that overruns its file is rejected without leaking a mapping.
+        ple.close_ram_mappings();
+        const PleShardLoc saved = ple.shards[S::kPleNumShards - 1u];
+        ple.shards[S::kPleNumShards - 1u].rows = kRows * 1000u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        // rows * kPleRowDim wraps to 128 B: the overflow-safe check must still reject it.
+        ple.shards[S::kPleNumShards - 1u].rows = (1ull << 57) + 1u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        // file_offset beyond the end of the file.
+        ple.shards[S::kPleNumShards - 1u] = saved;
+        ple.shards[S::kPleNumShards - 1u].file_offset = UINT64_MAX - 64u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        // Out-of-range file index.
+        ple.shards[S::kPleNumShards - 1u] = saved;
+        ple.shards[S::kPleNumShards - 1u].io_file_index = 7u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        ple.shards[S::kPleNumShards - 1u] = saved;
+
+        // 4. Ten start/stop/close cycles through the background warmer (probe skipped): odd cycles cancel
+        //    immediately, even cycles run to completion and re-check parity.
+        ple.ram_warm_min_avail_bytes = 0;
+        for (uint32_t cycle = 0; cycle < 10u; ++cycle) {
+            EXTENSA_ASSERT_MSG(ple.open_ram_mappings(paths, err), err.c_str());
+            ple.start_ram_warm();
+            ple.start_ram_warm();  // second start while running is a no-op
+            if (cycle & 1u) {
+                ple.stop_ram_warm();
+                EXTENSA_ASSERT(!ple.ram_warm_running());
+            } else {
+                wait_resident();
+                check_parity(256u, 100u + cycle);
+            }
+            ple.close_ram_mappings();
+            EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.has_ram_mappings() && !ple.ram_warm_running());
+        }
+
+        // 5. Destruction with a live mapping and a running warmer is clean.
+        EXTENSA_ASSERT(ple.open_ram_mappings(paths, err));
+        ple.start_ram_warm();
+#endif
+    }
+    fs::remove_all(dir, ec);
+    std::printf("[PASS] ple_ram_resident_store (mmap + 4,096-page mincore/warmer verify, bit-exact vs io_uring, "
+                "pressure abort + retry, overflow-safe bounds, 10 cycles)\n");
+}
+
+// Register independent CPU memory cases under the existing test_main entry.
+void test_p1_ple_cache_layout() {
+    constexpr void (*cases[])() = {
+        test_ple_cache_layout_cases,
+        extensa::test_w2_sc6::test_release_memory_plans,
+        test_host_released_prefill_plan,
+        test_ple_ram_policy_and_graph_key,
+        test_ple_ram_resident_store,
+    };
+    for (auto run : cases) run();
 }
 
 #endif  // EXTENSA_MODEL_QWEN4_MOE
@@ -4406,6 +4796,7 @@ void test_mxfp8_shared_expert_gpu() {
         EXTENSA_ASSERT(rmse_mx_bg * 3.0 < rmse_fp8_bg);
     }
 
+#ifdef EXTENSA_MODEL_QWEN4_MOE
     // 2. Shared Expert Fused Block-32 MXFP8 vs BF16 vs per-row FP8 for B=1, 8, 16 (normal & outlier-heavy)
     //    plus prefill dequant_mxfp8_to_bf16 + gemm_mxfp8_batch parity and dense_bf16 fallback!
     auto prng_f = [](uint32_t seed) -> float {
@@ -4610,7 +5001,6 @@ void test_mxfp8_shared_expert_gpu() {
         }
     }
 
-#ifdef EXTENSA_MODEL_QWEN4_MOE
     // 3. Verify exact +3.75 MiB VRAM calculation in compute_memory_plan
     {
         using S = models::qwen4_moe::Qwen4A3BShape;
@@ -4925,6 +5315,17 @@ struct MockServeState {
     std::atomic<int> slow_prefill_ms{0};    // simulated long prefill that polls the cancel check every 2 ms
     std::atomic<int> prefill_cancels{0};
     std::atomic<int> multimodal_calls{0};
+    // Idle <think>-strip compaction simulation & instrumentation
+    std::vector<std::vector<int32_t>> cached_prefixes;
+    std::vector<int32_t> last_compact_base;
+    std::vector<int32_t> last_compact_suffix;
+    std::atomic<int> compact_calls{0};
+    std::atomic<int> compact_started{0};
+    std::atomic<int> compact_preemptions{0};
+    std::atomic<int> reset_before_prefill_count{0};
+    std::atomic<int> slow_compact_ms{0};
+    std::atomic<bool> compact_dirty_on_preempt{false};
+    std::atomic<bool> track_prefix_cache{false};
     extensa::server::ServeEngineStats stats{};
 
     void queue_tokens(std::vector<int32_t> toks, uint32_t cached = 0, int fail_after = -1) {
@@ -4967,6 +5368,7 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
                              extensa::CancelCheck cancel,
                              bool* out_cancelled) -> bool {
         auto* s = static_cast<MockServeState*>(p);
+        s->reset_before_prefill_count.store(s->reset_calls.load(std::memory_order_acquire), std::memory_order_release);
         ++s->prefill_calls;
         while (s->pause_prefill.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const auto slow_until =
@@ -4988,8 +5390,20 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
         s->cur_pos = static_cast<int32_t>(prompt_ids.size());
         s->next_tok_idx = 0;
         s->samples_this_req = 0;
-        out_cached = std::min<uint32_t>(s->next_cached_tokens,
-                                        prompt_ids.empty() ? 0u : static_cast<uint32_t>(prompt_ids.size() - 1u));
+        if (s->track_prefix_cache.load(std::memory_order_acquire)) {
+            uint32_t best = 0u;
+            for (const auto& cp : s->cached_prefixes) {
+                if (cp.size() < prompt_ids.size() &&
+                    std::equal(cp.begin(), cp.end(), prompt_ids.begin())) {
+                    best = std::max<uint32_t>(best, static_cast<uint32_t>(cp.size()));
+                }
+            }
+            out_cached = best;
+            s->cached_prefixes.push_back(prompt_ids);
+        } else {
+            out_cached = std::min<uint32_t>(s->next_cached_tokens,
+                                            prompt_ids.empty() ? 0u : static_cast<uint32_t>(prompt_ids.size() - 1u));
+        }
         s->stats.tokens_processed += prompt_ids.size();
         return true;
     };
@@ -5040,7 +5454,334 @@ extensa::server::ServeEngine make_mock_serve_engine(MockServeState* st) {
         }
         return true;
     };
+    e.compact_prefix_fn = [](void* p,
+                             const std::vector<int32_t>& base_tokens,
+                             const std::vector<int32_t>& suffix_tokens,
+                             extensa::CancelCheck cancel,
+                             bool& out_dirty,
+                             std::string&) -> CompactPrefixStatus {
+        auto* s = static_cast<MockServeState*>(p);
+        out_dirty = false;
+        const int slow_ms = s->slow_compact_ms.load(std::memory_order_acquire);
+        const bool dirty_on_preempt = s->compact_dirty_on_preempt.load(std::memory_order_acquire);
+        s->compact_started.fetch_add(1, std::memory_order_release);
+        if (slow_ms > 0) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(slow_ms);
+            while (std::chrono::steady_clock::now() < until) {
+                if (cancel.is_cancelled()) {
+                    s->compact_preemptions.fetch_add(1, std::memory_order_release);
+                    out_dirty = dirty_on_preempt;
+                    return CompactPrefixStatus::Preempted;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        if (cancel.is_cancelled()) {
+            s->compact_preemptions.fetch_add(1, std::memory_order_release);
+            out_dirty = dirty_on_preempt;
+            return CompactPrefixStatus::Preempted;
+        }
+        s->last_compact_base = base_tokens;
+        s->last_compact_suffix = suffix_tokens;
+        if (s->track_prefix_cache.load(std::memory_order_acquire)) {
+            std::vector<int32_t> merged = base_tokens;
+            merged.insert(merged.end(), suffix_tokens.begin(), suffix_tokens.end());
+            s->cached_prefixes.push_back(std::move(merged));
+        }
+        s->cur_pos = static_cast<int32_t>(base_tokens.size() + suffix_tokens.size());
+        s->compact_calls.fetch_add(1, std::memory_order_release);
+        return CompactPrefixStatus::Compacted;
+    };
     return e;
+}
+
+// Track 1: Clean-room idle <think>-strip prefix-cache compaction (tokenizer Turn-2 parity,
+// multi-turn text + tool_calls cache hits, skip conditions, env toggle, and mid-compaction preemption).
+void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& synth_tok) {
+    using namespace extensa::server;
+    using namespace extensa::tokenizer;
+
+    // 1. Token-for-token Turn-2 parity on synthetic Qwen4 tokenizer (plain text, whitespace, tool calls).
+    {
+        ChatOptions opts;
+        opts.reasoning_effort = "high";
+        opts.add_generation_prompt = true;
+        opts.preserve_thinking = true;
+        std::vector<ChatMessage> turn1 = {
+            {"system", "Be concise.", ""},
+            {"user", "ping", ""},
+        };
+        const auto p1 = synth_tok.encode_chat(turn1, opts);
+        EXTENSA_ASSERT(!p1.empty() && p1.back() == synth_tok.special_id("<think>"));
+
+        // 1a. Plain reply with leading/trailing whitespace (as Qwen4 emits after </think>)
+        {
+            ChatMessage a1;
+            a1.role = "assistant";
+            a1.content = "\n\nHello world!\n";
+            const auto suf = synth_tok.encode_qwen4_stripped_assistant_suffix(a1);
+            EXTENSA_ASSERT(!suf.empty() && suf.front() == synth_tok.special_id("</think>"));
+            std::vector<int32_t> compacted = p1;
+            compacted.insert(compacted.end(), suf.begin(), suf.end());
+
+            std::vector<ChatMessage> turn2 = turn1;
+            turn2.push_back(a1);  // reasoning_content empty (Turn-2 client strips thinking)
+            turn2.push_back({"user", "next", ""});
+            const auto p2 = synth_tok.encode_chat(turn2, opts);
+            EXTENSA_ASSERT(p2.size() > compacted.size());
+            EXTENSA_ASSERT(std::equal(compacted.begin(), compacted.end(), p2.begin()));
+        }
+
+        // 1b. Tool-call reply with whitespace-only content + multi-param tool call
+        {
+            ChatMessage a1;
+            a1.role = "assistant";
+            a1.content = "\n";
+            ToolCall tc;
+            tc.name = "read_file";
+            tc.args = {{"path", "foo.cpp"}, {"limit", "50"}};
+            a1.tool_calls.push_back(tc);
+            const auto suf = synth_tok.encode_qwen4_stripped_assistant_suffix(a1);
+            std::vector<int32_t> compacted = p1;
+            compacted.insert(compacted.end(), suf.begin(), suf.end());
+
+            std::vector<ChatMessage> turn2 = turn1;
+            turn2.push_back(a1);
+            ChatMessage tr;
+            tr.role = "tool";
+            tr.content = "ok";
+            turn2.push_back(tr);
+            const auto p2 = synth_tok.encode_chat(turn2, opts);
+            EXTENSA_ASSERT(p2.size() > compacted.size());
+            EXTENSA_ASSERT(std::equal(compacted.begin(), compacted.end(), p2.begin()));
+        }
+    }
+
+    // 2. Compile-time binding check: Qwen4Engine supports idle compact; Inkling2Engine leaves it null.
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+    {
+        extensa::models::qwen4_moe::Qwen4Engine q4;
+        const ServeEngine se = bind_serve_engine(&q4);
+        EXTENSA_ASSERT(se.supports_idle_compact());
+    }
+#endif
+#ifdef EXTENSA_MODEL_INKLING2_MINI
+    {
+        extensa::models::inkling2_mini::Inkling2Engine ink;
+        const ServeEngine se = bind_serve_engine(&ink);
+        EXTENSA_ASSERT(!se.supports_idle_compact());
+    }
+#endif
+
+    // 3. End-to-end HTTP server loop tests: Turn-1 -> idle compact -> Turn-2 full cached_tokens,
+    //    tool calls, skip cases, EXTENSA_IDLE_THINK_COMPACT=0, and mid-compaction preemption!
+    {
+        MockServeState mock;
+        mock.track_prefix_cache.store(true, std::memory_order_release);
+        ServeEngine eng = make_mock_serve_engine(&mock);
+
+        std::mutex port_mu;
+        std::condition_variable port_cv;
+        uint16_t port = 0;
+
+        ServerConfig cfg;
+        cfg.host = "127.0.0.1";
+        cfg.port = 0;
+        cfg.max_ctx = mock.max_ctx = 4096;
+        cfg.default_effort = "high";
+
+        ServerHooks hooks;
+        hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &eng; };
+        hooks.is_awake = [] { return true; };
+        hooks.peek_engine = [&]() -> ServeEngine* { return &eng; };
+        hooks.on_listening = [&](uint16_t p) {
+            {
+                std::lock_guard<std::mutex> lk(port_mu);
+                port = p;
+            }
+            port_cv.notify_all();
+        };
+
+        std::string srv_err;
+        int srv_rc = -1;
+        std::thread srv([&] { srv_rc = run_openai_server(hooks, synth_tok, cfg, srv_err); });
+        {
+            std::unique_lock<std::mutex> lk(port_mu);
+            EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&] { return port != 0; }));
+        }
+
+        auto post_chat = [&](const std::string& body) {
+            const std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                "Content-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            return send_loopback_http(port, req);
+        };
+        auto wait_for_atomic = [](const std::atomic<int>& counter, int target, int timeout_ms = 3000) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+            while (counter.load(std::memory_order_acquire) < target &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return counter.load(std::memory_order_acquire) >= target;
+        };
+
+        // 3a. Turn 1 generates "\nreasoning\n</think>\n\nHello!" -> idle compaction runs -> Turn 2 caches entire reply!
+        {
+            std::vector<int32_t> t1_gen;
+            for (char c : std::string("\nstep1 step2\n")) t1_gen.push_back(static_cast<unsigned char>(c));
+            t1_gen.push_back(267);  // </think>
+            for (char c : std::string("\n\nHello!")) t1_gen.push_back(static_cast<unsigned char>(c));
+            t1_gen.push_back(261);  // <|im_end|>
+            mock.queue_tokens(t1_gen);
+
+            const std::string b1 =
+                R"({"model":"m","max_tokens":64,"messages":[{"role":"user","content":"Hi"}]})";
+            const auto r1 = post_chat(b1);
+            EXTENSA_ASSERT(http_headers_of(r1).find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 1));
+            const size_t expected_t2_cached = mock.last_compact_base.size() + mock.last_compact_suffix.size();
+            EXTENSA_ASSERT(expected_t2_cached > mock.last_compact_base.size() + 3u);
+
+            // Turn 2 sends assistant reply WITHOUT reasoning_content
+            mock.queue_tokens({'o', 'k', 267, 'B', 'y', 'e', 261});
+            const std::string b2 =
+                R"({"model":"m","max_tokens":64,"messages":[{"role":"user","content":"Hi"},)"
+                R"({"role":"assistant","content":"\n\nHello!"},{"role":"user","content":"Next"}]})";
+            const auto r2 = post_chat(b2);
+            EXTENSA_ASSERT(http_headers_of(r2).find("200 OK") != std::string::npos);
+            const auto j2 = extensa::json::parse(http_body_of(r2));
+            EXTENSA_ASSERT(j2.ok && j2.value.is_object());
+            const auto* cached_v = j2.value.get("usage")->get("prompt_tokens_details")->get("cached_tokens");
+            EXTENSA_ASSERT(cached_v && cached_v->as_i64() == static_cast<int64_t>(expected_t2_cached));
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 2));
+        }
+
+        // 3b. Tool-call Turn 1 -> idle compaction -> Turn 2 with tool_calls + tool result hits compacted prefix!
+        {
+            std::vector<int32_t> t1_gen;
+            for (char c : std::string("\nplan\n")) t1_gen.push_back(static_cast<unsigned char>(c));
+            t1_gen.push_back(267);  // </think>
+            t1_gen.push_back(268);  // <tool_call>
+            for (char c : std::string("\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n")) {
+                t1_gen.push_back(static_cast<unsigned char>(c));
+            }
+            t1_gen.push_back(269);  // </tool_call>
+            t1_gen.push_back(261);  // <|im_end|>
+            mock.queue_tokens(t1_gen);
+
+            const std::string tools =
+                R"([{"type":"function","function":{"name":"ping","description":"p","parameters":{"type":"object","properties":{"x":{"type":"integer"}}}}}])";
+            const std::string b1 =
+                R"({"model":"m","max_tokens":128,"tools":)" + tools +
+                R"(,"messages":[{"role":"user","content":"run"}]})";
+            const auto r1 = post_chat(b1);
+            EXTENSA_ASSERT(http_headers_of(r1).find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 3));
+            const size_t expected_t2_cached = mock.last_compact_base.size() + mock.last_compact_suffix.size();
+
+            // Turn 2 with tool_calls (no reasoning_content) + tool result
+            mock.queue_tokens({'o', 'k', 267, 'D', 'o', 'n', 'e', 261});
+            const std::string b2 =
+                R"({"model":"m","max_tokens":64,"tools":)" + tools +
+                R"(,"messages":[{"role":"user","content":"run"},)"
+                R"({"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":"{\"x\": 1}"}}]},)"
+                R"({"role":"tool","tool_call_id":"c1","content":"pong"}]})";
+            const auto r2 = post_chat(b2);
+            EXTENSA_ASSERT(http_headers_of(r2).find("200 OK") != std::string::npos);
+            const auto j2 = extensa::json::parse(http_body_of(r2));
+            EXTENSA_ASSERT(j2.ok && j2.value.is_object());
+            const auto* cached_v = j2.value.get("usage")->get("prompt_tokens_details")->get("cached_tokens");
+            EXTENSA_ASSERT(cached_v && cached_v->as_i64() == static_cast<int64_t>(expected_t2_cached));
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_calls, 4));
+        }
+
+        // 3c. Skip cases: effort=off, unclosed <think>, prior assistant with reasoning_content, EXTENSA_IDLE_THINK_COMPACT=0
+        {
+            const int before = mock.compact_calls.load(std::memory_order_acquire);
+            // effort=off
+            mock.queue_tokens({'A', 'B', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":16,"reasoning_effort":"off","messages":[{"role":"user","content":"off"}]})"))
+                .find("200 OK") != std::string::npos);
+            // unclosed <think> (hits max_tokens before </think>)
+            mock.queue_tokens({'t', 'h', 'i', 'n', 'k', 'i', 'n', 'g'});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":"trunc"}]})"))
+                .find("200 OK") != std::string::npos);
+            // prior assistant carrying reasoning_content (client preserves thinking -> skip)
+            mock.queue_tokens({'r', 267, 'a', 'n', 's', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"u1"},)"
+                R"({"role":"assistant","reasoning_content":"kept","content":"a1"},{"role":"user","content":"u2"}]})"))
+                .find("200 OK") != std::string::npos);
+            // Anthropic /v1/messages tool-call turn (Claude Code echoes thinking in tool loops -> skip)
+            {
+                std::vector<int32_t> anth_tool;
+                for (char c : std::string("\nplan\n")) anth_tool.push_back(static_cast<unsigned char>(c));
+                anth_tool.push_back(267);  // </think>
+                anth_tool.push_back(268);  // <tool_call>
+                for (char c : std::string("\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n")) {
+                    anth_tool.push_back(static_cast<unsigned char>(c));
+                }
+                anth_tool.push_back(269);  // </tool_call>
+                anth_tool.push_back(261);  // <|im_end|>
+                mock.queue_tokens(anth_tool);
+                const std::string abody =
+                    R"({"model":"m","max_tokens":128,"tools":[{"name":"ping","description":"p","input_schema":{"type":"object","properties":{"x":{"type":"integer"}}}}],)"
+                    R"("messages":[{"role":"user","content":"run"}]})";
+                const std::string areq =
+                    "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\n"
+                    "Content-Type: application/json\r\nContent-Length: " +
+                    std::to_string(abody.size()) + "\r\nConnection: close\r\n\r\n" + abody;
+                EXTENSA_ASSERT(http_headers_of(send_loopback_http(port, areq)).find("200 OK") != std::string::npos);
+            }
+            // env toggle = 0 disables compaction
+            extensa::compat::set_env("EXTENSA_IDLE_THINK_COMPACT", "0");
+            mock.queue_tokens({'r', 267, 'a', 'n', 's', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"envoff"}]})"))
+                .find("200 OK") != std::string::npos);
+            extensa::compat::unset_env("EXTENSA_IDLE_THINK_COMPACT");
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            EXTENSA_ASSERT(mock.compact_calls.load(std::memory_order_acquire) == before);
+        }
+
+        // 3d. Mid-compaction preemption + dirty-engine reset safety!
+        {
+            const int started_before = mock.compact_started.load(std::memory_order_acquire);
+            const int resets_before = mock.reset_calls.load(std::memory_order_acquire);
+            mock.slow_compact_ms.store(2000, std::memory_order_release);
+            mock.compact_dirty_on_preempt.store(true, std::memory_order_release);
+            mock.queue_tokens({'r', 'e', 'a', 's', 267, 'O', 'K', 261});
+            EXTENSA_ASSERT(http_headers_of(post_chat(
+                R"({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"preempt1"}]})"))
+                .find("200 OK") != std::string::npos);
+            // Wait until idle compaction has started blocking on slow_compact_ms
+            EXTENSA_ASSERT(wait_for_atomic(mock.compact_started, started_before + 1));
+            // Send Turn 2 while compaction is in progress -> must preempt quickly, reset dirty engine, and return 200 OK!
+            mock.queue_tokens({'x', 267, 'Y', 261});
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto r_preempt = post_chat(
+                R"({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"preempt2"}]})");
+            const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            mock.slow_compact_ms.store(0, std::memory_order_release);
+            mock.compact_dirty_on_preempt.store(false, std::memory_order_release);
+            EXTENSA_ASSERT(http_headers_of(r_preempt).find("200 OK") != std::string::npos);
+            EXTENSA_ASSERT(mock.compact_preemptions.load(std::memory_order_acquire) >= 1);
+            EXTENSA_ASSERT(mock.reset_calls.load(std::memory_order_acquire) >= resets_before + 1);
+            // Verify the dirty reset ran BEFORE the preempting request entered prefill_cached!
+            EXTENSA_ASSERT(mock.reset_before_prefill_count.load(std::memory_order_acquire) >= resets_before + 1);
+            EXTENSA_ASSERT(elapsed_ms < 1000);  // preempted immediately, did NOT wait 2000 ms!
+        }
+
+        request_server_stop();
+        srv.join();
+        EXTENSA_ASSERT(srv_rc == 0);
+    }
+
+    std::printf("[PASS] idle_think_compaction (Turn-2 text+tool parity, skip guards, env toggle, preemption+reset OK)\n");
 }
 
 // M2: SSE keepalives during slow prefill, in-band terminal errors after the 200 is committed, and
@@ -6521,6 +7262,7 @@ void test_track_a_security_and_protocols() {
     }
 
     test_sse_prefill_keepalives(synth_tok);
+    test_idle_think_compaction(synth_tok);
 
     fs::remove_all(tmp_root);
     std::printf("[PASS] track_a_security_and_protocols (images, grammar, json, safetensors, bpe, http, disk-cache, loopback-server)\n");
@@ -6677,4 +7419,42 @@ void test_b0_a2_pcie_link_calibration() {
     std::printf("[PASS] qwen4_deterministic_promotions_toggle\n");
 #endif
 }
+
+#ifdef EXTENSA_MODEL_QWEN4_MOE
+void test_idle_think_compact_gpu() {
+    using namespace extensa;
+    using namespace extensa::models::qwen4_moe;
+    using namespace extensa::server;
+
+    std::string err;
+    Qwen4Weights synth_w;
+    constexpr uint32_t kTestSlots = 64u;
+    EXTENSA_ASSERT_MSG(
+        synth_w.expert_cache_vram.init(static_cast<uint64_t>(kTestSlots) * synth_w.expert_layout.slot_bytes, err),
+        err.c_str());
+    synth_w.expert_cache_slots = kTestSlots;
+    synth_w.q4_kv = false;
+
+    Qwen4Engine eng;
+    EXTENSA_ASSERT_MSG(eng.init(&synth_w, 4096u, err, nullptr, 64, 1, /*q4_kv=*/false), err.c_str());
+    ServeEngine se = bind_serve_engine(&eng);
+    EXTENSA_ASSERT(se.supports_idle_compact());
+
+    bool dirty = true;
+    // 1. Pre-cancelled check returns Preempted without mutating or dirtying CUDA state.
+    CancelCheck always_cancel{[](void*) { return true; }, nullptr};
+    EXTENSA_ASSERT(se.compact_prefix({1, 2, 3}, {4, 5}, always_cancel, dirty, err) == CompactPrefixStatus::Preempted);
+    EXTENSA_ASSERT(!dirty && eng.current_pos() == 0);
+
+    // 2. Empty inputs, ctx overflow, and missing base checkpoint all return Skipped cleanly.
+    EXTENSA_ASSERT(se.compact_prefix({}, {4, 5}, {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    EXTENSA_ASSERT(se.compact_prefix({1, 2, 3}, {}, {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    std::vector<int32_t> too_big(4090u, 7);
+    EXTENSA_ASSERT(se.compact_prefix(too_big, std::vector<int32_t>(16u, 8), {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    EXTENSA_ASSERT(se.compact_prefix({10, 20, 30, 40}, {50, 60}, {}, dirty, err) == CompactPrefixStatus::Skipped && !dirty);
+    EXTENSA_ASSERT(eng.current_pos() == 0 && cuda_is_healthy());
+    EXTENSA_ASSERT_MSG(eng.reset(err), err.c_str());
+    std::printf("[PASS] idle_think_compact_gpu (Qwen4Engine CUDA binding, pre-cancel, guard invariants OK)\n");
+}
+#endif
 

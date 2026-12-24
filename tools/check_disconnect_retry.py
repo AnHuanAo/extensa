@@ -1,4 +1,22 @@
-"""Synthetic, loopback-only Extensa server probe. Run on an isolated test server."""
+"""Check disconnect handling on an isolated loopback server.
+
+For a decode retry, start Qwen4 with the prefix logit cache enabled and
+--prefix-cache-disk-mib 0. Run with --port 8087 --words 42000. A full hit
+can also come from a normal checkpoint. Look for "prompt tokens after
+disconnect" to confirm the low-memory undo path. The prompt must have
+completed prefill on this process. If a page that would become writable
+has spilled to NVMe, the server resets and a retry can require prefill.
+
+For a prefill disconnect, use a cold prompt and room for 33K tokens:
+    python tools/check_disconnect_retry.py --port 8087 --words 16000 --cancel-prefill-ms 900
+
+Adjust the delay for your hardware. Confirm "cancelled during prefill" in
+the server log and compare the follow-up to the control. Repeat through
+the gateway with a cold prompt. A serial gateway should drop disconnected
+clients before restoring sessions or dispatching queued work, and forward
+disconnects while waiting for headers or the first token. In-flight GPU
+work must drain before a new request can run.
+"""
 import argparse
 import http.client
 import json

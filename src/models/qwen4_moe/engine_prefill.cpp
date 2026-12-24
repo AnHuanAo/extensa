@@ -17,6 +17,7 @@
 #include "extensa/server/tool_choice.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -25,13 +26,66 @@
 #include <fstream>
 #include <numeric>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 #include "engine_internal.hpp"
 
 namespace extensa::models::qwen4_moe {
 
+namespace kernels::qsa_internal {
+decltype(qsa_prefill_i8_tc_window) qsa_prefill_i8_tc_compact_window;
+}
+
 namespace {
+
+// HC prefill tile width on >= 64 MiB L2 GPUs (1024-tok working set ~41 MiB stays L2-resident;
+// 2048-tok spilled 64 MiB L2 by +36-49 ms on pp32K).
+constexpr uint32_t kHcBigTile = 1024u;
+
+}  // namespace
+
+// Per-device cache of the >= 64 MiB L2 test (2 bits per device: known, allows) for the current CUDA device.
+bool has_large_prefill_l2() {
+    static std::atomic<uint64_t> known_mask{0ull};
+    static std::atomic<uint64_t> allow_mask{0ull};
+    int dev_id = 0;
+    std::string derr;
+    if (!cuda_get_device(dev_id, derr) || dev_id < 0 || dev_id >= 64) return false;
+    const uint64_t bit = 1ull << static_cast<uint32_t>(dev_id);
+    if ((known_mask.load(std::memory_order_acquire) & bit) != 0ull) {
+        return (allow_mask.load(std::memory_order_relaxed) & bit) != 0ull;
+    }
+    DeviceInfo dev{};
+    const bool ok = query_device_info(dev_id, dev, derr) && dev.l2_cache_bytes >= (64ull << 20);
+    if (ok) allow_mask.fetch_or(bit, std::memory_order_relaxed);
+    known_mask.fetch_or(bit, std::memory_order_release);
+    return ok;
+}
+
+namespace {
+
+// Smallest batch worth a GPU mega-batch pass (matches gpu_prefill_min in engine_prefill_cache.cpp).
+constexpr uint32_t kGpuPrefillMinBatch = 96u;
+
+// INT8-KV prefill attention: dedicated 2Q/CTA tensor-core kernel on sm_80+ (16+ token windows), otherwise the
+// generic decode split-KV path (sm_61/sm_75, INT4 KV, tiny tails).
+bool qsa_prefill_attn_i8_window(const float* q_dev, const int8_t* k_cache_i8_dev, const uint16_t* k_scales_f16_dev,
+                                const int8_t* v_cache_i8_dev, const uint16_t* v_scales_f16_dev,
+                                const float* q_full_dev, float* out_dev, int32_t base_pos, uint32_t batch,
+                                uint32_t h_q, uint32_t h_kv, uint32_t head_dim, void* stream, std::string& err,
+                                const int32_t* selected_cells_batch, int32_t budget, kernels::QsaKvView kv,
+                                float* split_scratch_dev, uint32_t branch_split, uint32_t split_scratch_floats) {
+    if (branch_split == 0u && batch >= 16u && kernels::qsa_prefill_i8_tc_window_supported(h_q, h_kv, head_dim, kv)) {
+        return kernels::qsa_prefill_i8_tc_window(q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev,
+                                                 v_scales_f16_dev, q_full_dev, out_dev, base_pos, batch, h_q, h_kv,
+                                                 head_dim, stream, err, selected_cells_batch, budget, kv);
+    }
+    return kernels::qsa_gqa_decode_i8_gated_window(q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev,
+                                                   v_scales_f16_dev, q_full_dev, out_dev, base_pos, batch, h_q, h_kv,
+                                                   head_dim, stream, err, selected_cells_batch, budget, kv,
+                                                   split_scratch_dev, branch_split, split_scratch_floats);
+}
 
 // C++20 zero-overhead hook for Phase 13A NVMe cold-KV staging: compiles cleanly standalone on feat/p13b
 // and binds directly to Qwen4Engine::has_nvme_spilled_kv() / stage_nvme_kv_pages() when merged with feat/p13a.
@@ -204,6 +258,25 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
 
 }  // namespace
 
+// Slot count handed to compute_prefill_megabatch_plan(): with the host expert arena released (24 GB+ all-VRAM),
+// only slots above the 10,240 resident experts are borrowable, so present exactly that budget to the planner
+// (hard_max_borrow = active - 64) and let it shrink the batch instead of over-planning and falling back.
+// With host backing (8-16 GB GPUs) the planner keeps its original active-slot view unchanged.
+uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released) {
+    using S = Qwen4A3BShape;
+    if (!host_released || active_expert_slots < S::kTotalExperts) return active_expert_slots;
+    return (active_expert_slots - S::kTotalExperts) + 64u;
+}
+
+void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch) {
+    static std::atomic<bool> warned{false};
+    if (warned.exchange(true, std::memory_order_relaxed)) return;
+    std::fprintf(stderr,
+                 "[extensa] warning: GPU mega-batch prefill scratch unavailable (active_slots=%u, batch=%u); "
+                 "falling back to 16-token chunked prefill (expect ~10x slower prefill)\n",
+                 active_expert_slots, batch);
+}
+
 PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t active_expert_slots,
                                                     uint32_t cur_pos,
@@ -213,7 +286,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     bool hybrid_cpu_enabled,
                                                     uint32_t max_batch_cap,
                                                     bool pf_f32,
-                                                    uint64_t expert_slot_bytes) {
+                                                    uint64_t expert_slot_bytes,
+                                                    bool host_released) {
     PrefillMegaBatchPlan plan{};
     const uint32_t cap = std::min<uint32_t>(max_batch_cap, PrefillMegaBatchPlan::kHardMaxBatch);
     const uint32_t req = std::min<uint32_t>(requested_batch, cap);
@@ -223,7 +297,11 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
     // Preserve at least 25% of VRAM expert slots (min 64) when sizing large >4K mega-batches
     // so warm resident hits remain high while streaming cold experts once!
     const uint32_t soft_min_keep = std::max<uint32_t>(64u, active_expert_slots / 4u);
-    const uint32_t soft_max_borrow = (active_expert_slots > soft_min_keep) ? (active_expert_slots - soft_min_keep) : hard_max_borrow;
+    // Host arena released (all-VRAM): active_expert_slots is already the pure-scratch view above all 10,240 resident
+    // experts (prefill_plan_slots), so there is no warm residency to protect and the full hard limit is borrowable.
+    const uint32_t soft_max_borrow =
+        host_released ? hard_max_borrow
+                      : ((active_expert_slots > soft_min_keep) ? (active_expert_slots - soft_min_keep) : hard_max_borrow);
 
     auto preferred_stage_bufs = [&](uint32_t b) -> uint32_t {
         // Keep stage buffers <= 4 for large >= 4K batches so 64 extra hot experts stay resident in VRAM
@@ -424,9 +502,21 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
         deferred_active_slots_ = 0xFFFFFFFFu;
         return true;
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    auto invalidate_deferred_tail = [&]() {
+        for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
+            const int32_t gid = slot_to_expert_[s];
+            if (gid >= 0) {
+                expert_to_slot_[gid] = -1;
+                slot_to_expert_[s] = -1;
+            }
+        }
+        if (free_slot_cursor_ > deferred_active_slots_) free_slot_cursor_ = deferred_active_slots_;
+        device_expert_map_dirty_ = true;
+        heap_rebuild();
+    };
+    if (!cuda_stream_sync(stream_, err)) { invalidate_deferred_tail(); return false; }
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
-    if (!cuda_stream_sync(copy_stream_, err)) return false;
+    if (!cuda_stream_sync(copy_stream_, err)) { invalidate_deferred_tail(); return false; }
     for (uint32_t s = deferred_active_slots_; s < active_expert_slots_; ++s) {
         const int32_t gid = slot_to_expert_[s];
         if (gid < 0) continue;
@@ -435,11 +525,18 @@ bool Qwen4Engine::flush_deferred_borrowed_slots(std::string& err) {
             w_->pinned_experts.advise_willneed(exp_off, slot_bytes);
         }
         uint8_t* dst = cache_base + static_cast<uint64_t>(s) * slot_bytes;
-        if (!w_->pinned_experts.copy_h2d_async(dst, exp_off, slot_bytes, copy_stream_, err)) return false;
+        if (!w_->pinned_experts.copy_h2d_async(dst, exp_off, slot_bytes, copy_stream_, err)) {
+            invalidate_deferred_tail();
+            return false;
+        }
     }
     device_expert_map_dirty_ = true;
+    if (!cuda_stream_sync(copy_stream_, err)) {
+        invalidate_deferred_tail();
+        return false;
+    }
     deferred_active_slots_ = 0xFFFFFFFFu;
-    return cuda_stream_sync(copy_stream_, err);
+    return true;
 }
 
 bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
@@ -453,6 +550,33 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       uint32_t vision_emb_count,
                                       const int32_t* d_mrope_pos3d_all,
                                       bool defer_restore) {
+    if (forward_prefill_gpu_impl(token_ids, batch, compute_last_logits, err, cancel, out_cancelled, vision_embs_bf16,
+                                 vision_cursor, vision_emb_count, d_mrope_pos3d_all, defer_restore)) {
+        return true;
+    }
+    // Every failed or cancelled exit restores the deferred low-water tail so no resident expert slot is left
+    // holding prefill scratch.
+    if (deferred_active_slots_ != 0xFFFFFFFFu) {
+        std::string ferr;
+        if (!flush_deferred_borrowed_slots(ferr)) {
+            if (out_cancelled) *out_cancelled = false;
+            err += "; deferred borrowed-slot flush failed: " + ferr;
+        }
+    }
+    return false;
+}
+
+bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
+                                           uint32_t batch,
+                                           bool compute_last_logits,
+                                           std::string& err,
+                                           CancelCheck cancel,
+                                           bool* out_cancelled,
+                                           const uint16_t* vision_embs_bf16,
+                                           uint32_t* vision_cursor,
+                                           uint32_t vision_emb_count,
+                                           const int32_t* d_mrope_pos3d_all,
+                                           bool defer_restore) {
     using S = Qwen4A3BShape;
     constexpr uint32_t kMaxMegaBatch = PrefillMegaBatchPlan::kHardMaxBatch;
     constexpr uint32_t kStageHalf = PrefillMegaBatchPlan::kStageHalf;
@@ -467,9 +591,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     if (out_cancelled) *out_cancelled = false;
     if (batch == 0) return true;
     if (cancel.is_cancelled()) {
+        std::string ferr;
+        if (!flush_deferred_borrowed_slots(ferr)) {
+            if (out_cancelled) *out_cancelled = false;
+            err = "cancelled, and deferred borrowed-slot flush failed: " + ferr;
+            return false;
+        }
         if (out_cancelled) *out_cancelled = true;
         err = "cancelled";
-        flush_ignore();
         return false;
     }
     if (batch > kMaxMegaBatch) {
@@ -491,55 +620,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     const auto pf_setup_t0 = std::chrono::steady_clock::now();
 
-    // Phase 14C: Validate tokens & launch async PLE NVMe fetch IMMEDIATELY at top of forward_prefill_gpu so it
-    // overlaps with ALL of setup (stream syncs, KV page alloc, pinned alloc, embed H2D) + Layer 0!
-    // Uses local copies of prev_tok1_/prev_tok2_ so any fallback to forward_chunk leaves member state untouched.
-    std::vector<uint64_t> ple_rows;
-    int32_t next_prev_tok1 = prev_tok1_;
-    int32_t next_prev_tok2 = prev_tok2_;
-    bool ple_fetch_ok = false;
-    std::string ple_fetch_err;
-    std::thread ple_fetch_thread;
-    std::thread bounce_pref_thread;
-    bool bounce_pref_ok = true;
-    std::string bounce_pref_err;
-    struct PrefillThreadJoinGuard {
-        std::thread& t_ple;
-        std::thread& t_bounce;
-        ~PrefillThreadJoinGuard() {
-            if (t_bounce.joinable()) t_bounce.join();
-            if (t_ple.joinable()) t_ple.join();
+    // Validate the whole batch before any KV/PLE/VRAM side effect.
+    for (uint32_t t = 0; t < batch; ++t) {
+        const int32_t tok = token_ids[t];
+        if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
+            err = "token_id out of vocab range: " + std::to_string(tok);
+            flush_ignore();
+            return false;
         }
-    } prefill_join_guard{ple_fetch_thread, bounce_pref_thread};
-
-    auto start_ple_async = [&]() -> bool {
-        ple_rows.resize(static_cast<size_t>(batch) * S::kPleNumHeads);
-        next_prev_tok1 = prev_tok1_;
-        next_prev_tok2 = prev_tok2_;
-        for (uint32_t t = 0; t < batch; ++t) {
-            const int32_t tok = token_ids[t];
-            if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
-                err = "token_id out of vocab range: " + std::to_string(tok);
-                return false;
-            }
-            compute_ple_row_ids(tok, next_prev_tok1, next_prev_tok2, w_->ple,
-                                ple_rows.data() + static_cast<size_t>(t) * S::kPleNumHeads);
-            next_prev_tok2 = next_prev_tok1;
-            next_prev_tok1 = tok;
-        }
-        const size_t ple_mega_bytes = static_cast<size_t>(batch) * S::kPleEmbedDim;
-        if (ple_mega_buf_.size() < ple_mega_bytes) ple_mega_buf_.resize(ple_mega_bytes);
-        ple_fetch_ok = false;
-        ple_fetch_err.clear();
-        ple_fetch_thread = std::thread([&]() {
-            ple_fetch_ok = fetch_ple_batch_with_cache(ple_rows.data(), batch, ple_mega_buf_.data(), ple_fetch_err);
-        });
-        return true;
-    };
-
-    if (!start_ple_async()) {
-        flush_ignore();
-        return false;
     }
 
     // Drain any in-flight overlapped state commit & LRFU promotions & ensure stream_ is done with tail expert slots before borrowing them!
@@ -556,8 +644,54 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             ps.active = false;
         }
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(stream_, err)) { flush_ignore(); return false; }
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
+
+    const bool pf_f32 = blas_.is_sm61();
+    const auto& el = w_->expert_layout;
+    const uint32_t NT = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
+    const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
+    const bool host_released = (w_->pinned_experts.host_base() == nullptr);
+
+    auto plan_for = [&](uint32_t slots, bool hybrid) -> PrefillMegaBatchPlan {
+        return compute_prefill_megabatch_plan(batch, prefill_plan_slots(slots, host_released),
+                                              static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT,
+                                              hybrid, kMaxMegaBatch, pf_f32, el.slot_bytes, host_released);
+    };
+    auto plan_fits = [&](const PrefillMegaBatchPlan& p, uint32_t slots) -> bool {
+        return p.mega_batch >= batch && p.n_borrow_slots + 64u <= slots &&
+               !(host_released && slots >= S::kTotalExperts && p.n_borrow_slots > slots - S::kTotalExperts);
+    };
+    // Borrowable scratch only fits a smaller mega-batch: split into GPU sub-batches instead of dropping to 16-token
+    // chunks (each sub-call allocates only its own KV pages and re-plans; strictly smaller batches terminate).
+    auto run_split = [&](uint32_t sub_batch) -> bool {
+        EXTENSA_ASSERT(sub_batch >= kGpuPrefillMinBatch && sub_batch < batch);
+        uint32_t off = 0u;
+        while (off < batch) {
+            const uint32_t c = std::min<uint32_t>(sub_batch, batch - off);
+            const bool last = (off + c == batch);
+            if (!forward_prefill_gpu(token_ids + off, c, last && compute_last_logits, err, cancel, out_cancelled,
+                                     vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all,
+                                     last ? defer_restore : true)) {
+                return false;
+            }
+            off += c;
+        }
+        return true;
+    };
+
+    // Pre-plan against the slot count left after this batch's KV pages are carved, BEFORE allocating them, so an
+    // oversized batch splits immediately without paying full-batch KV allocation.
+    const float env_cpu_share_pre = read_prefill_cpu_share_env();
+    const bool hybrid_candidate = (env_cpu_share_pre != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
+                                  !host_released && (batch >= prefill_hybrid_min_batch(env_cpu_share_pre));
+    {
+        const uint32_t est_slots = estimate_active_slots_after_kv(static_cast<uint32_t>(pos_) + batch);
+        const PrefillMegaBatchPlan pre = plan_for(est_slots, hybrid_candidate);
+        if (!plan_fits(pre, est_slots) && pre.mega_batch >= kGpuPrefillMinBatch && pre.mega_batch < batch) {
+            return run_split(pre.mega_batch);
+        }
+    }
 
     // Ensure KV pages for this chunk only so active_expert_slots_ reflects final borrowable VRAM
     // without pre-allocating empty future pages across a multi-chunk 512K-1M prompt!
@@ -569,7 +703,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         deferred_active_slots_ = active_expert_slots_;
     }
 
-    const bool pf_f32 = blas_.is_sm61();
     const float env_cpu_share = read_prefill_cpu_share_env();
     const bool experts_pinned = w_->pinned_experts.is_pinned() || w_->pinned_experts.is_partially_pinned();
     const bool auto_disable_hybrid_pinned_fp4 =
@@ -619,19 +752,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
     }
 
-    const auto& el = w_->expert_layout;
-    const uint32_t NT = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
-    const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
     const uint32_t n_slots = active_expert_slots_;
-    const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
-        batch, n_slots, static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-        drafter_win, NT, hybrid_cpu_enabled, kMaxMegaBatch, pf_f32, el.slot_bytes);
+    const PrefillMegaBatchPlan plan = plan_for(n_slots, hybrid_cpu_enabled);
 
-    if (plan.mega_batch < batch || plan.n_borrow_slots + 64u > n_slots ||
-        (w_->pinned_experts.host_base() == nullptr && n_slots >= S::kTotalExperts &&
-         plan.n_borrow_slots > n_slots - S::kTotalExperts)) {
-        // Fallback to standard chunked prefill if VRAM expert pool is tiny (join early PLE thread & flush deferred tail first).
-        if (ple_fetch_thread.joinable()) ple_fetch_thread.join();
+    if (!plan_fits(plan, n_slots)) {
+        if (plan.mega_batch >= kGpuPrefillMinBatch && plan.mega_batch < batch) return run_split(plan.mega_batch);
+        // Fallback to standard chunked prefill if VRAM expert pool is tiny (flush deferred tail first).
+        warn_chunked_prefill_fallback_once(n_slots, batch);
         if (!flush_deferred_borrowed_slots(err)) return false;
         uint32_t off = 0;
         while (off < batch) {
@@ -647,6 +774,57 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             off += c;
         }
         return true;
+    }
+
+    // Phase 14C: the leaf batch is confirmed to run on the GPU path: launch the async PLE fetch now so it overlaps
+    // the pinned/embed setup and layer 0. Uses local copies of prev_tok1_/prev_tok2_ so member state is untouched
+    // until the batch commits.
+    std::vector<uint64_t> ple_rows;
+    int32_t next_prev_tok1 = prev_tok1_;
+    int32_t next_prev_tok2 = prev_tok2_;
+    bool ple_fetch_ok = false;
+    std::string ple_fetch_err;
+    std::thread ple_fetch_thread;
+    std::thread bounce_pref_thread;
+    bool bounce_pref_ok = true;
+    std::string bounce_pref_err;
+    struct PrefillThreadJoinGuard {
+        std::thread& t_ple;
+        std::thread& t_bounce;
+        ~PrefillThreadJoinGuard() {
+            if (t_bounce.joinable()) t_bounce.join();
+            if (t_ple.joinable()) t_ple.join();
+        }
+    } prefill_join_guard{ple_fetch_thread, bounce_pref_thread};
+
+    auto start_ple_async = [&]() -> bool {
+        ple_rows.resize(static_cast<size_t>(batch) * S::kPleNumHeads);
+        next_prev_tok1 = prev_tok1_;
+        next_prev_tok2 = prev_tok2_;
+        for (uint32_t t = 0; t < batch; ++t) {
+            const int32_t tok = token_ids[t];
+            if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
+                err = "token_id out of vocab range: " + std::to_string(tok);
+                return false;
+            }
+            compute_ple_row_ids(tok, next_prev_tok1, next_prev_tok2, w_->ple,
+                                ple_rows.data() + static_cast<size_t>(t) * S::kPleNumHeads);
+            next_prev_tok2 = next_prev_tok1;
+            next_prev_tok1 = tok;
+        }
+        const size_t ple_mega_bytes = static_cast<size_t>(batch) * S::kPleEmbedDim;
+        if (ple_mega_buf_.size() < ple_mega_bytes) ple_mega_buf_.resize(ple_mega_bytes);
+        ple_fetch_ok = false;
+        ple_fetch_err.clear();
+        ple_fetch_thread = std::thread([&]() {
+            ple_fetch_ok = fetch_ple_batch_with_cache(ple_rows.data(), batch, ple_mega_buf_.data(), ple_fetch_err);
+        });
+        return true;
+    };
+
+    if (!start_ple_async()) {
+        flush_ignore();
+        return false;
     }
 
     const PrefillVramLayout L = compute_prefill_vram_layout(
@@ -780,26 +958,69 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     // Stage 4 C2: Track per-expert prompt hits separately so long prefills never poison expert_lrfu_ scale,
     // and seed the n_borrow restored tail slots with the hottest prompt experts at 0 ms extra TTFT!
     std::vector<float> prompt_hits(S::kTotalExperts, 0.0f);
+    // Capacity alone isn't residency: tail borrowing and partial warm profiles
+    // can leave holes. Only a complete map makes stage 0 idle for the whole pass.
+    constexpr size_t hit_bytes = S::kTotalExperts * sizeof(float);
+    const bool resident_map = active_slots >= S::kTotalExperts && !has_sc6_outliers &&
+        d_expert_to_slot_ && hp_emb1 - hp_emb0 >= hit_bytes &&
+        std::all_of(expert_to_slot_.begin(), expert_to_slot_.end(), [active_slots](int32_t s) {
+            return s >= 0 && static_cast<uint32_t>(s) < active_slots;
+        });
+    auto* d_route_hits = reinterpret_cast<float*>(d_stage[0]);
+    auto* h_route_hits = reinterpret_cast<float*>(hp + hp_emb0);
+    std::array<bool, S::kNumLayers> gpu_routed{};
+    bool have_gpu_hits = false;
+    auto collect_gpu_hits = [&]() {
+        if (!have_gpu_hits) return;
+        for (uint32_t l = 0; l < S::kNumLayers; ++l) {
+            if (!gpu_routed[l]) continue;
+            for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                const uint32_t gid = l * S::kNumExperts + e;
+                prompt_hits[gid] = h_route_hits[gid];
+                expert_session_hits_[gid] += h_route_hits[gid];
+            }
+        }
+    };
 
     // Guarantee borrowed tail expert slots are ALWAYS restored (or prompt-seeded!) and blas_ workspace detached!
     auto restore_borrowed_slots = [&](std::string& rerr, bool apply_prompt_seed) -> bool {
+        uint32_t uncertain_from = active_slots;
+        deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
+        auto invalidate_uncertain_tail = [&]() {
+            deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
+            for (uint32_t s = uncertain_from; s < n_slots; ++s) {
+                const int32_t gid = slot_to_expert_[s];
+                if (gid >= 0) {
+                    expert_to_slot_[gid] = -1;
+                    slot_to_expert_[s] = -1;
+                }
+            }
+            if (free_slot_cursor_ > uncertain_from) free_slot_cursor_ = uncertain_from;
+            device_expert_map_dirty_ = true;
+            heap_rebuild();
+        };
         if (!sync_commit_stream(rerr)) {
             std::string berr;
             (void) blas_.set_workspace(nullptr, 0, berr);
+            invalidate_uncertain_tail();
             return false;
         }
         if (!cuda_stream_sync(stream_, rerr)) {
             std::string berr;
             (void) blas_.set_workspace(nullptr, 0, berr);
+            invalidate_uncertain_tail();
             return false;
         }
         if (!cuda_stream_sync(copy_stream_, rerr)) {
             std::string berr;
             (void) blas_.set_workspace(nullptr, 0, berr);
+            invalidate_uncertain_tail();
             return false;
         }
-        if (!blas_.set_workspace(nullptr, 0, rerr)) return false;
-        deferred_active_slots_ = 0xFFFFFFFFu;
+        if (!blas_.set_workspace(nullptr, 0, rerr)) {
+            invalidate_uncertain_tail();
+            return false;
+        }
 
         if (!apply_prompt_seed) {
             if (file_backed_experts) {
@@ -822,12 +1043,20 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 }
             }
             if (!restore_copies.empty()) {
-                if (!w_->pinned_experts.copy_h2d_batch_async(restore_copies.data(), restore_copies.size(), copy_stream_, rerr))
+                if (!w_->pinned_experts.copy_h2d_batch_async(restore_copies.data(), restore_copies.size(), copy_stream_, rerr)) {
+                    invalidate_uncertain_tail();
                     return false;
+                }
             }
-            return cuda_stream_sync(copy_stream_, rerr);
+            if (!cuda_stream_sync(copy_stream_, rerr)) {
+                invalidate_uncertain_tail();
+                return false;
+            }
+            deferred_active_slots_ = 0xFFFFFFFFu;
+            return true;
         }
 
+        collect_gpu_hits();
         // Normalize prompt hits and blend with normalized warm/prior LRFU scores (bounded, scale-free!)
         float p_max = 0.0f;
         float w_max = 0.0f;
@@ -874,6 +1103,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             // Cold-start / partially-filled cache: NEVER jump free_slot_cursor_ over empty slots!
             // If free_slot_cursor_ overlapped borrowed tail [active_slots..n_slots-1], rewind to active_slots first.
             if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            // Track the earliest slot modified by cold-fill so copy/sync failure invalidates [uncertain_from..n_slots).
+            uncertain_from = std::min(uncertain_from, free_slot_cursor_);
+            deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
             // Fill up to min(eff_borrow, remaining_free) contiguous slots starting at free_slot_cursor_
             // with the hottest prompt experts (~30 ms), keeping the rest genuinely free for decode!
             const uint32_t fill_n = std::min<uint32_t>({n_slots - free_slot_cursor_, eff_borrow,
@@ -899,8 +1131,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     fill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
                 }
                 if (!fill_copies.empty()) {
-                    if (!w_->pinned_experts.copy_h2d_batch_async(fill_copies.data(), fill_copies.size(), copy_stream_, rerr))
+                    if (!w_->pinned_experts.copy_h2d_batch_async(fill_copies.data(), fill_copies.size(), copy_stream_, rerr)) {
+                        invalidate_uncertain_tail();
                         return false;
+                    }
                 }
             }
         } else {
@@ -929,8 +1163,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 refill_copies.push_back(PinnedArena::H2DBatchCopy{dst_vram, exp_off, el.slot_bytes});
             }
             if (!refill_copies.empty()) {
-                if (!w_->pinned_experts.copy_h2d_batch_async(refill_copies.data(), refill_copies.size(), copy_stream_, rerr))
+                if (!w_->pinned_experts.copy_h2d_batch_async(refill_copies.data(), refill_copies.size(), copy_stream_, rerr)) {
+                    invalidate_uncertain_tail();
                     return false;
+                }
             }
             (void) borrowed_occupied;
         }
@@ -938,7 +1174,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         device_expert_map_dirty_ = true;
         heap_rebuild();
         seed_promo_backlog(prompt_hits);
-        return cuda_stream_sync(copy_stream_, rerr);
+        if (!cuda_stream_sync(copy_stream_, rerr)) {
+            invalidate_uncertain_tail();
+            return false;
+        }
+        deferred_active_slots_ = 0xFFFFFFFFu;
+        return true;
     };
 
     const float eps = w_->config.rms_norm_eps;
@@ -991,7 +1232,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         if (bounce_pref_thread.joinable()) bounce_pref_thread.join();
         if (ple_fetch_thread.joinable()) ple_fetch_thread.join();
         std::string tmp;
-        restore_borrowed_slots(tmp, false);
+        if (!restore_borrowed_slots(tmp, false)) {
+            if (out_cancelled) *out_cancelled = false;
+            if (!tmp.empty()) {
+                err = err.empty() ? tmp : (err + "; borrowed-slot restore failed: " + tmp);
+            }
+        }
         return false;
     };
 
@@ -999,6 +1245,26 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     const bool use_fp8_tc = !pf_f32 && !dense_bf16_ref && blas_.fp8_tc_supported() && ops::prefill_fp8_tc_enabled();
     const bool use_l2_discard = !pf_f32 && ops::prefill_l2_discard_enabled();
 
+    const bool large_tiles = use_fp8_tc && batch > 256u && has_large_prefill_l2();
+    const bool use_qmma = use_fp8_tc && ops::prefill_moe_opt_enabled();
+    auto dense_fp8 = [&]<typename Out>(const uint8_t* w, const float* ws, const uint8_t* x, const float* xs,
+                                      Out* y, uint32_t m, uint32_t n, uint32_t k, float alpha,
+                                      void* stream, std::string& error) {
+        constexpr bool bf16 = std::is_same_v<Out, uint16_t>;
+        // Route to Blackwell QMMA.SF only on shapes proven faster than cuBLASLt in [w2-bench]:
+        //   - small-K fusion wins (hc.up [N=8192,K=256] 2.60x, shared_down [N=2048,K=512] 1.45x)
+        //   - large high-M/N BF16 projections (M>=4096, N>=4096: gdn_qkv/qsa_q/gdn_z 1.13-1.20x)
+        // Keep M<=2048 gdn/qsa and small-N/large-K F32 (gdn_out, qsa_o, shared_gate/up) on cuBLASLt.
+        const bool qmma_wins = (k <= 512u && n >= 2048u) || (bf16 && m >= 4096u && n >= 4096u);
+        if (use_qmma && qmma_wins && m >= 256u && n >= 512u && (k & 63u) == 0u) {
+            return ops::gemm_fp8_qmma_sf_dense(w, ws, x, xs, y, bf16, m, n, k, alpha, stream, error);
+        }
+        if constexpr (bf16) {
+            return blas_.gemm_fp8_raw_to_bf16(w, ws, x, xs, y, m, n, k, alpha, stream, error);
+        } else {
+            return blas_.gemm_fp8_raw(w, ws, x, xs, y, m, n, k, alpha, stream, error);
+        }
+    };
     auto run_hc_tiled = [&](const HyperConnWeights& hc, bool has_inject, bool post_res_from_block_out,
                             uint16_t* mixed_bf16_out = nullptr,
                             uint8_t* mixed_fp8_out = nullptr,
@@ -1056,9 +1322,28 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             uint8_t* d_hc_lo_fp8 = w_base + (4ull << 20) + 4096ull;               // 64 KiB (256 x 256)
             auto* d_hc_lo_sc = reinterpret_cast<float*>(w_base + (4ull << 20) + 69632ull);  // 1 KiB
             auto* d_t_xn_bf16 = reinterpret_cast<uint16_t*>(d_t_xn);              // 4 MiB (256 x 8192 BF16)
+            float* d_hc_lo_f32 = d_t_hc_lo;
+            uint16_t* d_hc_gate_bf16 = d_t_hc_gate_bf16;
+            // The up projection can overwrite x once down has consumed it. Keep xn in extra
+            // and the small live operands in the idle 256-row FP32 normalization buffer.
+            if (large_tiles) {
+                constexpr size_t n_lo = kHcBigTile * S::kHcLowRank;
+                constexpr size_t w_bytes = S::kHcLowRank * S::kHcStreamDim;
+                static_assert(kHcBigTile * S::kHcStreamDim * sizeof(uint16_t) <= (32ull << 20));
+                static_assert(w_bytes + n_lo * (sizeof(float) + 1u) + 2u * kHcBigTile * sizeof(float)
+                              <= PrefillMegaBatchPlan::kDenseTile * S::kHcStreamDim * sizeof(float));
+                w_down_fp8 = reinterpret_cast<uint8_t*>(d_t_xn);
+                d_hc_lo_f32 = reinterpret_cast<float*>(w_down_fp8 + w_bytes);
+                d_hc_lo_fp8 = reinterpret_cast<uint8_t*>(d_hc_lo_f32 + n_lo);
+                d_hc_lo_sc = reinterpret_cast<float*>(d_hc_lo_fp8 + n_lo);
+                d_hc_x_sc = d_hc_lo_sc + kHcBigTile;
+                d_hc_x_fp8 = w_base;
+                d_hc_gate_bf16 = d_w_bf16_primary;
+                d_t_xn_bf16 = d_w_bf16_extra;
+            }
             if (!blas_.dequant_q6_to_fp8(hc.down, w_down_fp8, stream_, err)) return false;
 
-            const uint32_t T_hc = std::min<uint32_t>(T, 256u);
+            const uint32_t T_hc = large_tiles ? kHcBigTile : std::min<uint32_t>(T, 256u);
             for (uint32_t off = 0; off < batch; off += T_hc) {
                 const uint32_t tc = std::min<uint32_t>(T_hc, batch - off);
                 float* R_tile = d_m_R + static_cast<size_t>(off) * S::kHcStreamDim;
@@ -1073,18 +1358,18 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         S::kHiddenSize, S::kHcCount, eps, stream_, err, tc,
                         /*streaming_r=*/true))
                     return false;
-                if (!blas_.gemm_fp8_raw(w_down_fp8, hc.down.row_scales, d_hc_x_fp8, d_hc_x_sc, d_t_hc_lo,
+                if (!blas_.gemm_fp8_raw(w_down_fp8, hc.down.row_scales, d_hc_x_fp8, d_hc_x_sc, d_hc_lo_f32,
                                         tc, S::kHcLowRank, S::kHcStreamDim, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                     return false;
-                if (!blas_.silu_scale_quantize_f32_to_fp8(d_t_hc_lo, d_hc_lo_fp8, d_hc_lo_sc,
+                if (!blas_.silu_scale_quantize_f32_to_fp8(d_hc_lo_f32, d_hc_lo_fp8, d_hc_lo_sc,
                                                           tc, S::kHcLowRank, 1.0f / static_cast<float>(S::kHcCount), stream_, err))
                     return false;
-                if (!blas_.gemm_fp8_raw_to_bf16(hc.up.data, hc.up.row_scales, d_hc_lo_fp8, d_hc_lo_sc, d_t_hc_gate_bf16,
-                                                tc, S::kHcStreamDim, S::kHcLowRank, 1.0f, stream_, err))
+                if (!dense_fp8(hc.up.data, hc.up.row_scales, d_hc_lo_fp8, d_hc_lo_sc, d_hc_gate_bf16,
+                               tc, S::kHcStreamDim, S::kHcLowRank, 1.0f, stream_, err))
                     return false;
                 if ((mixed_fp8_out != nullptr || !write_mixed_f32)) {
                     if (!kernels::gr_pre_gated_mix_bf16_xn_gate_quant(
-                            d_t_xn_bf16, d_t_hc_gate_bf16,
+                            d_t_xn_bf16, d_hc_gate_bf16,
                             write_mixed_f32 ? (d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
                             mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
                             mixed_fp8_out ? (mixed_fp8_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr,
@@ -1093,7 +1378,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         return false;
                 } else {
                     if (!kernels::gr_pre_gated_mix_bf16_xn_gate(
-                            d_t_xn_bf16, d_t_hc_gate_bf16,
+                            d_t_xn_bf16, d_hc_gate_bf16,
                             d_m_mixed + static_cast<size_t>(off) * S::kHiddenSize,
                             S::kHiddenSize, S::kHcCount, stream_, err, tc,
                             mixed_bf16_out ? (mixed_bf16_out + static_cast<size_t>(off) * S::kHiddenSize) : nullptr))
@@ -1145,14 +1430,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         return true;
     };
 
-    // Host scratch vectors for per-layer MoE routing (reused across all 40 layers, zero per-layer heap allocs!)
-    std::vector<uint32_t> exp_toks[S::kNumExperts];
-    std::vector<float> exp_ws[S::kNumExperts];
-    for (uint32_t e = 0; e < S::kNumExperts; ++e) {
-        exp_toks[e].reserve(64);
-        exp_ws[e].reserve(64);
-    }
-
     struct MoeWave {
         uint32_t u0{0};
         uint32_t nu{0};
@@ -1175,14 +1452,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     std::vector<const uint8_t*> cpu_slots;
     std::vector<uint32_t> cpu_uoff;
     std::vector<uint32_t> cpu_ucnt;
-    std::vector<uint32_t> cpu_ptok;
-    std::vector<float> cpu_pw;
     if (hybrid_cpu_enabled || has_sc6_outliers) {
         cpu_slots.reserve(S::kNumExperts);
         cpu_uoff.reserve(S::kNumExperts);
         cpu_ucnt.reserve(S::kNumExperts);
-        cpu_ptok.reserve(total_pairs_cap);
-        cpu_pw.reserve(total_pairs_cap);
     }
     std::array<uint8_t, S::kNumLayers> layer_has_cpu_only{};
     if (has_sc6_outliers) {
@@ -1327,6 +1600,20 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         ((S::kHiddenSize & 127u) == 0u) && ((S::kMoeInter & 127u) == 0u) &&
         (ops::nvfp4_opt_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20)) &&
         (ops::nvfp4_opt_inter_scratch_bytes(kMaxWavePairs, S::kMoeInter, 2048u) <= (32ull << 20));
+    // The optimized kernels use packed intermediates in primary, not the 16K-pair
+    // half buffer. Amortize tile-table builds and tail waves on large-L2 devices.
+    constexpr uint32_t kPackedWavePairs = 3u * kMaxWavePairs;
+    const uint32_t fallback_wave_cap = large_tiles && use_fp4_opt &&
+        ops::nvfp4_opt_inter_scratch_bytes(kPackedWavePairs, S::kMoeInter,
+                                           S::kNumExperts + (kPackedWavePairs >> 7)) <= (32ull << 20)
+        ? kPackedWavePairs : kMaxWavePairs;
+    // After shared-down, primary and extra are both dead up to the BLAS workspace.
+    // Pack X at the high end so the 40 MiB + table intermediate can span both.
+    const uint64_t packed_capacity = L.off_blas_ws ? L.off_blas_ws - L.off_w_primary : 0;
+    const uint64_t packed_x = ops::nvfp4_opt_act_scratch_bytes(batch, S::kHiddenSize);
+    const uint64_t packed_inter = ops::nvfp4_opt_inter_scratch_bytes(
+        total_pairs_cap, S::kMoeInter, S::kNumExperts + (total_pairs_cap >> 7));
+    const bool full_wave_fits = large_tiles && use_fp4_opt && packed_x + packed_inter <= packed_capacity;
     if (use_fp4_tc) {
         EXTENSA_ASSERT(ops::nvfp4_act_scratch_bytes(batch, S::kHiddenSize) <= (32ull << 20));
         EXTENSA_ASSERT(ops::nvfp4_act_scratch_bytes(kMaxWavePairs, S::kMoeInter) <= (32ull << 20));
@@ -1409,8 +1696,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     // 2. Layer-major pass across all 40 layers (stream each missed expert ONCE per layer over PCIe!)
     for (uint32_t l = 0; l < S::kNumLayers; ++l) {
-        // One batch can cover an entire long conversation. Check at a layer
-        // boundary, before scheduling more work, and unwind borrowed slots.
         if (cancel.is_cancelled()) {
             if (out_cancelled) *out_cancelled = true;
             err = "cancelled";
@@ -1419,6 +1704,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         const auto& lw = w_->layers[l];
         const bool layer_pinned = cur_plan.layer_pinned;
         const bool layer_hybrid_cpu = cur_plan.layer_hybrid_cpu;
+        if (resident_map) EXTENSA_ASSERT(!layer_has_cpu_only[l]);
+        const bool all_vram_gpu_route = resident_map && !layer_hybrid_cpu;
+        const bool full_wave = all_vram_gpu_route && full_wave_fits;
+        const uint32_t wave_cap = full_wave ? total_pairs_cap : fallback_wave_cap;
         const uint32_t layer_pref_bufs = cur_plan.layer_pref_bufs;
         auto& pref_gids = cur_plan.pref_gids;
         auto& pref_n = cur_plan.pref_n;
@@ -1773,7 +2062,18 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 //     Phase 1: 0..16 MiB = d_qkv_super_bf16 (1024 x 8192 BF16; dead after conv!)
                 //     Phase 2: 0..5 MiB  = d_wy_scratch (V3 needs 4.75 MiB @ 1024)
                 //              5..13 MiB = d_gdn_raw_f16 (1024 x 4096 FP16)
-                constexpr uint32_t kGdnSuper = 1024u;
+                // The FP32 mix is dead after the drafter tap: FP8 and BF16 inputs
+                // live in shared_out and mixed_16. Reuse 32 MiB for QKV, then
+                // [0,16) for WY and [16,32) for raw output. Keep Z in moe_inter
+                // and use all of extra for conv, then reuse it for out quantization.
+                constexpr uint64_t kWideQkv = 2048ull * S::kGdnQkvDim * sizeof(uint16_t);
+                constexpr uint64_t kWideVal = 2048ull * S::kGdnValDim * sizeof(uint16_t);
+                const bool wide_gdn = large_tiles && attn_fp8_prequant &&
+                    L.off_mixed_16 - L.off_mixed >= kWideQkv &&
+                    L.off_blas_ws - L.off_w_extra >= kWideQkv &&
+                    L.off_g_meta - L.off_moe_inter >= kWideVal &&
+                    kernels::gdn_wy_prefill_scratch_bytes(2048u, S::kGdnValHeads) <= kWideQkv - kWideVal;
+                const uint32_t kGdnSuper = wide_gdn ? 2048u : 1024u;
                 uint8_t* d_mx_fp8 = ex;                                                            //  2.00 MiB
                 auto* d_mx_sc = reinterpret_cast<float*>(ex + (2ull << 20));                       //  4 KiB
                 auto* d_in_a = reinterpret_cast<float*>(ex + (2ull << 20) + 4096ull);              // 128 KiB
@@ -1787,9 +2087,23 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 auto* d_qkv_super_bf16 = reinterpret_cast<uint16_t*>(d_moe_u8);                    // 16.00 MiB
                 uint8_t* d_wy_scratch_super = d_moe_u8;                                            //  5.00 MiB (<= 4.75M)
                 auto* d_gdn_raw_f16 = reinterpret_cast<uint16_t*>(d_moe_u8 + (5ull << 20));        //  8.00 MiB @ 5.0M
-                EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(kGdnSuper, S::kGdnValHeads) <= (5ull << 20));
+                if (wide_gdn) {
+                    EXTENSA_ASSERT(T * S::kIdxProjOut >= kGdnSuper * S::kGdnValHeads &&
+                                   T * S::kQsaKvDim >= kGdnSuper * S::kGdnValHeads);
+                    d_in_a = d_t_tmp512;
+                    d_in_b = d_t_tmp512_b;
+                    d_z_super_bf16 = reinterpret_cast<uint16_t*>(d_moe_u8);
+                    d_qkv_super_bf16 = reinterpret_cast<uint16_t*>(d_m_mixed);
+                    d_qkv_conv_f16 = d_w_bf16_extra;
+                    d_wy_scratch_super = reinterpret_cast<uint8_t*>(d_m_mixed);
+                    d_gdn_raw_f16 = reinterpret_cast<uint16_t*>(d_wy_scratch_super + kWideQkv - kWideVal);
+                    d_out_in_fp8 = ex;
+                    d_out_in_sc = reinterpret_cast<float*>(ex + kWideVal / 2);
+                }
+                EXTENSA_ASSERT(kernels::gdn_wy_prefill_scratch_bytes(kGdnSuper, S::kGdnValHeads) <=
+                               (wide_gdn ? kWideQkv - kWideVal : (5ull << 20)));
                 EXTENSA_ASSERT(static_cast<uint64_t>(kGdnSuper) * S::kGdnQkvDim * sizeof(uint16_t) <=
-                               static_cast<uint64_t>(kMaxWavePairs) * S::kMoeInter * sizeof(uint16_t));
+                               (wide_gdn ? L.off_mixed_16 - L.off_mixed : L.off_g_meta - L.off_moe_inter));
 
                 for (uint32_t off = 0u; off < batch; off += kGdnSuper) {
                     const uint32_t sc = std::min<uint32_t>(kGdnSuper, batch - off);
@@ -1805,11 +2119,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                 d_mx_fp8, d_mx_sc, d_mx_bf16, sc, S::kHiddenSize, stream_, err))
                             return fail();
                     }
-                    if (!blas_.gemm_fp8_raw_to_bf16(w_qkv, lw.gdn_qkv.row_scales, cur_mx_fp8, cur_mx_sc, d_qkv_super_bf16,
-                                                    sc, S::kGdnQkvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                    if (!dense_fp8(w_qkv, lw.gdn_qkv.row_scales, cur_mx_fp8, cur_mx_sc, d_qkv_super_bf16,
+                                   sc, S::kGdnQkvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                         return fail();
-                    if (!blas_.gemm_fp8_raw_to_bf16(w_z, lw.gdn_z.row_scales, cur_mx_fp8, cur_mx_sc, d_z_super_bf16,
-                                                    sc, S::kGdnValDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                    if (!dense_fp8(w_z, lw.gdn_z.row_scales, cur_mx_fp8, cur_mx_sc, d_z_super_bf16,
+                                   sc, S::kGdnValDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                         return fail();
                     if (!blas_.gemm_bf16_raw(lw.gdn_in_a, cur_mx_bf16, d_in_a, sc, S::kGdnValHeads, S::kHiddenSize, stream_, err))
                         return fail();
@@ -1859,9 +2173,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                      S::kGdnValHeads, S::kGdnHeadDim, eps, stream_, err, sc))
                             return fail();
                     }
-                    if (!blas_.gemm_fp8_raw(w_out, lw.gdn_out.row_scales, d_out_in_fp8, d_out_in_sc,
-                                            d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                            sc, S::kHiddenSize, S::kGdnValDim, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                    if (!dense_fp8(w_out, lw.gdn_out.row_scales, d_out_in_fp8, d_out_in_sc,
+                                   d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                   sc, S::kHiddenSize, S::kGdnValDim, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                         return fail();
                 }
             } else {
@@ -1973,7 +2287,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
                                                        static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
@@ -1997,7 +2311,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                        false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err,
@@ -2026,9 +2340,18 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 if (!blas_.dequant_q6_to_fp8(lw.idx_qk, w_idx, stream_, err)) return fail();
                 qsa_sub_add(ts_deq, qsa_sub_deq_ms);
 
-                constexpr uint32_t kQsaSuper = 512u;
                 auto* ex = reinterpret_cast<uint8_t*>(d_w_bf16_extra);
                 const auto kv = kv_view(qsa_idx);
+                // Q includes the output gate (8192 columns). Move it into the dead
+                // FP32 mix and leave the compact indexer's entire 11 MiB slice intact.
+                const uint64_t wide_q_bytes = 1024ull * S::kQsaQProjOut *
+                    (kv.q4_kv ? sizeof(uint16_t) : sizeof(float));
+                const bool wide_qsa = large_tiles && attn_fp8_prequant &&
+                    L.off_mixed_16 - L.off_mixed >= wide_q_bytes &&
+                    L.off_blas_ws - L.off_w_extra >= (32ull << 20) &&
+                    L.off_g_meta - L.off_moe_inter >= (4ull << 20) + 1024 * sizeof(float) &&
+                    T * 4u >= 1024u;
+                const uint32_t kQsaSuper = wide_qsa ? 1024u : 512u;
                 if (kv.q4_kv) {
                     // Phase 8A: L2-compact BF16 Q/gate + pre-quantized FP8 Q + BF16 attn out + 512-tok batched 16x64 indexer!
                     // Total active layout: 21.00 MiB <= 32 MiB, leaving 11.00 MiB for 512-tok indexer scores (0 extra n_borrow!).
@@ -2045,6 +2368,17 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     auto* d_o_in_sc = reinterpret_cast<float*>(ex + (20ull << 20) + (768ull << 10));         // 2 KiB
                     auto* d_idx_scores_extra = reinterpret_cast<float*>(ex + (21ull << 20));                 // 11.00 MiB
                     constexpr uint64_t kIdxScoresExtraBytes = 11ull << 20;
+                    if (wide_qsa) {
+                        d_q_super_bf16 = reinterpret_cast<uint16_t*>(d_m_mixed);
+                        d_k_super = reinterpret_cast<float*>(ex);                       // 0..2 MiB
+                        d_v_super = reinterpret_cast<float*>(ex + (2ull << 20));       // 2..4
+                        d_idx_super = reinterpret_cast<float*>(ex + (4ull << 20));     // 4..6.5
+                        d_q_fp8_super = ex + (7ull << 20);                             // 7..11
+                        d_q_sc_super = reinterpret_cast<float*>(ex + (11ull << 20));   // 11..11.0625
+                        d_o_bf16_super = reinterpret_cast<uint16_t*>(ex + (12ull << 20)); // 12..20
+                        d_o_in_fp8 = reinterpret_cast<uint8_t*>(d_m_moe_inter);
+                        d_o_in_sc = reinterpret_cast<float*>(d_o_in_fp8 + (4ull << 20));
+                    }
 
                     for (uint32_t off = 0u; off < batch; off += kQsaSuper) {
                         const uint32_t sc = std::min<uint32_t>(kQsaSuper, batch - off);
@@ -2061,9 +2395,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                    d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, stream_, err))
                                 return fail();
                         }
-                        if (!blas_.gemm_fp8_raw_to_bf16(w_q, lw.qsa_q.row_scales, cur_mx_fp8, cur_mx_sc, d_q_super_bf16,
-                                                        sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha,
-                                                        stream_, err))
+                        if (!dense_fp8(w_q, lw.qsa_q.row_scales, cur_mx_fp8, cur_mx_sc, d_q_super_bf16,
+                                       sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha,
+                                       stream_, err))
                             return fail();
                         if (!blas_.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, cur_mx_fp8, cur_mx_sc, d_k_super,
                                                 sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
@@ -2112,11 +2446,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                            static_cast<uint64_t>(T) * static_cast<uint32_t>(budget));
                             const uint32_t extra_rows =
                                 static_cast<uint32_t>(kIdxScoresExtraBytes / (static_cast<uint64_t>(sparse_scores_stride) * sizeof(float)));
-                            const bool use_extra = (extra_rows >= sc) ||
-                                                   (extra_rows >= idx_score_rows && (extra_rows & ~15u) >= idx_score_rows);
+                            const uint32_t aligned_rows = extra_rows & (extra_rows >= 32u ? ~31u : ~15u);
+                            const bool use_extra = extra_rows >= sc || aligned_rows >= idx_score_rows;
                             float* idx_scores_buf = use_extra ? d_idx_scores_extra : d_t_idx_scores;
                             const uint32_t idx_chunk_cap = std::max<uint32_t>(
-                                1u, (extra_rows >= sc) ? sc : (use_extra ? (extra_rows & ~15u) : idx_score_rows));
+                                1u, (extra_rows >= sc) ? sc : (use_extra ? aligned_rows : idx_score_rows));
                             for (uint32_t isub = 0u; isub < sc; isub += idx_chunk_cap) {
                                 const uint32_t ic = std::min<uint32_t>(idx_chunk_cap, sc - isub);
                                 const int32_t ibase = cur_base + static_cast<int32_t>(isub);
@@ -2156,10 +2490,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!blas_.quantize_bf16_to_fp8_rowwise(d_o_bf16_super, d_o_in_fp8, d_o_in_sc,
                                                                 sc, S::kQsaQHeads * S::kQsaHeadDim, stream_, err))
                             return fail();
-                        if (!blas_.gemm_fp8_raw(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
-                                                d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                                sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
-                                                stream_, err))
+                        if (!dense_fp8(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
+                                       d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                       sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
+                                       stream_, err))
                             return fail();
                         qsa_sub_add(ts_out, qsa_sub_out_ms);
                     }
@@ -2173,6 +2507,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     uint8_t* d_o_in_fp8 = ex + (22ull << 20);                                         //  2 MiB (512 x 4096)
                     auto* d_o_in_sc = reinterpret_cast<float*>(ex + (24ull << 20));                   //  2 KiB -> 24.01 MiB <= 32 MiB
 
+                    if (wide_qsa) {
+                        d_q_super = d_m_mixed;
+                        d_k_super = reinterpret_cast<float*>(ex);
+                        d_v_super = reinterpret_cast<float*>(ex + (2ull << 20));
+                        d_idx_super = reinterpret_cast<float*>(ex + (4ull << 20));
+                        d_o_in_fp8 = ex + (7ull << 20);
+                        d_o_in_sc = reinterpret_cast<float*>(ex + (11ull << 20));
+                    }
                     const uint32_t pf_split_floats = T * S::kHcStreamDim;
                     for (uint32_t off = 0u; off < batch; off += kQsaSuper) {
                         const uint32_t sc = std::min<uint32_t>(kQsaSuper, batch - off);
@@ -2187,8 +2529,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                                                    d_mx_fp8, d_mx_sc, sc, S::kHiddenSize, stream_, err))
                                 return fail();
                         }
-                        if (!blas_.gemm_fp8_raw(w_q, lw.qsa_q.row_scales, cur_mx_fp8, cur_mx_sc, d_q_super,
-                                                sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
+                        if (!dense_fp8(w_q, lw.qsa_q.row_scales, cur_mx_fp8, cur_mx_sc, d_q_super,
+                                       sc, lw.qsa_q.rows, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
                             return fail();
                         if (!blas_.gemm_fp8_raw(w_k, lw.qsa_k.row_scales, cur_mx_fp8, cur_mx_sc, d_k_super,
                                                 sc, S::kQsaKvDim, S::kHiddenSize, ops::BlasContext::kQ6Fp8Alpha, stream_, err))
@@ -2201,8 +2543,16 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                             return fail();
                         qsa_sub_add(ts_proj, qsa_sub_proj_ms);
 
-                        for (uint32_t sub = 0u; sub < sc; sub += T) {
-                            const uint32_t tc = std::min<uint32_t>(T, sc - sub);
+                        // Q and O each need 4096 floats/token. Both 8192-wide buffers fit
+                        // 512 rows; keep split-KV and non-FP8 indexers on their cells path.
+                        const bool compact = large_tiles && sc >= 16u && kv.idx_fp8 &&
+                            kernels::qsa_prefill_i8_tc_window_supported(S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim, kv);
+                        const uint32_t window = compact ? 2u * T : T;
+                        const uint32_t stride = static_cast<uint32_t>(budget) >> (compact ? 2u : 0u);
+                        float* attn_out = compact ? d_t_tmp8192 : d_t_tmp4096;
+                        EXTENSA_ASSERT(!compact || (window <= 2u * T && (budget & 3) == 0));
+                        for (uint32_t sub = 0u; sub < sc; sub += window) {
+                            const uint32_t tc = std::min<uint32_t>(window, sc - sub);
                             const int32_t cur_base = base_pos + static_cast<int32_t>(off + sub);
                             float* q_sub = d_q_super + static_cast<size_t>(sub) * lw.qsa_q.rows;
                             float* k_sub = d_k_super + static_cast<size_t>(sub) * S::kQsaKvDim;
@@ -2228,8 +2578,8 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                 if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
                                                                static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                                     return fail();
-                                if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
-                                                                             q_sub, d_t_tmp4096,
+                                if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                                                                             q_sub, attn_out,
                                                                              cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                              S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
                                                                              d_t_xn, 0u, pf_split_floats))
@@ -2241,8 +2591,9 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                     const uint32_t ic = std::min<uint32_t>(isub_cap, tc - isub);
                                     const int32_t ibase = cur_base + static_cast<int32_t>(isub);
                                     const float* idx_isub = idx_sub + static_cast<size_t>(isub) * S::kIdxProjOut;
-                                    int32_t* cells_isub = d_t_idx_cells + static_cast<size_t>(isub) * static_cast<uint32_t>(budget);
-                                    if (qsa_subprofile && kv.idx_fp8 && ic > 8u) {
+                                    int32_t* cells_isub = d_t_idx_cells + static_cast<size_t>(isub) * stride;
+                                    // select_window's <=8-row fallback always emits expanded cells.
+                                    if (compact || (qsa_subprofile && kv.idx_fp8 && ic > 8u)) {
                                         const auto ts_is = pf_t0();
                                         if (!kernels::qsa_indexer_score_fp8_prefill(
                                                 idx_isub, S::kIdxProjOut, lw.idx_q_ln, d_t_idx_scores, sparse_scores_stride,
@@ -2253,7 +2604,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                         const auto ts_it = pf_t0();
                                         if (!kernels::qsa_indexer_topk_prefill(
                                                 d_t_idx_scores, sparse_scores_stride, cells_isub,
-                                                ibase, ic, budget, /*compact_blocks=*/false, stream_, err, d_t_xn))
+                                                ibase, ic, budget, compact, stream_, err, d_t_xn))
                                             return fail();
                                         qsa_sub_add(ts_it, qsa_sub_idx_topk_ms);
                                     } else {
@@ -2270,30 +2621,34 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                     }
                                 }
                                 const auto ts_att = pf_t0();
-                                if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
-                                                               false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
+                                if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * stride,
+                                                               compact, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                                     return fail();
-                                if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
-                                                                             q_sub, d_t_tmp4096,
-                                                                             cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
-                                                                             S::kQsaHeadDim, stream_, err,
-                                                                             d_t_idx_cells, budget, kv,
-                                                                             d_t_xn, 0u, pf_split_floats))
+                                if (compact) {
+                                    if (!kernels::qsa_internal::qsa_prefill_i8_tc_compact_window(
+                                            d_t_hc_gate, nullptr, nullptr, nullptr, nullptr, q_sub, attn_out,
+                                            cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
+                                            stream_, err, d_t_idx_cells, budget, kv))
+                                        return fail();
+                                } else if (!qsa_prefill_attn_i8_window(
+                                               d_t_hc_gate, nullptr, nullptr, nullptr, nullptr, q_sub, attn_out,
+                                               cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads, S::kQsaHeadDim,
+                                               stream_, err, d_t_idx_cells, budget, kv, d_t_xn, 0u, pf_split_floats))
                                     return fail();
                                 qsa_sub_add(ts_att, qsa_sub_attn_sparse_ms);
                             }
                             const auto ts_qout = pf_t0();
-                            if (!blas_.quantize_f32_to_fp8_rowwise(d_t_tmp4096,
+                            if (!blas_.quantize_f32_to_fp8_rowwise(attn_out,
                                                                    d_o_in_fp8 + static_cast<size_t>(sub) * (S::kQsaQHeads * S::kQsaHeadDim),
                                                                    d_o_in_sc + sub, tc, S::kQsaQHeads * S::kQsaHeadDim, stream_, err))
                                 return fail();
                             qsa_sub_add(ts_qout, qsa_sub_out_ms);
                         }
                         const auto ts_out = pf_t0();
-                        if (!blas_.gemm_fp8_raw(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
-                                                d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                                sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
-                                                stream_, err))
+                        if (!dense_fp8(w_o, lw.qsa_o.row_scales, d_o_in_fp8, d_o_in_sc,
+                                       d_m_block_out + static_cast<size_t>(off) * S::kHiddenSize,
+                                       sc, S::kHiddenSize, S::kQsaQHeads * S::kQsaHeadDim, ops::BlasContext::kQ6Fp8Alpha,
+                                       stream_, err))
                             return fail();
                         qsa_sub_add(ts_out, qsa_sub_out_ms);
                     }
@@ -2337,7 +2692,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, nullptr, 0u, false,
                                                        static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err, nullptr, 0, kv,
@@ -2361,7 +2716,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                         if (!maybe_stage_nvme_kv_pages(this, qsa_idx, d_t_idx_cells, tc * static_cast<uint32_t>(budget),
                                                        false, static_cast<uint32_t>(cur_base + static_cast<int32_t>(tc) - 1), err))
                             return fail();
-                        if (!kernels::qsa_gqa_decode_i8_gated_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
+                        if (!qsa_prefill_attn_i8_window(d_t_hc_gate, nullptr, nullptr, nullptr, nullptr,
                                                                      d_t_tmp8192, d_t_tmp4096,
                                                                      cur_base, tc, S::kQsaQHeads, S::kQsaKvHeads,
                                                                      S::kQsaHeadDim, stream_, err,
@@ -2383,12 +2738,12 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         // Attn HC Write + MLP HC Read (emits d_m_mixed_bf16 + Phase 14C pre-quantized FP8 for Shared Expert!)
         const auto thc1 = pf_t0();
         const bool mlp_fp8_prequant = use_fp8_tc;
-        // Safe in-place alias: each MLP HC tile off reads d_m_block_out[off*8192..(off+tc)*8192) before writing
-        // d_m_mlp_fp8[off*2048..(off+tc)*2048), strictly behind future tile reads; scales live at idle primary+12MiB.
+        // Safe in-place alias: each MLP HC tile off reads d_m_block_out[off*2048..(off+tc)*2048) floats (8,192 B
+        // per token) before writing d_m_mlp_fp8[off*2048..(off+tc)*2048) bytes, strictly behind future tile reads.
+        // Keep scales outside primary: the large HC gate occupies all 32 MiB.
         uint8_t* d_m_mlp_fp8 = mlp_fp8_prequant ? reinterpret_cast<uint8_t*>(d_m_block_out) : nullptr;
-        auto* d_m_mlp_sc = mlp_fp8_prequant
-            ? reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_w_bf16_primary) + (12ull << 20))
-            : nullptr;
+        EXTENSA_ASSERT(batch <= T * S::kGdnValDim);
+        auto* d_m_mlp_sc = mlp_fp8_prequant ? d_t_tmp4096 : nullptr;
         if (!run_hc_tiled(lw.mlp_hc, /*has_inject=*/true, /*post_res_from_block_out=*/true,
                           (!pf_f32) ? d_m_mixed_bf16 : nullptr, d_m_mlp_fp8, d_m_mlp_sc, /*write_mixed_f32=*/true))
             return fail();
@@ -2451,11 +2806,13 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     return fail();
             }
         }
-        if (!cuda_copy_d2h_async(h_ids, d_m_router_ids, static_cast<size_t>(total_pairs_cap) * sizeof(int32_t), stream_, err))
-            return fail();
-        if (!cuda_copy_d2h_async(h_w, d_m_router_w, static_cast<size_t>(total_pairs_cap) * sizeof(float), stream_, err))
-            return fail();
-        if (!cuda_event_record(ev_router_, stream_, err)) return fail();
+        if (!all_vram_gpu_route) {
+            if (!cuda_copy_d2h_async(h_ids, d_m_router_ids, static_cast<size_t>(total_pairs_cap) * sizeof(int32_t), stream_, err))
+                return fail();
+            if (!cuda_copy_d2h_async(h_w, d_m_router_w, static_cast<size_t>(total_pairs_cap) * sizeof(float), stream_, err))
+                return fail();
+            if (!cuda_event_record(ev_router_, stream_, err)) return fail();
+        }
 
         // 2. Shared Expert (Phase 7A: FP8-TC + 4096-token tile / sm_61 FP32 raw Sgemm, overlapping router D2H & host grouping!)
         if (pf_f32) {
@@ -2514,24 +2871,18 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                     if (!blas_.quantize_bf16_to_fp8_rowwise(mx_bf16, d_mx_fp8, d_mx_sc, tc, S::kHiddenSize, stream_, err))
                         return fail();
                 }
-                if (!blas_.gemm_fp8_raw(w_sg, w_sg_sc, cur_mx_fp8, cur_mx_sc, d_sg_out,
-                                        tc, S::kSharedInter, S::kHiddenSize, 1.0f, stream_, err))
+                if (!dense_fp8(w_sg, w_sg_sc, cur_mx_fp8, cur_mx_sc, d_sg_out,
+                               tc, S::kSharedInter, S::kHiddenSize, 1.0f, stream_, err))
                     return fail();
-                if (!blas_.gemm_fp8_raw(w_su, w_su_sc, cur_mx_fp8, cur_mx_sc, d_su_out,
-                                        tc, S::kSharedInter, S::kHiddenSize, 1.0f, stream_, err))
+                if (!dense_fp8(w_su, w_su_sc, cur_mx_fp8, cur_mx_sc, d_su_out,
+                               tc, S::kSharedInter, S::kHiddenSize, 1.0f, stream_, err))
                     return fail();
                 if (!kernels::swiglu_quantize_f32_to_fp8_rowwise(d_sg_out, d_su_out, d_si_fp8, d_si_sc,
                                                                  tc, S::kSharedInter, stream_, err))
                     return fail();
-                if (ops::prefill_moe_opt_enabled() && tc >= 256u) {
-                    if (!ops::gemm_fp8_qmma_sf_dense(w_sd, w_sd_sc, d_si_fp8, d_si_sc,
-                                                     d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                                     /*out_bf16=*/false,
-                                                     tc, S::kHiddenSize, S::kSharedInter, 1.0f, stream_, err))
-                        return fail();
-                } else if (!blas_.gemm_fp8_raw(w_sd, w_sd_sc, d_si_fp8, d_si_sc,
-                                               d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
-                                               tc, S::kHiddenSize, S::kSharedInter, 1.0f, stream_, err)) {
+                if (!dense_fp8(w_sd, w_sd_sc, d_si_fp8, d_si_sc,
+                               d_m_shared_out + static_cast<size_t>(off) * S::kHiddenSize,
+                               tc, S::kHiddenSize, S::kSharedInter, 1.0f, stream_, err)) {
                     return fail();
                 }
             }
@@ -2556,324 +2907,336 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
         }
 
-        if (!cuda_event_sync(ev_router_, err)) return fail();
-        // Join background unpinned bounce feeder thread before touching copy_stream_, h_promo_bounce_, or cpu_pool_!
-        if (bounce_pref_thread.joinable()) {
-            bounce_pref_thread.join();
-            if (!bounce_pref_ok) {
-                err = bounce_pref_err.empty() ? "async unpinned expert bounce prefetch failed" : bounce_pref_err;
-                return fail();
+        uint32_t n_cpu_exps = 0u, cpu_total_pairs = 0u, u_cur = 0u, p_cur = 0u;
+        bool buf_has_pref_wave[kMaxStageBufs]{};
+        res_waves.clear();
+        miss_waves.clear();
+        if (all_vram_gpu_route) {
+            static_assert(S::kNumExperts == 256 && S::kNumExperts * sizeof(const uint8_t*) <= 2048);
+            EXTENSA_ASSERT(hit_bytes <= kStageHalf * el.slot_bytes);
+            EXTENSA_ASSERT(((wave_cap + 255ull) & ~255ull) * sizeof(uint32_t) <= L.off_g_meta - L.off_moe_inter);
+            if (device_expert_map_dirty_) {
+                if (!cuda_copy_h2d_async(d_expert_to_slot_, expert_to_slot_.data(),
+                                         S::kTotalExperts * sizeof(int32_t), stream_, err)) return fail();
+                device_expert_map_dirty_ = false;
             }
-        }
-        const auto t_mg0 = moe_subprofile ? pf_t0() : std::chrono::steady_clock::time_point{};
-
-        // 3. Group all routed pairs by expert e (ascending for DMA, heaviest-first for GPU CTA launch balance!)
-        for (uint32_t e = 0; e < S::kNumExperts; ++e) {
-            exp_toks[e].clear();
-            exp_ws[e].clear();
-        }
-        for (uint32_t t = 0; t < batch; ++t) {
-            for (uint32_t k = 0; k < S::kTopK; ++k) {
-                const uint32_t e = static_cast<uint32_t>(h_ids[static_cast<size_t>(t) * S::kTopK + k]);
-                const float w = h_w[static_cast<size_t>(t) * S::kTopK + k];
-                exp_toks[e].push_back(t);
-                exp_ws[e].push_back(w);
-            }
-        }
-
-        // Split active missed experts into low-multiplicity CPU misses vs high-multiplicity GPU misses!
-        // Stage 57 Closed-Loop Pacing: harvest previous layer's GPU wave time (zero extra stream sync!)
-        if (s57_probe_pending && ev_arm_start_ != nullptr && ev_arm_end_ != nullptr &&
-            cuda_event_query_ready(ev_arm_end_)) {
-            const double prev_gpu_ms = static_cast<double>(cuda_event_elapsed_ms(ev_arm_start_, ev_arm_end_));
-            s57_pacer.observe(s57_pending_cpu_ms, prev_gpu_ms);
-            s57_probe_pending = false;
-        }
-        uint8_t is_cpu_miss[S::kNumExperts]{};
-        uint32_t n_cpu_exps = 0u;
-        uint32_t cpu_total_pairs = 0u;
-        cpu_slots.clear();
-        cpu_uoff.clear();
-        cpu_ucnt.clear();
-        cpu_ptok.clear();
-        cpu_pw.clear();
-        if (layer_has_cpu_only[l] != 0u && host_base != nullptr) {
-            for (uint32_t e = 0u; e < S::kNumExperts; ++e) {
-                const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
-                if (cnt == 0u) continue;
-                const uint32_t gid = l * S::kNumExperts + e;
-                if (!w_->is_expert_cpu_only(gid)) continue;
-                is_cpu_miss[e] = 1u;
-                prompt_hits[gid] += static_cast<float>(cnt);
-                expert_session_hits_[gid] += static_cast<double>(cnt);
-                stats_.expert_cache_misses += cnt;
-                cpu_slots.push_back(host_base + static_cast<uint64_t>(gid) * el.slot_bytes);
-                cpu_uoff.push_back(cpu_total_pairs);
-                cpu_ucnt.push_back(cnt);
-                cpu_ptok.insert(cpu_ptok.end(), exp_toks[e].begin(), exp_toks[e].end());
-                cpu_pw.insert(cpu_pw.end(), exp_ws[e].begin(), exp_ws[e].end());
-                cpu_total_pairs += cnt;
-                ++n_cpu_exps;
-                ++total_cpu_miss_exps;
-            }
-        }
-        if (layer_hybrid_cpu) {
-            struct MissCand {
-                uint32_t cnt;
-                uint32_t e;
-            };
-            std::array<MissCand, S::kNumExperts> miss_cands{};
-            uint32_t n_miss_cands = 0u;
-            uint32_t resident_pairs = 0u;
-            for (uint32_t e = 0; e < S::kNumExperts; ++e) {
-                if (is_cpu_miss[e]) continue;
-                const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
-                if (cnt == 0u) continue;
-                const uint32_t gid = l * S::kNumExperts + e;
-                const int32_t slot = expert_to_slot_[gid];
-                if (slot >= 0 && static_cast<uint32_t>(slot) < active_slots) {
-                    resident_pairs += cnt;
-                } else if (pref_buf_of_e[e] >= 0 && env_cpu_share < 0.999f) {
-                    // Already prefetched into VRAM d_stage during dense compute — never discard free prefetched weights!
-                    resident_pairs += cnt;
-                } else {
-                    miss_cands[n_miss_cands++] = {cnt, e};
+            have_gpu_hits = gpu_routed[l] = true;
+            stats_.expert_cache_hits += total_pairs_cap;
+        } else {
+            if (!cuda_event_sync(ev_router_, err)) return fail();
+            // Join background unpinned bounce feeder thread before touching copy_stream_, h_promo_bounce_, or cpu_pool_!
+            if (bounce_pref_thread.joinable()) {
+                bounce_pref_thread.join();
+                if (!bounce_pref_ok) {
+                    err = bounce_pref_err.empty() ? "async unpinned expert bounce prefetch failed" : bounce_pref_err;
+                    return fail();
                 }
             }
-            if (n_miss_cands > 0u) {
-                std::sort(miss_cands.begin(), miss_cands.begin() + n_miss_cands,
-                          [](const MissCand& a, const MissCand& b) {
-                              return (a.cnt != b.cnt) ? (a.cnt < b.cnt) : (a.e < b.e);
-                          });
-                std::array<uint32_t, S::kNumExperts> sorted_cnts{};
-                for (uint32_t i = 0u; i < n_miss_cands; ++i) sorted_cnts[i] = miss_cands[i].cnt;
-                const PrefillMoeSplit split = plan_prefill_moe_split(
-                    sorted_cnts.data(), n_miss_cands, batch, resident_pairs, env_cpu_share,
-                    /*fp4_tc_active=*/use_fp4_tc, /*experts_pinned=*/layer_pinned,
-                    /*s57_cpu_pace=*/s57_pacer.pace_scale);
-                const uint32_t n_split_cpu = split.cpu_experts;
-                for (uint32_t i = 0u; i < n_split_cpu; ++i) {
-                    const uint32_t e = miss_cands[i].e;
-                    const uint32_t cnt = miss_cands[i].cnt;
+            const auto t_mg0 = moe_subprofile ? pf_t0() : std::chrono::steady_clock::time_point{};
+
+            // Count first. Wave packing below computes the exclusive offsets in scheduling
+            // order, so the stable scatter can write directly into the pinned metadata.
+            std::array<uint32_t, S::kNumExperts> counts{};
+            std::array<uint32_t, S::kNumExperts> cursor{};
+            for (uint32_t i = 0; i < total_pairs_cap; ++i) {
+                EXTENSA_ASSERT(h_ids[i] >= 0 && static_cast<uint32_t>(h_ids[i]) < S::kNumExperts);
+                ++counts[h_ids[i]];
+            }
+
+            // Split active missed experts into low-multiplicity CPU misses vs high-multiplicity GPU misses!
+            // Stage 57 Closed-Loop Pacing: harvest previous layer's GPU wave time (zero extra stream sync!)
+            if (s57_probe_pending && ev_arm_start_ != nullptr && ev_arm_end_ != nullptr &&
+                cuda_event_query_ready(ev_arm_end_)) {
+                const double prev_gpu_ms = static_cast<double>(cuda_event_elapsed_ms(ev_arm_start_, ev_arm_end_));
+                s57_pacer.observe(s57_pending_cpu_ms, prev_gpu_ms);
+                s57_probe_pending = false;
+            }
+            uint8_t is_cpu_miss[S::kNumExperts]{};
+            cpu_slots.clear();
+            cpu_uoff.clear();
+            cpu_ucnt.clear();
+            if (layer_has_cpu_only[l] != 0u && host_base != nullptr) {
+                for (uint32_t e = 0u; e < S::kNumExperts; ++e) {
+                    const uint32_t cnt = counts[e];
+                    if (cnt == 0u) continue;
                     const uint32_t gid = l * S::kNumExperts + e;
+                    if (!w_->is_expert_cpu_only(gid)) continue;
                     is_cpu_miss[e] = 1u;
                     prompt_hits[gid] += static_cast<float>(cnt);
                     expert_session_hits_[gid] += static_cast<double>(cnt);
                     stats_.expert_cache_misses += cnt;
                     cpu_slots.push_back(host_base + static_cast<uint64_t>(gid) * el.slot_bytes);
-                    if (file_backed_experts) {
-                        // --expert-store mmap: queue async readahead for CPU-routed prefill misses before GPU waves run.
-                        w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * el.slot_bytes,
-                                                           el.slot_bytes);
-                    }
                     cpu_uoff.push_back(cpu_total_pairs);
                     cpu_ucnt.push_back(cnt);
-                    cpu_ptok.insert(cpu_ptok.end(), exp_toks[e].begin(), exp_toks[e].end());
-                    cpu_pw.insert(cpu_pw.end(), exp_ws[e].begin(), exp_ws[e].end());
+                    cursor[e] = cpu_total_pairs;
                     cpu_total_pairs += cnt;
+                    ++n_cpu_exps;
+                    ++total_cpu_miss_exps;
                 }
-                n_cpu_exps += n_split_cpu;
-                total_cpu_miss_exps += n_split_cpu;
-                total_gpu_miss_exps += split.gpu_experts;
             }
-        }
-
-        res_waves.clear();
-        miss_waves.clear();
-        uint32_t u_cur = 0;
-        uint32_t p_cur = 0;
-
-        // Pack resident hit waves first (heaviest-first ordering crushes Zipf tail-wave stalls!)
-        {
-            std::array<uint32_t, S::kNumExperts> res_order{};
-            uint32_t n_res = 0u;
-            for (uint32_t e = 0; e < S::kNumExperts; ++e) {
-                if (exp_toks[e].empty()) continue;
-                const uint32_t gid = l * S::kNumExperts + e;
-                const int32_t slot = expert_to_slot_[gid];
-                if (slot < 0 || static_cast<uint32_t>(slot) >= active_slots) continue;
-                res_order[n_res++] = e;
-            }
-            if (n_res > 1u) {
-                std::sort(res_order.begin(), res_order.begin() + n_res, [&](uint32_t a, uint32_t b) {
-                    const size_t ca = exp_toks[a].size();
-                    const size_t cb = exp_toks[b].size();
-                    return (ca != cb) ? (ca > cb) : (a < b);
-                });
-            }
-            MoeWave cur{};
-            cur.u0 = u_cur;
-            cur.p0 = p_cur;
-            for (uint32_t ri = 0u; ri < n_res; ++ri) {
-                const uint32_t e = res_order[ri];
-                const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
-                const uint32_t gid = l * S::kNumExperts + e;
-                const int32_t slot = expert_to_slot_[gid];
-                prompt_hits[gid] += static_cast<float>(cnt);
-                expert_session_hits_[gid] += static_cast<double>(cnt);
-                stats_.expert_cache_hits += cnt;
-
-                if (cur.nu > 0 && cur.np + cnt > kMaxWavePairs) {
-                    res_waves.push_back(cur);
-                    cur = MoeWave{};
-                    cur.u0 = u_cur;
-                    cur.p0 = p_cur;
+            if (layer_hybrid_cpu) {
+                struct MissCand {
+                    uint32_t cnt;
+                    uint32_t e;
+                };
+                std::array<MissCand, S::kNumExperts> miss_cands{};
+                uint32_t n_miss_cands = 0u;
+                uint32_t resident_pairs = 0u;
+                for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                    if (is_cpu_miss[e]) continue;
+                    const uint32_t cnt = counts[e];
+                    if (cnt == 0u) continue;
+                    const uint32_t gid = l * S::kNumExperts + e;
+                    const int32_t slot = expert_to_slot_[gid];
+                    if (slot >= 0 && static_cast<uint32_t>(slot) < active_slots) {
+                        resident_pairs += cnt;
+                    } else if (pref_buf_of_e[e] >= 0 && env_cpu_share < 0.999f) {
+                        // Already prefetched into VRAM d_stage during dense compute — never discard free prefetched weights!
+                        resident_pairs += cnt;
+                    } else {
+                        miss_cands[n_miss_cands++] = {cnt, e};
+                    }
                 }
-                h_all_slots[u_cur] = cache_base + static_cast<uint64_t>(slot) * el.slot_bytes;
-                h_all_uoff[u_cur] = cur.np;  // 0-based within this wave's pair slice!
-                h_all_ucnt[u_cur] = cnt;
-                std::memcpy(h_all_ptok + p_cur, exp_toks[e].data(), cnt * sizeof(uint32_t));
-                std::memcpy(h_all_pw + p_cur, exp_ws[e].data(), cnt * sizeof(float));
-                ++u_cur;
-                p_cur += cnt;
-                ++cur.nu;
-                cur.np += cnt;
-                cur.min_cnt = std::min(cur.min_cnt, cnt);
-            }
-            if (cur.nu > 0) res_waves.push_back(cur);
-        }
-
-        // Pack prefetched GPU miss waves (already streamed into d_stage[0..layer_pref_bufs-1] during dense compute!)
-        bool buf_has_pref_wave[kMaxStageBufs]{};
-        for (uint32_t b_idx = 0u; b_idx < layer_pref_bufs; ++b_idx) {
-            if (pref_n[b_idx] == 0u) continue;
-            std::array<uint32_t, kStageHalf> pref_ord{};
-            uint32_t n_active_pref = 0u;
-            for (uint32_t pi = 0u; pi < pref_n[b_idx]; ++pi) {
-                const uint32_t e = pref_gids[b_idx][pi] - l * S::kNumExperts;
-                if (is_cpu_miss[e] || exp_toks[e].empty()) continue;
-                pref_ord[n_active_pref++] = pi;
-            }
-            if (n_active_pref == 0u) continue;
-            if (n_active_pref > 1u) {
-                std::sort(pref_ord.begin(), pref_ord.begin() + n_active_pref, [&](uint32_t a, uint32_t b) {
-                    const uint32_t ea = pref_gids[b_idx][a] - l * S::kNumExperts;
-                    const uint32_t eb = pref_gids[b_idx][b] - l * S::kNumExperts;
-                    const size_t ca = exp_toks[ea].size();
-                    const size_t cb = exp_toks[eb].size();
-                    return (ca != cb) ? (ca > cb) : (a < b);
-                });
-            }
-            const size_t first_wave_idx = miss_waves.size();
-            MoeWave cur{};
-            cur.u0 = u_cur;
-            cur.p0 = p_cur;
-            cur.stage_buf = b_idx;
-            cur.prefetched = true;
-            cur.h2d_enqueued = true;
-            for (uint32_t oi = 0u; oi < n_active_pref; ++oi) {
-                const uint32_t pi = pref_ord[oi];
-                const uint32_t gid = pref_gids[b_idx][pi];
-                const uint32_t e = gid - l * S::kNumExperts;
-                const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
-                prompt_hits[gid] += static_cast<float>(cnt);
-                expert_session_hits_[gid] += static_cast<double>(cnt);
-                stats_.expert_cache_misses += cnt;
-
-                if (cur.nu > 0u && cur.np + cnt > kMaxWavePairs) {
-                    cur.last_for_buf = false;
-                    miss_waves.push_back(cur);
-                    cur = MoeWave{};
-                    cur.u0 = u_cur;
-                    cur.p0 = p_cur;
-                    cur.stage_buf = b_idx;
-                    cur.prefetched = true;
-                    cur.first_for_buf = false;
-                    cur.h2d_enqueued = true;
+                if (n_miss_cands > 0u) {
+                    std::sort(miss_cands.begin(), miss_cands.begin() + n_miss_cands,
+                              [](const MissCand& a, const MissCand& b) {
+                                  return (a.cnt != b.cnt) ? (a.cnt < b.cnt) : (a.e < b.e);
+                              });
+                    std::array<uint32_t, S::kNumExperts> sorted_cnts{};
+                    for (uint32_t i = 0u; i < n_miss_cands; ++i) sorted_cnts[i] = miss_cands[i].cnt;
+                    const PrefillMoeSplit split = plan_prefill_moe_split(
+                        sorted_cnts.data(), n_miss_cands, batch, resident_pairs, env_cpu_share,
+                        /*fp4_tc_active=*/use_fp4_tc, /*experts_pinned=*/layer_pinned,
+                        /*s57_cpu_pace=*/s57_pacer.pace_scale);
+                    const uint32_t n_split_cpu = split.cpu_experts;
+                    for (uint32_t i = 0u; i < n_split_cpu; ++i) {
+                        const uint32_t e = miss_cands[i].e;
+                        const uint32_t cnt = miss_cands[i].cnt;
+                        const uint32_t gid = l * S::kNumExperts + e;
+                        is_cpu_miss[e] = 1u;
+                        prompt_hits[gid] += static_cast<float>(cnt);
+                        expert_session_hits_[gid] += static_cast<double>(cnt);
+                        stats_.expert_cache_misses += cnt;
+                        cpu_slots.push_back(host_base + static_cast<uint64_t>(gid) * el.slot_bytes);
+                        if (file_backed_experts) {
+                            // --expert-store mmap: queue async readahead for CPU-routed prefill misses before GPU waves run.
+                            w_->pinned_experts.advise_willneed(static_cast<uint64_t>(gid) * el.slot_bytes,
+                                                               el.slot_bytes);
+                        }
+                        cpu_uoff.push_back(cpu_total_pairs);
+                        cpu_ucnt.push_back(cnt);
+                        cursor[e] = cpu_total_pairs;
+                        cpu_total_pairs += cnt;
+                    }
+                    n_cpu_exps += n_split_cpu;
+                    total_cpu_miss_exps += n_split_cpu;
+                    total_gpu_miss_exps += split.gpu_experts;
                 }
-                h_all_slots[u_cur] = d_stage[b_idx] + static_cast<uint64_t>(pi) * el.slot_bytes;
-                h_all_uoff[u_cur] = cur.np;
-                h_all_ucnt[u_cur] = cnt;
-                std::memcpy(h_all_ptok + p_cur, exp_toks[e].data(), cnt * sizeof(uint32_t));
-                std::memcpy(h_all_pw + p_cur, exp_ws[e].data(), cnt * sizeof(float));
-                ++u_cur;
-                p_cur += cnt;
-                ++cur.nu;
-                cur.np += cnt;
-                cur.min_cnt = std::min(cur.min_cnt, cnt);
             }
-            if (cur.nu > 0u) {
-                cur.last_for_buf = true;
-                miss_waves.push_back(cur);
-                buf_has_pref_wave[b_idx] = true;
-            } else if (miss_waves.size() > first_wave_idx) {
-                miss_waves.back().last_for_buf = true;
-                buf_has_pref_wave[b_idx] = true;
-            }
-        }
 
-        // Pack remaining non-prefetched GPU missed expert waves, prioritizing immediately-free stage buffers first!
-        // Keep cur.gids ascending for contiguous PCIe DMA while packing GPU metadata heaviest-first!
-        {
-            uint32_t buf_order[kMaxStageBufs]{};
-            uint32_t n_ord = 0u;
-            for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
-                if (!buf_has_pref_wave[b_idx]) buf_order[n_ord++] = b_idx;
-            }
-            for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
-                if (buf_has_pref_wave[b_idx]) buf_order[n_ord++] = b_idx;
-            }
-            uint32_t rem_wave_seq = 0u;
-            MoeWave cur{};
-            cur.stage_buf = buf_order[0];
-            auto flush_nonpref_wave = [&]() {
-                if (cur.nu == 0u) return;
-                cur.u0 = u_cur;
-                cur.p0 = p_cur;
-                std::array<uint32_t, kStageHalf> local_ord{};
-                for (uint32_t k = 0u; k < cur.nu; ++k) local_ord[k] = k;
-                if (cur.nu > 1u) {
-                    std::sort(local_ord.begin(), local_ord.begin() + cur.nu, [&](uint32_t a, uint32_t b) {
-                        const uint32_t ea = cur.gids[a] - l * S::kNumExperts;
-                        const uint32_t eb = cur.gids[b] - l * S::kNumExperts;
-                        const size_t ca = exp_toks[ea].size();
-                        const size_t cb = exp_toks[eb].size();
+
+            // Pack resident hit waves first (heaviest-first ordering crushes Zipf tail-wave stalls!)
+            {
+                std::array<uint32_t, S::kNumExperts> res_order{};
+                uint32_t n_res = 0u;
+                for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                    if (counts[e] == 0u) continue;
+                    if (is_cpu_miss[e]) continue;  // CPU-routed experts never join a resident GPU wave
+                    const uint32_t gid = l * S::kNumExperts + e;
+                    const int32_t slot = expert_to_slot_[gid];
+                    if (slot < 0 || static_cast<uint32_t>(slot) >= active_slots) continue;
+                    res_order[n_res++] = e;
+                }
+                if (n_res > 1u) {
+                    std::sort(res_order.begin(), res_order.begin() + n_res, [&](uint32_t a, uint32_t b) {
+                        const uint32_t ca = counts[a];
+                        const uint32_t cb = counts[b];
                         return (ca != cb) ? (ca > cb) : (a < b);
                     });
                 }
-                uint32_t local_np = 0u;
-                for (uint32_t oi = 0u; oi < cur.nu; ++oi) {
-                    const uint32_t slot_pos = local_ord[oi];
-                    const uint32_t e = cur.gids[slot_pos] - l * S::kNumExperts;
-                    const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
-                    h_all_slots[u_cur] = d_stage[cur.stage_buf] + static_cast<uint64_t>(slot_pos) * el.slot_bytes;
-                    h_all_uoff[u_cur] = local_np;
+                MoeWave cur{};
+                cur.u0 = u_cur;
+                cur.p0 = p_cur;
+                for (uint32_t ri = 0u; ri < n_res; ++ri) {
+                    const uint32_t e = res_order[ri];
+                    const uint32_t cnt = counts[e];
+                    const uint32_t gid = l * S::kNumExperts + e;
+                    const int32_t slot = expert_to_slot_[gid];
+                    prompt_hits[gid] += static_cast<float>(cnt);
+                    expert_session_hits_[gid] += static_cast<double>(cnt);
+                    stats_.expert_cache_hits += cnt;
+
+                    if (cur.nu > 0 && cur.np + cnt > wave_cap) {
+                        res_waves.push_back(cur);
+                        cur = MoeWave{};
+                        cur.u0 = u_cur;
+                        cur.p0 = p_cur;
+                    }
+                    h_all_slots[u_cur] = cache_base + static_cast<uint64_t>(slot) * el.slot_bytes;
+                    h_all_uoff[u_cur] = cur.np;  // 0-based within this wave's pair slice!
                     h_all_ucnt[u_cur] = cnt;
-                    std::memcpy(h_all_ptok + p_cur, exp_toks[e].data(), cnt * sizeof(uint32_t));
-                    std::memcpy(h_all_pw + p_cur, exp_ws[e].data(), cnt * sizeof(float));
+                    cursor[e] = p_cur;
                     ++u_cur;
                     p_cur += cnt;
-                    local_np += cnt;
+                    ++cur.nu;
+                    cur.np += cnt;
+                    cur.min_cnt = std::min(cur.min_cnt, cnt);
                 }
-                miss_waves.push_back(cur);
-            };
-            for (uint32_t e = 0; e < S::kNumExperts; ++e) {
-                if (pref_buf_of_e[e] >= 0 || is_cpu_miss[e]) continue;
-                const uint32_t cnt = static_cast<uint32_t>(exp_toks[e].size());
-                if (cnt == 0) continue;
-                const uint32_t gid = l * S::kNumExperts + e;
-                const int32_t slot = expert_to_slot_[gid];
-                if (slot >= 0 && static_cast<uint32_t>(slot) < active_slots) continue;
-                prompt_hits[gid] += static_cast<float>(cnt);
-                expert_session_hits_[gid] += static_cast<double>(cnt);
-                stats_.expert_cache_misses += cnt;
-
-                if (cur.nu > 0 && (cur.nu >= kStageHalf || cur.np + cnt > kMaxWavePairs)) {
-                    flush_nonpref_wave();
-                    ++rem_wave_seq;
-                    cur = MoeWave{};
-                    cur.stage_buf = buf_order[rem_wave_seq % n_stage_bufs];
-                }
-                cur.gids[cur.nu] = gid;
-                ++cur.nu;
-                cur.np += cnt;
-                cur.min_cnt = std::min(cur.min_cnt, cnt);
+                if (cur.nu > 0) res_waves.push_back(cur);
             }
-            flush_nonpref_wave();
-        }
 
-        if (moe_subprofile) {
-            sub_moe_group_ms += std::chrono::duration<double, std::milli>(pf_t0() - t_mg0).count();
+            // Pack prefetched GPU miss waves (already streamed into d_stage[0..layer_pref_bufs-1] during dense compute!)
+            for (uint32_t b_idx = 0u; b_idx < layer_pref_bufs; ++b_idx) {
+                if (pref_n[b_idx] == 0u) continue;
+                std::array<uint32_t, kStageHalf> pref_ord{};
+                uint32_t n_active_pref = 0u;
+                for (uint32_t pi = 0u; pi < pref_n[b_idx]; ++pi) {
+                    const uint32_t e = pref_gids[b_idx][pi] - l * S::kNumExperts;
+                    if (is_cpu_miss[e] || counts[e] == 0u) continue;
+                    pref_ord[n_active_pref++] = pi;
+                }
+                if (n_active_pref == 0u) continue;
+                if (n_active_pref > 1u) {
+                    std::sort(pref_ord.begin(), pref_ord.begin() + n_active_pref, [&](uint32_t a, uint32_t b) {
+                        const uint32_t ea = pref_gids[b_idx][a] - l * S::kNumExperts;
+                        const uint32_t eb = pref_gids[b_idx][b] - l * S::kNumExperts;
+                        const uint32_t ca = counts[ea];
+                        const uint32_t cb = counts[eb];
+                        return (ca != cb) ? (ca > cb) : (a < b);
+                    });
+                }
+                const size_t first_wave_idx = miss_waves.size();
+                MoeWave cur{};
+                cur.u0 = u_cur;
+                cur.p0 = p_cur;
+                cur.stage_buf = b_idx;
+                cur.prefetched = true;
+                cur.h2d_enqueued = true;
+                for (uint32_t oi = 0u; oi < n_active_pref; ++oi) {
+                    const uint32_t pi = pref_ord[oi];
+                    const uint32_t gid = pref_gids[b_idx][pi];
+                    const uint32_t e = gid - l * S::kNumExperts;
+                    const uint32_t cnt = counts[e];
+                    prompt_hits[gid] += static_cast<float>(cnt);
+                    expert_session_hits_[gid] += static_cast<double>(cnt);
+                    stats_.expert_cache_misses += cnt;
+
+                    if (cur.nu > 0u && cur.np + cnt > wave_cap) {
+                        cur.last_for_buf = false;
+                        miss_waves.push_back(cur);
+                        cur = MoeWave{};
+                        cur.u0 = u_cur;
+                        cur.p0 = p_cur;
+                        cur.stage_buf = b_idx;
+                        cur.prefetched = true;
+                        cur.first_for_buf = false;
+                        cur.h2d_enqueued = true;
+                    }
+                    h_all_slots[u_cur] = d_stage[b_idx] + static_cast<uint64_t>(pi) * el.slot_bytes;
+                    h_all_uoff[u_cur] = cur.np;
+                    h_all_ucnt[u_cur] = cnt;
+                    cursor[e] = p_cur;
+                    ++u_cur;
+                    p_cur += cnt;
+                    ++cur.nu;
+                    cur.np += cnt;
+                    cur.min_cnt = std::min(cur.min_cnt, cnt);
+                }
+                if (cur.nu > 0u) {
+                    cur.last_for_buf = true;
+                    miss_waves.push_back(cur);
+                    buf_has_pref_wave[b_idx] = true;
+                } else if (miss_waves.size() > first_wave_idx) {
+                    miss_waves.back().last_for_buf = true;
+                    buf_has_pref_wave[b_idx] = true;
+                }
+            }
+
+            // Pack remaining non-prefetched GPU missed expert waves, prioritizing immediately-free stage buffers first!
+            // Keep cur.gids ascending for contiguous PCIe DMA while packing GPU metadata heaviest-first!
+            {
+                uint32_t buf_order[kMaxStageBufs]{};
+                uint32_t n_ord = 0u;
+                for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
+                    if (!buf_has_pref_wave[b_idx]) buf_order[n_ord++] = b_idx;
+                }
+                for (uint32_t b_idx = 0u; b_idx < n_stage_bufs; ++b_idx) {
+                    if (buf_has_pref_wave[b_idx]) buf_order[n_ord++] = b_idx;
+                }
+                uint32_t rem_wave_seq = 0u;
+                MoeWave cur{};
+                cur.stage_buf = buf_order[0];
+                auto flush_nonpref_wave = [&]() {
+                    if (cur.nu == 0u) return;
+                    cur.u0 = u_cur;
+                    cur.p0 = p_cur;
+                    std::array<uint32_t, kStageHalf> local_ord{};
+                    for (uint32_t k = 0u; k < cur.nu; ++k) local_ord[k] = k;
+                    if (cur.nu > 1u) {
+                        std::sort(local_ord.begin(), local_ord.begin() + cur.nu, [&](uint32_t a, uint32_t b) {
+                            const uint32_t ea = cur.gids[a] - l * S::kNumExperts;
+                            const uint32_t eb = cur.gids[b] - l * S::kNumExperts;
+                            const uint32_t ca = counts[ea];
+                            const uint32_t cb = counts[eb];
+                            return (ca != cb) ? (ca > cb) : (a < b);
+                        });
+                    }
+                    uint32_t local_np = 0u;
+                    for (uint32_t oi = 0u; oi < cur.nu; ++oi) {
+                        const uint32_t slot_pos = local_ord[oi];
+                        const uint32_t e = cur.gids[slot_pos] - l * S::kNumExperts;
+                        const uint32_t cnt = counts[e];
+                        h_all_slots[u_cur] = d_stage[cur.stage_buf] + static_cast<uint64_t>(slot_pos) * el.slot_bytes;
+                        h_all_uoff[u_cur] = local_np;
+                        h_all_ucnt[u_cur] = cnt;
+                        cursor[e] = p_cur;
+                        ++u_cur;
+                        p_cur += cnt;
+                        local_np += cnt;
+                    }
+                    miss_waves.push_back(cur);
+                };
+                for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                    if (pref_buf_of_e[e] >= 0 || is_cpu_miss[e]) continue;
+                    const uint32_t cnt = counts[e];
+                    if (cnt == 0) continue;
+                    const uint32_t gid = l * S::kNumExperts + e;
+                    const int32_t slot = expert_to_slot_[gid];
+                    if (slot >= 0 && static_cast<uint32_t>(slot) < active_slots) continue;
+                    prompt_hits[gid] += static_cast<float>(cnt);
+                    expert_session_hits_[gid] += static_cast<double>(cnt);
+                    stats_.expert_cache_misses += cnt;
+
+                    if (cur.nu > 0 && (cur.nu >= kStageHalf || cur.np + cnt > wave_cap)) {
+                        flush_nonpref_wave();
+                        ++rem_wave_seq;
+                        cur = MoeWave{};
+                        cur.stage_buf = buf_order[rem_wave_seq % n_stage_bufs];
+                    }
+                    cur.gids[cur.nu] = gid;
+                    ++cur.nu;
+                    cur.np += cnt;
+                    cur.min_cnt = std::min(cur.min_cnt, cnt);
+                }
+                flush_nonpref_wave();
+            }
+
+            // CPU pairs occupy the unused tail of each GPU array, in cpu_uoff order.
+            EXTENSA_ASSERT(p_cur + cpu_total_pairs == total_pairs_cap);
+            if (cpu_total_pairs != 0u) {
+                for (uint32_t e = 0; e < S::kNumExperts; ++e) {
+                    if (is_cpu_miss[e]) cursor[e] += p_cur;
+                }
+            }
+            for (uint32_t i = 0; i < total_pairs_cap; ++i) {
+                const uint32_t dst = cursor[h_ids[i]]++;
+                h_all_ptok[dst] = i / S::kTopK;
+                h_all_pw[dst] = h_w[i];
+            }
+
+            if (moe_subprofile) {
+                sub_moe_group_ms += std::chrono::duration<double, std::milli>(pf_t0() - t_mg0).count();
+            }
         }
         const auto t_mw0 = moe_subprofile ? pf_t0() : std::chrono::steady_clock::time_point{};
 
@@ -2935,6 +3298,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         bool x_q8_ready = false;
         auto* d_x_fp4_scratch = use_fp4_tc ? reinterpret_cast<uint8_t*>(d_w_bf16_extra) : nullptr;
         auto* d_inter_fp4_scratch = use_fp4_tc ? reinterpret_cast<uint8_t*>(d_w_bf16_primary) : nullptr;
+        if (full_wave) {
+            d_x_fp4_scratch = borrow_base + L.off_blas_ws - packed_x;
+            EXTENSA_ASSERT(d_inter_fp4_scratch + packed_inter <= d_x_fp4_scratch);
+        }
 
         auto launch_moe_wave = [&](const MoeWave& w) -> bool {
             const bool has_small = (w.min_cnt < fp4_min_cnt);
@@ -3062,6 +3429,24 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         for (size_t wi = 0u; wi < n_pref_waves; ++wi) {
             if (!run_miss_wave(wi)) return fail();
         }
+        if (all_vram_gpu_route) {
+            // Split the input, not the sorted list. Each wave reuses the same
+            // metadata, and the dead FP16 intermediate holds its block prefixes.
+            const uint32_t gid0 = l * S::kNumExperts;
+            MoeWave wave{};
+            wave.nu = S::kNumExperts;
+            wave.min_cnt = 0;  // non-opt dispatch must allow the small-count path
+            for (uint32_t p = 0; p < total_pairs_cap; p += wave_cap) {
+                wave.np = std::min(wave_cap, total_pairs_cap - p);
+                if (!ops::moe_build_all_vram_prefill_routing(
+                        d_m_router_ids + p, d_m_router_w + p, wave.np, S::kTopK,
+                        d_all_uoff, d_all_ucnt, d_all_ptok, d_all_pw,
+                        reinterpret_cast<uint32_t*>(d_m_moe_inter), stream_, err, p,
+                        d_expert_to_slot_ + gid0, cache_base, el.slot_bytes, d_all_slots, d_route_hits + gid0))
+                    return fail();
+                if (!launch_moe_wave(wave)) return fail();
+            }
+        }
         for (const auto& rw : res_waves) {
             if (!launch_moe_wave(rw)) return fail();
         }
@@ -3087,7 +3472,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(batch, S::kHiddenSize));
             if (!ops::discard_l2_buffer(d_x_fp4_scratch, x_sc_b, stream_, err)) return fail();
             const size_t i_sc_b = use_fp4_opt
-                ? static_cast<size_t>(ops::nvfp4_opt_inter_scratch_bytes(std::min<uint32_t>(total_pairs_cap, kMaxWavePairs), S::kMoeInter, 2048u))
+                ? static_cast<size_t>(ops::nvfp4_opt_inter_scratch_bytes(std::min(total_pairs_cap, wave_cap), S::kMoeInter))
                 : static_cast<size_t>(ops::nvfp4_act_scratch_bytes(std::min<uint32_t>(total_pairs_cap, kMaxWavePairs), S::kMoeInter));
             if (!ops::discard_l2_buffer(d_inter_fp4_scratch, i_sc_b, stream_, err)) return fail();
         }
@@ -3101,7 +3486,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             const bool time_cpu = profile_ || record_s57_probe;
             const auto t_c0 = time_cpu ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             cpu_pool_.run_prefill_misses_bf16_f16(cpu_slots.data(), cpu_uoff.data(), cpu_ucnt.data(), n_cpu_exps,
-                                                  cpu_ptok.data(), cpu_pw.data(), cpu_total_pairs,
+                                                  h_all_ptok + p_cur, h_all_pw + p_cur, cpu_total_pairs,
                                                   h_prefill_cpu_mixed_, h_prefill_cpu_out_,
                                                   batch, S::kHiddenSize, S::kMoeInter,
                                                   el.gate_data_off, el.gate_scale_off,
@@ -3179,7 +3564,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     }
 
     // Phase 14C: Overlap ~91% of borrowed-slot PCIe restore on copy_stream_ with DFlash2 commit_from_taps + final_logits on stream_!
-    const bool can_overlap_restore = !defer_restore && experts_pinned && !file_backed_experts &&
+    // One 40 KiB copy for warm-profile accounting; consume at the existing
+    // chunk fence. A fully resident map has no occupied tail slots to restore.
+    if (have_gpu_hits && !cuda_copy_d2h_async(h_route_hits, d_route_hits, hit_bytes, stream_, err)) return fail();
+    const bool can_overlap_restore = !have_gpu_hits && !defer_restore && experts_pinned && !file_backed_experts &&
                                      (eff_borrow > 0u) && ((drafter_ && keep_taps > 0u) || compute_last_logits);
     if (can_overlap_restore) {
         const auto tr0 = pf_t0();
@@ -3254,8 +3642,10 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             }
         };
 
+        uint32_t uncertain_from = active_slots;
         if (free_slot_cursor_ < n_slots) {
             if (free_slot_cursor_ > active_slots) free_slot_cursor_ = active_slots;
+            uncertain_from = std::min(uncertain_from, free_slot_cursor_);
             const uint32_t fill_n = std::min<uint32_t>({n_slots - free_slot_cursor_, eff_borrow,
                                                         static_cast<uint32_t>(cand_nonres.size())});
             if (fill_n > 0u) {
@@ -3275,7 +3665,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                 push_slot_copy(active_slots + i, cand_nonres[i]);
             }
         }
-        deferred_active_slots_ = 0xFFFFFFFFu;
+        deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
         device_expert_map_dirty_ = true;
 
         bool ok_ov = true;
@@ -3322,16 +3712,25 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         heap_rebuild();
         seed_promo_backlog(prompt_hits);
 
-        // Always finish late_copies & drain both streams so VRAM cache stays 100% consistent even on error.
-        if (!ok_ov && !late_copies.empty()) {
-            std::string lerr;
-            (void) cuda_stream_sync(stream_, lerr);
-            (void) w_->pinned_experts.copy_h2d_batch_async(late_copies.data(), late_copies.size(), copy_stream_, lerr);
-        }
+        // Always drain both streams so no DMA or compute remains in flight on error.
         std::string serr;
         if (!cuda_stream_sync(stream_, serr) && ok_ov) { err = serr; ok_ov = false; }
         if (!cuda_stream_sync(copy_stream_, serr) && ok_ov) { err = serr; ok_ov = false; }
-        if (!ok_ov) return false;
+        if (!ok_ov) {
+            deferred_active_slots_ = std::min(deferred_active_slots_, uncertain_from);
+            for (uint32_t s = uncertain_from; s < n_slots; ++s) {
+                const int32_t gid = slot_to_expert_[s];
+                if (gid >= 0) {
+                    expert_to_slot_[gid] = -1;
+                    slot_to_expert_[s] = -1;
+                }
+            }
+            if (free_slot_cursor_ > uncertain_from) free_slot_cursor_ = uncertain_from;
+            device_expert_map_dirty_ = true;
+            heap_rebuild();
+            return false;
+        }
+        deferred_active_slots_ = 0xFFFFFFFFu;
         pf_add(tr0, pf_rest_ms);
     } else {
         // 3. Commit DFlash2 taps in 32-token slices (100% bit-exact sliding-window KV ring!)
@@ -3365,6 +3764,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             deferred_active_slots_ = active_slots;
             if (!cuda_stream_sync(stream_, err)) { flush_ignore(); return false; }
             if (!cuda_stream_sync(copy_stream_, err)) { flush_ignore(); return false; }
+            collect_gpu_hits();
             if (!blas_.set_workspace(nullptr, 0, err)) { flush_ignore(); return false; }
         }
         pf_add(tr0, pf_rest_ms);

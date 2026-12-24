@@ -49,6 +49,15 @@
 #include <unistd.h>
 #endif
 
+namespace extensa::server {
+// Defined in http_server.cpp: per-engine fused forward + sample decode step for the non-speculative loop
+// (ServeEngine has no slot for it). Register after binding an engine; clear before tearing it down.
+using DecodeStepFn = bool (*)(void* ctx, int32_t token, const SamplingParams& params,
+                              const std::vector<int32_t>& recent_tokens, int32_t& out_token, std::string& err,
+                              const JsonGrammarRunner* grammar, ToolChoiceRunner* tool_choice);
+void set_decode_step_hook(const void* ctx, DecodeStepFn fn);
+}  // namespace extensa::server
+
 namespace {
 
 enum class ModelArch : uint8_t {
@@ -114,11 +123,11 @@ void print_usage() {
         "Usage:\n"
         "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
-        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple]\n"
+        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple|--direct-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
+        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
@@ -126,9 +135,9 @@ void print_usage() {
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--sse-keepalive-ms N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
-        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME])\n"
+        "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
         "\n"
         "  qwen4_moe defaults: --kv-mode auto picks int4 on <= 10 GiB GPUs at --ctx >= 32768 (else int8); serve enables a\n"
@@ -677,7 +686,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv)) {
+    // direct_ple is still true here only for --direct-ple, dump-logits, or hosts outside the high-RAM auto policy,
+    // so it doubles as the "keep the 64 MiB PLE row cache default" signal for Qwen4Engine::init.
+    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv,
+                  /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
@@ -689,9 +701,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
     }
     if (prefix_cache_opts.enabled()) {
         const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
-        const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
+        const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
+        const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
         const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                            dflash_dir, dense_bf16);
+                                                            dflash_dir, dense_bf16, dense_pol_bits);
         std::string derr;
         if (!eng.configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
             std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
@@ -826,12 +839,8 @@ int cmd_generate_qwen4(const std::string& model_dir,
                     }
                     if (hit_eos) break;
                 } else {
-                    if (!eng.forward_token(cur_tok, /*compute_logits=*/true, err)) {
+                    if (!eng.forward_token_and_sample(cur_tok, sp, generated, cur_tok, err, grammar_runner.get())) {
                         std::fprintf(stderr, "\ndecode error: %s\n", err.c_str());
-                        return 1;
-                    }
-                    if (!eng.sample_next(sp, generated, cur_tok, err, grammar_runner.get())) {
-                        std::fprintf(stderr, "\nsample error: %s\n", err.c_str());
                         return 1;
                     }
                     if (cur_tok == Qwen4A3BShape::kEosTokenId || cur_tok == Qwen4A3BShape::kEotTokenId) {
@@ -981,7 +990,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, nullptr, 64, ple_cache_mb, q4_kv)) {
+    if (!eng.init(&w, ctx_tokens, err, nullptr, 64, ple_cache_mb, q4_kv, /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
@@ -1096,7 +1105,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     server::ServeEngine facade;
 
     const char* bf16_env = std::getenv("EXTENSA_DENSE_BF16");
-    const bool dense_bf16 = (bf16_env != nullptr && bf16_env[0] == '1');
+    const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
     SleepingWeights sleeping;
     uint64_t model_fp = 0;
     const bool retain_ram = idle_sleep_sec && use_fast_load && expert_store.mode != ExpertStoreMode::Mmap;
@@ -1109,6 +1118,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
         DeviceInfo dev{};
         auto w = std::make_unique<Qwen4Weights>();
         if (retain_ram || prefix_cache_opts.enabled()) {
+            // SleepingWeights guards only host experts/embeddings (dense GPU weights reload on wake),
+            // so dense_policy_bits is intentionally omitted here and included in disk_fp below.
             model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
                                                  dflash_dir, dense_bf16);
         }
@@ -1166,7 +1177,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         }
         auto eng = std::make_unique<Qwen4Engine>();
         if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr,
-                       vram_headroom_mib, ple_cache_mb, eff_q4_kv)) {
+                       vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple)) {
             eng.reset();  // Engine references weights and drafter, even on partial init.
             w.reset();
             drafter.reset();
@@ -1177,8 +1188,11 @@ int cmd_serve_qwen4(const std::string& model_dir,
             eng->set_spec_relaxed(spec_relaxed_tau, spec_relaxed_entropy);
         }
         if (prefix_cache_opts.enabled()) {
+            const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
+            const uint64_t disk_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
+                                                               dflash_dir, dense_bf16, dense_pol_bits);
             std::string derr;
-            if (!eng->configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
+            if (!eng->configure_disk_prefix_cache(prefix_cache_opts, disk_fp, derr)) {
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
             }
         }
@@ -1204,6 +1218,14 @@ int cmd_serve_qwen4(const std::string& model_dir,
         weights = std::move(w);
         engine = std::move(eng);
         facade = server::bind_serve_engine(engine.get());
+        server::set_decode_step_hook(engine.get(),
+                                     [](void* p, int32_t token, const SamplingParams& sp,
+                                        const std::vector<int32_t>& recent, int32_t& out, std::string& derr,
+                                        const server::JsonGrammarRunner* grammar,
+                                        server::ToolChoiceRunner* tool_choice) -> bool {
+                                         return static_cast<Qwen4Engine*>(p)->forward_token_and_sample(
+                                             token, sp, recent, out, derr, grammar, tool_choice);
+                                     });
         const auto& store = weights->pinned_experts;
         if (store.capacity()) facade.host_pin_ratio = double(store.pinned_bytes()) / store.capacity();
         facade.validate_image_fn = [](const void*, server::RawImagePayload& img, std::string& derr) -> bool {
@@ -1294,6 +1316,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         if (engine || weights || drafter) {
             flush_before_teardown();
             std::fprintf(stderr, "[extensa] idle-sleep triggered: releasing VRAM...\n");
+            server::set_decode_step_hook(nullptr, nullptr);
             facade = server::ServeEngine{};
             engine.reset();
             drafter.reset();
@@ -1350,6 +1373,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         std::fprintf(stderr, "server error: %s\n", err.c_str());
     }
     flush_before_teardown();
+    server::set_decode_step_hook(nullptr, nullptr);
     facade = server::ServeEngine{};
     engine.reset();
     drafter.reset();
@@ -1867,6 +1891,7 @@ int main(int argc, char** argv) {
     uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
     bool sse_keepalive_set = false;
     bool direct_ple = true;
+    bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
     bool q4_kv = false;
     bool kv_mode_explicit = false;
     bool raw_prompt = false;
@@ -2051,6 +2076,10 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--buffered-ple") {
             direct_ple = false;
+            ple_mode_explicit = true;
+        } else if (a == "--direct-ple") {
+            direct_ple = true;
+            ple_mode_explicit = true;
         } else if (a == "--raw") {
             raw_prompt = true;
         } else if (a == "--profile") {
@@ -2128,6 +2157,7 @@ int main(int argc, char** argv) {
     (void) deterministic_promotions;
     (void) expert_profile;
     (void) direct_ple;
+    (void) ple_mode_explicit;
     (void) q4_kv;
     (void) kv_mode_explicit;
     (void) profile;
@@ -2181,6 +2211,12 @@ int main(int argc, char** argv) {
         }
         return cmd_tokenize(model_dir, prompt, effort);
     }
+    if (cmd != "inspect" && cmd != "load-test" && cmd != "generate" &&
+        cmd != "dump-logits" && cmd != "serve") {
+        std::fprintf(stderr, "unknown command: %s\n", cmd.c_str());
+        print_usage();
+        return 2;
+    }
     std::string raw_type, detect_err;
     const ModelArch arch = detect_model_arch(model_dir, raw_type, detect_err);
     if (arch == ModelArch::Unknown) {
@@ -2191,6 +2227,20 @@ int main(int argc, char** argv) {
     if (arch == ModelArch::Qwen4Moe) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
+        // High-RAM auto policy: buffered PLE reads. Never for inspect (no PLE I/O) or dump-logits (KLD gold stays on
+        // the deterministic O_DIRECT path with the default row cache).
+        if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" &&
+            extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
+            direct_ple = false;
+            const bool auto_cache = (ple_cache_mb == 0u) && (std::getenv("EXTENSA_PLE_CACHE_MB") == nullptr);
+#ifndef _WIN32
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
+                                 "--direct-ple forces O_DIRECT)\n", auto_cache ? " + 256 MiB row cache" : "");
+#else
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
+                                 "--direct-ple forces unbuffered reads)\n", auto_cache ? " + 256 MiB row cache" : "");
+#endif
+        }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
         if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, ctx_tokens, q4_kv, direct_ple, expert_store);
         if (cmd == "generate") {

@@ -1,5 +1,6 @@
 #include "ops_common.cuh"
 #include "../../ops/gemv_common.cuh"
+#include "extensa/ops/gemv.hpp"
 #include "extensa/models/qwen4_moe/ops_gdn.hpp"
 #include "extensa/models/qwen4_moe/gdn_prefill_v4.cuh"
 
@@ -747,8 +748,8 @@ __device__ __forceinline__ float reduce4_halfwarp(float p0, float p1, float p2, 
     return acc;
 }
 
-template <bool HasBranch, bool WriteState>
-__global__ __launch_bounds__(128, HasBranch ? 4 : 5) void gdn_recurrent_window_f16_kernel(
+template <bool HasBranch, bool WriteState, uint32_t RowsPerCta>
+__global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurrent_window_f16_kernel(
     uint16_t* __restrict__ state_f16,
     const float* __restrict__ qkv,
     const float* __restrict__ gate,
@@ -767,21 +768,23 @@ __global__ __launch_bounds__(128, HasBranch ? 4 : 5) void gdn_recurrent_window_f
 ) {
     constexpr uint32_t S = 128u;
     constexpr float kQScale = 0.08838834764831844f;
-    const uint32_t head = blockIdx.x >> 2;
-    const uint32_t vtile = blockIdx.x & 3u;
+    static_assert(RowsPerCta == 16u || RowsPerCta == 32u);
+    constexpr uint32_t tiles = S / RowsPerCta;
+    const uint32_t head = blockIdx.x / tiles;
+    const uint32_t vtile = blockIdx.x % tiles;
     const uint32_t tid = threadIdx.x;
-    const uint32_t hwid = tid >> 4;        // 0..7 half-warps per CTA
+    const uint32_t hwid = tid >> 4;        // one half-warp owns four value rows
     const uint32_t lane = tid & 31u;
     const uint32_t hw_base = lane & 16u;   // 0 or 16
     const uint32_t l16 = lane & 15u;       // 0..15 (owns 8 dk elements: l16*8 .. l16*8+7)
-    const uint32_t dv0 = vtile * 32u + hwid * 4u;
+    const uint32_t dv0 = vtile * RowsPerCta + hwid * 4u;
     const uint32_t dk0 = l16 * 8u;
     const uint32_t qh = head / ratio_v_per_k;
 
     __shared__ float s_g[16];
     __shared__ float s_b[16];
-    // Track C1: 2-slot FP16 s_fork[2][32][16] = 2 * 8 KB = 16 KB (IDENTICAL SMEM to prior 1-slot FP32 s_fork!)
-    __shared__ alignas(16) uint4 s_fork[HasBranch ? 2 : 1][HasBranch ? 32 : 1][HasBranch ? 16 : 1];
+    // Two FP16 fork slots: 8 KiB for 16 rows, 16 KiB for 32 rows.
+    __shared__ alignas(16) uint4 s_fork[HasBranch ? 2 : 1][HasBranch ? RowsPerCta : 1][HasBranch ? 16 : 1];
 
     uint16_t* row_base = state_f16 + (static_cast<size_t>(head) * S + dv0) * S;
 
@@ -1194,8 +1197,7 @@ __global__ void gdn_out_norm_gate_kernel(const float* __restrict__ attn,
 
 // Vectorized zero-barrier 1-warp/head float4 GDN output RMSNorm * sigmoid(z) (head_dim == 128).
 // Eliminates both __syncthreads(), SMEM traffic, and scalar 32-bit loads/stores (4x wider 128-bit LDG/STG).
-// Packs 4 warps/CTA (128 threads = 4 heads/CTA) at B>=4 (64 CTAs on 26 SMs -> 4x lower CTA launch overhead)
-// and 1 warp/CTA at B<4 (32..96 CTAs -> full 26-SM coverage!).
+// Pack four heads on smaller devices; spread decode heads across large Blackwell SMs.
 template <bool PreloadZ>
 __global__ void __launch_bounds__(128)
 gdn_out_norm_gate_v2_kernel(const float* __restrict__ attn,
@@ -1264,7 +1266,7 @@ static bool launch_gdn_out_norm_gate(const char* name,
           reinterpret_cast<uintptr_t>(gamma_dev) | reinterpret_cast<uintptr_t>(out_dev)) & 15u) == 0u;
     if (head_dim == 128u && aligned16) {
         const uint32_t total_heads = h_v * batch;
-        const uint32_t warps_per_cta = (total_heads >= 128u) ? 4u : 1u;
+        const uint32_t warps_per_cta = total_heads >= 128u && !ops::large_blackwell_decode() ? 4u : 1u;
         const uint32_t grid_x = (total_heads + warps_per_cta - 1u) / warps_per_cta;
         if (preload_z) {
             return pdl_launch(name, err, gdn_out_norm_gate_v2_kernel<true>,
@@ -2576,48 +2578,45 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
     }
     float* raw_dst = apply_norm_gate ? ((raw_out_scratch_dev != nullptr) ? raw_out_scratch_dev : out_dev) : out_dev;
     const bool has_branch = tree.has_branch() || (branch_split > 0u);
-    if (has_branch) {
-        if (write_state) {
-            if (!pdl_launch("gdn_recurrent_window_f16_branch_w", err, gdn_recurrent_window_f16_kernel<true, true>,
-                            dim3(4u * h_v), dim3(128u), 0, cs,
-                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                            batch, qkv_stride, key_dim, h_v, h_v / h_k, branch_split,
-                            tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
-                return false;
-            }
-        } else {
-            if (!pdl_launch("gdn_recurrent_window_f16_branch", err, gdn_recurrent_window_f16_kernel<true, false>,
-                            dim3(4u * h_v), dim3(128u), 0, cs,
-                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                            batch, qkv_stride, key_dim, h_v, h_v / h_k, branch_split,
-                            tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
-                return false;
-            }
-        }
-    } else {
-        if (write_state) {
-            if (!pdl_launch("gdn_recurrent_window_f16_w", err, gdn_recurrent_window_f16_kernel<false, true>,
-                            dim3(4u * h_v), dim3(128u), 0, cs,
-                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                            batch, qkv_stride, key_dim, h_v, h_v / h_k, 0u,
-                            static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u))) {
-                return false;
-            }
-        } else {
-            if (!pdl_launch("gdn_recurrent_window_f16", err, gdn_recurrent_window_f16_kernel<false, false>,
-                            dim3(4u * h_v), dim3(128u), 0, cs,
-                            state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
-                            batch, qkv_stride, key_dim, h_v, h_v / h_k, 0u,
-                            static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u), static_cast<uint8_t>(0u))) {
-                return false;
-            }
-        }
-    }
+    auto launch = [&]<uint32_t Rows>() {
+        const auto kernel = has_branch
+            ? (write_state ? gdn_recurrent_window_f16_kernel<true, true, Rows>
+                           : gdn_recurrent_window_f16_kernel<true, false, Rows>)
+            : (write_state ? gdn_recurrent_window_f16_kernel<false, true, Rows>
+                           : gdn_recurrent_window_f16_kernel<false, false, Rows>);
+        return pdl_launch("gdn_recurrent_window_f16", err, kernel,
+                          dim3((128u / Rows) * h_v), dim3(Rows * 4u), 0, cs,
+                          state_f16_dev, qkv_dev, gate_dev, beta_dev, raw_dst,
+                          batch, qkv_stride, key_dim, h_v, h_v / h_k, branch_split,
+                          tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask);
+    };
+    if (!(ops::large_blackwell_decode() ? launch.operator()<16u>() : launch.operator()<32u>())) return false;
     if (apply_norm_gate) {
         return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
                                         h_v, 128u, eps, batch, cs, err, /*preload_z=*/(raw_dst != z_dev));
     }
     return true;
+}
+
+// Internal parity reference: run the original grids without changing the device hint.
+bool gdn_grid_reference(uint16_t* state, const float* qkv, const float* gate, const float* beta,
+                        float* raw, const float* z, const float* gamma, float* out, uint32_t batch,
+                        uint32_t stride, uint32_t key_dim, uint32_t h_k, uint32_t h_v,
+                        uint32_t split, TreeSpecDesc tree, bool write_state, void* stream, std::string& err) {
+    auto cs = static_cast<cudaStream_t>(stream);
+    const auto kernel = tree.has_branch() || split
+        ? (write_state ? gdn_recurrent_window_f16_kernel<true, true, 32u>
+                       : gdn_recurrent_window_f16_kernel<true, false, 32u>)
+        : (write_state ? gdn_recurrent_window_f16_kernel<false, true, 32u>
+                       : gdn_recurrent_window_f16_kernel<false, false, 32u>);
+    if (!pdl_launch("gdn_grid_reference", err, kernel, dim3(4u * h_v), dim3(128u), 0, cs,
+                    state, qkv, gate, beta, raw, batch, stride, key_dim, h_v, h_v / h_k, split,
+                    tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask)) {
+        return false;
+    }
+    return pdl_launch("gdn_norm_reference", err, gdn_out_norm_gate_v2_kernel<true>,
+                      dim3((batch * h_v + 3u) / 4u), dim3(128u), 0, cs,
+                      raw, z, gamma, out, batch * h_v, 1e-6f);
 }
 
 bool gdn_commit_all_layers(float* state_base_dev,

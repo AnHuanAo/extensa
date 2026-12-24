@@ -1222,11 +1222,10 @@ bool cuda_copy_h2d(void* dst_dev, const void* src_host, uint64_t bytes, std::str
     if (!check_cuda(cudaMemcpy(dst_dev, src_host, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(H2D)", err)) {
         return false;
     }
-    // Small H2D copies (<= 64 KiB) return asynchronously on stream 0 before device visibility on non-blocking streams.
-    if (bytes <= 65536ull) {
-        return check_cuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(H2D)", err);
-    }
-    return true;
+    // Pageable H2D cudaMemcpy returns once the host bytes reach the driver's pinned staging buffer,
+    // before the DMA on stream 0 completes on the device (even well above 64 KiB on CUDA 12/13).
+    // Sync stream 0 unconditionally so subsequent kernels on cudaStreamNonBlocking streams see the data.
+    return check_cuda(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize(H2D)", err);
 }
 
 bool cuda_copy_d2h(void* dst_host, const void* src_dev, uint64_t bytes, std::string& err) {
