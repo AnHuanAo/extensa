@@ -47,10 +47,13 @@ __global__ void gdn_conv_silu_window_kernel(float* __restrict__ hist,
                                             uint8_t load0_mask,
                                             uint8_t load1_mask) {
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor is
+    // still writing qkv_in. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (c >= channels) return;
     const float* w = conv_w + static_cast<size_t>(c) * 4u;
     const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
-    pdl_wait();
     float* h = hist + static_cast<size_t>(c) * 3u;
     float h0 = h[0], h1 = h[1], h2 = h[2];
     float f0[3] = {0.0f, 0.0f, 0.0f};
@@ -911,6 +914,400 @@ __global__ __launch_bounds__(RowsPerCta * 4, HasBranch ? 4 : 5) void gdn_recurre
             reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
         }
     }
+}
+
+// Wave 5A F4: fused GDN conv1d+SiLU+L2norm preprocess + FP16 recurrent delta-rule window in ONE PDL-v2 launch.
+// Replaces the gdn_conv_silu_preprocess_window + gdn_recurrent_window_f16 pair: raw conv_in is consumed
+// directly (no preprocessed-qkv global round-trip), Q/K conv+SiLU+L2norm is recomputed per CTA into s_q/s_k
+// SMEM, and the exact rank-1 delta rule + Q@S output run immediately per token. Grid: (128/Rows)*h_v = 256
+// CTAs (Rows=16), Block: Rows*4 = 64. Device math mirrors gdn_conv_silu_preprocess_window_kernel (conv taps,
+// SiLU, 128-ch L2 norm, branch conv-hist fork) and gdn_recurrent_window_f16_kernel (state fork, delta rule,
+// Q@S, kQScale) exactly. When !WriteState && vtile==0 the pre-exp gate / sigmoid beta are stored to
+// gate_out/beta_out so the post-accept gdn_commit_all_layers_f16_inline replay stays 100% compatible.
+template <bool HasBranch, bool WriteState, uint32_t Rows>
+__global__ __launch_bounds__(Rows * 4, HasBranch ? 4 : 9)
+void gdn_conv_silu_recurrent_window_f16_kernel(
+    uint16_t* __restrict__ state_f16,
+    float* __restrict__ conv_hist,
+    const float* __restrict__ conv_in,
+    const float* __restrict__ conv_w,
+    const float* __restrict__ alpha_in,
+    const float* __restrict__ beta_in,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ a_negexp,
+    float* __restrict__ gate_out,
+    float* __restrict__ beta_out,
+    float* __restrict__ raw_out,
+    uint32_t batch,
+    uint32_t qkv_stride,
+    uint32_t key_dim,
+    uint32_t h_v,
+    uint32_t ratio_v_per_k,
+    float eps,
+    uint32_t branch_split,
+    TreeSpecDesc tree) {
+    constexpr uint32_t S = 128u;
+    constexpr float kQScale = 0.08838834764831844f;
+    static_assert(Rows == 16u || Rows == 32u);
+    constexpr uint32_t tiles = S / Rows;
+    const uint32_t head = blockIdx.x / tiles;
+    const uint32_t vtile = blockIdx.x % tiles;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t hwid = tid >> 4;        // one half-warp owns four value rows
+    const uint32_t lane = tid & 31u;
+    const uint32_t hw_base = lane & 16u;   // 0 or 16
+    const uint32_t l16 = lane & 15u;       // 0..15 (owns 8 dk elements: l16*8 .. l16*8+7)
+    const uint32_t dv0 = vtile * Rows + hwid * 4u;
+    const uint32_t dk0 = l16 * 8u;
+    const uint32_t qh = head / ratio_v_per_k;
+
+    __shared__ float s_q[S];
+    __shared__ float s_k[S];
+    __shared__ float s_g[16];
+    __shared__ float s_b[16];
+    __shared__ float s_qsq[2];
+    __shared__ float s_ksq[2];
+    __shared__ float s_v[Rows];
+    // Two FP16 fork slots: 8 KiB for 16 rows, 16 KiB for 32 rows (HasBranch only).
+    __shared__ alignas(16) uint4 s_fork[HasBranch ? 2 : 1][HasBranch ? Rows : 1][HasBranch ? 16 : 1];
+
+    // Branch conv-history fork masks (identical derivation to gdn_conv_silu_preprocess_window_kernel).
+    const uint32_t cv_save0 = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot0_mask)
+                                                : ((branch_split > 0u) ? 1u : 0u);
+    const uint32_t cv_save1 = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot1_mask) : 0u;
+    const uint32_t cv_load0 = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot0_mask)
+                                                : ((branch_split > 0u && branch_split < 32u) ? (1u << branch_split) : 0u);
+    const uint32_t cv_load1 = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot1_mask) : 0u;
+
+    uint16_t* row_base = state_f16 + (static_cast<size_t>(head) * S + dv0) * S;
+
+    // ---- PDL v2 preload (all read-only wrt the predecessor gemv): state tile, conv taps, hist, gate consts ----
+    float4 s0[4], s1[4];
+#pragma unroll
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint4 raw = reinterpret_cast<const uint4*>(row_base + static_cast<size_t>(r) * S)[l16];
+        s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+        s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+    }
+    const uint32_t c_qa = qh * S + tid;
+    const uint32_t c_qb = c_qa + 64u;
+    const uint32_t c_ka = key_dim + c_qa;
+    const uint32_t c_kb = key_dim + c_qb;
+    const float4 wqa = reinterpret_cast<const float4*>(conv_w)[c_qa];
+    const float4 wqb = reinterpret_cast<const float4*>(conv_w)[c_qb];
+    const float4 wka = reinterpret_cast<const float4*>(conv_w)[c_ka];
+    const float4 wkb = reinterpret_cast<const float4*>(conv_w)[c_kb];
+    const float* hqa_p = conv_hist + static_cast<size_t>(c_qa) * 3u;
+    const float* hqb_p = conv_hist + static_cast<size_t>(c_qb) * 3u;
+    const float* hka_p = conv_hist + static_cast<size_t>(c_ka) * 3u;
+    const float* hkb_p = conv_hist + static_cast<size_t>(c_kb) * 3u;
+    float hqa0 = hqa_p[0], hqa1 = hqa_p[1], hqa2 = hqa_p[2];
+    float hqb0 = hqb_p[0], hqb1 = hqb_p[1], hqb2 = hqb_p[2];
+    float hka0 = hka_p[0], hka1 = hka_p[1], hka2 = hka_p[2];
+    float hkb0 = hkb_p[0], hkb1 = hkb_p[1], hkb2 = hkb_p[2];
+
+    const uint32_t c_va = 2u * key_dim + head * S + vtile * Rows + tid;  // valid for tid < Rows
+    float wv0 = 0.0f, wv1 = 0.0f, wv2 = 0.0f, wv3 = 0.0f;
+    float hv0 = 0.0f, hv1 = 0.0f, hv2 = 0.0f;
+    if (tid < Rows) {
+        const float4 wv = reinterpret_cast<const float4*>(conv_w)[c_va];
+        wv0 = wv.x; wv1 = wv.y; wv2 = wv.z; wv3 = wv.w;
+        const float* hv_p = conv_hist + static_cast<size_t>(c_va) * 3u;
+        hv0 = hv_p[0]; hv1 = hv_p[1]; hv2 = hv_p[2];
+    }
+    const float dtb = dt_bias[head];
+    const float aneg = a_negexp[head];
+
+    // Conv-history fork snapshots (registers; HasBranch only — identical semantics to the window fork slots).
+    float fqa0 = 0.0f, fqa1 = 0.0f, fqa2 = 0.0f, fqa0s = 0.0f, fqa1s = 0.0f, fqa2s = 0.0f;
+    float fqb0 = 0.0f, fqb1 = 0.0f, fqb2 = 0.0f, fqb0s = 0.0f, fqb1s = 0.0f, fqb2s = 0.0f;
+    float fka0 = 0.0f, fka1 = 0.0f, fka2 = 0.0f, fka0s = 0.0f, fka1s = 0.0f, fka2s = 0.0f;
+    float fkb0 = 0.0f, fkb1 = 0.0f, fkb2 = 0.0f, fkb0s = 0.0f, fkb1s = 0.0f, fkb2s = 0.0f;
+    float vfa0 = 0.0f, vfa1 = 0.0f, vfa2 = 0.0f, vfb0 = 0.0f, vfb1 = 0.0f, vfb2 = 0.0f;
+
+    pdl_wait();
+    const float* cin_coh = ::extensa::ops::detail::pdl_coherent(conv_in);
+    const float* alpha_coh = ::extensa::ops::detail::pdl_coherent(alpha_in);
+    const float* beta_coh = ::extensa::ops::detail::pdl_coherent(beta_in);
+    // Hoist gate=softplus(alpha+dt_bias)*a_negexp (pre-exp) and beta=sigmoid(beta_in) for t<16 (one barrier).
+    if (tid < 16u && tid < batch) {
+        const float a = ::extensa::ops::detail::ld_coherent_f32(alpha_coh + static_cast<size_t>(tid) * h_v + head);
+        const float b = ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(tid) * h_v + head);
+        const float v = a + dtb;
+        const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+        const float gate_pre = sp * aneg;
+        s_g[tid] = expf(gate_pre);
+        s_b[tid] = sigmoidf(b);
+        if constexpr (!WriteState) {
+            if (vtile == 0u) {
+                gate_out[static_cast<size_t>(tid) * h_v + head] = gate_pre;
+                beta_out[static_cast<size_t>(tid) * h_v + head] = s_b[tid];
+            }
+        }
+    }
+    __syncthreads();  // Single hoist barrier; the token loop below uses only 2 L2-norm barriers.
+
+    for (uint32_t t = 0u; t < batch; ++t) {
+        const uint32_t bit = (t < 8u) ? (1u << t) : 0u;
+        // cv_* (conv-history fork) masks use a full 32-bit token bit: branch_split may reach 31, so a
+        // t<8-only bit would silently drop the conv-history fork load for branch_split >= 8 (steer/Opus
+        // review). Tree save/load masks are 8-bit (kMaxNodes==8) so cbit is a safe superset for them.
+        const uint32_t cbit = (t < 32u) ? (1u << t) : 0u;
+        if constexpr (HasBranch) {
+            // State fork load (identical to gdn_recurrent_window_f16_kernel).
+            if ((tree.load_slot0_mask & bit) != 0u || (tree.load_slot0_mask == 0u && branch_split > 0u && t == branch_split)) {
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint4 raw = s_fork[0][hwid * 4u + r][l16];
+                    s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+                    s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+                }
+            } else if ((tree.load_slot1_mask & bit) != 0u) {
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint4 raw = s_fork[1][hwid * 4u + r][l16];
+                    s0[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.x, raw.y));
+                    s1[r] = unpack_f16x4_u2_f32x4(make_uint2(raw.z, raw.w));
+                }
+            }
+            // Conv-history fork load (identical to gdn_conv_silu_preprocess_window_kernel).
+            if ((cv_load0 & cbit) != 0u) {
+                hqa0 = fqa0; hqa1 = fqa1; hqa2 = fqa2;
+                hqb0 = fqb0; hqb1 = fqb1; hqb2 = fqb2;
+                hka0 = fka0; hka1 = fka1; hka2 = fka2;
+                hkb0 = fkb0; hkb1 = fkb1; hkb2 = fkb2;
+                if (tid < Rows) { hv0 = vfa0; hv1 = vfa1; hv2 = vfa2; }
+            } else if ((cv_load1 & cbit) != 0u) {
+                hqa0 = fqa0s; hqa1 = fqa1s; hqa2 = fqa2s;
+                hqb0 = fqb0s; hqb1 = fqb1s; hqb2 = fqb2s;
+                hka0 = fka0s; hka1 = fka1s; hka2 = fka2s;
+                hkb0 = fkb0s; hkb1 = fkb1s; hkb2 = fkb2s;
+                if (tid < Rows) { hv0 = vfb0; hv1 = vfb1; hv2 = vfb2; }
+            }
+        }
+
+        // ---- conv1d + SiLU on raw conv_in (Q/K: 2 channels/thread; V: 1 channel for tid<Rows) ----
+        const float* in_row = cin_coh + static_cast<size_t>(t) * qkv_stride;
+        const float vqa = ::extensa::ops::detail::ld_coherent_f32(in_row + c_qa);
+        const float vqb = ::extensa::ops::detail::ld_coherent_f32(in_row + c_qb);
+        const float vka = ::extensa::ops::detail::ld_coherent_f32(in_row + c_ka);
+        const float vkb = ::extensa::ops::detail::ld_coherent_f32(in_row + c_kb);
+        const float s_qa = fmaf(hqa0, wqa.x, fmaf(hqa1, wqa.y, fmaf(hqa2, wqa.z, vqa * wqa.w)));
+        const float s_qb = fmaf(hqb0, wqb.x, fmaf(hqb1, wqb.y, fmaf(hqb2, wqb.z, vqb * wqb.w)));
+        const float s_ka = fmaf(hka0, wka.x, fmaf(hka1, wka.y, fmaf(hka2, wka.z, vka * wka.w)));
+        const float s_kb = fmaf(hkb0, wkb.x, fmaf(hkb1, wkb.y, fmaf(hkb2, wkb.z, vkb * wkb.w)));
+        float y_qa = s_qa * sigmoidf(s_qa);
+        float y_qb = s_qb * sigmoidf(s_qb);
+        float y_ka = s_ka * sigmoidf(s_ka);
+        float y_kb = s_kb * sigmoidf(s_kb);
+        hqa0 = hqa1; hqa1 = hqa2; hqa2 = vqa;
+        hqb0 = hqb1; hqb1 = hqb2; hqb2 = vqb;
+        hka0 = hka1; hka1 = hka2; hka2 = vka;
+        hkb0 = hkb1; hkb1 = hkb2; hkb2 = vkb;
+
+        float y_v = 0.0f;
+        if (tid < Rows) {
+            const float vv = ::extensa::ops::detail::ld_coherent_f32(in_row + c_va);
+            const float s_v = fmaf(hv0, wv0, fmaf(hv1, wv1, fmaf(hv2, wv2, vv * wv3)));
+            y_v = s_v * sigmoidf(s_v);
+            hv0 = hv1; hv1 = hv2; hv2 = vv;
+        }
+
+        if constexpr (HasBranch) {
+            // Conv-history fork save (post-t history; identical to the window fork slots).
+            if ((cv_save0 & cbit) != 0u) {
+                fqa0 = hqa0; fqa1 = hqa1; fqa2 = hqa2;
+                fqb0 = hqb0; fqb1 = hqb1; fqb2 = hqb2;
+                fka0 = hka0; fka1 = hka1; fka2 = hka2;
+                fkb0 = hkb0; fkb1 = hkb1; fkb2 = hkb2;
+                if (tid < Rows) { vfa0 = hv0; vfa1 = hv1; vfa2 = hv2; }
+            }
+            if ((cv_save1 & cbit) != 0u) {
+                fqa0s = hqa0; fqa1s = hqa1; fqa2s = hqa2;
+                fqb0s = hqb0; fqb1s = hqb1; fqb2s = hqb2;
+                fka0s = hka0; fka1s = hka1; fka2s = hka2;
+                fkb0s = hkb0; fkb1s = hkb1; fkb2s = hkb2;
+                if (tid < Rows) { vfb0 = hv0; vfb1 = hv1; vfb2 = hv2; }
+            }
+        }
+
+        // ---- Q/K L2 norm over the 128 head channels (2 warps x 2 channels/thread) ----
+        float sq_q = fmaf(y_qa, y_qa, y_qb * y_qb);
+        float sq_k = fmaf(y_ka, y_ka, y_kb * y_kb);
+        sq_q = warp_sum(sq_q);
+        sq_k = warp_sum(sq_k);
+        if (lane == 0u) {
+            s_qsq[tid >> 5] = sq_q;
+            s_ksq[tid >> 5] = sq_k;
+        }
+        __syncthreads();  // barrier A: publish warp partial sums
+        const float inv_q = rsqrtf(s_qsq[0] + s_qsq[1] + eps);
+        const float inv_k = rsqrtf(s_ksq[0] + s_ksq[1] + eps);
+        y_qa *= inv_q; y_qb *= inv_q;
+        y_ka *= inv_k; y_kb *= inv_k;
+        s_q[tid] = y_qa;
+        s_q[tid + 64u] = y_qb;
+        s_k[tid] = y_ka;
+        s_k[tid + 64u] = y_kb;
+        if (tid < Rows) s_v[tid] = y_v;
+        __syncthreads();  // barrier B: publish s_q/s_k/s_v
+
+        // ---- gate/beta for this token ----
+        float g_val, b_val;
+        if (t < 16u) {
+            g_val = s_g[t];
+            b_val = s_b[t];
+        } else {
+            const float a = ::extensa::ops::detail::ld_coherent_f32(alpha_coh + static_cast<size_t>(t) * h_v + head);
+            const float b = ::extensa::ops::detail::ld_coherent_f32(beta_coh + static_cast<size_t>(t) * h_v + head);
+            const float v = a + dtb;
+            const float sp = (v > 20.0f) ? v : log1pf(expf(v));
+            const float gate_pre = sp * aneg;
+            g_val = expf(gate_pre);
+            b_val = sigmoidf(b);
+            if constexpr (!WriteState) {
+                if (vtile == 0u && tid == 0u) {
+                    gate_out[static_cast<size_t>(t) * h_v + head] = gate_pre;
+                    beta_out[static_cast<size_t>(t) * h_v + head] = b_val;
+                }
+            }
+        }
+
+        // ---- exact rank-1 delta rule + Q@S output (identical to gdn_recurrent_window_f16_kernel) ----
+        const float4 k0 = *reinterpret_cast<const float4*>(s_k + dk0);
+        const float4 k1 = *reinterpret_cast<const float4*>(s_k + dk0 + 4u);
+        const float v_mine = s_v[hwid * 4u + (l16 >> 2)];
+        float kv_p[4];
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            kv_p[r] = fmaf(s0[r].x, k0.x, fmaf(s0[r].y, k0.y, fmaf(s0[r].z, k0.z, fmaf(s0[r].w, k0.w,
+                      fmaf(s1[r].x, k1.x, fmaf(s1[r].y, k1.y, fmaf(s1[r].z, k1.z, s1[r].w * k1.w)))))));
+        }
+        const float kv_mine = reduce4_halfwarp(kv_p[0], kv_p[1], kv_p[2], kv_p[3], l16);
+        const float d_mine = (v_mine - g_val * kv_mine) * b_val;
+        float d_arr[4];
+        d_arr[0] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 0u));
+        d_arr[1] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 4u));
+        d_arr[2] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 8u));
+        d_arr[3] = __shfl_sync(0xffffffffu, d_mine, static_cast<int>(hw_base + 12u));
+
+        // Rank-1 state update (Q@S output is scoped to its own pass below to cap live registers).
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const float dr = d_arr[r];
+            s0[r].x = fmaf(k0.x, dr, s0[r].x * g_val);
+            s0[r].y = fmaf(k0.y, dr, s0[r].y * g_val);
+            s0[r].z = fmaf(k0.z, dr, s0[r].z * g_val);
+            s0[r].w = fmaf(k0.w, dr, s0[r].w * g_val);
+            s1[r].x = fmaf(k1.x, dr, s1[r].x * g_val);
+            s1[r].y = fmaf(k1.y, dr, s1[r].y * g_val);
+            s1[r].z = fmaf(k1.z, dr, s1[r].z * g_val);
+            s1[r].w = fmaf(k1.w, dr, s1[r].w * g_val);
+        }
+        if constexpr (HasBranch) {
+            // State fork save (post-t state; identical to gdn_recurrent_window_f16_kernel).
+            if ((tree.save_slot0_mask & bit) != 0u || (tree.save_slot0_mask == 0u && branch_split > 0u && t == 0u)) {
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+                    const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+                    s_fork[0][hwid * 4u + r][l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+            }
+            if ((tree.save_slot1_mask & bit) != 0u) {
+#pragma unroll
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                    const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+                    const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+                    s_fork[1][hwid * 4u + r][l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+                }
+            }
+        }
+        if (raw_out != nullptr) {
+            const float4 q0 = *reinterpret_cast<const float4*>(s_q + dk0);
+            const float4 q1 = *reinterpret_cast<const float4*>(s_q + dk0 + 4u);
+            float o_p[4];
+#pragma unroll
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                o_p[r] = fmaf(s0[r].x, q0.x, fmaf(s0[r].y, q0.y, fmaf(s0[r].z, q0.z, fmaf(s0[r].w, q0.w,
+                         fmaf(s1[r].x, q1.x, fmaf(s1[r].y, q1.y, fmaf(s1[r].z, q1.z, s1[r].w * q1.w)))))));
+            }
+            const float o_mine = reduce4_halfwarp(o_p[0], o_p[1], o_p[2], o_p[3], l16);
+            if ((l16 & 3u) == 0u) {
+                raw_out[(static_cast<size_t>(t) * h_v + head) * S + dv0 + (l16 >> 2)] = o_mine * kQScale;
+            }
+        }
+    }
+
+    pdl_trigger();
+    if constexpr (WriteState) {
+        // Updated FP16 state tile (disjoint per CTA).
+#pragma unroll
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            const uint2 lo = pack_f32x4_f16x4_u2(s0[r]);
+            const uint2 hi = pack_f32x4_f16x4_u2(s1[r]);
+            reinterpret_cast<uint4*>(row_base + static_cast<size_t>(r) * S)[l16] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+        }
+        // Updated conv history: each CTA writes its own disjoint 16 V channels (zero races, zero atomics).
+        // Q/K taps are deliberately NOT written here (steer 86e01dd review #1): a single-writer in-kernel
+        // Q/K update raced late-scheduled CTAs that had not yet preloaded the same Q/K head taps. The
+        // launcher commits the final Q/K taps with gdn_conv_hist_qk_update_kernel on the same stream
+        // immediately after this kernel (stream-ordered, zero races, zero allocations, graph-safe).
+        if (tid < Rows) {
+            float* hv = conv_hist + static_cast<size_t>(c_va) * 3u;
+            hv[0] = hv0; hv[1] = hv1; hv[2] = hv2;
+        }
+    }
+}
+
+// Wave 5A steer fix (Astra review 86e01dd #1): deferred Q/K conv-history commit for
+// gdn_conv_silu_recurrent_window_f16_kernel. That kernel only READS the conv_hist Q/K taps (per-CTA
+// preload before pdl_wait); the old in-kernel single-writer Q/K write raced late-scheduled CTAs that
+// had not yet preloaded the same Q/K head taps. This follow-up kernel replays the identical per-channel
+// history dynamics of the fused loop (fork load -> shift by the raw conv_in tap -> fork save, same mask
+// derivation and full 32-bit token bit as the fused kernel's cbit) and commits the final Q/K taps in
+// place. conv_hist Q/K layout is
+// contiguous (Q taps [0, key_dim), K taps [key_dim, 2*key_dim), 3 floats/channel) with the SAME channel
+// indexing as conv_in rows [0, 2*key_dim), so one thread per channel suffices. Stream-ordered after the
+// fused kernel (pdl_wait-guarded under PDL): zero races, zero atomics, zero allocations, graph-safe.
+// V taps stay in the fused kernel (disjoint per CTA).
+__global__ void gdn_conv_hist_qk_update_kernel(float* __restrict__ conv_hist,
+                                               const float* __restrict__ conv_in,
+                                               uint32_t batch,
+                                               uint32_t qkv_stride,
+                                               uint32_t n_qk_channels,
+                                               uint32_t branch_split,
+                                               TreeSpecDesc tree) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    pdl_wait();
+    if (c >= n_qk_channels) return;
+    float* h = conv_hist + static_cast<size_t>(c) * 3u;
+    float h0 = h[0], h1 = h[1], h2 = h[2];
+    float f00 = 0.0f, f01 = 0.0f, f02 = 0.0f;
+    float f10 = 0.0f, f11 = 0.0f, f12 = 0.0f;
+    // Identical mask derivation to gdn_conv_silu_recurrent_window_f16_kernel.
+    const uint32_t save0_mask = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot0_mask)
+                                                  : ((branch_split > 0u) ? 1u : 0u);
+    const uint32_t save1_mask = tree.has_branch() ? static_cast<uint32_t>(tree.save_slot1_mask) : 0u;
+    const uint32_t load0_mask = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot0_mask)
+                                                  : ((branch_split > 0u && branch_split < 32u) ? (1u << branch_split) : 0u);
+    const uint32_t load1_mask = tree.has_branch() ? static_cast<uint32_t>(tree.load_slot1_mask) : 0u;
+    for (uint32_t t = 0u; t < batch; ++t) {
+        // Full 32-bit token bit: cv_* fork masks must fire for branch_split >= 8 (matches the fused
+        // kernel's cbit and the unfused preprocess kernel's 1u<<t).
+        const uint32_t bit = (t < 32u) ? (1u << t) : 0u;
+        if ((load0_mask & bit) != 0u) {
+            h0 = f00; h1 = f01; h2 = f02;
+        } else if ((load1_mask & bit) != 0u) {
+            h0 = f10; h1 = f11; h2 = f12;
+        }
+        const float v = conv_in[static_cast<size_t>(t) * qkv_stride + c];
+        h0 = h1; h1 = h2; h2 = v;
+        if ((save0_mask & bit) != 0u) { f00 = h0; f01 = h1; f02 = h2; }
+        if ((save1_mask & bit) != 0u) { f10 = h0; f11 = h1; f12 = h2; }
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2;
+    pdl_trigger();
 }
 
 __global__ __launch_bounds__(128, 4) void gdn_commit_all_layers_f16_kernel(
@@ -2591,6 +2988,84 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                           tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask);
     };
     if (!(ops::large_blackwell_decode() ? launch.operator()<16u>() : launch.operator()<32u>())) return false;
+    if (apply_norm_gate) {
+        return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
+                                        h_v, 128u, eps, batch, cs, err, /*preload_z=*/(raw_dst != z_dev));
+    }
+    return true;
+}
+
+// Wave 5A F4 launcher: fused conv1d+SiLU+L2norm preprocess + FP16 recurrent delta-rule window (256 CTAs x 64 thr,
+// Rows=16, PDL-v2). Drops in for the gdn_conv_silu_preprocess_window + gdn_recurrent_window_f16 pair. z_dev/gamma_dev
+// keep the optional out-norm-gate pairing (Dead End #22: never fused backward into the recurrent kernel itself).
+bool gdn_conv_silu_recurrent_window_f16(uint16_t* state_f16_dev,
+                                        float* conv_hist_dev,
+                                        const float* conv_in_dev,
+                                        const float* conv_w_dev,
+                                        const float* alpha_dev,
+                                        const float* beta_in_dev,
+                                        const float* dt_bias_dev,
+                                        const float* a_negexp_dev,
+                                        float* gate_out_dev,
+                                        float* beta_out_dev,
+                                        float* out_dev,
+                                        uint32_t batch,
+                                        uint32_t qkv_stride,
+                                        uint32_t key_dim,
+                                        uint32_t h_k,
+                                        uint32_t h_v,
+                                        void* stream,
+                                        std::string& err,
+                                        float eps,
+                                        bool write_state,
+                                        float* raw_out_scratch_dev,
+                                        uint32_t branch_split,
+                                        TreeSpecDesc tree,
+                                        const float* z_dev,
+                                        const float* gamma_dev) {
+    if (batch == 0u || h_v == 0u) return true;
+    if (key_dim != h_k * 128u || (qkv_stride % 128u) != 0u) {
+        err = "gdn_conv_silu_recurrent_window_f16 requires head_dim==128 and key_dim==h_k*128, qkv_stride%128==0";
+        return false;
+    }
+    // Reject h_k == 0 / h_v % h_k != 0 before the h_v / h_k group computation below (steer/Opus round 2).
+    if (h_k == 0u || h_v % h_k != 0u) {
+        err = "gdn_conv_silu_recurrent_window_f16 requires h_k > 0 and h_v % h_k == 0";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    const bool apply_norm_gate = (out_dev != nullptr && z_dev != nullptr && gamma_dev != nullptr);
+    if (apply_norm_gate && out_dev == z_dev && raw_out_scratch_dev == nullptr) {
+        err = "gdn_conv_silu_recurrent_window_f16: raw_out_scratch_dev required when out_dev == z_dev";
+        return false;
+    }
+    float* raw_dst = apply_norm_gate ? ((raw_out_scratch_dev != nullptr) ? raw_out_scratch_dev : out_dev) : out_dev;
+    const bool has_branch = tree.has_branch() || (branch_split > 0u);
+    constexpr uint32_t Rows = 16u;
+    const auto kernel = has_branch
+        ? (write_state ? gdn_conv_silu_recurrent_window_f16_kernel<true, true, Rows>
+                       : gdn_conv_silu_recurrent_window_f16_kernel<true, false, Rows>)
+        : (write_state ? gdn_conv_silu_recurrent_window_f16_kernel<false, true, Rows>
+                       : gdn_conv_silu_recurrent_window_f16_kernel<false, false, Rows>);
+    if (!pdl_launch("gdn_conv_silu_recurrent_window_f16", err, kernel,
+                    dim3((128u / Rows) * h_v), dim3(Rows * 4u), 0, cs,
+                    state_f16_dev, conv_hist_dev, conv_in_dev, conv_w_dev,
+                    alpha_dev, beta_in_dev, dt_bias_dev, a_negexp_dev,
+                    gate_out_dev, beta_out_dev, raw_dst,
+                    batch, qkv_stride, key_dim, h_v, h_v / h_k, eps, branch_split, tree)) {
+        return false;
+    }
+    if (write_state) {
+        // Deferred Q/K conv-history commit (steer 86e01dd review #1): the fused kernel above only READS
+        // the Q/K taps; committing them here (same stream, right after) removes the single-writer race
+        // against late-scheduled CTAs. Stream-ordered + pdl_wait-guarded: zero races, zero allocations.
+        const uint32_t n_qk = 2u * key_dim;
+        if (!pdl_launch("gdn_conv_hist_qk_update", err, gdn_conv_hist_qk_update_kernel,
+                        dim3((n_qk + 127u) / 128u), dim3(128u), 0, cs,
+                        conv_hist_dev, conv_in_dev, batch, qkv_stride, n_qk, branch_split, tree)) {
+            return false;
+        }
+    }
     if (apply_norm_gate) {
         return launch_gdn_out_norm_gate("gdn_out_norm_gate_f16", raw_dst, z_dev, gamma_dev, out_dev,
                                         h_v, 128u, eps, batch, cs, err, /*preload_z=*/(raw_dst != z_dev));

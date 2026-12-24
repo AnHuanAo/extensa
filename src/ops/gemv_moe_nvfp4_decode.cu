@@ -361,7 +361,8 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
                                      uint64_t meta_off,
                                      const uint32_t* __restrict__ num_unique_dev = nullptr,
                                      float gate_softcap = 0.0f,
-                                     float up_softcap = 0.0f) {
+                                     float up_softcap = 0.0f,
+                                     bool early_trigger = false) {
     const uint64_t pol = stream_evict_policy<StreamHints>();
     if constexpr (PdlV2) {
         ::extensa::pdl_wait();
@@ -442,6 +443,15 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
         }
         __syncthreads();
 
+        if constexpr (PdlV2) {
+            // Wave 5A P6: early trigger — every warp has completed the final K-loop MMA
+            // (this barrier synchronizes them), so signal the dependent launch BEFORE the
+            // SwiGLU store epilogue: down_stream8's pre-pdl_wait() SMEM zeroing overlaps
+            // our tail wave. Its pdl_wait() still blocks until this grid fully completes,
+            // so the epilogue stores below remain race-free.
+            if (early_trigger && (t0 + 8u >= cnt)) ::extensa::pdl_trigger();
+        }
+
         if (warp == 0u && row_ok) {
             const float g_sc2 = s_sc2[0];
             const float u_sc2 = s_sc2[1];
@@ -473,7 +483,10 @@ nvfp4_grouped_gate_up_stream8_kernel(const uint8_t* const* __restrict__ unique_s
         }
         if (t0 + 8u < cnt) __syncthreads();
     }
-    if constexpr (PdlV2) ::extensa::pdl_trigger();
+    if constexpr (PdlV2) {
+        // Legacy trigger position (EXTENSA_PDL_EARLY_TRIGGER=0): after the SwiGLU stores.
+        if (!early_trigger) ::extensa::pdl_trigger();
+    }
 }
 
 // Bank-Conflict-Free part[2][kDownWarps][4][32] + Wave-Aligned DownPar={1,2,4} NVFP4 Down Decode Kernel:
@@ -2217,6 +2230,15 @@ bool nvfp4_experts_topk(const uint8_t* const* slot_ptrs_dev,
 namespace {
 std::atomic<int> g_moe_stream8_override{-1};
 
+// Wave 5A P6: EXTENSA_PDL_EARLY_TRIGGER (default 1) moves nvfp4_grouped_gate_up_stream8's
+// pdl_trigger() from after the SwiGLU global stores to immediately before the SwiGLU store
+// epilogue (right after the final K-loop MMA completes at its barrier), so that
+// nvfp4_grouped_down_stream8's pre-pdl_wait() s_ybuf zeroing overlaps gate_up's tail wave.
+// The dependent grid's pdl_wait() still blocks until gate_up fully completes, so the
+// epilogue stores remain race-free at either trigger position. =0 restores the legacy
+// post-store trigger position. Wave 5B: parsed ONCE by the shared
+// ::extensa::ops::pdl_early_trigger_enabled() helper (gemv_q6.cu / extensa/ops/gemv.hpp).
+
 bool is_ada_or_newer_gpu_cached() {
     return detail::current_device_cc() >= 89;
 }
@@ -2353,6 +2375,8 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                     };
                     auto launch_s8 = [&](auto pdl_tag) -> bool {
                         constexpr bool PDL = decltype(pdl_tag)::value;
+                        // Wave 5A P6: early-trigger gate (EXTENSA_PDL_EARLY_TRIGGER, default 1).
+                        const bool early_trig = pdl_early_trigger_enabled();
                         if constexpr (PDL) {
                             if (has_softcap) {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
@@ -2361,7 +2385,7 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
                                                            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
-                                                           num_unique_dev, gate_softcap, up_softcap)) return false;
+                                                           num_unique_dev, gate_softcap, up_softcap, early_trig)) return false;
                             } else {
                                 if (!::extensa::pdl_launch("nvfp4_grouped_gate_up_stream8", err,
                                                            nvfp4_grouped_gate_up_stream8_kernel<false, false, true, Sc6>,
@@ -2369,7 +2393,7 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                                                            unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                                            x_f16_dev, inter_f16, hidden_size, inter_size,
                                                            gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off,
-                                                           num_unique_dev, 0.0f, 0.0f)) return false;
+                                                           num_unique_dev, 0.0f, 0.0f, early_trig)) return false;
                             }
                         } else {
                             if (has_softcap) {
@@ -2377,12 +2401,13 @@ bool launch_grouped_stream8(const uint8_t* const* unique_slots_dev,
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
                                     gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
-                                    gate_softcap, up_softcap);
+                                    gate_softcap, up_softcap, early_trig);
                             } else {
                                 nvfp4_grouped_gate_up_stream8_kernel<false, false, false, Sc6><<<grid_gu_s8, 128u, 0, cs>>>(
                                     unique_slots_dev, unique_off_dev, unique_cnt_dev, pair_tok_dev,
                                     x_f16_dev, inter_f16, hidden_size, inter_size,
-                                    gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev);
+                                    gate_data_off, gate_scale_off, up_data_off, up_scale_off, meta_off, num_unique_dev,
+                                    0.0f, 0.0f, early_trig);
                             }
                             cudaError_t ce = cudaGetLastError();
                             if (ce != cudaSuccess) {

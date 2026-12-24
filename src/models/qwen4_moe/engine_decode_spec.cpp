@@ -316,6 +316,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     }
 
     DraftPosDist draft_dists[kMaxDraftRows]{};
+    // Wave 5A mode 2: causal prefix-confidence rows (populated by the GPU selector / CPU fallback in
+    // DFlash2Drafter::draft) that drive compute_causal_trim_window for the snapped {3, 5, 8} ladder.
+    float draft_conf[kMaxVerifyWindow]{};
+    float draft_conf_exp[kMaxVerifyWindow]{};
     bool has_stochastic_draft = false;
     bool gpu_stoch_used = false;
     int32_t pos0_alt_tok = -1;
@@ -330,6 +334,23 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const bool large_all_vram_spec = (active_expert_slots_ >= S::kTotalExperts &&
                                       free_slot_cursor_ >= S::kTotalExperts && w_->sc6_outlier_count == 0u &&
                                       ops::large_blackwell_decode());
+    // Wave 5A: all_vram adaptive verify width (EXTENSA_ALL_VRAM_ADAPTIVE_V). Mode 1 swaps the collapsed
+    // SpecCostModel variable term for an online GPU-MoE unique-expert slope over a {3, 5, 8} ladder;
+    // mode 2 snaps the causal trim window to the same ladder. Both stay strictly gated on all_vram so
+    // 8 GB hybrid / RTX 5060 setups keep bit-identical legacy output.
+    const int adaptive_v_mode = SpecCostModel::adaptive_v_mode();
+    const bool adaptive_vram = large_all_vram_spec && adaptive_v_mode > 0;
+    if (drafter_) {
+        drafter_->cost_model(false).set_all_vram(adaptive_vram);
+        drafter_->cost_model(true).set_all_vram(adaptive_vram);
+    }
+    // Gate check (not a tautology): both cost models must report exactly the adaptive gate after
+    // the set_all_vram() sync, so adaptive verify width can never activate off all_vram
+    // (8 GB hybrid / RTX 5060) even if the residency sync is ever broken or drifts.
+    EXTENSA_ASSERT_MSG(!drafter_ ||
+                           (drafter_->cost_model(false).all_vram() == adaptive_vram &&
+                            drafter_->cost_model(true).all_vram() == adaptive_vram),
+                       "w5a: adaptive verify width must never activate off all_vram (8 GB hybrid / RTX 5060)");
     // Lossless stochastic multi-branch drafting (6-template DP + SpecTr-GBV verify): the drafter emits the tree in
     // node order (draft_ids[c - 1] / draft dists[c - 1] = node c), sized by its own cost DP, so V = tree.n_nodes.
     bool draft_tree_mode = false;
@@ -371,8 +392,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
         // for lossless Leviathan-Chen / Block Verification rejection sampling!
         const bool use_stoch = (params.temperature > 0.0f);
-        const float fixed_mult = use_stoch ? 0.60f : 0.0f;
-        const float eff_draft_top_p = use_stoch ? std::min(params.top_p, 0.90f) : 1.0f;
+        // Wave 5A: draft shaping knobs are env-tunable (EXTENSA_DRAFT_TEMP_SCALE / EXTENSA_DRAFT_TOP_P)
+        // but ONLY on all_vram large-Blackwell; hybrid / RTX 5060 keep the historical 0.60 / 0.90
+        // shaping constants bit-identically even when the env vars are set.
+        const float fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec);
+        const float eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec);
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
@@ -444,7 +468,9 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                              /*beta_low_h_p1=*/0.75f,
                              /*beta_high_h_p1=*/0.85f,
                              use_stoch ? &draft_cfg : nullptr,
-                             stoch_tree_req ? &drafted_tree : nullptr)) {
+                             stoch_tree_req ? &drafted_tree : nullptr,
+                             draft_conf,
+                             draft_conf_exp)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
@@ -464,8 +490,22 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (draft_tree_mode) {
             // Tree mode drafts ONLY tree.n_nodes - 1 slots (the rest are -1): the drafter's DP already chose V.
             V = drafted_tree.n_nodes;
+        } else if (adaptive_v_mode == 2 && adaptive_vram) {
+            // Wave 5A mode 2: causal prefix-confidence trim snapped to the {3, 5, 8} all_vram ladder.
+            const bool is_greedy_v = (params.temperature <= 0.0f && !has_rep_pen);
+            const float trim_tau = all_vram_trim_tau(is_greedy_v);
+            const uint32_t trimmed = compute_causal_trim_window(
+                draft_conf, draft_conf_exp, max_V, is_greedy_v, trim_tau, /*kmin=*/2u);
+            V = quantize_all_vram_verify_width(trimmed, max_V);
         } else {
-            const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
+            // Mode 1 (adaptive_vram): the {3,5,8} ladder's own floor is rung 3, so the stochastic
+            // min-4 sample must never skip rung 3 or return an off-ladder 4; hybrid / mode 0 keep
+            // the legacy sampled min. choose_verify_window also clamps its floor to the ladder.
+            const uint32_t min_v = (adaptive_vram && adaptive_v_mode == 1)
+                                       ? 3u
+                                       : ((has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u);
+            // Mode 1 (adaptive_vram): choose_verify_window internally evaluates the {3, 5, 8} ladder
+            // against the online GPU-MoE slope; hybrid / mode 0 keep the legacy full sweep.
             V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
                 draft_probs, max_V, min_v, has_stochastic_draft);
         }
@@ -527,7 +567,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     bool stoch_alt_branch_used = false;
     const DFlash2Drafter::StochAltBranch stoch_alt =
         (drafter_ != nullptr && has_stochastic_draft) ? drafter_->last_stoch_alt() : DFlash2Drafter::StochAltBranch{};
-    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u && !draft_tree_mode) {
+    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u && !draft_tree_mode &&
+        // Wave 5A Dead End #33: the adaptive {3,5,8} ladder's minimal V==3 window must never branch
+        // (choose_stoch_alt_branch_width requires V >= 4); scoped to adaptive_vram so hybrid stays legacy.
+        !(adaptive_vram && V == 3u)) {
         const uint32_t max_total_V = std::min<uint32_t>({kMaxLogitsRows, rem_ctx, max_V});
         if (!is_greedy && has_stochastic_draft && gpu_stoch_used && eff_k_cfg <= 64u &&
             wait_think_end < 0 &&

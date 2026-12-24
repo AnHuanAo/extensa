@@ -4,6 +4,7 @@
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/w5_fusions.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +30,35 @@
 #endif
 
 namespace extensa::models::qwen4_moe {
+
+// Wave 5B: EXTENSA_W5_F1..F6 switches -- parsed EXACTLY ONCE by w5_fusions_init() (called from
+// Qwen4Engine::init); the token loop only reads the cached struct. unset/empty = off, "0" = off.
+namespace {
+W5FusionSwitches g_w5_fusion_switches{};
+bool g_w5_fusions_read{false};
+
+bool read_w5_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::atoi(v) != 0;
+}
+}  // namespace
+
+void w5_fusions_init() {
+    if (g_w5_fusions_read) return;
+    g_w5_fusions_read = true;
+    g_w5_fusion_switches.f1 = read_w5_env("EXTENSA_W5_F1");
+    g_w5_fusion_switches.f2 = read_w5_env("EXTENSA_W5_F2");
+    g_w5_fusion_switches.f3 = read_w5_env("EXTENSA_W5_F3");
+    g_w5_fusion_switches.f4 = read_w5_env("EXTENSA_W5_F4");
+    g_w5_fusion_switches.f5 = read_w5_env("EXTENSA_W5_F5");
+    g_w5_fusion_switches.f6 = read_w5_env("EXTENSA_W5_F6");
+}
+
+const W5FusionSwitches& w5_fusion_switches() {
+    return g_w5_fusion_switches;
+}
+
 
 void compute_ple_row_ids(int32_t tok,
                          int32_t prev1,
@@ -293,6 +324,9 @@ void Qwen4Engine::release() {
     d_hc_inject_ = nullptr;
     d_mixed_ = nullptr;
     d_block_out_ = nullptr;
+    d_w5_f1_r_ = nullptr;
+    d_w5_f1_inj_ = nullptr;
+    d_w5_router_done_ = nullptr;
     d_ple_raw_fp8_ = nullptr;
     d_ple_emb_ = nullptr;
     d_ple_key_raw_ = nullptr;
@@ -360,6 +394,8 @@ void Qwen4Engine::release() {
     d_b_hc_lo_ = nullptr;
     d_b_hc_gate_ = nullptr;
     d_b_hc_inject_ = nullptr;
+    d_b_w5_f1_r_ = nullptr;
+    d_b_w5_f1_inj_ = nullptr;
     d_b_mixed_ = nullptr;
     d_b_block_out_ = nullptr;
     d_b_tmp8192_ = nullptr;
@@ -403,6 +439,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     max_ctx_ = max_ctx;
     q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv);
+    // Wave 5B: read EXTENSA_W5_F1..F6 once here (before any W5 scratch allocation); never in the loop.
+    w5_fusions_init();
 
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
@@ -560,7 +598,22 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         verify_misc_bytes) : logits_bytes;
     // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
     const uint64_t base_scratch_bytes = vram_reclaim_ ? (4992ull << 10) : (6656ull << 10);
-    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
+    // Wave 5B Gate-1 B1: budget the W5 scratch buffers that section 3 allocates from runtime_vram_
+    // ONLY when their switch is on (F1 ping-pong R/inject pair at kHcStreamDim/kHcCount, F2 router
+    // retirement counter). Each goes through runtime_vram_.alloc(..., 256) / alloc_f32, so budget
+    // every buffer with align_up(..., 256). All switches off -> 0 B delta (byte-identical budget).
+    // F3..F6 reuse existing decode scratch buffers and need no dedicated allocation (see
+    // w5_fusions.hpp); the F6 screened lm_head chain fits the already-sized d_logits_ screen scratch.
+    const W5FusionSwitches& w5sw_budget = w5_fusion_switches();
+    const uint64_t w5_scratch_bytes =
+        (w5sw_budget.f1
+             ? (align_up(static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), 256) +
+                align_up(static_cast<uint64_t>(S::kHcCount) * sizeof(float), 256) +
+                align_up(8ull * S::kHcStreamDim * sizeof(float), 256) +
+                align_up(8ull * S::kHcCount * sizeof(float), 256))
+             : 0ull) +
+        (w5sw_budget.f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull);
+    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes + w5_scratch_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
@@ -811,6 +864,24 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcLowRank);
     d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
     d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
+    // Wave 5B W5 scratch: allocated ONLY when the matching switch is on (zero VRAM delta when all off).
+    {
+        const W5FusionSwitches& w5sw = w5_fusion_switches();
+        if (w5sw.f1) {
+            d_w5_f1_r_ = alloc_f32(S::kHcStreamDim);
+            d_w5_f1_inj_ = alloc_f32(S::kHcCount);
+            d_b_w5_f1_r_ = alloc_f32(8ull * S::kHcStreamDim);
+            d_b_w5_f1_inj_ = alloc_f32(8ull * S::kHcCount);
+        }
+        if (w5sw.f2) {
+            // Fused BF16 router retirement counter: the last CTA self-resets it to 0 (graph-replay
+            // safe), so it only needs to start at 0. Zero it once at alloc.
+            d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
+            const uint32_t zero = 0;
+            if (!cuda_copy_h2d_async(d_w5_router_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        }
+    }
     d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB)!

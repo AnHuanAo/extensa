@@ -969,6 +969,16 @@ private:
     float* d_mixed_{nullptr};
     float* d_block_out_{nullptr};
 
+    // Wave 5B W5 scratch: allocated ONLY when the matching EXTENSA_W5_F* switch is on at init
+    // (zero VRAM delta when every switch is off). F1 ping-pong R/inject outputs: the fused
+    // hc_read_fused_q6_fp8_batch_with_residual kernel forbids R_in == R_out (designated writer
+    // CTAs publish R_new while other CTAs still stream R_in), so R_out lands in this scratch and
+    // the updated residual/inject are copied back to d_R_/d_hc_inject_ once per HC read.
+    // Partial R overlap is unsupported. Graph-capture safe (fixed pointers, D2D copies only).
+    float* d_w5_f1_r_{nullptr};             // kHcStreamDim floats (single-token path)
+    float* d_w5_f1_inj_{nullptr};           // kHcCount floats (single-token path)
+    uint32_t* d_w5_router_done_{nullptr};   // F2: 4-byte self-resetting router retirement counter (zero at alloc)
+
     uint8_t* d_ple_raw_fp8_{nullptr};
     float* d_ple_emb_{nullptr};
     float* d_ple_key_raw_{nullptr};
@@ -1077,6 +1087,9 @@ private:
     float* d_b_hc_lo_{nullptr};            // 32 x 256
     float* d_b_hc_gate_{nullptr};          // 32 x 8192
     float* d_b_hc_inject_{nullptr};        // 32 x 4
+    // Wave 5B F1 batched ping-pong scratch (chunk path; the fused launcher caps at 8 tokens/call):
+    float* d_b_w5_f1_r_{nullptr};          // 8 x kHcStreamDim
+    float* d_b_w5_f1_inj_{nullptr};        // 8 x kHcCount
     float* d_b_mixed_{nullptr};            // 32 x 2048
     float* d_b_block_out_{nullptr};        // 32 x 2048
     float* d_b_tmp8192_{nullptr};          // 32 x 8192 (reused for ple_key/query/gated/norm, gdn_qkv, qsa_qfull)
