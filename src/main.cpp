@@ -20,6 +20,9 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
+namespace extensa::models::qwen4_moe {
+bool high_ram_ple_host(bool experts_file_backed);  // engine_init.cpp: >= 48 GiB RAM + RAM-resident experts
+}
 #endif
 
 #ifdef EXTENSA_MODEL_INKLING2_MINI
@@ -114,11 +117,11 @@ void print_usage() {
         "Usage:\n"
         "  extensa inspect     <model_dir> [--ctx N] [--kv-mode auto|int8|int4]\n"
         "  extensa tokenize    <model_dir> --prompt TEXT [--prompt-file PATH] [--effort LEVEL]\n"
-        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple]\n"
+        "  extensa load-test   <model_dir> [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--buffered-ple|--direct-ple]\n"
         "  extensa generate    <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) [--image PATH]...\n"
         "                      [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]] [--max-tokens N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--rep-penalty F] [--seed N] [--effort LEVEL]\n"
-        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple] [--raw] [--profile]\n"
+        "                      [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--buffered-ple|--direct-ple] [--raw] [--profile]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N] [--json-object | --json-schema PATH]\n"
         "                      [--expert-profile PATH] [--deterministic-promotions]\n"
         "  extensa dump-logits <model_dir> (--prompt TEXT | --prompt-file PATH | --prompt-ids-file PATH) --out FILE.f32\n"
@@ -126,7 +129,7 @@ void print_usage() {
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
         "                      [--sse-keepalive-ms N]\n"
-        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple]\n"
+        "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa setup       (--list | <agent> [--dry-run|--apply|--check|--uninstall] [--force] [--url URL] [--model ID] [--provider NAME] [--api-key KEY] [--ctx N] [--config-path PATH])\n"
         "  extensa --help | --version\n"
@@ -1873,6 +1876,7 @@ int main(int argc, char** argv) {
     uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
     bool sse_keepalive_set = false;
     bool direct_ple = true;
+    bool ple_mode_explicit = false;  // --buffered-ple / --direct-ple override the high-RAM auto policy
     bool q4_kv = false;
     bool kv_mode_explicit = false;
     bool raw_prompt = false;
@@ -2057,6 +2061,10 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--buffered-ple") {
             direct_ple = false;
+            ple_mode_explicit = true;
+        } else if (a == "--direct-ple") {
+            direct_ple = true;
+            ple_mode_explicit = true;
         } else if (a == "--raw") {
             raw_prompt = true;
         } else if (a == "--profile") {
@@ -2134,6 +2142,7 @@ int main(int argc, char** argv) {
     (void) deterministic_promotions;
     (void) expert_profile;
     (void) direct_ple;
+    (void) ple_mode_explicit;
     (void) q4_kv;
     (void) kv_mode_explicit;
     (void) profile;
@@ -2203,6 +2212,12 @@ int main(int argc, char** argv) {
     if (arch == ModelArch::Qwen4Moe) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
+        if (!ple_mode_explicit && cmd != "inspect" &&
+            extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
+            direct_ple = false;
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads + 256 MiB row cache "
+                                 "(>= 48 GiB RAM auto policy; --direct-ple forces O_DIRECT)\n");
+        }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
         if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, ctx_tokens, q4_kv, direct_ple, expert_store);
         if (cmd == "generate") {
