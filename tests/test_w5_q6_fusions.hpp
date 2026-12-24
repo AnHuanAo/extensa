@@ -116,7 +116,11 @@ inline void w5_d2h(void* dst, const void* src, size_t bytes) {
 
 inline float w5_max_abs_diff(const float* a, const float* b, size_t n) {
     float worst = 0.0f;
-    for (size_t i = 0; i < n; ++i) worst = std::max(worst, std::fabs(a[i] - b[i]));
+    for (size_t i = 0; i < n; ++i) {
+        const float d = std::fabs(a[i] - b[i]);
+        EXTENSA_ASSERT_MSG(std::isfinite(d), "w5 parity diff is nonfinite (NaN/inf in fused or reference output)");
+        worst = std::max(worst, d);
+    }
     return worst;
 }
 
@@ -210,9 +214,24 @@ inline void test_w5_f1_hc_residual_parity() {
             void* d_if = al.alloc(B * HC * 4);
 
             // Unfused reference: residual+norm, then the ResMode=0 fused HC read.
+            // ResMode 2's residual addend is routed + sigmoid(moe_gate) * shared, not
+            // block_out, so fold it in on the host before the reference norm.
+            std::vector<float> h_bo_ref(B * H);
+            if (res_mode == 2) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    const float sg = 1.0f / (1.0f + std::exp(-h_sg[b]));
+                    for (uint32_t i = 0; i < H; ++i) {
+                        h_bo_ref[b * H + i] = h_rt[b * H + i] + sg * h_sh[b * H + i];
+                    }
+                }
+            } else {
+                h_bo_ref = h_bo;
+            }
+            void* d_bo_ref = al.alloc(B * H * 4);
+            w5_h2d(d_bo_ref, h_bo_ref.data(), B * H * 4);
             w5_h2d(d_Rref, h_R.data(), B * HC * H * 4);
             EXTENSA_ASSERT_MSG(kern::gr_post_residual_rmsnorm(static_cast<float*>(d_Rref),
-                                                              static_cast<const float*>(d_bo),
+                                                              static_cast<const float*>(d_bo_ref),
                                                               static_cast<const float*>(d_in),
                                                               static_cast<const float*>(d_gamma),
                                                               static_cast<float*>(d_xnref), H, HC, eps, nullptr, err, B),
@@ -308,6 +327,9 @@ inline void test_w5_f3_gdn_out_b1_parity() {
     void* d_yf = al.alloc(ROWS * 4);
 
     // Unfused reference: gated norm then the standalone Q6 GEMV.
+    // Force the legacy PDL path (override 0) so gemv_q6 does not dispatch to the new warp_pdl
+    // kernel: the fused kernel is what is under test, the reference must stay the legacy baseline.
+    extensa::ops::pdl_v2_set_override(0);
     EXTENSA_ASSERT_MSG(kern::gdn_out_norm_gate(static_cast<const float*>(d_attn),
                                                static_cast<const float*>(d_z),
                                                static_cast<const float*>(d_gamma),
@@ -316,6 +338,7 @@ inline void test_w5_f3_gdn_out_b1_parity() {
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6(w, static_cast<const float*>(d_outref),
                                              static_cast<float*>(d_yref), nullptr, err),
                        err.c_str());
+    extensa::ops::pdl_v2_set_override(-1);  // restore auto for the fused call below
     EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
 
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6_gdn_out_norm_gate_b1(w, static_cast<const float*>(d_attn),
@@ -386,6 +409,9 @@ inline void test_w5_f6_ple_key_val_parity() {
     void* d_vf = al.alloc(VROWS * 4);
 
     // Unfused reference: dequant then two standalone Q6 GEMVs.
+    // Force the legacy PDL path (override 0) so both gemv_q6 references stay on the legacy
+    // kernel (the fused kernel is what is under test).
+    extensa::ops::pdl_v2_set_override(0);
     EXTENSA_ASSERT_MSG(kern::ple_dequant_fp8(static_cast<const uint8_t*>(d_fp8), wscale,
                                              static_cast<float*>(d_embref), COLS, nullptr, err),
                        err.c_str());
@@ -395,6 +421,7 @@ inline void test_w5_f6_ple_key_val_parity() {
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6(val, static_cast<const float*>(d_embref),
                                              static_cast<float*>(d_vref), nullptr, err),
                        err.c_str());
+    extensa::ops::pdl_v2_set_override(-1);  // restore auto for the fused call below
     EXTENSA_ASSERT(cudaDeviceSynchronize() == cudaSuccess);
 
     EXTENSA_ASSERT_MSG(extensa::ops::gemv_q6_ple_key_val_fused(key, val, static_cast<const uint8_t*>(d_fp8), wscale,
