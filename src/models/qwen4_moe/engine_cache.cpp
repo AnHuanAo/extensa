@@ -383,14 +383,13 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
     };
 
     const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
-            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
+    const uint64_t ram_cap = checkpoint_ram_cap_for(hmem);
+    const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(ram_cap);
     radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, make_ram_evict_cb(nullptr));
     // If this exact token sequence is already checkpointed in the Radix Tree, just bump its LRU!
     if (PrefixCheckpoint* existing = radix_cache_.find_exact(history_tokens_)) {
         if (prompt) disk_cache_.commit_prompt(history_tokens_);
-        radix_cache_.protect(role, existing);
+        radix_cache_.protect(role, existing, protect_cap);
         existing->last_used_seq = radix_cache_.next_lru();
         if (!skip_disk_save && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
             existing->tokens.size() >= disk_cache_.min_persist_tokens()) {
@@ -551,7 +550,7 @@ bool Qwen4Engine::save_checkpoint_entry(std::string& err, bool force_streaming_f
 
     PrefixCheckpoint* stored = radix_cache_.insert(std::move(cp));
     if (prompt && stored) disk_cache_.commit_prompt(stored->tokens);
-    radix_cache_.protect(role, stored);
+    radix_cache_.protect(role, stored, protect_cap);
     // Lazy write-back (default): keep in RAM only during active turns (0 SSD writes!).
     // Eager mode (EXTENSA_PREFIX_CACHE_WRITE_MODE=eager): persist immediately per turn for testing/rollback.
     if (!skip_disk_save && stored && disk_cache_.enabled() && !disk_cache_.is_lazy_write_mode() &&
@@ -722,9 +721,8 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
 
     const auto t0 = std::chrono::steady_clock::now();
     const HostMemInfo hmem = query_host_mem_info();
-    const uint64_t ram_cap =
-        (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30))
-            ? RadixPrefixCache::kLowMemoryCap : kMaxCheckpointRamBytes;
+    const uint64_t ram_cap = checkpoint_ram_cap_for(hmem);
+    const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(ram_cap);
     const uint64_t cand_file_bytes = disk_cache_.find_longest_prefix_file_bytes(prompt, allow_exact);
     const bool use_streaming =
         (cand_file_bytes > ram_cap) ||
@@ -851,7 +849,7 @@ bool Qwen4Engine::try_restore_disk_prefix(const std::vector<int32_t>& prompt,
         radix_cache_.evict_to_budget(kMaxCheckpoints, ram_cap, nullptr, on_ram_evict);
         if (radix_cache_.reserve(*disk_cp, 0, role, kMaxCheckpoints, ram_cap, on_ram_evict)) {
             disk_cp->last_used_seq = radix_cache_.next_lru();
-            radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)));
+            radix_cache_.protect(role, radix_cache_.insert(std::move(disk_cp)), protect_cap);
         }
     }
     return true;

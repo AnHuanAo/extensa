@@ -112,6 +112,8 @@ def engine(binary, model, version, quant, flags, gpu, clocks, seed, ctx, frozen_
         if {"--prefix-cache-disk-mib", "--prefix-cache-dir"} & opts:
             raise ValueError("--frozen-profile owns the disk prefix cache; drop it from flags")
         isolation = ["--expert-profile", str(frozen_profile), "--prefix-cache-disk-mib", "0"]
+    elif not ({"--prefix-cache-disk-mib", "--prefix-cache-dir"} & opts):
+        isolation = ["--prefix-cache-disk-mib", "0"]
     cmd = [binary, "generate", model, *extra, *fixed, *isolation]
     prefix = f"Extensa version={version} quant={quant} GPU={gpu} clocks={clocks} "
     return cmd, prefix + f"flags={shlex.join(cmd)}", prefix

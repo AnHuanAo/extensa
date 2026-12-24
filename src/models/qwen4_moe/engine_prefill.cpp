@@ -580,7 +580,7 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             ps.active = false;
         }
     }
-    if (!cuda_stream_sync(stream_, err)) return false;
+    if (!cuda_stream_sync(stream_, err)) { flush_ignore(); return false; }
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
 
     // Ensure KV pages for this chunk only so active_expert_slots_ reflects final borrowable VRAM

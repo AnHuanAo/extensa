@@ -255,7 +255,7 @@ void send_error_response(socket_t fd,
                          const char* status_text,
                          std::string_view err_type,
                          std::string_view msg,
-                         std::string_view cors_origin = {}) {
+                         std::string_view cors_origin) {
     if (anthropic_format) {
         send_json_response(fd, status, status_text, format_anthropic_error(err_type, msg), cors_origin);
     } else {
@@ -1233,6 +1233,16 @@ void run_generation(socket_t fd,
         return;
     }
 
+    if (res.prompt_tokens >= engine.max_ctx()) {
+        res.err = "prompt exceeds context length after image expansion";
+        if (cb.on_stream_open) {
+            res.stop_reason = StopReasonKind::Error;
+        } else {
+            res.prompt_invalid = true;
+        }
+        return;
+    }
+
     if (cancel_check.is_cancelled()) {
         if (shutting_down()) return;
         res.client_alive = false;
@@ -1614,7 +1624,8 @@ void run_generation(socket_t fd,
         }
     }
 
-    const uint32_t new_pf_tokens = res.prompt_tokens - res.cached_tokens;
+    const uint32_t new_pf_tokens =
+        (res.prompt_tokens >= res.cached_tokens) ? (res.prompt_tokens - res.cached_tokens) : 0u;
     std::fprintf(stderr,
                  "[extensa-srv] req=%s prompt=%u/%uc (%.1f tok/s) gen=%u (%.2f tok/s%s) finish=%s\n",
                  params.req_id.c_str(), res.prompt_tokens, res.cached_tokens,
@@ -1795,7 +1806,7 @@ void handle_chat_completions(socket_t fd,
                 std::string img_err;
                 if (!parse_openai_content_array_raw(*c, cm, gen.images, img_err)) {
                     send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                        "invalid_request_error", img_err);
+                                        "invalid_request_error", img_err, cfg.cors_origin);
                     return;
                 }
             }
@@ -1816,7 +1827,8 @@ void handle_chat_completions(socket_t fd,
                     !tool_call_prompt_args(args_present ? args->as_string() : std::string_view{}, call.args)) {
                     send_error_response(
                         fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                        "invalid tool_calls entry: function.name and a JSON-object string function.arguments are required");
+                        "invalid tool_calls entry: function.name and a JSON-object string function.arguments are required",
+                        cfg.cors_origin);
                     return;
                 }
                 call.name = name->as_string();
@@ -1894,7 +1906,7 @@ void handle_chat_completions(socket_t fd,
     if (const auto* tl = root.get("tools"); tl && !tl->is_null()) {
         if (!tl->is_array()) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", "tools must be an array");
+                                "invalid_request_error", "tools must be an array", cfg.cors_origin);
             return;
         }
         if (!tl->as_array().empty()) {
@@ -1917,7 +1929,8 @@ void handle_chat_completions(socket_t fd,
             if (!ok) {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                     "invalid_request_error",
-                                    "each tools entry must be {\"type\":\"function\",\"function\":{\"name\":...}}");
+                                    "each tools entry must be {\"type\":\"function\",\"function\":{\"name\":...}}",
+                                    cfg.cors_origin);
                 return;
             }
             parsed_tool_schemas = extract_tool_param_schemas(*tl);
@@ -1935,7 +1948,8 @@ void handle_chat_completions(socket_t fd,
             } else if (cs == "required") {
                 if (declared_tool_names.empty()) {
                     send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                        "invalid_request_error", "tool_choice \"required\" requires non-empty tools");
+                                        "invalid_request_error", "tool_choice \"required\" requires non-empty tools",
+                                        cfg.cors_origin);
                     return;
                 }
                 tc_spec.mode = ToolChoiceMode::Required;
@@ -1943,7 +1957,8 @@ void handle_chat_completions(socket_t fd,
             } else {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
                                     "invalid_request_error",
-                                    "invalid tool_choice (expected \"none\", \"auto\", \"required\", or function object)");
+                                    "invalid tool_choice (expected \"none\", \"auto\", \"required\", or function object)",
+                                    cfg.cors_origin);
                 return;
             }
         } else if (choice->is_object()) {
@@ -1954,13 +1969,15 @@ void handle_chat_completions(socket_t fd,
                 !fn_name || !fn_name->is_string() || fn_name->as_string().empty()) {
                 send_error_response(
                     fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                    "tool_choice object must be {\"type\":\"function\",\"function\":{\"name\":\"...\"}}");
+                    "tool_choice object must be {\"type\":\"function\",\"function\":{\"name\":\"...\"}}",
+                    cfg.cors_origin);
                 return;
             }
             if (declared_tool_names.empty() || declared_tool_set.find(fn_name->as_string()) == declared_tool_set.end()) {
                 send_error_response(
                     fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                    "tool_choice function \"" + fn_name->as_string() + "\" is not present in tools");
+                    "tool_choice function \"" + fn_name->as_string() + "\" is not present in tools",
+                    cfg.cors_origin);
                 return;
             }
             tc_spec.mode = ToolChoiceMode::Named;
@@ -1968,7 +1985,8 @@ void handle_chat_completions(socket_t fd,
             tc_spec.allowed_names = {tc_spec.forced_name};
         } else {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", "tool_choice must be a string or object");
+                                "invalid_request_error", "tool_choice must be a string or object",
+                                cfg.cors_origin);
             return;
         }
     }
@@ -1976,7 +1994,8 @@ void handle_chat_completions(socket_t fd,
     if (const auto* ptc = root.get("parallel_tool_calls"); ptc && !ptc->is_null()) {
         if (!ptc->is_bool()) {
             send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                "invalid_request_error", "parallel_tool_calls must be a boolean");
+                                "invalid_request_error", "parallel_tool_calls must be a boolean",
+                                cfg.cors_origin);
             return;
         }
         tc_spec.disable_parallel = !ptc->as_bool();
@@ -2015,14 +2034,15 @@ void handle_chat_completions(socket_t fd,
             }
             if (!schema_val || !schema_val->is_object()) {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                    "invalid_request_error", "response_format.json_schema.schema object is required");
+                                    "invalid_request_error", "response_format.json_schema.schema object is required",
+                                    cfg.cors_origin);
                 return;
             }
             JsonSchemaGrammar gram;
             std::string gerr;
             if (!JsonSchemaGrammar::from_json_schema(*schema_val, gram, gerr)) {
                 send_error_response(fd, /*anthropic_format=*/false, 400, "Bad Request",
-                                    "invalid_request_error", "invalid json_schema: " + gerr);
+                                    "invalid_request_error", "invalid json_schema: " + gerr, cfg.cors_origin);
                 return;
             }
             if (!forcing_tool) {
@@ -2033,7 +2053,8 @@ void handle_chat_completions(socket_t fd,
         } else if (rf_type != "text") {
             send_error_response(
                 fd, /*anthropic_format=*/false, 400, "Bad Request", "invalid_request_error",
-                "unsupported response_format.type (expected text, json_object, or json_schema)");
+                "unsupported response_format.type (expected text, json_object, or json_schema)",
+                cfg.cors_origin);
             return;
         }
     }

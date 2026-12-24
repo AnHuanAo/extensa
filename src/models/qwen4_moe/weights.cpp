@@ -1323,7 +1323,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
     const bool dense_bf16 =
         (std::getenv("EXTENSA_DENSE_BF16") != nullptr && std::atoi(std::getenv("EXTENSA_DENSE_BF16")) != 0);
-    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/false);
+    const MemoryPlan plan = compute_memory_plan(config, dev, ctx_tokens, /*fp8_dense=*/!dense_bf16, /*q4_kv=*/q4_kv);
     const bool use_sc6 = (expert_store.mode != ExpertStoreMode::Mmap) && plan.sc6_scales;
     // A changed device plan invalidates the slot format even on the same model.
     if (resumed_host && (!use_fast_load || expert_store.mode == ExpertStoreMode::Mmap ||

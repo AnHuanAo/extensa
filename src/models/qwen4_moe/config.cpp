@@ -185,13 +185,20 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     // (-3.38 MiB, expanding staging 2 -> 4 slots for free) and trims runtime_vram_ scratch slack (-1.50 MiB).
     p.workspace_vram_bytes = reclaim ? (19ull << 20) : (48ull << 20);
 
-    const bool use_sc6 = sc6_scales_enabled() && (dev.cc_major == 0 || dev.cc_major >= 7);
-    p.sc6_scales = use_sc6;
-    p.expert_slot_bytes = use_sc6 ? S::kSc6ExpertSlotBytes : S::kExpertSlotBytes;
-
     const uint64_t fixed_vram = p.dense_vram_bytes + p.gdn_state_vram_bytes + p.qsa_kv_vram_bytes +
                                 p.workspace_vram_bytes + p.headroom_vram_bytes;
     const uint64_t avail_vram = dev.vram_free_bytes > 0 ? dev.vram_free_bytes : dev.vram_total_bytes;
+    const int sc6_env = sc6_scales_env_override();
+    // On 24+ GB GPUs where all 10,240 legacy 8-bit experts plus >= 1,024 surplus slots already fit
+    // in VRAM, auto-disable SC6 so the 5 CPU-only outlier experts never block the zero-sync all_vram
+    // decode path or keep the 16.41 GiB host expert arena pinned. Explicit EXTENSA_SC6_SCALES overrides.
+    const bool all_u8_fit_with_surplus =
+        (avail_vram > fixed_vram) &&
+        ((avail_vram - fixed_vram) / S::kExpertSlotBytes >= S::kTotalExperts + 1024u);
+    const bool use_sc6 = (dev.cc_major == 0 || dev.cc_major >= 7) &&
+                         (sc6_env >= 0 ? (sc6_env != 0) : !all_u8_fit_with_surplus);
+    p.sc6_scales = use_sc6;
+    p.expert_slot_bytes = use_sc6 ? S::kSc6ExpertSlotBytes : S::kExpertSlotBytes;
     if (avail_vram > fixed_vram) {
         const uint64_t pool = avail_vram - fixed_vram;
         const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;

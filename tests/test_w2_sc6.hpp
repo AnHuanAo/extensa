@@ -236,6 +236,18 @@ inline bool test_sc6_pack_unpack_and_slot_gain() {
                          static_cast<long long>(slot_gain), static_cast<long long>(ram_saved_mib));
             return false;
         }
+        // Auto policy: constrained 8 GB enables SC6; 32 GB (all 10,240 8-bit experts + surplus fit) disables SC6.
+        set_env_local("EXTENSA_SC6_SCALES", nullptr);
+        const auto plan_8g_auto = models::qwen4_moe::compute_memory_plan(cfg, dev, 16384u, true, false);
+        DeviceInfo dev32 = dev;
+        dev32.vram_total_bytes = 32607ull << 20;
+        dev32.vram_free_bytes = 31500ull << 20;
+        const auto plan_32g_auto = models::qwen4_moe::compute_memory_plan(cfg, dev32, 131072u, true, false);
+        if (!plan_8g_auto.sc6_scales || plan_32g_auto.sc6_scales) {
+            std::fprintf(stderr, "FAIL: unexpected SC6 auto policy (8g=%d, 32g=%d)\n",
+                         int(plan_8g_auto.sc6_scales), int(plan_32g_auto.sc6_scales));
+            return false;
+        }
     }
     return true;
 }

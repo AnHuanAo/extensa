@@ -264,7 +264,18 @@ def detect_pcre2_windows(pcre2_dir=None, pcre2_static=False, static_crt=False):
 
 
 def detect_cuda_arch():
-    cc_map = {"6.1": "61", "7.5": "75", "8.6": "86", "8.9": "89", "12.0": "120a", "12.1": "121a"}
+    cc_map = {
+        "6.1": "61",
+        "7.5": "75",
+        "8.0": "80",
+        "8.6": "86",
+        "8.9": "89",
+        "9.0": "90a",
+        "10.0": "100a",
+        "10.3": "103a",
+        "12.0": "120a",
+        "12.1": "121a",
+    }
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
@@ -276,6 +287,11 @@ def detect_cuda_arch():
             cc = out[0].strip()
             if cc in cc_map:
                 return cc_map[cc]
+            print(
+                f"WARNING: unrecognized GPU compute capability '{cc}'; falling back to sm_120a "
+                "(pass --cuda-arch=... explicitly to override)",
+                file=sys.stderr,
+            )
     except Exception:
         pass
     return "120a"

@@ -129,8 +129,13 @@ public:
 
     enum class Role { System, Prompt, Optional };
     static constexpr uint64_t kLowMemoryCap = 384ull << 20;
+    static constexpr uint64_t protect_cap_for(uint64_t ram_cap) {
+        const uint64_t half = ram_cap / 2u;
+        const uint64_t floor_cap = half > kLowMemoryCap ? half : kLowMemoryCap;
+        return floor_cap < ram_cap ? floor_cap : ram_cap;
+    }
     using Protected = std::array<const PrefixCheckpoint*, 4>;
-    void protect(Role role, const PrefixCheckpoint* cp);
+    void protect(Role role, const PrefixCheckpoint* cp, uint64_t protect_cap = kLowMemoryCap);
     // Find the deepest checkpoint whose token sequence is a strict prefix of `prompt` (or exact match if allow_exact).
     PrefixCheckpoint* find_longest_prefix(const std::vector<int32_t>& prompt, bool allow_exact = false) {
         if (!root_ || prompt.empty()) return nullptr;

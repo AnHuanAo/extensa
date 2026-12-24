@@ -169,6 +169,41 @@ void Qwen4Engine::release() {
         cuda_free_pinned_small(h_pinned_block_);
         h_pinned_block_ = nullptr;
     }
+    h_kv_page_ptrs_ = nullptr;
+    h_idx_page_ptrs_ = nullptr;
+    h_b_ids_ = nullptr;
+    h_b_weights_ = nullptr;
+    h_b_slot_ptrs_ = nullptr;
+    h_b_hit_weights_ = nullptr;
+    h_g_unique_slots_ = nullptr;
+    h_g_unique_off_ = nullptr;
+    h_g_unique_cnt_ = nullptr;
+    h_g_pair_tok_ = nullptr;
+    h_g_pair_w_ = nullptr;
+    h_p_unique_slots_ = nullptr;
+    h_p_unique_off_ = nullptr;
+    h_p_unique_cnt_ = nullptr;
+    h_p_pair_tok_ = nullptr;
+    h_p_pair_w_ = nullptr;
+    h_verify_argmax_ids_ = nullptr;
+    h_verify_res_ = nullptr;
+    h_verify_draft_ids_ = nullptr;
+    h_b_mixed_ = nullptr;
+    h_b_cpu_out_ = nullptr;
+    h_b_q8_pkt_ = nullptr;
+    h_b_cpu_out_f16_ = nullptr;
+    h_b_emb_ = nullptr;
+    h_b_ple_fp8_ = nullptr;
+    h_router_ids_ = nullptr;
+    h_router_weights_ = nullptr;
+    h_argmax_id_ = nullptr;
+    h_slot_ptrs_ = nullptr;
+    h_hit_weights_ = nullptr;
+    h_mixed_ = nullptr;
+    h_cpu_moe_out_ = nullptr;
+    h_ple_fp8_ = nullptr;
+    h_promo_bounce_ = nullptr;
+    for (auto& ps : promo_ring_) ps.h_bounce = nullptr;
     release_mega_host();
     if (h_prefill_cpu_mixed_) {
         cuda_free_pinned_small(h_prefill_cpu_mixed_);
@@ -214,6 +249,114 @@ void Qwen4Engine::release() {
     in_place_round_promos_.clear();
     d_decode_pcie_stage_ = nullptr;
     d_p_unique_slots_ = nullptr;
+    d_p_unique_off_ = nullptr;
+    d_p_unique_cnt_ = nullptr;
+    d_p_pair_tok_ = nullptr;
+    d_p_pair_w_ = nullptr;
+    d_expert_to_slot_ = nullptr;
+    d_num_unique_hits_ = nullptr;
+    d_state_base_ = nullptr;
+    d_small_state_base_ = nullptr;
+    d_idx_tail_base_ = nullptr;
+    d_gdn_state_.fill(nullptr);
+    d_gdn_conv_hist_.fill(nullptr);
+    d_ple_hist_ = nullptr;
+    d_idx_tail_.fill(nullptr);
+    d_kv_page_ptrs_ = nullptr;
+    d_idx_page_ptrs_ = nullptr;
+    d_emb_bf16_ = nullptr;
+    d_R_ = nullptr;
+    d_xn_ = nullptr;
+    d_hc_lo_ = nullptr;
+    d_hc_gate_ = nullptr;
+    d_hc_inject_ = nullptr;
+    d_mixed_ = nullptr;
+    d_block_out_ = nullptr;
+    d_ple_raw_fp8_ = nullptr;
+    d_ple_emb_ = nullptr;
+    d_ple_key_raw_ = nullptr;
+    d_ple_key_ = nullptr;
+    d_ple_val_ = nullptr;
+    d_ple_query_ = nullptr;
+    d_ple_gated_ = nullptr;
+    d_ple_norm_ = nullptr;
+    d_gdn_qkv_in_ = nullptr;
+    d_gdn_qkv_ = nullptr;
+    d_gdn_z_ = nullptr;
+    d_gdn_alpha_ = nullptr;
+    d_gdn_beta_in_ = nullptr;
+    d_gdn_gate_ = nullptr;
+    d_gdn_beta_ = nullptr;
+    d_gdn_attn_ = nullptr;
+    d_gdn_out_ = nullptr;
+    d_qsa_qfull_ = nullptr;
+    d_qsa_k_ = nullptr;
+    d_qsa_v_ = nullptr;
+    d_qsa_q_ = nullptr;
+    d_qsa_attn_ = nullptr;
+    d_idx_qk_ = nullptr;
+    d_idx_cells_ = nullptr;
+    d_router_logits_ = nullptr;
+    d_router_ids_ = nullptr;
+    d_router_weights_ = nullptr;
+    d_shared_gate_ = nullptr;
+    d_shared_up_ = nullptr;
+    d_shared_inter_ = nullptr;
+    d_shared_out_ = nullptr;
+    d_shared_gate_scalar_ = nullptr;
+    d_moe_inter_ = nullptr;
+    d_slot_ptrs_ = nullptr;
+    d_hit_weights_ = nullptr;
+    d_cpu_moe_out_ = nullptr;
+    d_miss_staging_ = nullptr;
+    d_logits_ = nullptr;
+    d_argmax_id_ = nullptr;
+    d_verify_idx_tail_snaps_.fill(nullptr);
+    d_verify_gdn_conv_in_ = nullptr;
+    d_verify_ple_norm_ = nullptr;
+    d_verify_gdn_qkv_ = nullptr;
+    d_gdn_conv_w_ptrs_ = nullptr;
+    d_verify_gdn_gate_ = nullptr;
+    d_verify_gdn_beta_ = nullptr;
+    d_verify_qsa_idx_k_ = nullptr;
+    d_verify_argmax_ids_ = nullptr;
+    d_verify_res_ = nullptr;
+    d_verify_draft_ids_ = nullptr;
+    d_pen_ids_ = nullptr;
+    d_pen_counts_ = nullptr;
+    d_b_moe_inter_ = nullptr;
+    d_g_unique_slots_ = nullptr;
+    d_g_unique_off_ = nullptr;
+    d_g_unique_cnt_ = nullptr;
+    d_g_pair_tok_ = nullptr;
+    d_g_pair_w_ = nullptr;
+    d_x_bf16_scratch_ = nullptr;
+    d_b_emb_bf16_ = nullptr;
+    d_b_ple_fp8_ = nullptr;
+    d_b_R_ = nullptr;
+    d_b_xn_ = nullptr;
+    d_b_hc_lo_ = nullptr;
+    d_b_hc_gate_ = nullptr;
+    d_b_hc_inject_ = nullptr;
+    d_b_mixed_ = nullptr;
+    d_b_block_out_ = nullptr;
+    d_b_tmp8192_ = nullptr;
+    d_b_tmp4096_ = nullptr;
+    d_b_tmp2048_ = nullptr;
+    d_b_tmp512_ = nullptr;
+    d_b_tmp512_b_ = nullptr;
+    d_b_tmp512_c_ = nullptr;
+    d_b_small_a_ = nullptr;
+    d_b_small_b_ = nullptr;
+    d_b_router_ids_ = nullptr;
+    d_b_router_weights_ = nullptr;
+    d_b_slot_ptrs_ = nullptr;
+    d_b_hit_weights_ = nullptr;
+    d_b_q8_pkt_ = nullptr;
+    state_zero_bytes_ = 0;
+    gdn_state_total_bytes_ = 0;
+    small_state_bytes_ = 0;
+    idx_tail_total_bytes_ = 0;
     runtime_vram_.release();
     vk_igpu_.release();
     w_ = nullptr;
@@ -269,7 +412,7 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
     }
     cpu_pool_.init(cpu_threads);
-    const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+    const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
     // Deliverable 3: Best-effort 2 MiB Transparent Hugepages (EXTENSA_CPU_THP=1 default) on RAM expert arena.
     if (w_ != nullptr && w_->pinned_experts.host_base() != nullptr && !w_->pinned_experts.is_file_backed()) {
         (void) w_->pinned_experts.apply_cpu_thp(cpu_thp_enabled());
@@ -780,12 +923,18 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             device_expert_map_dirty_ = false;
         }
         heap_rebuild();
-        // B3: On 32+ GB GPUs with >= 1,024 surplus slots above all 10,240 experts, release the 16.88 GiB host
-        // expert arena immediately after VRAM upload and cap VRAM KV pages to surplus slots so resident experts
-        // are never evicted without host backing. (Keep host arena alive if any rare SC6 cpu-only outliers exist.)
-        if (w_->expert_cache_slots >= S::kTotalExperts + 1024u && w_->sc6_outlier_count == 0u) {
-            const uint32_t slots_pp = kv_slots_per_page();
-            const uint32_t surplus_pages = (w_->expert_cache_slots - S::kTotalExperts) / slots_pp;
+        // B3: On 24+ GB GPUs with zero SC6 outliers, release the 16.88 GiB host expert arena immediately after
+        // VRAM upload once either >= 1,024 surplus slots exist (huge contexts with host KV spill) or all KV pages
+        // for max_ctx_ fit inside >= 256 surplus slots (e.g. default --ctx 131072), capping VRAM KV pages to
+        // surplus slots so resident experts are never evicted without host backing.
+        const uint32_t slots_pp = kv_slots_per_page();
+        const uint32_t surplus_slots =
+            (w_->expert_cache_slots > S::kTotalExperts) ? (w_->expert_cache_slots - S::kTotalExperts) : 0u;
+        const bool all_ctx_kv_fits_in_surplus =
+            (surplus_slots >= 256u) &&
+            (static_cast<uint64_t>(surplus_slots) >= static_cast<uint64_t>(max_kv_pages_) * slots_pp);
+        if ((surplus_slots >= 1024u || all_ctx_kv_fits_in_surplus) && w_->sc6_outlier_count == 0u) {
+            const uint32_t surplus_pages = surplus_slots / slots_pp;
             vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, surplus_pages);
             w_->pinned_experts.release();
         }
@@ -1377,7 +1526,7 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
             static_cast<uint64_t>(max_kv_pages_) * (KV::kPageTokens / S::kIdxCompressRatio) + 1024u;
         const uint64_t need_bytes =
             align_up(static_cast<uint64_t>(kMaxLogitsRows) * full_blocks * sizeof(float), 256);
-        const uint64_t slot_bytes = w_->expert_layout.slot_bytes;
+        const uint64_t slot_bytes = (w_ != nullptr) ? w_->expert_layout.slot_bytes : S::kExpertSlotBytes;
         const uint32_t need_slots =
             static_cast<uint32_t>((need_bytes + slot_bytes - 1ull) / slot_bytes);
         const uint32_t min_keep = (w_->expert_cache_slots >= 2600u) ? 2400u : 64u;
@@ -1977,7 +2126,9 @@ bool Qwen4Engine::reset(std::string& err) {
         std::vector<std::vector<std::pair<int32_t, int32_t>>>().swap(sam_overflow_);
     }
     if (!release_kv_pages(err, /*reclaim_host_pool=*/true)) return false;
-    if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    if (d_state_base_ != nullptr && state_zero_bytes_ > 0u) {
+        if (!cuda_memset_zero_async(d_state_base_, state_zero_bytes_, stream_, err)) return false;
+    }
     if (drafter_) {
         if (!drafter_->reset(stream_, err)) return false;
     }

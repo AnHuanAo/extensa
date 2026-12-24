@@ -456,6 +456,9 @@ void test_top3_radix_prefix_cache() {
         ram.protect(Role::Prompt, ram.insert(std::move(next)));
         EXTENSA_ASSERT(ram.find_exact({1, 2, 3, 7}) && !ram.find_exact({1, 2, 3, 4, 5}));
         EXTENSA_ASSERT(ram.stats().unique_ram_bytes <= cap);
+        // Dynamic protect_cap scales on high-RAM budgets while preserving 384 MiB low-memory floor.
+        EXTENSA_ASSERT(RadixPrefixCache::protect_cap_for(cap) == cap);
+        EXTENSA_ASSERT(RadixPrefixCache::protect_cap_for(8192ull << 20) == (4096ull << 20));
         std::printf("[PASS] 100 radix branch/trim cycles under 384 MiB\n");
     }
 
@@ -2354,6 +2357,19 @@ void test_top3_json_schema_grammar() {
         EXTENSA_ASSERT(!g.step_bytes(bad, R"([1, 2, 3])"));  // must be object, not array
         auto bad2 = g.initial_state();
         EXTENSA_ASSERT(!g.step_bytes(bad2, R"({"a": 01})"));  // leading zero illegal in JSON
+
+        // Deep nesting cap: opening a 63rd nested container is disallowed so scalars + clean close still succeed.
+        auto deep = g.initial_state();
+        std::string prefix = "{\"k\":";
+        for (int i = 0; i < 61; ++i) prefix += "[";
+        EXTENSA_ASSERT(g.step_bytes(deep, prefix));
+        EXTENSA_ASSERT(!g.step_bytes(deep, "["));
+        EXTENSA_ASSERT(!g.step_bytes(deep, "{"));
+        std::string close_tail = "1";
+        for (int i = 0; i < 61; ++i) close_tail += "]";
+        close_tail += "}";
+        EXTENSA_ASSERT(g.step_bytes(deep, close_tail));
+        EXTENSA_ASSERT(deep.is_complete());
     }
 
     // 2. Strict JSON Schema with nested object, enum, array, nullable + forced_literal() jumps!

@@ -743,7 +743,18 @@ private:
     static constexpr uint32_t kMaxMultimodalCheckpoints = 4;
     static constexpr uint32_t kMaxVisionEmbCacheEntries = 64;
     static constexpr uint64_t kMaxVisionEmbCacheBytes = 256ull << 20;  // 256 MiB RAM cap for BF16 vision embeddings
-    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;  // 1.5 GiB unique-RAM cap (laptop-safe)
+    static constexpr uint64_t kMaxCheckpointRamBytes = 1536ull << 20;      // 1.5 GiB default cap (laptop-safe)
+    static constexpr uint64_t kMaxHighMemCheckpointRamBytes = 8192ull << 20;  // up to 8 GiB on 64 GB+ servers
+    static uint64_t checkpoint_ram_cap_for(const HostMemInfo& hmem) {
+        if (hmem.available_bytes > 0 && hmem.available_bytes < (4ull << 30)) {
+            return RadixPrefixCache::kLowMemoryCap;
+        }
+        if (hmem.available_bytes >= (16ull << 30)) {
+            return std::clamp<uint64_t>(hmem.available_bytes / 4ull, kMaxCheckpointRamBytes,
+                                        kMaxHighMemCheckpointRamBytes);
+        }
+        return kMaxCheckpointRamBytes;
+    }
     static constexpr uint32_t kLazyStreamMinNewTokens = 16384u;
     static constexpr int64_t kLazyStreamMinIntervalSec = 60;
     struct VisionEmbCacheEntry {

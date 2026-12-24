@@ -154,7 +154,8 @@ void Qwen4Engine::begin_prefix_lookup(const std::vector<int32_t>& ids, uint32_t 
     }
     if (hint >= 8 && hint < ids.size()) {
         const std::vector<int32_t> head(ids.begin(), ids.begin() + hint);
-        radix_cache_.protect(RadixPrefixCache::Role::System, radix_cache_.find_exact(head));
+        const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(checkpoint_ram_cap_for(query_host_mem_info()));
+        radix_cache_.protect(RadixPrefixCache::Role::System, radix_cache_.find_exact(head), protect_cap);
     }
 }
 
@@ -321,7 +322,8 @@ bool Qwen4Engine::prefill_cached(const std::vector<int32_t>& prompt_ids,
             if (cached_logits != nullptr && cached_logits->size() == Qwen4A3BShape::kVocabSize) {
                 if (!restore_checkpoint_entry(*exact_cp, err)) return false;
                 track_disk_prompt(disk_cache_, prompt_ids);
-                radix_cache_.protect(Role::Prompt, exact_cp);
+                const uint64_t protect_cap = RadixPrefixCache::protect_cap_for(checkpoint_ram_cap_for(query_host_mem_info()));
+                radix_cache_.protect(Role::Prompt, exact_cp, protect_cap);
                 if (!upload_cached_logits(cached_logits->data())) return false;
                 out_cached_tokens = static_cast<uint32_t>(prompt_ids.size());
                 radix_cache_.record_hit(out_cached_tokens);

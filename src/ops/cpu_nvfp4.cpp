@@ -5,6 +5,7 @@
 // Targets: x86-64 hybrid & homogeneous CPUs (AVX2/F16C/AVX-VNNI with portable fallback).
 
 #include "cpu_nvfp4_internal.hpp"
+#include "extensa/core/assert.hpp"
 
 namespace extensa::ops {
 using namespace cpu_nvfp4_detail;
@@ -1145,6 +1146,7 @@ void CpuNvfp4Pool::run_stage_slice(uint32_t tid, const Job& job) {
                                          inter_bias12_[p_s],
                                          inter_scales_[p_s]);
             } else {
+                EXTENSA_ASSERT(cnt <= kMaxBatchTok);
                 alignas(32) float g16[kMaxBatchTok][16];
                 alignas(32) float u16[kMaxBatchTok][16];
                 dispatch_fast_sc6(fast_gu, sc.is_sc6, [&](auto FastTag, auto Sc6Tag) {
@@ -1559,26 +1561,21 @@ void CpuNvfp4Pool::run_grouped_misses(const uint8_t* const* unique_slots,
 
     // 2. Single-barrier fused x_quant + Stage 5 (Gate+Up+SiLU+inline q8_16 quant) -> Stage 6 (Down+Accum)!
     // Build active-token list so x_quant skips tokens with zero CPU misses.
+    EXTENSA_ASSERT(batch <= kMaxBatchTok);
     n_active_toks_ = 0u;
-    if (batch <= 64u) {
-        uint64_t mask = 0ull;
-        for (uint32_t u = 0; u < num_unique; ++u) {
-            const uint32_t off = unique_off[u];
-            const uint32_t cnt = unique_cnt[u];
-            for (uint32_t k = 0; k < cnt; ++k) {
-                const uint32_t tok = pair_tok[off + k];
-                if (tok < batch) {
-                    const uint64_t bit = 1ull << tok;
-                    if ((mask & bit) == 0ull) {
-                        mask |= bit;
-                        active_toks_[n_active_toks_++] = tok;
-                    }
+    uint64_t mask = 0ull;
+    for (uint32_t u = 0; u < num_unique; ++u) {
+        const uint32_t off = unique_off[u];
+        const uint32_t cnt = unique_cnt[u];
+        for (uint32_t k = 0; k < cnt; ++k) {
+            const uint32_t tok = pair_tok[off + k];
+            if (tok < batch) {
+                const uint64_t bit = 1ull << tok;
+                if ((mask & bit) == 0ull) {
+                    mask |= bit;
+                    active_toks_[n_active_toks_++] = tok;
                 }
             }
-        }
-    } else {
-        for (uint32_t b = 0; b < std::min<uint32_t>(batch, 64u); ++b) {
-            active_toks_[n_active_toks_++] = b;
         }
     }
 

@@ -67,13 +67,19 @@ inline bool df2_kv_int8_enabled() {
     return vram_reclaim_enabled();
 }
 
-// Lossless 6-bit offset-packed UE4M3 scales for routed NVFP4 experts (EXTENSA_SC6_SCALES=1 default).
-// Saves 48 KiB/expert (-480 MiB host RAM, +92..95 VRAM cache slots on 8 GB GPUs) with 0.0000 KLD!
-inline bool sc6_scales_enabled() {
+// Lossless 6-bit offset-packed UE4M3 scales for routed NVFP4 experts (EXTENSA_SC6_SCALES).
+// Returns: 0 = explicitly disabled, 1 = explicitly enabled, -1 = auto (not set).
+// Auto enables SC6 on VRAM-constrained GPUs (saves 48 KiB/expert: -480 MiB host RAM, +92..95 slots on 8 GB GPUs)
+// and disables SC6 when all 10,240 legacy 8-bit experts + >= 1,024 KV surplus slots already fit in VRAM (24+ GB GPUs).
+inline int sc6_scales_env_override() {
     if (const char* v = std::getenv("EXTENSA_SC6_SCALES"); v != nullptr && v[0] != '\0') {
-        return std::atoi(v) != 0;
+        return std::atoi(v) != 0 ? 1 : 0;
     }
-    return true;
+    return -1;
+}
+
+inline bool sc6_scales_enabled() {
+    return sc6_scales_env_override() != 0;
 }
 
 DenseNvfp4Policy resolve_dense_nvfp4_policy(const DeviceInfo& dev, bool dense_bf16);
