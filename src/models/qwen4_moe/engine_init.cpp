@@ -598,7 +598,22 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         verify_misc_bytes) : logits_bytes;
     // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
     const uint64_t base_scratch_bytes = vram_reclaim_ ? (4992ull << 10) : (6656ull << 10);
-    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
+    // Wave 5B Gate-1 B1: budget the W5 scratch buffers that section 3 allocates from runtime_vram_
+    // ONLY when their switch is on (F1 ping-pong R/inject pair at kHcStreamDim/kHcCount, F2 router
+    // retirement counter). Each goes through runtime_vram_.alloc(..., 256) / alloc_f32, so budget
+    // every buffer with align_up(..., 256). All switches off -> 0 B delta (byte-identical budget).
+    // F3..F6 reuse existing decode scratch buffers and need no dedicated allocation (see
+    // w5_fusions.hpp); the F6 screened lm_head chain fits the already-sized d_logits_ screen scratch.
+    const W5FusionSwitches& w5sw_budget = w5_fusion_switches();
+    const uint64_t w5_scratch_bytes =
+        (w5sw_budget.f1
+             ? (align_up(static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), 256) +
+                align_up(static_cast<uint64_t>(S::kHcCount) * sizeof(float), 256) +
+                align_up(8ull * S::kHcStreamDim * sizeof(float), 256) +
+                align_up(8ull * S::kHcCount * sizeof(float), 256))
+             : 0ull) +
+        (w5sw_budget.f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull);
+    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes + w5_scratch_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
