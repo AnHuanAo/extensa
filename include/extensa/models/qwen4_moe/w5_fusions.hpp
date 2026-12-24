@@ -20,9 +20,15 @@
 //   EXTENSA_W5_F5 = heterogeneous QSA prep_qkv_rope + indexer_append_k fusion (one launch).
 //   EXTENSA_W5_F6 = tail group: fused PLE key/val projections with in-kernel FP8 dequant
 //                   (B==1), PLE-2 norm+gate+conv+residual+rmsnorm fusion (plain decode only;
-//                   verify/spec keeps the 3-kernel path), and graphed embed+L0 RMSNorm.
-//                   The fused screened lm_head (pass1 B==1, w.cols <= 2048) lives inside
-//                   gemv_q6_lmhead_screened_argmax_batch and is NOT gated by F6.
+//                   verify/spec keeps the 3-kernel path), graphed embed+L0 RMSNorm, and the
+//                   W5A fused screened lm_head chain inside gemv_q6_lmhead_screened_argmax_batch
+//                   (pass1 B==1 fused when w.cols <= 2048, seed_merge_eval, rescore_finalize).
+//                   EXTENSA_W5_F6=0 restores the legacy 77dec51 screened lm_head chain
+//                   (prep_x, pass1, seed_merge, eval, compact, rescore, finalize).
+//
+// Wave 5B scope note: the spec-fold verify-accept kernel (ops_spec_fold.cu) is declared and
+// defined but NOT wired into the engine; the engine still runs
+// verify_accept_stochastic_batch_ex with copied slots. Spec-fold wiring is Wave 5C.
 //
 // Parsing (read ONCE by w5_fusions_init() at engine init; never in the token loop):
 //   unset or empty -> off; "0" (or any atoi == 0 value) -> off; anything else -> on.
