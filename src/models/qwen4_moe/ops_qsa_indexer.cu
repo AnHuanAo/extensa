@@ -41,8 +41,11 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                                                    const int32_t* __restrict__ base_pos_dev = nullptr) {
     if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
     const uint32_t d = threadIdx.x;
-    if (d >= idx_dim) return;
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor is
+    // still writing. Waiting first keeps the chain ordered on every path.
     pdl_wait();
+    if (d >= idx_dim) return;
     qsa_indexer_append_k_window_body(d, idx_qk, idx_qk_stride, idx_k_off, k_ln, tail, pooled_k,
                                      base_pos, batch, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
                                      save_k_raw, rope_delta, mrope_pos_3d_all, tree, path_packed,
@@ -690,7 +693,8 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     __shared__ IdxFp8TcSmem sm;
 
     const uint32_t y_off = blockIdx.y * 8u;
-    if (y_off >= batch || idx_heads == 0u || idx_heads > 4u || idx_dim != 128u) return;
+    // NOTE (steer/Opus review round 2): the y_off/n_tiles guards moved AFTER pdl_wait() below -- a PDL-launched
+    // kernel must not return without synchronizing. Everything up to the wait is pure arithmetic/pointers.
     const uint32_t local_batch = min(8u, batch - y_off);
     const float* q_chunk = idx_qk_batch + static_cast<size_t>(y_off) * idx_qk_stride;
     float* scores_chunk = block_scores_batch + static_cast<size_t>(y_off) * scores_stride;
@@ -702,7 +706,6 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     const uint32_t max_seq = static_cast<uint32_t>(orig_base_pos) + (full_tree ? 1u : eff_step_off + local_batch);
     const uint32_t max_blocks = max_seq >> 2;
     const uint32_t n_tiles = (max_blocks + 31u) >> 5;
-    if (blockIdx.x >= n_tiles) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
@@ -722,7 +725,12 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     const float qln1 = q_ln[lane + 32u];
     const float qln2 = q_ln[lane + 64u];
     const float qln3 = q_ln[lane + 96u];
+    // pdl_wait BEFORE the early returns (steer/Opus review round 2): a PDL-launched kernel that returns
+    // without synchronizing lets a downstream pdl_wait observe this kernel's completion while the
+    // predecessor is still writing block_scores. The zero+prefetch above still overlaps the wait.
     pdl_wait();
+    if (y_off >= batch || idx_heads == 0u || idx_heads > 4u || idx_dim != 128u) return;
+    if (blockIdx.x >= n_tiles) return;
     __syncthreads();
 
     // 1. 8-warp-parallel in-register RMSNorm + RoPE + FP8-E4M3 Q-prep (1 barrier total vs 64!).
@@ -997,6 +1005,11 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
     const bool is_tree = (tree.has_branch() && gstep < tree.n_nodes);
     const bool is_b = !is_tree && (branch_split > 0u && gstep >= branch_split);
     const uint32_t seq_len = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): same transitive-dependency rationale as
+    // the radix compact blocks kernel below -- a PDL-launched kernel that returns without synchronizing lets
+    // a downstream pdl_wait observe THIS kernel's completion while the predecessor is still writing
+    // block_scores. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (budget <= 0 || static_cast<int32_t>(seq_len) <= budget) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1008,7 +1021,6 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
 
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[11];
-    pdl_wait();
     // No radix threshold exists for rank zero. For tiny budgets discard
     // complete groups from the oldest end, matching decode's cell count.
     const int32_t tail = qsa_tree_total_tail(orig_base_pos, gstep, branch_split, tree);
@@ -1385,10 +1397,13 @@ qsa_radix_par_hist_kernel(const float* __restrict__ block_scores_batch,
     const uint32_t lane = tid & 31u;
 
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // prior radix pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active || g.need_blocks == 0u) return;
 
     QsaRadixParRowState* st = states + step;
-    pdl_wait();
 
     uint32_t prefix = 0u;
     uint32_t rem_need = g.need_blocks;
@@ -1532,10 +1547,13 @@ qsa_radix_par_count_kernel(const float* __restrict__ block_scores_batch,
     const uint32_t lane = tid & 31u;
 
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // histogram pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active || g.need_blocks == 0u) return;
 
     QsaRadixParRowState* st = states + step;
-    pdl_wait();
 
     const uint32_t thresh = st->prefix;
     const uint32_t eq_quota = st->rem_need;
@@ -1658,13 +1676,16 @@ qsa_radix_par_compact_kernel(const float* __restrict__ block_scores_batch,
 
     const uint32_t gstep = step_off + step;
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, gstep, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // count pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active) return;
 
     const uint32_t out_stride = CompactBlocks ? (static_cast<uint32_t>(budget) >> 2)
                                               : static_cast<uint32_t>(budget);
     int32_t* out_cells = out_batch + static_cast<size_t>(step) * out_stride;
 
-    pdl_wait();
     if constexpr (!CompactBlocks) {
         if (p == 0u) {
             if (tid < g.comm_tail_len) {
@@ -2011,6 +2032,10 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
 
     const uint32_t gstep = step_off + step;
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, gstep, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // GVR guess pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active) return;
 
     const uint32_t out_stride = CompactBlocks ? (static_cast<uint32_t>(budget) >> 2)
@@ -2031,7 +2056,6 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
         }
     };
 
-    pdl_wait();
     if (g.need_blocks == 0u) {
         if (p == 0u) write_tails();
         pdl_trigger();

@@ -74,7 +74,9 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
     void* stream = nullptr;
     EXTENSA_ASSERT(extensa::cuda_stream_create(stream, err));
     extensa::VramArena arena;
-    EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
+    // 96 MiB (steer/Opus round 2): the 22-case sweep accumulates ~63 MiB across cases (arena never frees);
+    // 64 MiB was one B=16 case short.
+    EXTENSA_ASSERT_MSG(arena.init(96ull << 20, err), err.c_str());
     std::mt19937 rng(0xA5A5u);
 
     auto floats = [&](size_t n) { return static_cast<float*>(arena.alloc(n * sizeof(float), 256)); };
@@ -212,12 +214,15 @@ inline void test_w5_gdn_conv_silu_recurrent_parity() {
         }
     }
     std::printf("[PASS] w5_gdn_conv_silu_recurrent_parity (F4 fused conv+recurrent vs unfused pair, "
-                "B=1/4/8, WriteState=T/F, linear/2-branch/tree, max_abs<2e-4)\n");
+                "B=1/4/8/16, WriteState=T/F, linear/2-branch/split8(B>=9)/tree, max_abs<2e-4)\n");
 }
 
 // F5: fused qsa_prep_qkv_rope_and_indexer_append_i8_window vs the unfused
 // qsa_prep_qkv_rope_i8_window + qsa_indexer_append_k_window pair. The fused kernel shares the exact
-// device bodies, so Q output, KV pages and indexer tail must be 100% bit-exact.
+// device bodies, so Q output, KV pages and indexer tail must be 100% bit-exact. Coverage (steer/Opus
+// review round 2): B=1/8, linear/tree, INT8+INT4 KV, branch_split>0, device base_pos_dev,
+// snap_base+save_k_raw+nonzero path_packed, and the non-FP8 index paths (INT8 KV with idx_fp8=false
+// over pages, and pages=nullptr falling back to the idx_pooled_k buffer).
 inline void test_w5_qsa_prep_append_fusion_parity() {
     using namespace extensa::models::qwen4_moe;
     using S = Qwen4A3BShape;
@@ -229,6 +234,7 @@ inline void test_w5_qsa_prep_append_fusion_parity() {
     constexpr uint32_t ID = S::kIdxHeadDim;   // 128
     constexpr float EPS = 1e-6f;
     constexpr double THETA = 1000000.0;
+    constexpr uint64_t SNAP_STRIDE = 3ull * ID * sizeof(float);  // t0/t1/t2 snapshot per step
 
     std::string err;
     void* stream = nullptr;
@@ -256,11 +262,29 @@ inline void test_w5_qsa_prep_append_fusion_parity() {
     auto* d_k_norm = input(HD, 1.0f, 62u);
     auto* d_idx_k_ln = input(ID, 1.0f, 63u);
 
-    struct Case { uint32_t b; bool tree; bool q4; };
+    struct Case {
+        uint32_t b;
+        bool tree;
+        bool q4;
+        uint32_t split;       // branch_split for prep+append (0 = off)
+        bool base_pos_dev;    // route base_pos through a device int32
+        bool snap_save;       // snap_base + save_k_raw + nonzero path_packed
+        bool idx_fp8;         // indexer K format: FP8 pages vs legacy FP32 pooled-k
+        bool use_pages;       // false -> idx_pooled_k buffers instead of KV/idx pages
+    };
     const std::vector<Case> cases = {
-        {1u, false, false}, {1u, false, true},
-        {8u, false, false}, {8u, false, true},
-        {8u, true, false},  {8u, true, true},
+        {1u, false, false, 0u, false, false, true,  true},
+        {1u, false, true,  0u, false, false, true,  true},
+        {8u, false, false, 0u, false, false, true,  true},
+        {8u, false, true,  0u, false, false, true,  true},
+        {8u, true,  false, 0u, false, false, true,  true},
+        {8u, true,  true,  0u, false, false, true,  true},
+        // Steer/Opus review round 2 coverage:
+        {8u, false, false, 3u, false, false, true,  true},   // branch_split=3
+        {8u, false, false, 0u, true,  false, true,  true},   // device base_pos_dev
+        {8u, false, false, 0u, false, true,  true,  true},   // snap_base + save_k_raw + path_packed
+        {8u, false, false, 0u, false, false, false, true},   // INT8 KV, idx_fp8=false, pages set
+        {8u, false, false, 0u, false, false, false, false},  // pages=nullptr -> idx_pooled_k
     };
 
     for (const Case& c : cases) {
@@ -278,23 +302,94 @@ inline void test_w5_qsa_prep_append_fusion_parity() {
         // value, so the bit-exact comparison is unaffected.
         const int32_t base_pos = 3;
 
-        // Two identical zeroed KV pages: A = unfused, B = fused.
+        // Two identical zeroed KV pages: A = unfused, B = fused. pages=nullptr cases instead use the
+        // dense idx_pooled_k fallback (below).
         kernels::QsaKvView kv_a{};
         kv_a.layer_idx = 0u;
         kv_a.q4_kv = c.q4;
-        kv_a.idx_fp8 = true;
+        kv_a.idx_fp8 = c.idx_fp8;
         const uint64_t page_bytes = kv_a.layer_stride();
-        auto* pg_a = static_cast<uint8_t*>(arena.alloc(page_bytes, 256));
-        auto* pg_b = static_cast<uint8_t*>(arena.alloc(page_bytes, 256));
-        auto* ptrs_a = static_cast<uint8_t**>(arena.alloc(sizeof(uint8_t*), 256));
-        auto* ptrs_b = static_cast<uint8_t**>(arena.alloc(sizeof(uint8_t*), 256));
-        EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(pg_a, page_bytes, stream, err), err.c_str());
-        EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(pg_b, page_bytes, stream, err), err.c_str());
-        EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(ptrs_a, &pg_a, sizeof(uint8_t*), stream, err), err.c_str());
-        EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(ptrs_b, &pg_b, sizeof(uint8_t*), stream, err), err.c_str());
+        uint8_t* pg_a = nullptr;
+        uint8_t* pg_b = nullptr;
+        uint8_t** ptrs_a = nullptr;
+        uint8_t** ptrs_b = nullptr;
+        if (c.use_pages) {
+            pg_a = static_cast<uint8_t*>(arena.alloc(page_bytes, 256));
+            pg_b = static_cast<uint8_t*>(arena.alloc(page_bytes, 256));
+            ptrs_a = static_cast<uint8_t**>(arena.alloc(sizeof(uint8_t*), 256));
+            ptrs_b = static_cast<uint8_t**>(arena.alloc(sizeof(uint8_t*), 256));
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(pg_a, page_bytes, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(pg_b, page_bytes, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(ptrs_a, &pg_a, sizeof(uint8_t*), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(ptrs_b, &pg_b, sizeof(uint8_t*), stream, err), err.c_str());
+        }
         kv_a.pages = ptrs_a;
         kernels::QsaKvView kv_b = kv_a;
         kv_b.pages = ptrs_b;
+
+        // pages=nullptr: the prep body's K/V fallback writes the dense k_cache/v_cache buffers instead.
+        int8_t* kc_a = nullptr;
+        int8_t* kc_b = nullptr;
+        uint16_t* ks_a = nullptr;
+        uint16_t* ks_b = nullptr;
+        int8_t* vc_a = nullptr;
+        int8_t* vc_b = nullptr;
+        uint16_t* vs_a = nullptr;
+        uint16_t* vs_b = nullptr;
+        float* pk_a = nullptr;
+        float* pk_b = nullptr;
+        const size_t kv_rows = static_cast<size_t>(base_pos + B) * HKV;  // row_idx = pos*h_kv + h
+        if (!c.use_pages) {
+            kc_a = static_cast<int8_t*>(arena.alloc(kv_rows * HD, 256));
+            kc_b = static_cast<int8_t*>(arena.alloc(kv_rows * HD, 256));
+            vc_a = static_cast<int8_t*>(arena.alloc(kv_rows * HD, 256));
+            vc_b = static_cast<int8_t*>(arena.alloc(kv_rows * HD, 256));
+            ks_a = static_cast<uint16_t*>(arena.alloc(kv_rows * 4u * sizeof(uint16_t), 256));
+            ks_b = static_cast<uint16_t*>(arena.alloc(kv_rows * 4u * sizeof(uint16_t), 256));
+            vs_a = static_cast<uint16_t*>(arena.alloc(kv_rows * 4u * sizeof(uint16_t), 256));
+            vs_b = static_cast<uint16_t*>(arena.alloc(kv_rows * 4u * sizeof(uint16_t), 256));
+            pk_a = floats(4u * ID);  // b = pos >> 2 <= (base_pos+B)>>2; 4 blocks is ample
+            pk_b = floats(4u * ID);
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(kc_a, kv_rows * HD, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(kc_b, kv_rows * HD, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(vc_a, kv_rows * HD, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(vc_b, kv_rows * HD, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(ks_a, kv_rows * 4u * sizeof(uint16_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(ks_b, kv_rows * 4u * sizeof(uint16_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(vs_a, kv_rows * 4u * sizeof(uint16_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(vs_b, kv_rows * 4u * sizeof(uint16_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(pk_a, 4u * ID * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(pk_b, 4u * ID * sizeof(float), stream, err), err.c_str());
+        }
+
+        // base_pos_dev: a device int32 carrying the same base_pos (steer/Opus round 2).
+        int32_t* bp_dev_a = nullptr;
+        int32_t* bp_dev_b = nullptr;
+        if (c.base_pos_dev) {
+            const int32_t bp_host = base_pos;
+            bp_dev_a = static_cast<int32_t*>(arena.alloc(sizeof(int32_t), 256));
+            bp_dev_b = static_cast<int32_t*>(arena.alloc(sizeof(int32_t), 256));
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(bp_dev_a, &bp_host, sizeof(int32_t), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_copy_h2d_async(bp_dev_b, &bp_host, sizeof(int32_t), stream, err), err.c_str());
+        }
+
+        // snap_base + save_k_raw + path_packed (steer/Opus round 2): path_packed byte (step+1) selects the
+        // source idx_qk row for steps 0..6 (an identity+1 permutation), step 7 falls back to row 7.
+        uint8_t* snap_a = nullptr;
+        uint8_t* snap_b = nullptr;
+        float* save_a = nullptr;
+        float* save_b = nullptr;
+        const uint64_t path_packed = c.snap_save ? 0x0706050403020100ull : 0ull;
+        if (c.snap_save) {
+            snap_a = static_cast<uint8_t*>(arena.alloc(B * SNAP_STRIDE, 256));
+            snap_b = static_cast<uint8_t*>(arena.alloc(B * SNAP_STRIDE, 256));
+            save_a = floats(B * ID);
+            save_b = floats(B * ID);
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(snap_a, B * SNAP_STRIDE, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(snap_b, B * SNAP_STRIDE, stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(save_a, B * ID * sizeof(float), stream, err), err.c_str());
+            EXTENSA_ASSERT_MSG(extensa::cuda_memset_zero_async(save_b, B * ID * sizeof(float), stream, err), err.c_str());
+        }
 
         auto* q_a = floats(B * HQ * HD);
         auto* q_b = floats(B * HQ * HD);
@@ -306,35 +401,49 @@ inline void test_w5_qsa_prep_append_fusion_parity() {
         // Unfused: prep then indexer append.
         EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_i8_window(
                                d_qfull, d_k, d_v, d_q_norm, d_k_norm, q_a,
-                               nullptr, nullptr, nullptr, nullptr, base_pos, B, HQ, HKV, HD, NROT, EPS,
-                               THETA, stream, err, kv_a, /*branch_split=*/0, /*rope_delta=*/0, nullptr,
-                               tree, /*base_pos_dev=*/nullptr),
+                               kc_a, ks_a, vc_a, vs_a, base_pos, B, HQ, HKV, HD, NROT, EPS,
+                               THETA, stream, err, kv_a, c.split, /*rope_delta=*/0, nullptr,
+                               tree, bp_dev_a),
                            err.c_str());
         EXTENSA_ASSERT_MSG(kernels::qsa_indexer_append_k_window(
-                               d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, tail_a, nullptr,
-                               base_pos, B, ID, NROT, EPS, THETA, /*snap_base=*/nullptr, 0, 0, stream, err,
-                               kv_a, /*branch_split=*/0, /*save_k_raw=*/nullptr, /*rope_delta=*/0, nullptr,
-                               tree, /*path_packed=*/0, /*base_pos_dev=*/nullptr),
+                               d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, tail_a, pk_a,
+                               base_pos, B, ID, NROT, EPS, THETA, snap_a, SNAP_STRIDE, 0, stream, err,
+                               kv_a, c.split, save_a, /*rope_delta=*/0, nullptr,
+                               tree, path_packed, bp_dev_a),
                            err.c_str());
 
         // Fused: prep + indexer append in ONE launch.
         EXTENSA_ASSERT_MSG(kernels::qsa_prep_qkv_rope_and_indexer_append_i8_window(
                                d_qfull, d_k, d_v, d_q_norm, d_k_norm, q_b,
-                               nullptr, nullptr, nullptr, nullptr, base_pos, B, HQ, HKV, HD, NROT, EPS,
-                               THETA, stream, err, kv_b, /*branch_split=*/0, /*rope_delta=*/0, nullptr,
-                               tree, /*base_pos_dev=*/nullptr,
-                               d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, tail_b, nullptr,
-                               ID, /*snap_base=*/nullptr, 0, 0, /*save_k_raw=*/nullptr, /*path_packed=*/0),
+                               kc_b, ks_b, vc_b, vs_b, base_pos, B, HQ, HKV, HD, NROT, EPS,
+                               THETA, stream, err, kv_b, c.split, /*rope_delta=*/0, nullptr,
+                               tree, bp_dev_b,
+                               d_idx_qk, (IH + 1u) * ID, IH * ID, d_idx_k_ln, tail_b, pk_b,
+                               ID, snap_b, SNAP_STRIDE, 0, save_b, path_packed),
                            err.c_str());
         EXTENSA_ASSERT_MSG(extensa::cuda_stream_sync(stream, err), err.c_str());
 
         // 100% bit-exact: Q output, KV/idx page image, indexer tail.
         identical("F5 q_out", q_a, q_b, B * HQ * HD * sizeof(float));
-        identical("F5 kv_page", pg_a, pg_b, page_bytes);
+        if (c.use_pages) {
+            identical("F5 kv_page", pg_a, pg_b, page_bytes);
+        } else {
+            identical("F5 k_cache", kc_a, kc_b, kv_rows * HD);
+            identical("F5 k_scales", ks_a, ks_b, kv_rows * 4u * sizeof(uint16_t));
+            identical("F5 v_cache", vc_a, vc_b, kv_rows * HD);
+            identical("F5 v_scales", vs_a, vs_b, kv_rows * 4u * sizeof(uint16_t));
+            identical("F5 idx_pooled_k", pk_a, pk_b, 4u * ID * sizeof(float));
+        }
         identical("F5 idx_tail", tail_a, tail_b, 3u * ID * sizeof(float));
+        if (c.snap_save) {
+            // snap_base + save_k_raw compared bit-exactly too (steer/Opus round 2).
+            identical("F5 snap", snap_a, snap_b, B * SNAP_STRIDE);
+            identical("F5 save_k_raw", save_a, save_b, B * ID * sizeof(float));
+        }
     }
     std::printf("[PASS] w5_qsa_prep_append_fusion_parity (F5 fused prep+append bit-exact vs unfused, "
-                "B=1/8, linear/tree, INT8+INT4 KV)\n");
+                "B=1/8, linear/tree, branch_split, base_pos_dev, snap/save_k_raw/path_packed, "
+                "INT8+INT4 KV, FP8+pooled-K index paths)\n");
 }
 
 inline void run_w5_gdn_qsa_tests() {
