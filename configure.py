@@ -42,9 +42,15 @@ CORE_CU = [
 
 TEST_CXX = [
     "tests/test_main.cpp",
-    "tests/test_core_server.cpp",
-    "tests/test_qwen4_kernels.cpp",
-    "tests/test_qwen4_phases.cpp",
+    "tests/test_core_server_cache.cpp",
+    "tests/test_core_server_protocol.cpp",
+    "tests/test_core_server_serve.cpp",
+    "tests/test_qwen4_kernels_phase.cpp",
+    "tests/test_qwen4_kernels_graph.cpp",
+    "tests/test_qwen4_phases_vision_lora.cpp",
+    "tests/test_qwen4_phases_decode.cpp",
+    "tests/test_qwen4_phases_prefill.cpp",
+    "tests/test_qwen4_phases_track.cpp",
 ]
 
 TEST_CU_BY_MODEL = {
