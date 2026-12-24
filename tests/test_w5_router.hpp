@@ -3,7 +3,11 @@
 // Wave 5A router parity tests: ops::moe_router_bf16_top8_plan_batch (fused BF16 router
 // GEMV + top-8 + device route plan, src/ops/gemv_fp8_bf16.cu) vs the unfused pair
 // ops::gemv_bf16_batch + dflash2_kernels::moe_router_top8_and_plan_batch.
-// Registered from tests/test_qwen4_kernels.cpp in Wave 5B.
+// Registered from tests/test_qwen4_kernels.cpp (test_w5_router_top8_plan_parity).
+// Coverage: B = 1..8 x {random+duplicate-row ties, all-zero x, +/-R boundary tie,
+// NaN weight rows}, an unsynced back-to-back launch loop (done_cnt self-reset across
+// consecutive grids, zero host sync between them) and a CUDA graph capture + replay
+// loop (every replay bit-exact vs the unfused reference).
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/memory.hpp"
@@ -187,6 +191,9 @@ inline uint16_t w5_f32_to_bf16_trunc(float f) {
 //   1 = all-zero x (every logit ties at exactly 0.0)
 //   2 = +/-R boundary tie (rows 0..9 == R, rows 10..255 == -R, x == R as FP32:
 //       10-way tie at the top-8 boundary, ids 0..7 must win in both kernels)
+//   3 = NaN weight rows (rows 7/100/200 = BF16 quiet NaN -> those experts' logits are
+//       NaN for every token; both kernels clamp NaN to -FLT_MAX in top-8 and must
+//       never select them while 253 finite logits remain)
 inline void w5_fill_scenario(W5RouterState& st, uint32_t scenario_id,
                              std::mt19937& rng, std::normal_distribution<float>& nd) {
     if (scenario_id == 2u) {
@@ -215,28 +222,29 @@ inline void w5_fill_scenario(W5RouterState& st, uint32_t scenario_id,
             std::memcpy(st.h_w.data() + static_cast<size_t>(100) * kW5Hidden,
                         st.h_w.data(), kW5Hidden * sizeof(uint16_t));
         }
+        if (scenario_id == 3u) {
+            for (const uint32_t e : {7u, 100u, 200u}) {
+                uint16_t* row = st.h_w.data() + static_cast<size_t>(e) * kW5Hidden;
+                for (uint32_t k = 0; k < kW5Hidden; ++k) row[k] = 0x7FC0u;  // BF16 quiet NaN
+            }
+        }
         for (size_t i = 0; i < st.h_x.size(); ++i) {
             st.h_x[i] = (scenario_id == 1u) ? 0.0f : nd(rng);
         }
     }
 }
 
-// One fused-vs-unfused parity run at batch B: reference gemv_bf16_batch + top8 plan vs
-// the single fused launch, then bit-exact comparison of logits, ids, weights, plan and
-// the done_cnt self-reset.
-inline void w5_router_parity_run(W5RouterState& st, const char* scenario, uint32_t scenario_id,
-                                 uint32_t B, uint32_t run,
-                                 std::mt19937& rng, std::normal_distribution<float>& nd,
-                                 std::string& err) {
-    namespace D = extensa::models::qwen4_moe::dflash2_kernels;
-
-    w5_fill_scenario(st, scenario_id, rng, nd);
+// Upload the scenario's host weights + activations (first B rows of x).
+inline void w5_upload_inputs(W5RouterState& st, uint32_t B, std::string& err) {
     EXTENSA_ASSERT(cuda_copy_h2d(st.d_w, st.h_w.data(),
                                  static_cast<size_t>(kW5Experts) * kW5Hidden * sizeof(uint16_t), err));
     EXTENSA_ASSERT(cuda_copy_h2d(st.d_x, st.h_x.data(),
                                  static_cast<size_t>(B) * kW5Hidden * sizeof(float), err));
+}
 
-    // --- Unfused reference: gemv_bf16_batch + moe_router_top8_and_plan_batch ---
+// Unfused reference: gemv_bf16_batch + moe_router_top8_and_plan_batch on the default stream.
+inline void w5_run_reference(W5RouterState& st, uint32_t B, std::string& err) {
+    namespace D = extensa::models::qwen4_moe::dflash2_kernels;
     EXTENSA_ASSERT_MSG(ops::gemv_bf16_batch(st.d_w, st.d_x, st.d_logits_ref, B, kW5Experts, kW5Hidden,
                                             nullptr, err),
                        err.c_str());
@@ -245,15 +253,21 @@ inline void w5_router_parity_run(W5RouterState& st, const char* scenario, uint32
                            st.a.us, st.a.uo, st.a.uc, st.a.pt, st.a.pw, st.a.nu, nullptr, err,
                            /*pack_weights_after_ids=*/false),
                        err.c_str());
+}
 
-    // --- Fused: ONE moe_router_bf16_top8_plan_batch launch (reuses st.d_done, must self-reset) ---
+// ONE moe_router_bf16_top8_plan_batch launch on `stream` (reuses st.d_done, must self-reset).
+inline void w5_launch_fused(W5RouterState& st, uint32_t B, void* stream, std::string& err) {
     EXTENSA_ASSERT_MSG(ops::moe_router_bf16_top8_plan_batch(
                            st.d_w, st.d_x, st.d_logits_fused, st.b.ids, st.b.wts, st.d_map, st.d_cache,
                            kW5SlotBytes, B, st.d_done, st.b.us, st.b.uo, st.b.uc, st.b.pt, st.b.pw,
-                           st.b.nu, nullptr, err),
+                           st.b.nu, stream, err),
                        err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+}
 
+// D2H both sides and assert bit-exact parity: logits, ids, weights, the done_cnt
+// self-reset and the canonical route plan (claim-order independent).
+inline void w5_d2h_and_assert_parity(W5RouterState& st, uint32_t B, const char* scenario,
+                                     uint32_t run, std::string& err) {
     // --- D2H + bit-exact comparison ---
     const size_t n_logits = static_cast<size_t>(B) * kW5Experts;
     EXTENSA_ASSERT(cuda_copy_d2h(st.h_logits_ref.data(), st.d_logits_ref, n_logits * sizeof(float), err));
@@ -291,6 +305,75 @@ inline void w5_router_parity_run(W5RouterState& st, const char* scenario, uint32
     w5_assert_plans_match(st.a.plan, st.b.plan, scenario, run);
 }
 
+// One fused-vs-unfused parity run at batch B: reference gemv_bf16_batch + top8 plan vs
+// the single fused launch, then bit-exact comparison of logits, ids, weights, plan and
+// the done_cnt self-reset.
+inline void w5_router_parity_run(W5RouterState& st, const char* scenario, uint32_t scenario_id,
+                                 uint32_t B, uint32_t run,
+                                 std::mt19937& rng, std::normal_distribution<float>& nd,
+                                 std::string& err) {
+    w5_fill_scenario(st, scenario_id, rng, nd);
+    w5_upload_inputs(st, B, err);
+    w5_run_reference(st, B, err);
+    w5_launch_fused(st, B, nullptr, err);
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+    w5_d2h_and_assert_parity(st, B, scenario, run, err);
+}
+
+// Unsynchronized back-to-back: one reference run, then kLaunches fused grids issued
+// back-to-back on ONE dedicated stream with ZERO host sync between them. The done_cnt
+// self-reset must hold across consecutive grids (including PDL-overlapped consecutive
+// launches), and the final state must be bit-exact vs the unfused reference.
+inline void w5_back_to_back_unsynced_run(W5RouterState& st, std::mt19937& rng,
+                                         std::normal_distribution<float>& nd, std::string& err) {
+    constexpr uint32_t kLaunches = 64u;
+    w5_fill_scenario(st, 0u, rng, nd);
+    w5_upload_inputs(st, kW5MaxB, err);
+    w5_run_reference(st, kW5MaxB, err);
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+    void* stream = nullptr;
+    EXTENSA_ASSERT(cuda_stream_create(stream, err));
+    for (uint32_t it = 0u; it < kLaunches; ++it) {
+        w5_launch_fused(st, kW5MaxB, stream, err);  // no cuda_sync between launches
+    }
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());  // ONE sync for all 64 grids
+
+    w5_d2h_and_assert_parity(st, kW5MaxB, "w5_back_to_back_unsynced", 0, err);
+    cuda_stream_destroy(stream);
+}
+
+// CUDA graph capture + replay: capture ONE fused launch into a graph, then replay the
+// graph kReplays times. Every replay must be bit-exact vs the unfused reference and
+// must leave done_cnt at 0 (graph-replay safe with zero memset).
+inline void w5_graph_replay_run(W5RouterState& st, std::mt19937& rng,
+                                std::normal_distribution<float>& nd, std::string& err) {
+    constexpr uint32_t kReplays = 16u;
+    w5_fill_scenario(st, 2u, rng, nd);  // +/-R boundary tie: 10-way tie at the top-8 boundary
+    w5_upload_inputs(st, kW5MaxB, err);
+    w5_run_reference(st, kW5MaxB, err);
+    EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+
+    void* cap_stream = nullptr;
+    void* replay_stream = nullptr;
+    void* graph_exec = nullptr;
+    EXTENSA_ASSERT(cuda_stream_create(cap_stream, err));
+    EXTENSA_ASSERT(cuda_stream_create(replay_stream, err));
+    EXTENSA_ASSERT(cuda_stream_begin_capture(cap_stream, err));
+    w5_launch_fused(st, kW5MaxB, cap_stream, err);
+    EXTENSA_ASSERT(cuda_stream_end_capture_instantiate(cap_stream, graph_exec, err));
+
+    for (uint32_t it = 0u; it < kReplays; ++it) {
+        EXTENSA_ASSERT(cuda_graph_launch(graph_exec, replay_stream, err));
+        EXTENSA_ASSERT_MSG(cuda_sync(err), err.c_str());
+        w5_d2h_and_assert_parity(st, kW5MaxB, "w5_graph_replay", it, err);
+    }
+
+    cuda_graph_exec_destroy(graph_exec);
+    cuda_stream_destroy(cap_stream);
+    cuda_stream_destroy(replay_stream);
+}
+
 }  // namespace
 
 inline void test_w5_fused_bf16_router_top8_plan_parity() {
@@ -313,22 +396,29 @@ inline void test_w5_fused_bf16_router_top8_plan_parity() {
     std::mt19937 rng(20261224u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // --- Parity across B = 1, 2, 4, 8 x {random+duplicate rows, all-zero x, +/-R boundary tie} ---
-    for (const uint32_t B : {1u, 2u, 4u, 8u}) {
-        for (uint32_t s = 0; s < 3u; ++s) {
-            const char* scenario = (s == 0u) ? "w5_random_ties" : (s == 1u) ? "w5_zero_x_ties" : "w5_boundary_tie";
+    // --- Parity across B = 1..8 x {random+duplicate rows, all-zero x, +/-R boundary tie,
+    //     NaN weight rows}: every B the fused launcher supports, bit-exact vs unfused. ---
+    for (const uint32_t B : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}) {
+        for (uint32_t s = 0; s < 4u; ++s) {
+            const char* scenario = (s == 0u)   ? "w5_random_ties"
+                                   : (s == 1u) ? "w5_zero_x_ties"
+                                   : (s == 2u) ? "w5_boundary_tie"
+                                               : "w5_nan_rows";
             w5_router_parity_run(st, scenario, s, B, 0, rng, nd, err);
         }
     }
-    std::printf("[PASS] w5_fused_bf16_router_top8_plan_parity (B=1/2/4/8, tie cases, bit-exact vs unfused)\n");
+    std::printf("[PASS] w5_fused_bf16_router_top8_plan_parity (B=1..8, tie + NaN cases, bit-exact vs unfused)\n");
 
-    // --- 100 consecutive fused launches reusing the SAME 4-byte done_cnt_dev (no memset
-    // between runs): the kernel must self-reset the counter and stay bit-exact vs the
-    // unfused path on every single run. x varies per launch; weights keep the tie rows. ---
-    for (uint32_t it = 0; it < 100u; ++it) {
-        w5_router_parity_run(st, "w5_replay_100", 0, kW5MaxB, it, rng, nd, err);
-    }
-    std::printf("[PASS] w5_router_done_cnt_replay (100 launches, same 4-byte done_cnt_dev, self-reset + bit-exact)\n");
+    // --- Unsynchronized back-to-back fused grids on one stream (zero host sync between
+    // launches): the done_cnt self-reset must hold across consecutive grids and the
+    // final state must stay bit-exact vs the unfused reference. ---
+    w5_back_to_back_unsynced_run(st, rng, nd, err);
+    std::printf("[PASS] w5_router_back_to_back_unsynced (64 grids, no host sync, self-reset + bit-exact)\n");
+
+    // --- CUDA graph capture + replay: ONE captured fused launch replayed 16 times;
+    // every replay must be bit-exact vs the unfused reference and leave done_cnt at 0. ---
+    w5_graph_replay_run(st, rng, nd, err);
+    std::printf("[PASS] w5_router_graph_replay (16 replays of one captured launch, bit-exact + self-reset)\n");
 }
 
 inline void run_w5_router_tests() {

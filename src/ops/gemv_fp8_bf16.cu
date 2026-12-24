@@ -2000,9 +2000,14 @@ moe_router_bf16_top8_plan_batch_kernel(const uint16_t* __restrict__ w_bf16,
 
     // --- Phase B: done-counter protocol (256 CTAs; thread 0 both stores and counts) ---
     if (tid == 0u) {
-        __threadfence();
+        __threadfence();  // release: this CTA's logits store precedes the counter bump
         const uint32_t old = atomicAdd(done_cnt, 1u);
         s_is_last = (old == kExperts - 1u) ? 1u : 0u;
+        // Acquire: the relaxed atomicAdd alone gives no ordering, so the last CTA
+        // fences again after observing old == 255. Together with the CTA barrier
+        // below this orders every sibling CTA's logits store ahead of all Phase C
+        // loads (canonical done-counter acquire pattern).
+        if (s_is_last != 0u) __threadfence();
     }
     __syncthreads();
     if (s_is_last == 0u) return;
@@ -2023,7 +2028,8 @@ moe_router_bf16_top8_plan_batch_kernel(const uint16_t* __restrict__ w_bf16,
     // Phase C1: exact replica of moe_router_top8_and_plan_batch_kernel phase 1
     // (warp-per-token top-8 via 64-bit order keys + softmax renormalize; 8 warps =
     // 1 warp/token for batch <= 8). Logits were written by sibling CTAs: read them
-    // with coherent loads after the done_cnt fence.
+    // with __ldcg (ld.global.cg, L1-bypassing) after the done_cnt acquire fence so
+    // no stale L1 line can shadow a sibling CTA's store.
     for (uint32_t b = warp; b < batch; b += 8u) {
         const float* lr = logits_out + static_cast<size_t>(b) * kExperts;
         int32_t* id_out = ids + static_cast<size_t>(b) * 8u;
@@ -2032,7 +2038,7 @@ moe_router_bf16_top8_plan_batch_kernel(const uint16_t* __restrict__ w_bf16,
         uint64_t lane_best = 0ull;
 #pragma unroll
         for (uint32_t i = 0u; i < 8u; ++i) {
-            float v = ld_coherent_f32(lr + lane + i * 32u);
+            float v = __ldcg(lr + lane + i * 32u);
             if (isnan(v)) v = -FLT_MAX;
             keys[i] = w5_router_f32_id_order_key(v, lane + i * 32u);
             if (keys[i] > lane_best) lane_best = keys[i];
