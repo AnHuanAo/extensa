@@ -279,10 +279,12 @@ inline void w5_d2h_and_assert_parity(W5RouterState& st, uint32_t B, const char* 
     EXTENSA_ASSERT(cuda_copy_d2h(&st.h_done, st.d_done, sizeof(uint32_t), err));
 
     for (size_t i = 0; i < n_logits; ++i) {
+        uint32_t bits_a = 0, bits_b = 0;
+        std::memcpy(&bits_a, &st.h_logits_ref[i], sizeof(bits_a));
+        std::memcpy(&bits_b, &st.h_logits_fused[i], sizeof(bits_b));
         W5_ASSERT_MSG_FMT(w5_bits_equal_f32(st.h_logits_ref[i], st.h_logits_fused[i]),
                           "%s B=%u run %u: logits[%zu] %08x vs %08x", scenario, B, run, i,
-                          *reinterpret_cast<uint32_t*>(&st.h_logits_ref[i]),
-                          *reinterpret_cast<uint32_t*>(&st.h_logits_fused[i]));
+                          bits_a, bits_b);
     }
     for (uint32_t i = 0; i < B * 8u; ++i) {
         W5_ASSERT_MSG_FMT(st.a.h_ids[i] == st.b.h_ids[i], "%s B=%u run %u: ids[%u] %d vs %d",
@@ -348,7 +350,7 @@ inline void w5_back_to_back_unsynced_run(W5RouterState& st, std::mt19937& rng,
 // must leave done_cnt at 0 (graph-replay safe with zero memset).
 inline void w5_graph_replay_run(W5RouterState& st, std::mt19937& rng,
                                 std::normal_distribution<float>& nd, std::string& err) {
-    constexpr uint32_t kReplays = 16u;
+    constexpr uint32_t kReplays = 100u;
     w5_fill_scenario(st, 2u, rng, nd);  // +/-R boundary tie: 10-way tie at the top-8 boundary
     w5_upload_inputs(st, kW5MaxB, err);
     w5_run_reference(st, kW5MaxB, err);
@@ -415,10 +417,11 @@ inline void test_w5_fused_bf16_router_top8_plan_parity() {
     w5_back_to_back_unsynced_run(st, rng, nd, err);
     std::printf("[PASS] w5_router_back_to_back_unsynced (64 grids, no host sync, self-reset + bit-exact)\n");
 
-    // --- CUDA graph capture + replay: ONE captured fused launch replayed 16 times;
-    // every replay must be bit-exact vs the unfused reference and leave done_cnt at 0. ---
+    // --- CUDA graph capture + replay: ONE captured fused launch replayed 100 times,
+    // every replay individually checked; each must be bit-exact vs the unfused reference
+    // and leave done_cnt at 0. ---
     w5_graph_replay_run(st, rng, nd, err);
-    std::printf("[PASS] w5_router_graph_replay (16 replays of one captured launch, bit-exact + self-reset)\n");
+    std::printf("[PASS] w5_router_graph_replay (100 individually checked replays of one captured launch, bit-exact + self-reset)\n");
 }
 
 inline void run_w5_router_tests() {
