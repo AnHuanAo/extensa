@@ -36,7 +36,8 @@ bool ple_norm_gate_conv_res_rmsnorm(const float* key_raw_dev, float* R_dev, cons
                                     const float* norm_conv_dev, float* hist_dev, const float* conv_w_dev,
                                     const float* gamma_l1_dev, float* xn_out_dev, float* gate_scalars_dev,
                                     uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err,
-                                    uint32_t batch);
+                                    uint32_t batch, bool write_hist = true, float* norm_scratch_dev = nullptr,
+                                    TreeSpecDesc tree = {}, bool verify = false);
 }  // namespace extensa::models::qwen4_moe::kernels
 
 namespace extensa::test_w5_tail_ple {
@@ -105,9 +106,23 @@ inline void test_fused_screened_lmhead_replays() {
     void* stream = nullptr;
     EXTENSA_ASSERT_MSG(cuda_stream_create(stream, err), err.c_str());
 
-    VramArena arena;
+    auto a256 = [](uint64_t n) { return (n + 255ull) & ~255ull; };
+    ops::Q6Matrix w{};
+    w.rows = R;
+    w.cols = C;
+
     const uint64_t scr_bytes = ops::gemv_q6_lmhead_screen_scratch_bytes(R, C, MAX_B, 64u);
-    EXTENSA_ASSERT_MSG(arena.init(std::max<uint64_t>(scr_bytes + (8ull << 20), 16ull << 20), err), err.c_str());
+    // Astra review: the BF16 weights alone are exactly 16 MiB, so a flat 16 MiB arena
+    // silently overflows once q6 blocks/scales/scratch are added. Size the arena as the
+    // sum of every aligned allocation (+ 1 MiB slack).
+    const uint64_t arena_bytes = a256(static_cast<uint64_t>(R) * C * 2ull) +         // d_bf16
+                                 a256(static_cast<uint64_t>(MAX_B) * C * sizeof(float)) +  // d_x
+                                 a256(scr_bytes) +                                     // d_ws
+                                 a256(MAX_B * sizeof(int32_t)) * 2ull +                // d_ref + d_got
+                                 a256(w.data_bytes()) + a256(w.row_scale_bytes()) +
+                                 (1ull << 20);
+    VramArena arena;
+    EXTENSA_ASSERT_MSG(arena.init(arena_bytes, err), err.c_str());
 
     std::vector<float> h_w(static_cast<size_t>(R) * C);
     fill_det(h_w, 6011u, 0.08f);
@@ -125,15 +140,24 @@ inline void test_fused_screened_lmhead_replays() {
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_bf16, h_w16.data(), h_w16.size() * 2u, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_x, h_x.data(), h_x.size() * sizeof(float), err), err.c_str());
 
-    ops::Q6Matrix w{};
-    w.rows = R;
-    w.cols = C;
     w.blocks = static_cast<uint8_t*>(arena.alloc(w.data_bytes(), 256));
     w.row_scales = static_cast<float*>(arena.alloc(w.row_scale_bytes(), 256));
     EXTENSA_ASSERT_MSG(ops::quantize_bf16_to_q6_32(d_bf16, w.blocks, w.row_scales, R, C, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
     EXTENSA_ASSERT_MSG(ops::q6_repack_bitplane_inplace(w, stream, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+    // Offset base of the self-resetting rescore retirement counter inside the screened
+    // scratch (must mirror gemv_q6_lmhead_screened_argmax_batch's layout exactly; the
+    // per-batch delta is added below since slot sizes scale with the chunk batch B).
+    const uint32_t nctas = std::min((R + 15u) / 16u, ops::lmhead_screen_ctas());
+    auto done_ctr_off = [&](uint32_t b) {
+        return a256(static_cast<uint64_t>(b) * C * 2ull) +                    // x_f16
+               a256(static_cast<uint64_t>(b) * (C >> 5) * 4ull) * 2ull +      // x_gsum + x_gabs
+               a256(static_cast<uint64_t>(nctas) * b * 8ull) * 2ull +         // cta_cand + cta_lb
+               a256(static_cast<uint64_t>(b) * 4ull) +                        // seed_ids slot
+               a256(8ull * sizeof(float)) + a256(sizeof(uint32_t));           // thr_f32 + n_union
+    };
 
     for (const uint32_t B : {1u, 8u}) {
         // Unscreened reference argmax (exact).
@@ -142,16 +166,37 @@ inline void test_fused_screened_lmhead_replays() {
         std::vector<int32_t> ref(B);
         EXTENSA_ASSERT_MSG(cuda_copy_d2h(ref.data(), d_ref, B * sizeof(int32_t), err), err.c_str());
 
-        // 50 replays of the fused screened path; every replay must be 100% exact.
+        // Astra review: capture the fused screened path as a REAL CUDA graph, then replay
+        // it 50 times per batch with poisoned outputs. After every replay the retirement
+        // counter must already have self-reset to 0 — checked before the next replay's
+        // prep/pass1 would clear it again.
+        auto* d_done_ctr = reinterpret_cast<uint32_t*>(
+            static_cast<uint8_t*>(d_ws) + done_ctr_off(B));
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t gexec = nullptr;
+        EXTENSA_ASSERT(cudaStreamBeginCapture(static_cast<cudaStream_t>(stream), cudaStreamCaptureModeRelaxed) == cudaSuccess);
+        EXTENSA_ASSERT_MSG(
+            ops::gemv_q6_lmhead_screened_argmax_batch(w, d_x, B, d_ws, d_got, stream, err, nullptr),
+            err.c_str());
+        EXTENSA_ASSERT(cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph) == cudaSuccess);
+        EXTENSA_ASSERT(graph != nullptr);
+        EXTENSA_ASSERT(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0) == cudaSuccess);
+        cudaGraphDestroy(graph);
+
         for (int replay = 0; replay < 50; ++replay) {
-            EXTENSA_ASSERT_MSG(
-                ops::gemv_q6_lmhead_screened_argmax_batch(w, d_x, B, d_ws, d_got, stream, err, nullptr),
-                err.c_str());
+            EXTENSA_ASSERT(cudaMemsetAsync(d_got, 0xCD, B * sizeof(int32_t),
+                                           static_cast<cudaStream_t>(stream)) == cudaSuccess);
+            EXTENSA_ASSERT(cudaGraphLaunch(gexec, static_cast<cudaStream_t>(stream)) == cudaSuccess);
             EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
             std::vector<int32_t> got(B);
             EXTENSA_ASSERT_MSG(cuda_copy_d2h(got.data(), d_got, B * sizeof(int32_t), err), err.c_str());
-            EXTENSA_ASSERT_MSG(got == ref, "screened lm_head argmax mismatch vs unscreened reference");
+            EXTENSA_ASSERT_MSG(got == ref, "screened lm_head argmax mismatch vs unscreened reference (graph replay)");
+            uint32_t ctr = 0xDEADDEADu;
+            EXTENSA_ASSERT_MSG(cuda_copy_d2h(&ctr, d_done_ctr, sizeof(uint32_t), err), err.c_str());
+            EXTENSA_ASSERT_MSG(ctr == 0u, "screened lm_head retirement counter did not self-reset to 0");
         }
+        cudaGraphExecDestroy(gexec);
     }
     ops::q6_unregister_bitplane(w.blocks);
     cuda_stream_destroy(stream);
@@ -169,7 +214,7 @@ inline void test_ple2_fused_parity() {
         return;
     }
 
-    constexpr uint32_t H = 2048u, HC = 4u, B = 4u;
+    constexpr uint32_t H = 2048u, HC = 4u;
     constexpr uint32_t DIM = H * HC;           // 8192
     constexpr float EPS = 1e-5f;
     void* stream = nullptr;
@@ -178,13 +223,9 @@ inline void test_ple2_fused_parity() {
     VramArena arena;
     EXTENSA_ASSERT_MSG(arena.init(64ull << 20, err), err.c_str());
 
-    // Host inputs.
-    std::vector<float> h_key(B * DIM), h_R0(B * DIM), h_val(B * H);
+    // Batch-independent host inputs.
     std::vector<float> h_nk(DIM), h_nq(DIM), h_nc(DIM), h_g1(DIM);
     std::vector<float> h_hist(DIM * 9u), h_cw(DIM * 4u);
-    fill_det(h_key, 7001u, 0.30f);
-    fill_det(h_R0, 7002u, 0.25f);
-    fill_det(h_val, 7003u, 0.20f);
     fill_det(h_nk, 7004u, 0.50f);
     fill_det(h_nq, 7005u, 0.50f);
     fill_det(h_nc, 7006u, 0.50f);
@@ -193,67 +234,75 @@ inline void test_ple2_fused_parity() {
     fill_det(h_cw, 7009u, 0.35f);
 
     auto alloc_f = [&](size_t n) { return static_cast<float*>(arena.alloc(n * sizeof(float), 256)); };
-    float *d_key = alloc_f(B * DIM), *d_R_ref = alloc_f(B * DIM), *d_R_got = alloc_f(B * DIM);
-    float *d_val = alloc_f(B * H), *d_nk = alloc_f(DIM), *d_nq = alloc_f(DIM), *d_nc = alloc_f(DIM);
-    float *d_g1 = alloc_f(DIM), *d_xn_ref = alloc_f(B * DIM), *d_xn_got = alloc_f(B * DIM);
-    float *d_gate_ref = alloc_f(B * HC), *d_gate_got = alloc_f(B * HC);
-    float *d_norm_out = alloc_f(B * DIM);
-    float *d_hist_ref = alloc_f(DIM * 9u), *d_hist_got = alloc_f(DIM * 9u), *d_cw = alloc_f(DIM * 4u);
-
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_key, h_key.data(), h_key.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_val, h_val.data(), h_val.size() * 4u, err), err.c_str());
+    float *d_nk = alloc_f(DIM), *d_nq = alloc_f(DIM), *d_nc = alloc_f(DIM);
+    float *d_g1 = alloc_f(DIM), *d_cw = alloc_f(DIM * 4u);
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_nk, h_nk.data(), h_nk.size() * 4u, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_nq, h_nq.data(), h_nq.size() * 4u, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_nc, h_nc.data(), h_nc.size() * 4u, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_g1, h_g1.data(), h_g1.size() * 4u, err), err.c_str());
     EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_cw, h_cw.data(), h_cw.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_ref, h_R0.data(), h_R0.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_got, h_R0.data(), h_R0.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist.data(), h_hist.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_got, h_hist.data(), h_hist.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
 
     using kernels::ple_norm_gate_conv_norm;
     using kernels::ple_dilated_conv_residual_gated_window;
     using kernels::rmsnorm_per_stream;
     using kernels::ple_norm_gate_conv_res_rmsnorm;
 
-    // Reference: 3-launch sequence.
-    EXTENSA_ASSERT_MSG(ple_norm_gate_conv_norm(d_key, d_R_ref, d_val, d_nk, d_nq, d_nc, d_norm_out, d_gate_ref,
-                                               H, HC, EPS, stream, err, B), err.c_str());
-    EXTENSA_ASSERT_MSG(ple_dilated_conv_residual_gated_window(d_hist_ref, d_norm_out, d_cw, d_val, d_gate_ref,
-                                                              d_R_ref, H, HC, B, stream, err, /*write_hist=*/true),
-                       err.c_str());
-    EXTENSA_ASSERT_MSG(rmsnorm_per_stream(d_R_ref, d_g1, d_xn_ref, H, HC, EPS, stream, err, B), err.c_str());
+    // Opus review item 10: B = 1, 4 and 8, with an EXACT compare of R, hist and gate
+    // (the fused kernel is bit-identical to the 3-launch sequence) and < 1e-4 on xn.
+    for (const uint32_t B : {1u, 4u, 8u}) {
+        std::vector<float> h_key(B * DIM), h_R0(B * DIM), h_val(B * H);
+        fill_det(h_key, 7001u + B * 100u, 0.30f);
+        fill_det(h_R0, 7002u + B * 100u, 0.25f);
+        fill_det(h_val, 7003u + B * 100u, 0.20f);
 
-    // Fused: PLE-2 single launch.
-    EXTENSA_ASSERT_MSG(ple_norm_gate_conv_res_rmsnorm(d_key, d_R_got, d_val, d_nk, d_nq, d_nc, d_hist_got, d_cw,
-                                                      d_g1, d_xn_got, d_gate_got, H, HC, EPS, stream, err, B),
-                       err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+        float *d_key = alloc_f(B * DIM), *d_R_ref = alloc_f(B * DIM), *d_R_got = alloc_f(B * DIM);
+        float *d_val = alloc_f(B * H);
+        float *d_xn_ref = alloc_f(B * DIM), *d_xn_got = alloc_f(B * DIM);
+        float *d_gate_ref = alloc_f(B * HC), *d_gate_got = alloc_f(B * HC);
+        float *d_norm_out = alloc_f(B * DIM);
+        float *d_hist_ref = alloc_f(DIM * 9u), *d_hist_got = alloc_f(DIM * 9u);
 
-    std::vector<float> R_ref(B * DIM), R_got(B * DIM), xn_ref(B * DIM), xn_got(B * DIM);
-    std::vector<float> gate_ref(B * HC), gate_got(B * HC), hist_ref(DIM * 9u), hist_got(DIM * 9u);
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(R_ref.data(), d_R_ref, R_ref.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(R_got.data(), d_R_got, R_got.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(xn_ref.data(), d_xn_ref, xn_ref.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(xn_got.data(), d_xn_got, xn_got.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(gate_ref.data(), d_gate_ref, gate_ref.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(gate_got.data(), d_gate_got, gate_got.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(hist_ref.data(), d_hist_ref, hist_ref.size() * 4u, err), err.c_str());
-    EXTENSA_ASSERT_MSG(cuda_copy_d2h(hist_got.data(), d_hist_got, hist_got.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_key, h_key.data(), h_key.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_val, h_val.data(), h_val.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_ref, h_R0.data(), h_R0.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_R_got, h_R0.data(), h_R0.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_ref, h_hist.data(), h_hist.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_h2d(d_hist_got, h_hist.data(), h_hist.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
 
-    const float dR = max_abs_diff(R_ref, R_got);
-    const float dX = max_abs_diff(xn_ref, xn_got);
-    const float dG = max_abs_diff(gate_ref, gate_got);
-    const float dH = max_abs_diff(hist_ref, hist_got);
-    EXTENSA_ASSERT_MSG(dR < 1e-4f, "PLE-2 R max_abs >= 1e-4");
-    EXTENSA_ASSERT_MSG(dX < 1e-4f, "PLE-2 xn max_abs >= 1e-4");
-    EXTENSA_ASSERT_MSG(dG < 1e-4f, "PLE-2 gate max_abs >= 1e-4");
-    EXTENSA_ASSERT_MSG(dH < 1e-4f, "PLE-2 hist max_abs >= 1e-4");
+        // Reference: 3-launch sequence.
+        EXTENSA_ASSERT_MSG(ple_norm_gate_conv_norm(d_key, d_R_ref, d_val, d_nk, d_nq, d_nc, d_norm_out, d_gate_ref,
+                                                   H, HC, EPS, stream, err, B), err.c_str());
+        EXTENSA_ASSERT_MSG(ple_dilated_conv_residual_gated_window(d_hist_ref, d_norm_out, d_cw, d_val, d_gate_ref,
+                                                                  d_R_ref, H, HC, B, stream, err, /*write_hist=*/true),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(rmsnorm_per_stream(d_R_ref, d_g1, d_xn_ref, H, HC, EPS, stream, err, B), err.c_str());
+
+        // Fused: PLE-2 single launch.
+        EXTENSA_ASSERT_MSG(ple_norm_gate_conv_res_rmsnorm(d_key, d_R_got, d_val, d_nk, d_nq, d_nc, d_hist_got, d_cw,
+                                                          d_g1, d_xn_got, d_gate_got, H, HC, EPS, stream, err, B),
+                           err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_stream_sync(stream, err), err.c_str());
+
+        std::vector<float> R_ref(B * DIM), R_got(B * DIM), xn_ref(B * DIM), xn_got(B * DIM);
+        std::vector<float> gate_ref(B * HC), gate_got(B * HC), hist_ref(DIM * 9u), hist_got(DIM * 9u);
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(R_ref.data(), d_R_ref, R_ref.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(R_got.data(), d_R_got, R_got.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(xn_ref.data(), d_xn_ref, xn_ref.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(xn_got.data(), d_xn_got, xn_got.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(gate_ref.data(), d_gate_ref, gate_ref.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(gate_got.data(), d_gate_got, gate_got.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hist_ref.data(), d_hist_ref, hist_ref.size() * 4u, err), err.c_str());
+        EXTENSA_ASSERT_MSG(cuda_copy_d2h(hist_got.data(), d_hist_got, hist_got.size() * 4u, err), err.c_str());
+
+        EXTENSA_ASSERT_MSG(R_ref == R_got, "PLE-2 R not bit-exact vs 3-launch reference");
+        EXTENSA_ASSERT_MSG(hist_ref == hist_got, "PLE-2 hist not bit-exact vs 3-launch reference");
+        EXTENSA_ASSERT_MSG(gate_ref == gate_got, "PLE-2 gate not bit-exact vs 3-launch reference");
+        const float dX = max_abs_diff(xn_ref, xn_got);
+        EXTENSA_ASSERT_MSG(dX < 1e-4f, "PLE-2 xn max_abs >= 1e-4");
+    }
     cuda_stream_destroy(stream);
-    std::printf("[PASS] w5a_ple2_fused_parity (B=%u, R=%.2e xn=%.2e gate=%.2e hist=%.2e, all < 1e-4)\n",
-                B, dR, dX, dG, dH);
+    std::printf("[PASS] w5a_ple2_fused_parity (B=1/4/8, R/hist/gate bit-exact, xn < 1e-4)\n");
 }
 
 // -----------------------------------------------------------------------------

@@ -670,12 +670,19 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
     // W5A P4: strictly preload immutable next_gamma, residual R (r0/r1), and inject
     // BEFORE pdl_wait() so their latency hides behind the predecessor grid. block_out is
     // written by the immediate predecessor and is NEVER preloaded (read after the wait).
-    const float* gp = pdl_coherent(next_gamma + gamma_base);
-    const float4 g0 = ld_coherent_f4(gp + d0);
-    const float4 g1 = ld_coherent_f4(gp + d1);
-    const float* rp = pdl_coherent(R + r_base + d0);
-    const float4 r0 = ld_coherent_f4(rp);
-    const float4 r1 = ld_coherent_f4(rp + 1024);
+    // Astra review: guard the float4 preloads with (Large || vectorized) — the scalar
+    // fallback (hidden != 2048 or unaligned) must never issue misaligned or out-of-bounds
+    // float4 reads (d0/d1 assume hidden == 2048 and 16 B alignment).
+    float4 g0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g1 = g0, r0 = g0, r1 = g0;
+    if (Large || vectorized) {
+        const float* gp = pdl_coherent(next_gamma + gamma_base);
+        g0 = ld_coherent_f4(gp + d0);
+        g1 = ld_coherent_f4(gp + d1);
+        const float* rp = pdl_coherent(R + r_base + d0);
+        r0 = ld_coherent_f4(rp);
+        r1 = ld_coherent_f4(rp + 1024);
+    }
     const float gate = ld_coherent_f32(pdl_coherent(inject + static_cast<size_t>(b) * hc + c));
     const float w = 2.0f * sigmoidf(gate / static_cast<float>(hc));
 
@@ -1010,7 +1017,6 @@ __global__ void ple_norm_gate_conv_res_rmsnorm_kernel(const float* __restrict__ 
     const size_t gamma_base = static_cast<size_t>(c) * hidden;
     const uint32_t d0 = tid * 4u;
     const uint32_t d1 = d0 + 1024u;
-    const uint32_t dda[8] = {d0, d0 + 1u, d0 + 2u, d0 + 3u, d1, d1 + 1u, d1 + 2u, d1 + 3u};
 
     __shared__ float sm_a[8];
     __shared__ float sm_b[8];
@@ -1055,19 +1061,21 @@ __global__ void ple_norm_gate_conv_res_rmsnorm_kernel(const float* __restrict__ 
 
         const float inv_k = s_scalars[0];
         const float inv_q = s_scalars[1];
-        const float4 gk0 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d0);
-        const float4 gk1 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d1);
-        const float4 gq0 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d0);
-        const float4 gq1 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d1);
 
-        float dot = (k0.x * inv_k * gk0.x) * (q0.x * inv_q * gq0.x) +
-                    (k0.y * inv_k * gk0.y) * (q0.y * inv_q * gq0.y) +
-                    (k0.z * inv_k * gk0.z) * (q0.z * inv_q * gq0.z) +
-                    (k0.w * inv_k * gk0.w) * (q0.w * inv_q * gq0.w) +
-                    (k1.x * inv_k * gk1.x) * (q1.x * inv_q * gq1.x) +
-                    (k1.y * inv_k * gk1.y) * (q1.y * inv_q * gq1.y) +
-                    (k1.z * inv_k * gk1.z) * (q1.z * inv_q * gq1.z) +
-                    (k1.w * inv_k * gk1.w) * (q1.w * inv_q * gq1.w);
+        // Gate dot: exact left-associative order of the reference kernel, halves in turn
+        // (Opus review item 6: no cross-half register arrays).
+        const float4 gk0 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d0);
+        const float4 gq0 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d0);
+        float dot = (k0.x * inv_k * gk0.x) * (q0.x * inv_q * gq0.x);
+        dot += (k0.y * inv_k * gk0.y) * (q0.y * inv_q * gq0.y);
+        dot += (k0.z * inv_k * gk0.z) * (q0.z * inv_q * gq0.z);
+        dot += (k0.w * inv_k * gk0.w) * (q0.w * inv_q * gq0.w);
+        const float4 gk1 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d1);
+        const float4 gq1 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d1);
+        dot += (k1.x * inv_k * gk1.x) * (q1.x * inv_q * gq1.x);
+        dot += (k1.y * inv_k * gk1.y) * (q1.y * inv_q * gq1.y);
+        dot += (k1.z * inv_k * gk1.z) * (q1.z * inv_q * gq1.z);
+        dot += (k1.w * inv_k * gk1.w) * (q1.w * inv_q * gq1.w);
 
         const float4 v0 = *reinterpret_cast<const float4*>(val + val_base + d0);
         const float4 v1 = *reinterpret_cast<const float4*>(val + val_base + d1);
@@ -1100,37 +1108,44 @@ __global__ void ple_norm_gate_conv_res_rmsnorm_kernel(const float* __restrict__ 
 
         const float sc = s_scalars[2];
         const float g = s_g;
-        const float4 gc0 = *reinterpret_cast<const float4*>(norm_conv + gamma_base + d0);
-        const float4 gc1 = *reinterpret_cast<const float4*>(norm_conv + gamma_base + d1);
 
-        // norm_out (conv "cur") = val * sc * norm_conv gamma, kept in registers.
-        float nva[8] = {v0.x * sc * gc0.x, v0.y * sc * gc0.y, v0.z * sc * gc0.z, v0.w * sc * gc0.w,
-                        v1.x * sc * gc1.x, v1.y * sc * gc1.y, v1.z * sc * gc1.z, v1.w * sc * gc1.w};
-        float qa[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
-        float va[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-
-        // --- Step 2: 9-tap dilated conv residual + gated val, global history ring ---
+        // --- Step 2: 9-tap dilated conv residual + gated val, global history ring.
+        // Exact FP order of the 3-launch reference: R = qa + (va*g + act). sum_sq for
+        // the Layer-1 RMSNorm accumulates here. Each float4 half is processed in turn;
+        // no nva/qa/va/rva arrays survive across the halves (Opus review item 6).
         const uint32_t off = t % 9u;
         const uint32_t off3 = (off + 3u) % 9u;
         const uint32_t off6 = (off + 6u) % 9u;
-        float rva[8];
+        float sum_sq = 0.0f;
 #pragma unroll
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            const uint32_t hdim = c * hidden + dda[i];
-            float* h = hist + static_cast<size_t>(hdim) * 9u;
-            const float* w = conv_w + static_cast<size_t>(hdim) * 4u;
-            const float r0 = h[off], r3 = h[off3], r6 = h[off6];
-            const float sum = r0 * w[0] + r3 * w[1] + r6 * w[2] + nva[i] * w[3];
-            const float act = sum * sigmoidf(sum);
-            const float rv = qa[i] + va[i] * g + act;
-            R[io_base + dda[i]] = rv;
-            h[off] = nva[i];
-            rva[i] = rv;
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const float4 qh = h ? q1 : q0;
+            const float4 vh = h ? v1 : v0;
+            const uint32_t dbase = h ? d1 : d0;
+            const float4 gch = *reinterpret_cast<const float4*>(norm_conv + gamma_base + dbase);
+            const float qa_h[4] = {qh.x, qh.y, qh.z, qh.w};
+            const float va_h[4] = {vh.x, vh.y, vh.z, vh.w};
+            const float gc_h[4] = {gch.x, gch.y, gch.z, gch.w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t dd = dbase + j;
+                const uint32_t hdim = c * hidden + dd;
+                float* hp = hist + static_cast<size_t>(hdim) * 9u;
+                const float* wp = conv_w + static_cast<size_t>(hdim) * 4u;
+                const float r0 = hp[off], r3 = hp[off3], r6 = hp[off6];
+                const float nva_j = va_h[j] * sc * gc_h[j];
+                const float sum = r0 * wp[0] + r3 * wp[1] + r6 * wp[2] + nva_j * wp[3];
+                const float act = sum * sigmoidf(sum);
+                const float rv = qa_h[j] + (va_h[j] * g + act);
+                R[io_base + dd] = rv;
+                hp[off] = nva_j;
+                sum_sq += rv * rv;
+            }
         }
 
         // --- Step 3: Layer-1 attn_hc.hc_norm RMSNorm(R) * gamma_l1 -> xn ---
-        float sum_sq = rva[0] * rva[0] + rva[1] * rva[1] + rva[2] * rva[2] + rva[3] * rva[3] +
-                       rva[4] * rva[4] + rva[5] * rva[5] + rva[6] * rva[6] + rva[7] * rva[7];
+        // Reload the R halves this thread just wrote (same-thread read-after-write,
+        // bit-identical); no rva[8] array survives the reduction barrier.
         __shared__ float smem_r[8];
         sum_sq = warp_sum(sum_sq);
         if ((tid & 31u) == 0u) smem_r[tid >> 5] = sum_sq;
@@ -1141,27 +1156,32 @@ __global__ void ple_norm_gate_conv_res_rmsnorm_kernel(const float* __restrict__ 
         if (tid == 0u) inv_rms_r = rsqrtf(total_r * (1.0f / 2048.0f) + eps);
         __syncthreads();
         const float sc_r = inv_rms_r;
+        const float4 r0v = *reinterpret_cast<const float4*>(R + io_base + d0);
+        const float4 r1v = *reinterpret_cast<const float4*>(R + io_base + d1);
         const float4 gl0 = *reinterpret_cast<const float4*>(gamma_l1 + gamma_base + d0);
         const float4 gl1 = *reinterpret_cast<const float4*>(gamma_l1 + gamma_base + d1);
-        const float4 y0 = make_float4(rva[0] * sc_r * gl0.x, rva[1] * sc_r * gl0.y,
-                                      rva[2] * sc_r * gl0.z, rva[3] * sc_r * gl0.w);
-        const float4 y1 = make_float4(rva[4] * sc_r * gl1.x, rva[5] * sc_r * gl1.y,
-                                      rva[6] * sc_r * gl1.z, rva[7] * sc_r * gl1.w);
+        const float4 y0 = make_float4(r0v.x * sc_r * gl0.x, r0v.y * sc_r * gl0.y,
+                                      r0v.z * sc_r * gl0.z, r0v.w * sc_r * gl0.w);
+        const float4 y1 = make_float4(r1v.x * sc_r * gl1.x, r1v.y * sc_r * gl1.y,
+                                      r1v.z * sc_r * gl1.z, r1v.w * sc_r * gl1.w);
         *reinterpret_cast<float4*>(xn_out + io_base + d0) = y0;
         *reinterpret_cast<float4*>(xn_out + io_base + d1) = y1;
     }
 
     // Un-rotate the history ring to canonical order (oldest at phys[0]) for the next step.
+    // Astra review: dims computed on the fly (no dda[8] array) so the t loop carries no
+    // extra register state.
     const uint32_t off_final = batch % 9u;
-    float tmp[9];
 #pragma unroll
     for (uint32_t i = 0u; i < 8u; ++i) {
-        const uint32_t hdim = c * hidden + dda[i];
+        const uint32_t dd = (i < 4u) ? (d0 + i) : (d1 + (i - 4u));
+        const uint32_t hdim = c * hidden + dd;
         float* h = hist + static_cast<size_t>(hdim) * 9u;
-#pragma unroll
-        for (uint32_t j = 0u; j < 9u; ++j) tmp[j] = h[(j + off_final) % 9u];
-#pragma unroll
-        for (uint32_t j = 0u; j < 9u; ++j) h[j] = tmp[j];
+        float t0 = h[(0u + off_final) % 9u], t1 = h[(1u + off_final) % 9u], t2 = h[(2u + off_final) % 9u];
+        float t3 = h[(3u + off_final) % 9u], t4 = h[(4u + off_final) % 9u], t5 = h[(5u + off_final) % 9u];
+        float t6 = h[(6u + off_final) % 9u], t7 = h[(7u + off_final) % 9u], t8 = h[(8u + off_final) % 9u];
+        h[0] = t0; h[1] = t1; h[2] = t2; h[3] = t3; h[4] = t4;
+        h[5] = t5; h[6] = t6; h[7] = t7; h[8] = t8;
     }
     ::extensa::pdl_trigger();
 }
@@ -4001,17 +4021,44 @@ bool ple_norm_gate_conv_norm(const float* key_raw_dev, const float* R_dev, const
 // residual (updates R in place, history ring written back canonical) + the Layer-1
 // attn_hc.hc_norm RMSNorm into xn (replaces 3 launches). Decode path; gamma_l1_dev is
 // the Layer-1 attn_hc.hc_norm [hc, hidden]; hist_dev is [hc*hidden, 9].
+// Astra review: the fused kernel is bit-identical to the 3-launch sequence ONLY for
+// hidden == 2048 with 16 B-aligned float4 buffers, it always writes the hist ring, and
+// it has no speculation-tree/verify semantics. Everything else (hidden != 2048,
+// write_hist=false, tree.has_branch(), or any verify/spec path) falls back to
+// ple_norm_gate_conv_norm + ple_dilated_conv_residual_gated_window + rmsnorm_per_stream;
+// the gated-window kernel honors write_hist and trees, so the fallback never mutates
+// persistent history when write_hist=false. The fallback needs a caller-provided norm
+// scratch of batch*hc*hidden floats (norm_scratch_dev) and rejects when it is missing.
 bool ple_norm_gate_conv_res_rmsnorm(const float* key_raw_dev, float* R_dev, const float* val_dev,
                                     const float* norm_key_dev, const float* norm_query_dev,
                                     const float* norm_conv_dev, float* hist_dev, const float* conv_w_dev,
                                     const float* gamma_l1_dev, float* xn_out_dev, float* gate_scalars_dev,
                                     uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err,
-                                    uint32_t batch) {
+                                    uint32_t batch, bool write_hist = true, float* norm_scratch_dev = nullptr,
+                                    TreeSpecDesc tree = {}, bool verify = false) {
     if (batch == 0u) return true;
-    return pdl_launch("ple_norm_gate_conv_res_rmsnorm", err, ple_norm_gate_conv_res_rmsnorm_kernel,
-                      dim3(hc), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                      key_raw_dev, R_dev, val_dev, norm_key_dev, norm_query_dev, norm_conv_dev,
-                      hist_dev, conv_w_dev, gamma_l1_dev, xn_out_dev, gate_scalars_dev, hidden, hc, eps, batch);
+    const uintptr_t align4 = reinterpret_cast<uintptr_t>(key_raw_dev) | reinterpret_cast<uintptr_t>(R_dev) |
+                             reinterpret_cast<uintptr_t>(val_dev) | reinterpret_cast<uintptr_t>(norm_key_dev) |
+                             reinterpret_cast<uintptr_t>(norm_query_dev) | reinterpret_cast<uintptr_t>(norm_conv_dev) |
+                             reinterpret_cast<uintptr_t>(gamma_l1_dev) | reinterpret_cast<uintptr_t>(xn_out_dev);
+    if (hidden == 2048u && write_hist && (align4 & 15u) == 0u && !tree.has_branch() && !verify) {
+        return pdl_launch("ple_norm_gate_conv_res_rmsnorm", err, ple_norm_gate_conv_res_rmsnorm_kernel,
+                          dim3(hc), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                          key_raw_dev, R_dev, val_dev, norm_key_dev, norm_query_dev, norm_conv_dev,
+                          hist_dev, conv_w_dev, gamma_l1_dev, xn_out_dev, gate_scalars_dev, hidden, hc, eps, batch);
+    }
+    if (norm_scratch_dev == nullptr) {
+        err = "ple_norm_gate_conv_res_rmsnorm: fused path ineligible (hidden != 2048, write_hist=false, tree branch, verify) and norm_scratch_dev is null";
+        return false;
+    }
+    if (!ple_norm_gate_conv_norm(key_raw_dev, R_dev, val_dev, norm_key_dev, norm_query_dev, norm_conv_dev,
+                                 norm_scratch_dev, gate_scalars_dev, hidden, hc, eps, stream, err, batch))
+        return false;
+    if (!ple_dilated_conv_residual_gated_window(hist_dev, norm_scratch_dev, conv_w_dev, val_dev,
+                                                gate_scalars_dev, R_dev, hidden, hc, batch, stream, err,
+                                                write_hist, 0u, tree))
+        return false;
+    return rmsnorm_per_stream(R_dev, gamma_l1_dev, xn_out_dev, hidden, hc, eps, stream, err, batch);
 }
 
 bool ple_dilated_conv_residual_gated_window(float* hist_dev, const float* norm_dev, const float* conv_w_dev,
