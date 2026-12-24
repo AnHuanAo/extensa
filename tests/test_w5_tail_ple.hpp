@@ -26,19 +26,8 @@
 #include <string>
 #include <vector>
 
-// W5A tail launchers (defined in src/models/qwen4_moe/ops_hc_ple.cu; not yet in ops.hpp).
-namespace extensa::models::qwen4_moe::kernels {
-bool replicate_embed_and_rmsnorm_l0(const uint16_t* emb_bf16_dev, float* R_dev, float* xn_out_dev,
-                                    const float* gamma_l0_dev, uint32_t hidden, uint32_t hc, float eps,
-                                    void* stream, std::string& err, uint32_t batch);
-bool ple_norm_gate_conv_res_rmsnorm(const float* key_raw_dev, float* R_dev, const float* val_dev,
-                                    const float* norm_key_dev, const float* norm_query_dev,
-                                    const float* norm_conv_dev, float* hist_dev, const float* conv_w_dev,
-                                    const float* gamma_l1_dev, float* xn_out_dev, float* gate_scalars_dev,
-                                    uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err,
-                                    uint32_t batch, bool write_hist = true, float* norm_scratch_dev = nullptr,
-                                    TreeSpecDesc tree = {}, bool verify = false);
-}  // namespace extensa::models::qwen4_moe::kernels
+// Wave 5B: replicate_embed_and_rmsnorm_l0 and ple_norm_gate_conv_res_rmsnorm are declared in
+// include/extensa/models/qwen4_moe/ops.hpp (included above), shared with the engine wiring.
 
 namespace extensa::test_w5_tail_ple {
 

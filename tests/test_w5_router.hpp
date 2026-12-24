@@ -37,26 +37,7 @@
 
 namespace extensa {
 namespace ops {
-// Wave 5A F2 launcher (defined in src/ops/gemv_fp8_bf16.cu). Wave 5B promotes this
-// declaration into include/extensa/ops/gemv.hpp when engine_decode.cpp switches over.
-bool moe_router_bf16_top8_plan_batch(const uint16_t* router_gate_bf16_dev,
-                                     const float* x_dev,
-                                     float* logits_out_dev,
-                                     int32_t* ids_dev,
-                                     float* weights_dev,
-                                     const int32_t* layer_expert_to_slot_dev,
-                                     const uint8_t* cache_base,
-                                     uint64_t slot_bytes,
-                                     uint32_t batch,
-                                     uint32_t* done_cnt_dev,
-                                     const uint8_t** out_unique_slots_dev,
-                                     uint32_t* out_unique_off_dev,
-                                     uint32_t* out_unique_cnt_dev,
-                                     uint32_t* out_pair_tok_dev,
-                                     float* out_pair_w_dev,
-                                     uint32_t* out_num_unique_hits_dev,
-                                     void* stream,
-                                     std::string& err);
+// Wave 5B: moe_router_bf16_top8_plan_batch is declared in include/extensa/ops/gemv.hpp.
 }  // namespace ops
 }  // namespace extensa
 

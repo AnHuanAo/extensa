@@ -22,30 +22,9 @@
 #include <string>
 #include <vector>
 
-// Wave 5A fused launchers (defined in ops_gdn.cu / ops_qsa_decode.cu; not yet declared in a public header).
-namespace extensa::models::qwen4_moe::kernels {
-bool gdn_conv_silu_recurrent_window_f16(uint16_t* state_f16_dev, float* conv_hist_dev,
-                                        const float* conv_in_dev, const float* conv_w_dev,
-                                        const float* alpha_dev, const float* beta_in_dev,
-                                        const float* dt_bias_dev, const float* a_negexp_dev,
-                                        float* gate_out_dev, float* beta_out_dev, float* out_dev,
-                                        uint32_t batch, uint32_t qkv_stride, uint32_t key_dim,
-                                        uint32_t h_k, uint32_t h_v, void* stream, std::string& err,
-                                        float eps, bool write_state, float* raw_out_scratch_dev,
-                                        uint32_t branch_split, TreeSpecDesc tree,
-                                        const float* z_dev, const float* gamma_dev);
-
-bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
-    const float* q_full_dev, const float* k_in_dev, const float* v_in_dev,
-    const float* q_norm_dev, const float* k_norm_dev, float* q_out_dev,
-    int8_t* k_cache_i8_dev, uint16_t* k_scales_f16_dev, int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev,
-    int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
-    float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv, uint32_t branch_split,
-    int32_t rope_delta, const int32_t* mrope_pos_3d_all_dev, TreeSpecDesc tree, const int32_t* base_pos_dev,
-    const float* idx_qk_dev, uint32_t idx_qk_stride, uint32_t idx_k_off, const float* idx_k_ln_dev,
-    float* idx_tail_3x128_dev, float* idx_pooled_k_dev, uint32_t idx_dim, uint8_t* snap_base_dev,
-    uint64_t snap_stride_bytes, uint64_t idx_tail_small_off_bytes, float* save_k_raw_dev, uint64_t path_packed);
-}  // namespace extensa::models::qwen4_moe::kernels
+// Wave 5B: gdn_conv_silu_recurrent_window_f16 and
+// qsa_prep_qkv_rope_and_indexer_append_i8_window are declared in
+// include/extensa/models/qwen4_moe/ops.hpp (included above).
 
 namespace extensa::tests {
 

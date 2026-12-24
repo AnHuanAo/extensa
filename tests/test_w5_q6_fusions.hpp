@@ -26,48 +26,8 @@
 
 namespace extensa::ops {
 
-// Wave 5A launchers (defined in src/ops/gemv_q6.cu).
-bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
-                                              const Fp8Matrix& up,
-                                              const float* R_in_dev,
-                                              float* R_out_dev,
-                                              const float* block_out_dev,
-                                              const float* inject_in_dev,
-                                              const float* gamma_dev,
-                                              float eps,
-                                              float* xn_dev,
-                                              float* partial_dev,
-                                              float* mixed_dev,
-                                              uint32_t batch,
-                                              void* stream,
-                                              std::string& err,
-                                              const uint16_t* block_inject_bf16,
-                                              float* inject_out_dev,
-                                              uint16_t* mixed_f16_dev,
-                                              int res_mode,
-                                              const float* routed_dev,
-                                              const float* shared_dev,
-                                              const float* moe_gate_dev);
-
-bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
-                                  const float* attn_dev,
-                                  const float* z_dev,
-                                  const float* gamma_dev,
-                                  float* y_dev,
-                                  float eps,
-                                  void* stream,
-                                  std::string& err);
-
-bool gemv_q6_ple_key_val_fused(const Q6Matrix& key_w,
-                               const Q6Matrix& val_w,
-                               const uint8_t* ple_fp8_dev,
-                               float weight_scale,
-                               float* key_out_dev,
-                               float* val_out_dev,
-                               void* stream,
-                               std::string& err);
-
-}  // namespace extensa::ops
+// Wave 5B: hc_read_fused_q6_fp8_batch_with_residual, gemv_q6_gdn_out_norm_gate_b1 and
+// gemv_q6_ple_key_val_fused are declared in include/extensa/ops/gemv.hpp (included above).
 
 namespace extensa::tests {
 namespace w5_q6_detail {

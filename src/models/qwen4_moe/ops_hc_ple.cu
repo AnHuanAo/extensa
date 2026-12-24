@@ -19,22 +19,6 @@ size_t device_cache_slot_count() {
                : 0u;
 }
 
-// W5A: EXTENSA_PDL_EARLY_TRIGGER (default on). PDL-v2 kernels that preload immutable
-// inputs before pdl_wait() fire pdl_trigger() immediately after the wait (instead of at
-// the very end) so the dependent grid's pre-wait prologue overlaps this grid's tail.
-// The dependent's pdl_wait() still blocks until this grid fully completes, so its
-// post-wait reads of this grid's outputs stay race-free. =0 restores the legacy
-// end-of-kernel trigger position.
-bool pdl_early_trigger_enabled() {
-    static const bool enabled = [] {
-        if (const char* env = std::getenv("EXTENSA_PDL_EARLY_TRIGGER")) {
-            return std::atoi(env) != 0;
-        }
-        return true;
-    }();
-    return enabled;
-}
-
 __device__ __forceinline__ float4 ld_cs_f4(const float4* p) {
     float4 r;
     asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
@@ -3988,7 +3972,7 @@ bool gr_post_residual_rmsnorm(float* R_dev, const float* block_out_dev, const fl
     return pdl_launch("gr_post_residual_rmsnorm", err, kernel,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                       R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized,
-                      pdl_early_trigger_enabled());
+                      ::extensa::ops::pdl_early_trigger_enabled());
 }
 
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev, float weight_scale, float* out_f32_dev,
@@ -4034,8 +4018,8 @@ bool ple_norm_gate_conv_res_rmsnorm(const float* key_raw_dev, float* R_dev, cons
                                     const float* norm_conv_dev, float* hist_dev, const float* conv_w_dev,
                                     const float* gamma_l1_dev, float* xn_out_dev, float* gate_scalars_dev,
                                     uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err,
-                                    uint32_t batch, bool write_hist = true, float* norm_scratch_dev = nullptr,
-                                    TreeSpecDesc tree = {}, bool verify = false) {
+                                    uint32_t batch, bool write_hist, float* norm_scratch_dev,
+                                    TreeSpecDesc tree, bool verify) {
     if (batch == 0u) return true;
     const uintptr_t align4 = reinterpret_cast<uintptr_t>(key_raw_dev) | reinterpret_cast<uintptr_t>(R_dev) |
                              reinterpret_cast<uintptr_t>(val_dev) | reinterpret_cast<uintptr_t>(norm_key_dev) |

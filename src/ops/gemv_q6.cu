@@ -4,7 +4,7 @@
 //   gemv_q6_gather_batch, hc_read_fused_q6_fp8_batch (B=1 hc.up mix kernel),
 //   hc_read_fused_q6_fp8_batch_with_residual (F1 fused residual+RMSNorm prologue),
 //   gemv_q6_gdn_out_norm_gate_b1 (F3 fused GDN-out norm+gate+Q6 GEMV), gemv_q6_ple_key_val_fused (F6-PLE1),
-//   q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}, early_pdl_trigger_enabled (P1).
+//   q6_fuse_inputs_{enabled,set_override}, pdl_v2_{enabled,set_override}, pdl_early_trigger_enabled (P1).
 // Targets: sm_75+ FP16/FP8-TC decode & batch<=8 (PDL v2 on sm_120a; sm_61 falls back to gemv_sm61.cu).
 
 #include "gemv_q6_internal.cuh"
@@ -1461,6 +1461,9 @@ gemv_q6_ple_key_val_fused_kernel(const uint8_t* __restrict__ key_blocks,
     uint2 lo1 = row_blks[0].lo[p * 8u + 4u + c];
 
     ::extensa::pdl_wait();
+    // Wave 5B review 9c: ple_fp8 can be produced by a predecessor kernel on the same stream
+    // (the unfused path runs ple_dequant_fp8 before the projections), so the raw FP8 row is
+    // read through the PDL-coherent pointer; a plain load would risk a stale L2 view.
     const uint8_t* ple_coh = pdl_coherent(ple_fp8);
 
     // In-SMEM dequant: 2 KB raw FP8 -> FP32 [2048] (exact ple_dequant_fp8 math).
@@ -2258,7 +2261,10 @@ void pdl_v2_set_override(int mode) {
 // P1: early pdl_trigger() in hc_up_silu_mix_fp8_tc_kernel (EXTENSA_PDL_EARLY_TRIGGER,
 // default on). The dependent grid's pdl_wait() still blocks until this grid fully
 // completes, so moving the trigger ahead of the store epilogue only hides launch latency.
-bool early_pdl_trigger_enabled() {
+// Wave 5B: this is the ONE shared definition of the EXTENSA_PDL_EARLY_TRIGGER helper
+// (declared in extensa/ops/gemv.hpp); ops_hc_ple.cu, dflash2_ops.cu and
+// gemv_moe_nvfp4_decode.cu call it instead of re-parsing the env locally.
+bool pdl_early_trigger_enabled() {
     const int ov = g_pdl_early_trigger_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     static const bool env_on = [] {
@@ -2358,7 +2364,7 @@ bool hc_read_fused_q6_fp8_batch(const Q6Matrix& down,
     }
     // Large Blackwell: one full 16-dim tile per CTA (128 CTAs over 170 SMs); otherwise 2 x 16-dim tiles (64 CTAs).
     const uint32_t grid_up = large_bw ? 128u : 64u;
-    const uint32_t early_trig = early_pdl_trigger_enabled() ? 1u : 0u;
+    const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
     if (use_pdl_v2) {
         const auto kernel = split8 ? hc_up_silu_mix_fp8_tc_kernel<false, true, true, 8u>
                           : large_bw ? hc_up_silu_mix_fp8_tc_kernel<false, true, true>
@@ -2415,6 +2421,13 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
         err = "hc_read_fused_q6_fp8_batch_with_residual: res_mode must be 1 or 2";
         return false;
     }
+    // Wave 5B review 9a: inject mode (block_inject weights present) requires the per-stream
+    // inject input; the tail inject CTAs read inject_in_dev unconditionally, so reject the
+    // nullptr combination here instead of faulting in the kernel.
+    if (block_inject_bf16 != nullptr && inject_in_dev == nullptr) {
+        err = "hc_read_fused_q6_fp8_batch_with_residual: block_inject_bf16 requires inject_in_dev";
+        return false;
+    }
     // Designated writer CTAs publish R_new / inject_out while other CTAs still stream the
     // read-only inputs: aliased in/out pointers would race across CTAs.
     if (R_in_dev == R_out_dev || (inject_in_dev != nullptr && inject_in_dev == inject_out_dev)) {
@@ -2448,7 +2461,7 @@ bool hc_read_fused_q6_fp8_batch_with_residual(const Q6Matrix& down,
     // top of that (B8 = 16 KB dynamic), handed out by this launcher.
     const size_t dyn_smem = (batch > 1u) ? static_cast<size_t>(batch) * 2048u : 0u;
     const bool use_pdl_v2 = pdl_v2_enabled();
-    const uint32_t early_trig = early_pdl_trigger_enabled() ? 1u : 0u;
+    const uint32_t early_trig = pdl_early_trigger_enabled() ? 1u : 0u;
 
     // hc.down + fused residual prologue (SplitK=8: 16 row-tiles x 8 K-splits + 4 inject CTAs).
     if (use_pdl_v2) {
@@ -2529,6 +2542,16 @@ bool gemv_q6_gdn_out_norm_gate_b1(const Q6Matrix& w,
     // (raw_dst != z_dev) condition.
     if (attn_dev == z_dev) {
         err = "gemv_q6_gdn_out_norm_gate_b1: attn_dev and z_dev must not alias (pre-wait z preload would race)";
+        return false;
+    }
+    // Wave 5B review 9b: mirror the reference launcher's (launch_gdn_out_norm_gate) guards --
+    // head_dim == 128 (8 heads x 128 per K-block, guaranteed by cols % 1024 == 0 above) and
+    // 16 B alignment for the float4 preload of attn/z/gamma and the float4 store of y.
+    // Misaligned callers must fall back to the legacy gdn_out_norm_gate_v2 + gemv_q6 path.
+    const uintptr_t align16 = (reinterpret_cast<uintptr_t>(attn_dev) | reinterpret_cast<uintptr_t>(z_dev) |
+                               reinterpret_cast<uintptr_t>(gamma_dev) | reinterpret_cast<uintptr_t>(y_dev)) & 15u;
+    if (align16 != 0u) {
+        err = "gemv_q6_gdn_out_norm_gate_b1: attn/z/gamma/y must be 16 B aligned";
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);

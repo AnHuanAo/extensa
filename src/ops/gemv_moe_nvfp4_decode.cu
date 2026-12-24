@@ -2236,14 +2236,8 @@ std::atomic<int> g_moe_stream8_override{-1};
 // nvfp4_grouped_down_stream8's pre-pdl_wait() s_ybuf zeroing overlaps gate_up's tail wave.
 // The dependent grid's pdl_wait() still blocks until gate_up fully completes, so the
 // epilogue stores remain race-free at either trigger position. =0 restores the legacy
-// post-store trigger position.
-bool pdl_early_trigger_enabled() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("EXTENSA_PDL_EARLY_TRIGGER");
-        return (v == nullptr || v[0] == '\0') ? true : (std::atoi(v) != 0);
-    }();
-    return enabled;
-}
+// post-store trigger position. Wave 5B: parsed ONCE by the shared
+// ::extensa::ops::pdl_early_trigger_enabled() helper (gemv_q6.cu / extensa/ops/gemv.hpp).
 
 bool is_ada_or_newer_gpu_cached() {
     return detail::current_device_cc() >= 89;

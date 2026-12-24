@@ -20,6 +20,14 @@ bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev,
                                 std::string& err,
                                 uint32_t batch = 1);
 
+// Wave 5B F6 (w5a-tail-ple-fuse): graphed Embed + L0 Norm in ONE PDL-v2 launch -- replicates
+// the BF16 embedding into the hc streams of R AND emits the Layer-0 attn_hc RMSNorm into
+// xn_out (replaces replicate_embed_bf16_to_hc + rmsnorm_per_stream). gamma_l0_dev is [hc, hidden].
+// Declared here (Wave 5B) so engine code and tests share ONE declaration (was test-local).
+bool replicate_embed_and_rmsnorm_l0(const uint16_t* emb_bf16_dev, float* R_dev, float* xn_out_dev,
+                                    const float* gamma_l0_dev, uint32_t hidden, uint32_t hc, float eps,
+                                    void* stream, std::string& err, uint32_t batch = 1);
+
 // Per-stream RMSNorm (batched across `batch` tokens): xn[b, c, d] = RMSNorm(R[b, c], eps) * gamma[c, d].
 // If out_bf16_dev != nullptr, simultaneously emits BF16 copy in-register (eliminates separate F32->BF16 pass!).
 bool rmsnorm_per_stream(const float* in_dev,
@@ -182,6 +190,20 @@ bool ple_norm_gate_conv_norm(const float* key_raw_dev,
                              void* stream,
                              std::string& err,
                              uint32_t batch = 1);
+
+// Wave 5B F6 PLE-2 (w5a-tail-ple-fuse): ple_norm_gate_conv_norm + ple_dilated_conv_residual_gated_window
+// + rmsnorm_per_stream fused into ONE launch (3 -> 1). The fused path only runs for plain decode:
+// hidden == 2048, write_hist == true, 16 B-aligned buffers, no speculation tree and verify == false;
+// every other shape (verify/spec, write_hist=false, tree branch) falls back to the exact 3-kernel
+// sequence and requires caller-provided norm_scratch_dev [batch * hc * hidden floats].
+// Declared here (Wave 5B) so engine code and tests share ONE declaration (was test-local).
+bool ple_norm_gate_conv_res_rmsnorm(const float* key_raw_dev, float* R_dev, const float* val_dev,
+                                    const float* norm_key_dev, const float* norm_query_dev,
+                                    const float* norm_conv_dev, float* hist_dev, const float* conv_w_dev,
+                                    const float* gamma_l1_dev, float* xn_out_dev, float* gate_scalars_dev,
+                                    uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err,
+                                    uint32_t batch = 1, bool write_hist = true, float* norm_scratch_dev = nullptr,
+                                    TreeSpecDesc tree = {}, bool verify = false);
 
 // Phase 8C: Batched PLE dilated conv1d + gated val residual (eliminates 275 MB materialized `gated` buffer!).
 bool ple_dilated_conv_residual_gated_window(float* hist_dev,
@@ -397,6 +419,40 @@ bool gdn_recurrent_window_f16(uint16_t* state_f16_dev,
                               float* raw_out_scratch_dev = nullptr,
                               uint32_t branch_split = 0u,
                               TreeSpecDesc tree = {});
+
+// Wave 5B F4 (w5a-gdn-qsa-fusions): inline gdn_conv_silu_preprocess INSIDE the recurrent window
+// (conv1d + SiLU + 128-ch L2 norm computed in-CTA from raw conv_in), replacing the
+// gdn_conv_silu_preprocess_window + gdn_recurrent_window_f16 pair. When write_state, the launcher
+// also fires the gdn_conv_hist_qk_update_kernel follow-up (stream-ordered, zero races) so the Q/K
+// conv-history taps commit after the fused kernel. Optional z_dev/gamma_dev apply the output
+// norm+gate exactly like gdn_recurrent_window_f16 (raw_out_scratch_dev required when out == z).
+// NOTE: the HasBranch instantiation is REG ~172; engine wiring keeps branching verify/spec on the
+// unfused pair unless parity + register budgets justify the fused branch path.
+bool gdn_conv_silu_recurrent_window_f16(uint16_t* state_f16_dev,
+                                        float* conv_hist_dev,
+                                        const float* conv_in_dev,
+                                        const float* conv_w_dev,
+                                        const float* alpha_dev,
+                                        const float* beta_in_dev,
+                                        const float* dt_bias_dev,
+                                        const float* a_negexp_dev,
+                                        float* gate_out_dev,
+                                        float* beta_out_dev,
+                                        float* out_dev,
+                                        uint32_t batch,
+                                        uint32_t qkv_stride,
+                                        uint32_t key_dim,
+                                        uint32_t h_k,
+                                        uint32_t h_v,
+                                        void* stream,
+                                        std::string& err,
+                                        float eps = 1e-6f,
+                                        bool write_state = true,
+                                        float* raw_out_scratch_dev = nullptr,
+                                        uint32_t branch_split = 0u,
+                                        TreeSpecDesc tree = {},
+                                        const float* z_dev = nullptr,
+                                        const float* gamma_dev = nullptr);
 
 // Single-launch 4-CTA/head ReplaySSM deferred commit across ALL `num_gdn_layers` contiguous FP32 GDN states!
 // Grid: (4 * h_v, num_gdn_layers) = 3,840 blocks of (32, 4) threads -> 100% coalesced 128B warp loads/stores,
@@ -892,6 +948,27 @@ bool qsa_prep_qkv_rope_i8_window(const float* q_full_dev,
                                  const int32_t* mrope_pos_3d_all_dev = nullptr,
                                  TreeSpecDesc tree = {},
                                  const int32_t* base_pos_dev = nullptr);
+
+// Wave 5B F5 (w5a-gdn-qsa-fusions): heterogeneous (n_prep_heads x (batch+1)) fusion of
+// qsa_prep_qkv_rope_i8_window + qsa_indexer_append_k_window in ONE PDL-v2 launch (the final grid
+// row runs the MQA indexer append in its head-0 block, sharing the factored
+// qsa_indexer_append_k_window device body in ops_qsa_common.cuh). Supports linear + tree
+// (TreeSpecDesc), base_pos_dev, INT8 and INT4 KV identically to the unfused pair. Valid only when
+// idx_dim <= 128 and head_dim covers it (launcher asserts).
+bool qsa_prep_qkv_rope_and_indexer_append_i8_window(
+    const float* q_full_dev, const float* k_in_dev, const float* v_in_dev,
+    const float* q_norm_dev, const float* k_norm_dev, float* q_out_dev,
+    int8_t* k_cache_i8_dev, uint16_t* k_scales_f16_dev, int8_t* v_cache_i8_dev, uint16_t* v_scales_f16_dev,
+    int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv, uint32_t head_dim, uint32_t n_rot,
+    float eps, double rope_theta, void* stream, std::string& err, QsaKvView kv = {}, uint32_t branch_split = 0u,
+    int32_t rope_delta = 0, const int32_t* mrope_pos_3d_all_dev = nullptr, TreeSpecDesc tree = {},
+    const int32_t* base_pos_dev = nullptr,
+    const float* idx_qk_dev = nullptr, uint32_t idx_qk_stride = 0, uint32_t idx_k_off = 0,
+    const float* idx_k_ln_dev = nullptr,
+    float* idx_tail_3x128_dev = nullptr, float* idx_pooled_k_dev = nullptr, uint32_t idx_dim = 0,
+    uint8_t* snap_base_dev = nullptr,
+    uint64_t snap_stride_bytes = 0, uint64_t idx_tail_small_off_bytes = 0, float* save_k_raw_dev = nullptr,
+    uint64_t path_packed = 0ull);
 
 // Phase 8A: Prefill QSA prep reading compact BF16 q_full [batch, h_q, 2, head_dim], emitting pre-quantized
 // FP8-E4M3 Q [batch, h_q, head_dim] + per-head FP32 scales [batch, h_q] and writing INT4/INT8 K/V cache!

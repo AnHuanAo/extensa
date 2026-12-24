@@ -18,21 +18,6 @@
 namespace extensa::models::qwen4_moe::dflash2_kernels {
 namespace {
 
-// W5A: EXTENSA_PDL_EARLY_TRIGGER (default on). PDL-v2 kernels that preload immutable
-// inputs before pdl_wait() fire pdl_trigger() immediately after the wait (instead of at
-// the very end) so the dependent grid's pre-wait prologue overlaps this grid's tail.
-// The dependent's pdl_wait() still blocks until this grid fully completes, so its
-// post-wait reads stay race-free. =0 restores the legacy end-of-kernel trigger.
-bool pdl_early_trigger_enabled() {
-    static const bool enabled = [] {
-        if (const char* env = std::getenv("EXTENSA_PDL_EARLY_TRIGGER")) {
-            return std::atoi(env) != 0;
-        }
-        return true;
-    }();
-    return enabled;
-}
-
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -4003,7 +3988,7 @@ bool moe_router_top8_and_plan_batch(const float* logits_dev,
                                  cache_base, slot_bytes, batch,
                                  out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
                                  out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev,
-                                 pack_weights_after_ids, pdl_early_trigger_enabled());
+                                 pack_weights_after_ids, ::extensa::ops::pdl_early_trigger_enabled());
 }
 
 bool moe_combine_post_residual_rmsnorm(float* R_dev,
@@ -4030,14 +4015,14 @@ bool moe_combine_post_residual_rmsnorm(float* R_dev,
                                      dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                                      R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                      has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
-                                     hidden, hc, eps, pdl_early_trigger_enabled());
+                                     hidden, hc, eps, ::extensa::ops::pdl_early_trigger_enabled());
     }
     return ::extensa::pdl_launch("moe_combine_post_residual_rmsnorm", err,
                                  moe_combine_post_residual_rmsnorm_kernel<false>,
                                  dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
                                  R_dev, routed_out_dev, shared_out_dev, shared_gate_scalars_dev, cpu_out_dev,
                                  has_gpu_mask, has_cpu_mask, inject_dev, next_gamma_dev, xn_out_dev,
-                                 hidden, hc, eps, pdl_early_trigger_enabled());
+                                 hidden, hc, eps, ::extensa::ops::pdl_early_trigger_enabled());
 }
 
 __global__ void __launch_bounds__(64, 4)
