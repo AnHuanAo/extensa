@@ -1000,7 +1000,7 @@ private:
     // Unified spec-tail graph cache: <= 8 keys (bit0 greedy, bit1 GDN f16_inline, bit2 tree).
     // Everything round-varying flows through the params/result device slots, never recapture.
     struct W5cSpecGraphSlot {
-        uint8_t key{0xFF};  // 0xFF = empty slot
+        bool capture_failed{false};  // Eager until release for this key.
         void* exec{nullptr};
     };
     std::array<W5cSpecGraphSlot, 8> w5c_graph_slots_{};

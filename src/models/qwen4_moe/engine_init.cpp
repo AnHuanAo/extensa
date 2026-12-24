@@ -285,7 +285,7 @@ void Qwen4Engine::release() {
     w5c_unified_rounds_ = 0;
     for (auto& slot : w5c_graph_slots_) {
         if (slot.exec) { cuda_graph_exec_destroy(slot.exec); slot.exec = nullptr; }
-        slot.key = 0xFF;
+        slot.capture_failed = false;
     }
     w5c_graph_captures_ = 0;
     w5c_unified_ready_ = false;

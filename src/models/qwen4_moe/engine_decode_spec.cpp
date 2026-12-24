@@ -1192,36 +1192,36 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
             return true;
         };
-        Qwen4Engine::W5cSpecGraphSlot* w5c_slot = nullptr;
-        for (auto& slot : w5c_graph_slots_) {
-            if (slot.key == w5c_key) { w5c_slot = &slot; break; }
-        }
-        if (w5c_slot == nullptr) {
-            for (auto& slot : w5c_graph_slots_) {
-                if (slot.exec == nullptr) { w5c_slot = &slot; break; }
-            }
-            EXTENSA_ASSERT(w5c_slot != nullptr);  // key space is <= 8 by construction
-        }
-        if (w5c_slot != nullptr && w5c_slot->exec == nullptr) {
-            // Lazy capture on the decode stream (same discipline as the DecodeGraphManager buckets).
-            if (!cuda_stream_begin_capture(stream_, err)) return false;
-            const bool rec_ok = record_w5c_tail();
+        EXTENSA_ASSERT(w5c_key < w5c_graph_slots_.size());
+        auto& slot = w5c_graph_slots_[w5c_key];
+        if (!slot.exec && !slot.capture_failed) {
             std::string end_err;
-            void* exec = nullptr;
-            const bool end_ok = cuda_stream_end_capture_instantiate(stream_, exec, end_err);
-            if (rec_ok && end_ok && exec != nullptr) {
-                w5c_slot->key = w5c_key;
-                w5c_slot->exec = exec;
-                ++w5c_graph_captures_;
-            } else {
-                if (exec != nullptr) cuda_graph_exec_destroy(exec);
-                // Capture failed: never drop a round -- run the tail eagerly on the stream and
-                // leave the slot unpopulated so a later round retries the capture.
-                if (!record_w5c_tail()) return false;
+            if (cuda_stream_begin_capture(stream_, err)) {
+                const bool recorded = record_w5c_tail();
+                // Always end a successful begin, even after a recording error.
+                void* exec = nullptr;
+                const bool ended = cuda_stream_end_capture_instantiate(stream_, exec, end_err);
+                if (recorded && ended && exec) {
+                    slot.exec = exec;
+                    ++w5c_graph_captures_;
+                } else if (exec) {
+                    cuda_graph_exec_destroy(exec);
+                }
+            }
+            if (!slot.exec) {
+                slot.capture_failed = true;
+                std::fprintf(stderr, "Unified spec graph key %u disabled: %s%s%s\n",
+                             static_cast<unsigned>(w5c_key), err.c_str(),
+                             !err.empty() && !end_err.empty() ? ", " : "", end_err.c_str());
+                if (!cuda_stream_recover_capture(stream_, err)) return false;
+                err.clear();
             }
         }
-        if (w5c_slot != nullptr && w5c_slot->exec != nullptr) {
-            if (!cuda_graph_launch(w5c_slot->exec, stream_, err)) return false;
+        if (slot.exec) {
+            // A failed launch may have submitted work. Never retry it eagerly.
+            if (!cuda_graph_launch(slot.exec, stream_, err)) return false;
+        } else if (!record_w5c_tail()) {
+            return false;
         }
         // 4. ONE D2H of the result + ONE stream sync (the host emits tokens from it below).
         if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult),
