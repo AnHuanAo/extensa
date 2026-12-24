@@ -8,6 +8,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/w5_fusions.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -748,7 +749,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
         w_->lm_head.bf16_ref == nullptr;
     auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
-    auto* d_fused_tk_vals = use_fused_lmhead_topk ? (d_b_tmp4096_ + static_cast<size_t>(V) * lmhead_topk_k) : nullptr;
+    // Graph nodes retain pointer arguments. Leave space for the largest ID grid
+    // so both top-k producers write values at one address across V and k changes.
+    constexpr size_t w5c_values_offset = kMaxVerifyWindow * 64u;
+    static_assert(2u * w5c_values_offset <= kMaxPrefillBatch * S::kGdnValDim);
+    const size_t values_offset = w5c_unified_ready_ && !use_greedy_relaxed
+                                     ? w5c_values_offset : static_cast<size_t>(V) * lmhead_topk_k;
+    auto* d_fused_tk_vals = use_fused_lmhead_topk ? d_b_tmp4096_ + values_offset : nullptr;
     const double cpu_ms_before_verify = stats_.miss_h2d_ms;
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy && !use_greedy_relaxed,
@@ -811,6 +818,33 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint64_t win_path_packed = 0ull;
     bool use_gpu_accept_ran = false;
     int32_t bonus_tok = -1;
+    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): ONE eligibility
+    // decision per round; false keeps every legacy branch below byte-identical.
+    bool w5c_unified_ran = false;
+    uint32_t w5c_accepted = 1;
+    bool w5c_stopped_on_eos = false;
+    bool w5c_unified = false;
+    if (unified_spec_graph_enabled() && w5c_unified_ready_ && drafter_ != nullptr &&
+        !constrained_active && large_all_vram_spec && gdn_state_fp16_ && !use_greedy_relaxed) {
+        UnifiedSpecGraphInputs w5c_in{};
+        // forward_chunk may have borrowed expert slots for a new KV page.
+        w5c_in.all_vram_large_blackwell = large_all_vram_spec && active_expert_slots_ >= S::kTotalExperts &&
+                                          free_slot_cursor_ >= S::kTotalExperts;
+        w5c_in.drafter_active = true;
+        w5c_in.constrained = constrained_active;
+        w5c_in.host_rep_pen = has_rep_pen && !gpu_rep_pen_applied;
+        w5c_in.greedy_relaxed = use_greedy_relaxed;
+        w5c_in.gpu_accept_ready = (d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr);
+        w5c_in.stoch_dists_ready = (!has_stochastic_draft || gpu_stoch_used);
+        w5c_in.gdn_fp16_state = gdn_state_fp16_;
+        // Greedy ReAnchor records rejected rows from the host argmax D2H, which the unified path
+        // does not perform; those rounds stay legacy (stochastic ReAnchor reads the result struct).
+        w5c_in.dynamic_rope = rope_delta_ != 0;
+        w5c_in.greedy_reanchor_conflict = (params.temperature <= 0.0f && w5c_reanchor_);
+        w5c_in.eff_k = eff_k_cfg;
+        w5c_in.V = V;
+        w5c_unified = unified_spec_graph_eligible(w5c_in);
+    }
 
     if (grammar_active) {
         // Grammar-Guided Verification: GPU top-64 fast path + rare single-row full-vocab fallback!
@@ -1056,6 +1090,176 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         win_branch = h_verify_res_->win_branch;
         win_leaf = h_verify_res_->win_leaf;
         win_path_packed = h_verify_res_->win_path_packed;
+    } else if (w5c_unified) {
+        // Wave 5C unified spec graph: the whole accept -> GDN/PLE/QSA state-commit -> DFlash2
+        // reseed tail runs as device-indirect spec-fold kernels captured into ONE lazily-built
+        // CUDA graph (<= 8 keys). Per round: ONE H2D of the pinned params into the persistent
+        // device slot, ONE graph replay, ONE D2H of VerifyAcceptResult + ONE stream sync.
+        use_gpu_accept_ran = true;
+        const bool w5c_greedy = (params.temperature <= 0.0f);
+        // Invariants: the switch-only slots must exist (w5c_unified_ready_ gates this branch) and
+        // the verify window must fit the 16-row params block.
+        EXTENSA_ASSERT(d_w5c_params_ != nullptr && h_w5c_params_ != nullptr && d_w5c_qsa_descs_ != nullptr);
+        EXTENSA_ASSERT(d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr);
+        EXTENSA_ASSERT(V >= 1u && V <= kMaxVerifyWindow);
+        static_assert(sizeof(kernels::VerifyAcceptParams) == 224u, "VerifyAcceptParams layout drift");
+        // 1. Target top-k / argmax source: the SAME launches the legacy branches run.
+        int32_t* d_w5c_tk_ids = nullptr;
+        float* d_w5c_tk_vals = nullptr;
+        if (w5c_greedy) {
+            if (!use_fused_lmhead_argmax) {
+                if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_,
+                                               stream_, err)) {
+                    return false;
+                }
+            }
+        } else {
+            d_w5c_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+            d_w5c_tk_vals = d_b_tmp4096_ + w5c_values_offset;
+            if (!use_fused_lmhead_topk) {
+                if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k_cfg, d_b_tmp8192_, d_w5c_tk_ids,
+                                             d_w5c_tk_vals, stream_, err)) {
+                    return false;
+                }
+            }
+        }
+        // 2. Fill the pinned params slot + ONE H2D upload (the only per-round host scalar traffic).
+        const int32_t w5c_stop_tool_close =
+            (tool_choice != nullptr && tool_choice->is_active() && tool_choice->disable_parallel())
+                ? tool_choice->tool_call_close_id()
+                : -1;
+        unified_spec_fill_params(*h_w5c_params_, params.seed, base_pos, V, V_A, V_B, eff_k_cfg,
+                                 max_new_tokens, branch_split, has_stochastic_draft,
+                                 /*use_block_verify=*/!w5c_greedy, params.temperature, params.top_p,
+                                 spec_rel.tau, spec_rel.min_entropy, S::kEosTokenId, S::kEotTokenId,
+                                 w5c_stop_tool_close, verify_ids, active_tree);
+        if (!cuda_copy_h2d_async(d_w5c_params_, h_w5c_params_, sizeof(kernels::VerifyAcceptParams),
+                                 stream_, err)) {
+            return false;
+        }
+        // 3. Capture-once / replay-every-round spec-tail graph. Key: greedy/stochastic x GDN
+        //    f16/f16_inline x tree/linear (<= 8 slots); everything round-varying flows through
+        //    the params/result device slots, never through launch config.
+        const bool w5c_gdn_inline = (d_verify_gdn_qkv_ == nullptr && d_gdn_conv_w_ptrs_ != nullptr);
+        const uint8_t w5c_key = static_cast<uint8_t>((w5c_greedy ? 1u : 0u) | (w5c_gdn_inline ? 2u : 0u) |
+                                                     (active_tree.has_branch() ? 4u : 0u));
+        auto record_w5c_tail = [&]() -> bool {
+            // accept (flags bit 0 also publishes DFlashCommitMeta + anchor pos + stoch base_pos
+            // into the drafter's device ctrl slab for the NEXT round's draft()).
+            if (w5c_greedy) {
+                if (!kernels::spec_fold_verify_accept_greedy_dev(
+                        d_verify_argmax_ids_, d_w5c_params_, d_verify_res_,
+                        drafter_->unified_commit_meta_dev(), drafter_->unified_anchor_pos_dev(),
+                        drafter_->unified_stoch_params_dev(), stream_, err)) {
+                    return false;
+                }
+            } else {
+                // SAM/suffix rounds share this graph. has_stoch_draft in the
+                // device params gates reads, so always capture the stable slot.
+                const DraftPosDist* w5c_dists = drafter_->draft_dists_dev();
+                EXTENSA_ASSERT(w5c_dists != nullptr);
+                if (!kernels::spec_fold_verify_accept_stochastic_dev(
+                        d_w5c_tk_ids, d_w5c_tk_vals, w5c_dists, d_w5c_params_, d_verify_res_,
+                        drafter_->unified_commit_meta_dev(), drafter_->unified_anchor_pos_dev(),
+                        drafter_->unified_stoch_params_dev(), stream_, err)) {
+                    return false;
+                }
+            }
+            // GDN ReplaySSM deferred commit: the same variant the legacy commit tail picks.
+            if (w5c_gdn_inline) {
+                if (!kernels::spec_fold_gdn_commit_all_layers_f16_inline_dev(
+                        reinterpret_cast<uint16_t*>(d_state_base_), gdn_state_layer_stride_elems_,
+                        d_verify_gdn_conv_in_, d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_,
+                        d_gdn_conv_w_ptrs_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                        S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, S::kGdnKeyDim,
+                        S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps,
+                        d_verify_res_, d_w5c_params_, stream_, err)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::spec_fold_gdn_commit_all_layers_f16_dev(
+                        reinterpret_cast<uint16_t*>(d_state_base_), gdn_state_layer_stride_elems_,
+                        d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                        S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, S::kGdnKeyDim,
+                        S::kGdnKeyHeads, S::kGdnValHeads, d_verify_res_, d_w5c_params_, stream_, err)) {
+                    return false;
+                }
+            }
+            if (!kernels::spec_fold_gdn_commit_conv_hist_all_layers_dev(
+                    d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_, d_verify_gdn_conv_in_,
+                    S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, d_verify_res_, d_w5c_params_,
+                    stream_, err)) {
+                return false;
+            }
+            if (!kernels::spec_fold_ple_commit_hist_window_dev(d_ple_hist_, d_verify_ple_norm_,
+                                                               S::kHcStreamDim, d_verify_res_,
+                                                               d_w5c_params_, stream_, err)) {
+                return false;
+            }
+            // QSA idx-tail restore + winning-path compact/append. theta_scale MUST be
+            // qsa_rope_theta_scale_arg(rope_theta, n_rot), NOT raw rope_theta.
+            if (!kernels::spec_fold_qsa_restore_idx_tail_dev(
+                    reinterpret_cast<float*>(d_idx_tail_base_), d_verify_idx_tail_snaps_[0],
+                    idx_tail_snap_stride_bytes_, idx_tail_total_bytes_, d_verify_res_, d_w5c_params_,
+                    stream_, err)) {
+                return false;
+            }
+            if (!kernels::spec_fold_qsa_compact_and_append_all_layers_dev(
+                    d_w5c_qsa_descs_, S::kNumQsaLayers, S::kIdxHeadDim, S::kQsaRopeDim,
+                    S::kQsaKvHeads, S::kQsaHeadDim, w_->config.rms_norm_eps,
+                    unified_spec_qsa_theta_scale(w_->config.rope_theta, S::kQsaRopeDim), rope_delta_,
+                    d_verify_res_, d_w5c_params_, stream_, err)) {
+                return false;
+            }
+            return true;
+        };
+        Qwen4Engine::W5cSpecGraphSlot* w5c_slot = nullptr;
+        for (auto& slot : w5c_graph_slots_) {
+            if (slot.key == w5c_key) { w5c_slot = &slot; break; }
+        }
+        if (w5c_slot == nullptr) {
+            for (auto& slot : w5c_graph_slots_) {
+                if (slot.exec == nullptr) { w5c_slot = &slot; break; }
+            }
+            EXTENSA_ASSERT(w5c_slot != nullptr);  // key space is <= 8 by construction
+        }
+        if (w5c_slot != nullptr && w5c_slot->exec == nullptr) {
+            // Lazy capture on the decode stream (same discipline as the DecodeGraphManager buckets).
+            if (!cuda_stream_begin_capture(stream_, err)) return false;
+            const bool rec_ok = record_w5c_tail();
+            std::string end_err;
+            void* exec = nullptr;
+            const bool end_ok = cuda_stream_end_capture_instantiate(stream_, exec, end_err);
+            if (rec_ok && end_ok && exec != nullptr) {
+                w5c_slot->key = w5c_key;
+                w5c_slot->exec = exec;
+                ++w5c_graph_captures_;
+            } else {
+                if (exec != nullptr) cuda_graph_exec_destroy(exec);
+                // Capture failed: never drop a round -- run the tail eagerly on the stream and
+                // leave the slot unpopulated so a later round retries the capture.
+                if (!record_w5c_tail()) return false;
+            }
+        }
+        if (w5c_slot != nullptr && w5c_slot->exec != nullptr) {
+            if (!cuda_graph_launch(w5c_slot->exec, stream_, err)) return false;
+        }
+        // 4. ONE D2H of the result + ONE stream sync (the host emits tokens from it below).
+        if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult),
+                                 stream_, err)) {
+            return false;
+        }
+        if (!cuda_stream_sync(stream_, err)) return false;
+        matched_drafts = h_verify_res_->matched_drafts;
+        bonus_tok = h_verify_res_->bonus_tok;
+        win_branch = h_verify_res_->win_branch;
+        win_leaf = h_verify_res_->win_leaf;
+        win_path_packed = h_verify_res_->win_path_packed;
+        w5c_accepted = h_verify_res_->accepted;
+        w5c_stopped_on_eos = (h_verify_res_->stopped_on_eos != 0u);
+        EXTENSA_ASSERT(w5c_accepted >= 1u && w5c_accepted <= V && w5c_accepted <= max_new_tokens);
+        w5c_unified_ran = true;
+        ++w5c_unified_rounds_;
     } else if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         if (!use_fused_lmhead_argmax) {
             if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {
@@ -1102,7 +1306,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (use_gpu_accept) {
             use_gpu_accept_ran = true;
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
-            auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+            auto* d_tk_vals = use_fused_lmhead_topk ? d_fused_tk_vals : d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
             if (!use_fused_lmhead_topk) {
                 if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
                                              stream_, err)) {
@@ -1153,7 +1357,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             std::vector<float> all_logits;
             if (use_gpu_topk) {
                 auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
-                auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+                auto* d_tk_vals = use_fused_lmhead_topk ? d_fused_tk_vals : d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
                 if (!use_fused_lmhead_topk) {
                     if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
                                                  stream_, err)) {
@@ -1341,19 +1545,30 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         (tool_choice != nullptr && tool_choice->is_active() && tool_choice->disable_parallel())
             ? tool_choice->tool_call_close_id()
             : -1;
-    if (matched_drafts >= max_new_tokens) {
-        matched_drafts = max_new_tokens - 1u;
-    }
     uint32_t accepted = matched_drafts + 1u;
     bool stopped_on_draft_eos = false;
-    for (uint32_t i = 0; i < matched_drafts; ++i) {
-        const int32_t dt = win_drafts[i];
-        out_tokens.push_back(dt);
-        if (dt == S::kEosTokenId || dt == S::kEotTokenId ||
-            (stop_tool_close_id >= 0 && dt == stop_tool_close_id)) {
-            accepted = i + 1u;
-            stopped_on_draft_eos = true;
-            break;
+    if (w5c_unified_ran) {
+        // The spec-fold accept kernel applied the max_accept clamp + EOS/EOT/tool-close scan and
+        // published the authoritative accepted count itself; mirror it from the result
+        // (bit-identical to the host scan below) and emit the winning path's tokens.
+        accepted = w5c_accepted;
+        stopped_on_draft_eos = w5c_stopped_on_eos;
+        const uint32_t n_push = stopped_on_draft_eos ? accepted : (accepted - 1u);
+        for (uint32_t i = 0; i < n_push; ++i) out_tokens.push_back(win_drafts[i]);
+    } else {
+        if (matched_drafts >= max_new_tokens) {
+            matched_drafts = max_new_tokens - 1u;
+        }
+        accepted = matched_drafts + 1u;
+        for (uint32_t i = 0; i < matched_drafts; ++i) {
+            const int32_t dt = win_drafts[i];
+            out_tokens.push_back(dt);
+            if (dt == S::kEosTokenId || dt == S::kEotTokenId ||
+                (stop_tool_close_id >= 0 && dt == stop_tool_close_id)) {
+                accepted = i + 1u;
+                stopped_on_draft_eos = true;
+                break;
+            }
         }
     }
     if (!stopped_on_draft_eos) {
@@ -1373,7 +1588,26 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint64_t inline_gdn_path =
         (win_path_packed != 0ull) ? TreeSpecDesc::pack_path_nibbles(win_path_packed, accepted) : 0ull;
     double round_rollback_ms = 0.0;
-    {
+    if (w5c_unified_ran) {
+        // Wave 5C: the GDN/PLE/QSA state commits + idx-tail restore ran inside the unified spec
+        // graph on stream_ (no commit_stream_ fork -- everything is stream-ordered). Host
+        // bookkeeping identical to the legacy commit tail (rollback_verify_state semantics for
+        // linear; win_drafts push for tree / Branch B).
+        const int32_t* w5c_win = use_gpu_tree_tokens ? h_verify_res_->win_tokens
+                                                    : ((win_branch == 1u) ? branch_b_ids : draft_ids);
+        pos_ = base_pos + static_cast<int32_t>(accepted);
+        history_tokens_.resize(base_hist_size);
+        history_tokens_.push_back(anchor_tok);
+        for (uint32_t t = 0; t + 1u < accepted; ++t) history_tokens_.push_back(w5c_win[t]);
+        prev_tok1_ = base_prev1;
+        prev_tok2_ = base_prev2;
+        for (uint32_t t = 0; t < accepted; ++t) {
+            prev_tok2_ = prev_tok1_;
+            prev_tok1_ = history_tokens_[base_hist_size + t];
+        }
+        if (win_branch == 1u && (active_tree.has_branch() || branch_b_commit > 0u)) ++stats_.spec_branch_b_wins;
+        ngram_index_range(base_hist_size, base_hist_size + accepted);
+    } else {
         const auto t_r0 = Clock::now();
         auto launch_deferred_commit = [&]() -> bool {
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return false;
@@ -1547,7 +1781,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // 6. Track C2: Defer committing `accepted` real target taps into DFlash2's KV ring so they fuse into
     //    the next round's draft() CUDA Graph.
     const auto t_c0 = Clock::now();
+    // Reuse the legacy pending slot for non-draft flushes. Overflow (>8) commits
+    // immediately here and never consumes the device's count=0 overflow marker.
     if (!drafter_->defer_commit(accepted, base_pos, stream_, err, branch_b_commit, win_path_packed)) return false;
+    if (w5c_unified_ran && accepted <= 8u) {
+        EXTENSA_ASSERT(drafter_->has_pending_commit() && !out_tokens.empty());
+        drafter_->arm_unified_reseed(out_tokens.back());
+    }
     const double round_commit_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_c0).count();
     stats_.prof_dflash_commit_ms += round_commit_ms;
 
