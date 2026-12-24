@@ -821,6 +821,10 @@ private:
     void* ev_pcie_dma_done_{nullptr};
     void* ev_commit_fork_{nullptr};
     void* ev_commit_done_{nullptr};
+    // Fences the pinned h_b_ple_fp8_ staging buffer: recorded on stream_ after its H2D copy, synced before the next
+    // round overwrites it. Cleared only after a sync of that event or a full stream sync in release().
+    void* ev_ple_h2d_{nullptr};
+    bool ple_h2d_recorded_{false};
     void* ev_arm_start_{nullptr};
     void* ev_arm_end_{nullptr};
     bool arm_probe_pending_{false};

@@ -1990,10 +1990,27 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         }
     }
 
+    // Snapshot once per round: the resident flag only flips false -> true, so a round that saw it true always
+    // takes the RAM copy in submit_decode_ple / fetch_ple_batch_with_cache and may use the flat 40-layer graph.
+    const bool ple_ram_round = w_->ple.is_ram_resident();
+    // The previous round's H2D from pinned h_b_ple_fp8_ may still be in flight on stream_: fence it before any
+    // host write into the buffer (submit_decode_ple / finish_decode_ple / fetch_ple_batch_with_cache).
+    auto fence_ple_host_buf = [&]() -> bool {
+        if (!ple_h2d_recorded_) return true;
+        if (!cuda_event_sync(ev_ple_h2d_, err)) return false;
+        ple_h2d_recorded_ = false;
+        return true;
+    };
     ScopedPleWait ple_wait;
+    bool ple_prefilled = false;  // submit_decode_ple already completed every row (RAM-resident or all cache hits)
     if (decode_ple_ && batch <= kMaxVerifyWindow) {
+        if (!fence_ple_host_buf()) return false;
         if (!submit_decode_ple(ple_rows_ptr, batch, h_b_ple_fp8_, err)) return false;
-        ple_wait.io = &w_->ple.io;
+        if (!ple_ram_round && decode_ple_->count > 0u) {
+            ple_wait.io = &w_->ple.io;
+        } else {
+            ple_prefilled = true;
+        }
     }
     if (!wait_commit_on_stream(err)) return false;
     if (drafter_ && drafter_->has_pending_commit()) {
@@ -2069,8 +2086,16 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         if (ple_wait.io) {
             if (!finish_decode_ple(h_b_ple_fp8_, err)) return false;
             ple_wait.io = nullptr;
-        } else if (!fetch_ple_batch_with_cache(ple_rows_ptr, batch, h_b_ple_fp8_, err)) return false;
-        return cuda_copy_h2d_async(d_b_ple_fp8_, h_b_ple_fp8_, batch * S::kPleEmbedDim, stream_, err);
+        } else if (!ple_prefilled) {
+            if (!fence_ple_host_buf()) return false;
+            if (!fetch_ple_batch_with_cache(ple_rows_ptr, batch, h_b_ple_fp8_, err)) return false;
+        }
+        if (!cuda_copy_h2d_async(d_b_ple_fp8_, h_b_ple_fp8_, batch * S::kPleEmbedDim, stream_, err)) return false;
+        if (ev_ple_h2d_ != nullptr) {
+            if (!cuda_event_record(ev_ple_h2d_, stream_, err)) return false;
+            ple_h2d_recorded_ = true;
+        }
+        return true;
     };
 
     uint32_t gdn_idx = 0;
@@ -2426,6 +2451,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.verify_mode = verify_mode;
         gkey.dense_only = has_branch_g;
         gkey.branch_split = branch_split;
+        gkey.single_segment = all_vram_g && ple_ram_round;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
         // det_mask only steers host-side stochastic acceptance and is never read by captured kernels: zero it in the key
@@ -2469,17 +2495,26 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
                 }
                 return true;
             };
-            // Segment 0 = layer 0 (needs no PLE) runs on the GPU while the host reaps the PLE rows (NVMe/RAM)
-            // and queues their H2D; segment 1 = layers 1..39 (PLE block at layer 1). Restores eager overlap.
-            static_assert(S::kPleLayerIndex == 1u, "all_vram graph split assumes the PLE block at layer 1");
-            if (!decode_graphs_.run_or_capture_all_vram_segment(gkey, 0u, 0u, S::kPleLayerIndex,
-                                                                is_sparse_now_g, av_cbs, stream_, err)) {
-                return false;
-            }
-            if (!ensure_ple_batch_ready()) return false;
-            if (!decode_graphs_.run_or_capture_all_vram_segment(gkey, 1u, S::kPleLayerIndex, S::kNumLayers,
-                                                                is_sparse_now_g, av_cbs, stream_, err)) {
-                return false;
+            if (gkey.single_segment) {
+                // RAM-resident PLE: the rows were already copied into h_b_ple_fp8_ at round entry, so queue their
+                // H2D behind the embedding H2D and replay ONE flat 40-layer graph (no host wait mid-round).
+                if (!ensure_ple_batch_ready()) return false;
+                if (!decode_graphs_.run_or_capture_all_vram_verify(gkey, is_sparse_now_g, av_cbs, stream_, err)) {
+                    return false;
+                }
+            } else {
+                // Segment 0 = layer 0 (needs no PLE) runs on the GPU while the host reaps the PLE rows (NVMe/RAM)
+                // and queues their H2D; segment 1 = layers 1..39 (PLE block at layer 1). Restores eager overlap.
+                static_assert(S::kPleLayerIndex == 1u, "all_vram graph split assumes the PLE block at layer 1");
+                if (!decode_graphs_.run_or_capture_all_vram_segment(gkey, 0u, 0u, S::kPleLayerIndex,
+                                                                    is_sparse_now_g, av_cbs, stream_, err)) {
+                    return false;
+                }
+                if (!ensure_ple_batch_ready()) return false;
+                if (!decode_graphs_.run_or_capture_all_vram_segment(gkey, 1u, S::kPleLayerIndex, S::kNumLayers,
+                                                                    is_sparse_now_g, av_cbs, stream_, err)) {
+                    return false;
+                }
             }
             if (verify_mode) {
                 if (!cuda_event_record(ev_promo_wait_, stream_, err)) return false;

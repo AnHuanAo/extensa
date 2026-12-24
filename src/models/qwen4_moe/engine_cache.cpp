@@ -1907,6 +1907,13 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
     EXTENSA_ASSERT(tokens <= kMaxVerifyWindow);
     batch.misses = 0;
     batch.count = 0;
+    if (w_->ple.is_ram_resident()) {
+        // Page-cache resident table: copy straight from the mapping (0 io_uring syscalls; finish is a no-op).
+        const uint32_t n = tokens * S::kPleNumHeads;
+        w_->ple.fetch_rows_ram(rows, n, dst);
+        stats_.ple_ram_hits += n;
+        return true;
+    }
     for (uint32_t i = 0; i < tokens * S::kPleNumHeads; ++i) {
         const uint32_t idx = ple_cache_layout_.index(rows[i]);
         if (ple_cache_tags_[idx] == rows[i]) {
@@ -1945,6 +1952,7 @@ bool Qwen4Engine::submit_decode_ple(const uint64_t* rows, uint32_t tokens, uint8
 bool Qwen4Engine::finish_decode_ple(uint8_t* dst, std::string& err) {
     using S = Qwen4A3BShape;
     const auto& batch = *decode_ple_;
+    // RAM-resident rounds (and all-hit rounds) were completed in submit_decode_ple.
     if (!batch.count) return true;
     // Charge only the time on the host critical path, excluding overlapped work.
     const auto t0 = std::chrono::steady_clock::now();
@@ -1968,6 +1976,11 @@ bool Qwen4Engine::fetch_ple_batch_with_cache(const uint64_t* row_ids,
                                              std::string& err) {
     using S = Qwen4A3BShape;
     const uint32_t total = n_tok * S::kPleNumHeads;
+    if (w_->ple.is_ram_resident()) {
+        w_->ple.fetch_rows_ram(row_ids, total, dst_fp8);
+        stats_.ple_ram_hits += total;
+        return true;
+    }
     std::vector<uint64_t> miss_rows;
     std::vector<uint32_t> miss_pos;
     miss_rows.reserve(total);
@@ -2095,6 +2108,11 @@ bool Qwen4Engine::fetch_ple_with_cache(const uint64_t row_ids[Qwen4A3BShape::kPl
                                        uint8_t* dst_2048,
                                        std::string& err) {
     using S = Qwen4A3BShape;
+    if (w_->ple.is_ram_resident()) {
+        w_->ple.fetch_rows_ram(row_ids, S::kPleNumHeads, dst_2048);
+        stats_.ple_ram_hits += S::kPleNumHeads;
+        return true;
+    }
     uint64_t miss_rows[S::kPleNumHeads];
     uint32_t miss_heads[S::kPleNumHeads];
     uint32_t n_miss = 0;

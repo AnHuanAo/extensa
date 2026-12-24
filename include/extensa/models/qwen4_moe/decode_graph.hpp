@@ -58,6 +58,10 @@ struct DecodeGraphKey {
     bool dense_only{false};
     uint32_t branch_split{0};
     std::array<uint8_t, 64> tree_bytes{};
+    // all_vram layout: true = ONE flat 40-layer graph (RAM-resident PLE H2D queued before replay), false = the
+    // 2-segment layer 0 | layers 1..39 split around the NVMe PLE wait. Keyed so a mid-session false -> true flip
+    // captures a fresh bucket instead of replaying a segment with a different layer range.
+    bool single_segment{false};
 
     bool operator==(const DecodeGraphKey& o) const {
         return batch == o.batch && q4_kv == o.q4_kv && gdn_fp16 == o.gdn_fp16 &&
@@ -67,7 +71,8 @@ struct DecodeGraphKey {
                stream_ptr == o.stream_ptr && kv_page_ptrs == o.kv_page_ptrs &&
                idx_page_ptrs == o.idx_page_ptrs && gdn_verify_qkv_ptr == o.gdn_verify_qkv_ptr &&
                use_gpu_q8_f16 == o.use_gpu_q8_f16 && verify_mode == o.verify_mode &&
-               dense_only == o.dense_only && branch_split == o.branch_split && tree_bytes == o.tree_bytes;
+               dense_only == o.dense_only && branch_split == o.branch_split && tree_bytes == o.tree_bytes &&
+               single_segment == o.single_segment;
     }
 };
 
@@ -94,7 +99,8 @@ struct LayerPreMoeCallbacks {
 };
 
 // Manages per-layer pre-MoE CUDA Graphs (40 graphs per cached hybrid bucket) plus all_vram multi-layer
-// decode/verify graph segments for 24-96 GB GPUs (layer 0 | layers 1..39, split around the PLE wait).
+// decode/verify graph segments for 24-96 GB GPUs (layer 0 | layers 1..39 split around the PLE wait, or one flat
+// 40-layer graph when PLE is RAM-resident; see DecodeGraphKey::single_segment).
 // Properly destroys all graph handles on release() (--idle-sleep teardown/wake safe!).
 class DecodeGraphManager {
 public:

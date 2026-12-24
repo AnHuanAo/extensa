@@ -110,12 +110,10 @@ uint32_t compute_promo_burst_limit(float round_miss_rate,
 // keep O_DIRECT + the 8/64 MiB defaults so page cache never competes with expert pages. Called by main.cpp (PLE open
 // mode) and Qwen4Engine::init (row cache size).
 bool high_ram_ple_host(bool experts_file_backed) {
-    constexpr uint64_t kHighRamPleTotalBytes = 48ull << 30;
-    constexpr uint64_t kHighRamPleAvailBytes = 32ull << 30;
     if (experts_file_backed) return false;
     uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
     compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-    return mem_tot >= kHighRamPleTotalBytes && mem_avail >= kHighRamPleAvailBytes;
+    return high_ram_ple_policy(mem_tot, mem_avail, experts_file_backed);
 }
 
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
@@ -163,6 +161,8 @@ void Qwen4Engine::release() {
     if (ev_pcie_dma_done_) { cuda_event_destroy(ev_pcie_dma_done_); ev_pcie_dma_done_ = nullptr; }
     if (ev_commit_fork_) { cuda_event_destroy(ev_commit_fork_); ev_commit_fork_ = nullptr; }
     if (ev_commit_done_) { cuda_event_destroy(ev_commit_done_); ev_commit_done_ = nullptr; }
+    if (ev_ple_h2d_) { cuda_event_destroy(ev_ple_h2d_); ev_ple_h2d_ = nullptr; }
+    ple_h2d_recorded_ = false;  // stream_ was synced above: no H2D from h_b_ple_fp8_ is in flight
     if (ev_arm_start_) { cuda_event_destroy(ev_arm_start_); ev_arm_start_ = nullptr; }
     if (ev_arm_end_) { cuda_event_destroy(ev_arm_end_); ev_arm_end_ = nullptr; }
     arm_probe_pending_ = false;
@@ -373,6 +373,10 @@ void Qwen4Engine::release() {
     idx_tail_total_bytes_ = 0;
     runtime_vram_.release();
     vk_igpu_.release();
+    // Join the PLE page-cache warmer and drop its mappings before releasing the weights: idle-sleep teardown/wake
+    // never races a thread, and a Qwen4Weights reused with direct_ple_explicit=true never keeps stale RAM mappings
+    // (init() re-opens and re-probes them when the RAM-resident policy still applies).
+    if (w_ != nullptr) w_->ple.close_ram_mappings();
     w_ = nullptr;
     drafter_ = nullptr;
 }
@@ -409,6 +413,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_event_create_disable_timing(ev_pcie_dma_done_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_fork_, err)) return false;
     if (!cuda_event_create_disable_timing(ev_commit_done_, err)) return false;
+    if (!cuda_event_create_disable_timing(ev_ple_h2d_, err)) return false;
+    ple_h2d_recorded_ = false;
     if (!cuda_event_create(ev_arm_start_, err)) return false;
     if (!cuda_event_create(ev_arm_end_, err)) return false;
     arm_probe_pending_ = false;
@@ -1018,6 +1024,20 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         }
     }
     ple_cache_layout_ = compute_ple_cache_layout(req_ple_mb);
+#ifndef _WIN32
+    // 6b. RAM-resident PLE on high-RAM hosts (buffered PLE only; never --direct-ple / dump-logits / mmap experts).
+    //     Runs after the optional 16.88 GiB host expert arena release above, so the page-cache warmer never contends
+    //     with weight load. Fetches stay on io_uring until the warmer (or the mincore probe) marks the table resident.
+    if (!direct_ple_explicit && !w_->ple.direct_io_requested && !w_->ple.paths.empty() &&
+        high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap)) {
+        std::string map_err;
+        if (w_->ple.open_ram_mappings(w_->ple.paths, map_err)) {
+            w_->ple.start_ram_warm();
+        } else {
+            std::fprintf(stderr, "[extensa] PLE: RAM mapping unavailable (%s); using io_uring reads\n", map_err.c_str());
+        }
+    }
+#endif
     ple_cache_tags_.assign(ple_cache_layout_.entries, UINT64_MAX);
     ple_cache_data_.resize(static_cast<size_t>(ple_cache_layout_.entries) * S::kPleRowDim);
 #ifndef _WIN32

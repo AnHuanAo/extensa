@@ -35,7 +35,21 @@ struct PleShardLoc {
     uint64_t rows{0};
 };
 
+// Host-memory gate shared by the buffered-PLE auto policy (high_ram_ple_host) and the RAM-resident PLE path:
+// >= 48 GiB total, >= 32 GiB available, and RAM-resident (non-mmap) experts. Pure, so tests can probe laptop sizes.
+bool high_ram_ple_policy(uint64_t mem_total_bytes, uint64_t mem_avail_bytes, bool experts_file_backed);
+
+// Pre-spawn gate for the PLE RAM warmer. Real-sized tables (>= 1 GiB) need MemAvailable >= table + 8 GiB so
+// warming never evicts earlier shards (or the experts) from the page cache; smaller synthetic tables always pass
+// and rely on the warmer's in-loop ram_warm_min_avail_bytes floor. Pure, so tests can probe host sizes.
+bool ple_ram_warm_mem_ok(uint64_t total_bytes, uint64_t mem_avail_bytes);
+
 struct PleTableStore {
+    PleTableStore();
+    ~PleTableStore();
+    PleTableStore(const PleTableStore&) = delete;
+    PleTableStore& operator=(const PleTableStore&) = delete;
+
     IoUringStore io;
     std::array<PleShardLoc, Qwen4A3BShape::kPleNumShards> shards{};
     std::array<int64_t, Qwen4A3BShape::kPleNumHeads> head_offsets{};
@@ -46,8 +60,47 @@ struct PleTableStore {
     uint64_t rows_per_shard{0};
     uint64_t total_bytes{0};
 
+    // Unique PLE shard files in io_file_index order, and whether the store was opened with O_DIRECT requested
+    // (set by init_ple_store; --direct-ple and dump-logits keep this true and never map or warm).
+    std::vector<std::string> paths;
+    bool direct_io_requested{true};
+
     // Fetch all 16 PLE head rows (16 x 128 FP8 bytes = 2048 bytes) for a list of global row indices.
     bool fetch_rows(const uint64_t* global_row_ids, size_t count, uint8_t* dst_fp8, std::string& err);
+
+    // RAM-resident PLE (Linux, high-RAM hosts only; Windows builds are no-op stubs that never map).
+    // open_ram_mappings: one read-only MAP_SHARED mapping per unique shard file (page cache only, no anonymous RAM).
+    // Call only when !direct_io_requested && high_ram_ple_host(...). Idempotent; fails cleanly if a shard does not
+    // fit its file. start_ram_warm: mincore() probe of 32 pages per shard (4,096 pages over 128 shards); 100%
+    // resident marks the table RAM resident at once, else (if ple_ram_warm_mem_ok) a cancellable background thread
+    // preads every shard slice through the page cache in 4 MiB chunks (aborting under host memory pressure), then
+    // re-probes and marks the table resident only if >= 99% of sampled pages stayed in the page cache. A warmer
+    // that already finished (aborted or unverified) is joined and respawned by the next start_ram_warm. Rows are
+    // read from the mapping only once is_ram_resident() is true, so cold NVMe pages never take synchronous faults.
+    bool open_ram_mappings(const std::vector<std::string>& paths, std::string& err);
+    bool has_ram_mappings() const;
+    void start_ram_warm();
+    void stop_ram_warm();   // Cancels and joins the warmer; keeps an already-reached resident state.
+    bool ram_warm_running() const;  // A warmer thread exists and has not finished yet.
+    // mincore() residency probe over kRamProbePagesPerShard evenly spaced pages per non-empty shard. Returns false
+    // (sampled = resident = 0) without mappings or when the page size is unavailable.
+    static constexpr uint32_t kRamProbePagesPerShard = 32;
+    bool probe_ram_residency(uint32_t& sampled, uint32_t& resident) const;
+    void close_ram_mappings();  // stop_ram_warm + munmap/close; is_ram_resident() becomes false.
+    void close();               // close_ram_mappings + io.close()
+    bool is_ram_resident() const { return ram_warm_.load(std::memory_order_acquire); }
+    // Copy rows straight from the mapped shards (requires is_ram_resident()). dst holds count x 128 bytes.
+    void fetch_row_ram(uint64_t global_row_id, uint8_t* dst_128) const;
+    void fetch_rows_ram(const uint64_t* global_row_ids, size_t count, uint8_t* dst_fp8) const;
+
+    // Warmer tuning (tests only): abort when MemAvailable drops below this, and skip the mincore fast path.
+    uint64_t ram_warm_min_avail_bytes{16ull << 30};
+    bool ram_warm_skip_probe{false};
+
+private:
+    struct RamState;
+    std::unique_ptr<RamState> ram_;
+    std::atomic<bool> ram_warm_{false};
 };
 
 struct HyperConnWeights {

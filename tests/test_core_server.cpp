@@ -4351,12 +4351,243 @@ static void test_host_released_prefill_plan() {
     std::printf("[PASS] host_released_prefill_plan (1024 scratch slots)\n");
 }
 
+// High-RAM policy gate: laptops (16-32 GiB), pressured 64 GiB hosts and file-backed experts never map or warm PLE.
+static void test_ple_ram_policy_and_graph_key() {
+    using namespace extensa::models::qwen4_moe;
+    constexpr uint64_t G = 1ull << 30;
+    EXTENSA_ASSERT(!high_ram_ple_host(/*experts_file_backed=*/true));
+    EXTENSA_ASSERT(!high_ram_ple_policy(32 * G, 28 * G, false));   // RTX 5060 laptop, 32 GiB
+    EXTENSA_ASSERT(!high_ram_ple_policy(16 * G, 12 * G, false));   // 16 GiB laptop
+    EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 20 * G, false));   // 64 GiB host under memory pressure
+    EXTENSA_ASSERT(!high_ram_ple_policy(64 * G, 51 * G, true));    // --expert-store mmap
+    EXTENSA_ASSERT(!high_ram_ple_policy(47 * G, 40 * G, false));   // just below the 48 GiB total floor
+    EXTENSA_ASSERT(high_ram_ple_policy(60 * G + G / 2, 51 * G, false));  // Electra (60.5 GiB / 51 GiB)
+    EXTENSA_ASSERT(high_ram_ple_policy(48 * G, 32 * G, false));    // inclusive thresholds
+
+    // Warmer pre-spawn gate: real tables need MemAvailable >= table + 8 GiB; synthetic (< 1 GiB) tables always pass.
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(4ull << 20, 0));                   // synthetic test table
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(G - 1u, 0));                       // just below the real-table floor
+    EXTENSA_ASSERT(!ple_ram_warm_mem_ok(G, 8 * G));                       // 1 GiB table needs 9 GiB
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(G, 9 * G));                        // inclusive
+    EXTENSA_ASSERT(!ple_ram_warm_mem_ok(10 * G, 17 * G));                 // 48 GiB hybrid host, experts resident
+    EXTENSA_ASSERT(ple_ram_warm_mem_ok(10 * G, 51 * G));                  // Electra
+    EXTENSA_ASSERT(!ple_ram_warm_mem_ok(UINT64_MAX - G, UINT64_MAX));     // no overflow in table + headroom
+
+    // A default-constructed store is never RAM resident and has no mapping/warmer.
+    PleTableStore idle{};
+    EXTENSA_ASSERT(idle.direct_io_requested && !idle.is_ram_resident() && !idle.has_ram_mappings());
+    idle.start_ram_warm();  // no mappings: no-op
+    EXTENSA_ASSERT(!idle.ram_warm_running() && !idle.is_ram_resident());
+    uint32_t idle_sampled = 7u, idle_resident = 7u;
+    EXTENSA_ASSERT(!idle.probe_ram_residency(idle_sampled, idle_resident) && idle_sampled == 0u && idle_resident == 0u);
+    idle.stop_ram_warm();
+    idle.close();
+
+    DecodeGraphKey a{};
+    a.batch = 4u;
+    a.all_vram = true;
+    DecodeGraphKey b = a;
+    EXTENSA_ASSERT(!a.single_segment && a == b);
+    b.single_segment = true;
+    EXTENSA_ASSERT(!(a == b));
+    a.single_segment = true;
+    EXTENSA_ASSERT(a == b);
+    std::printf("[PASS] ple_ram_policy_and_graph_key (laptop/pressure/mmap gates, warm mem gate, single_segment keying)\n");
+}
+
+// Synthetic two-file PLE table: page-cache mapping, mincore/warmer detection, bit-exact parity vs io_uring reads,
+// pressure abort and 10 start/stop/close lifecycle cycles.
+static void test_ple_ram_resident_store() {
+    using namespace extensa::models::qwen4_moe;
+    using S = Qwen4A3BShape;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("extensa-ple-ram-test-" + std::to_string(extensa::compat::current_pid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+
+    constexpr uint64_t kRows = 32;  // rows per shard (4 KiB per shard)
+    constexpr uint32_t kShardsPerFile = S::kPleNumShards / 2u;
+    const uint64_t pads[2] = {1000u, 4096u + 64u};  // unaligned + page-crossing tensor offsets
+    std::vector<std::string> paths;
+    std::vector<std::vector<uint8_t>> files(2);
+    for (uint32_t f = 0; f < 2u; ++f) {
+        auto& bytes = files[f];
+        bytes.resize(pads[f] + kShardsPerFile * kRows * S::kPleRowDim + 777u);
+        uint32_t x = 0x9E3779B9u ^ (f * 0x85EBCA6Bu);
+        for (auto& v : bytes) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            v = static_cast<uint8_t>(x);
+        }
+        const fs::path path = dir / ("ple-" + std::to_string(f) + ".safetensors");
+        FILE* fp = std::fopen(path.string().c_str(), "wb");
+        EXTENSA_ASSERT(fp != nullptr);
+        EXTENSA_ASSERT(std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size());
+        std::fclose(fp);
+        paths.push_back(path.string());
+    }
+
+    {
+        PleTableStore ple{};
+        ple.rows_per_shard = kRows;
+        for (uint32_t s = 0; s < S::kPleNumShards; ++s) {
+            const uint32_t f = s / kShardsPerFile;
+            ple.shards[s] = {f, pads[f] + (s % kShardsPerFile) * kRows * S::kPleRowDim, kRows};
+        }
+        ple.total_rows = kRows * S::kPleNumShards;
+        ple.total_bytes = ple.total_rows * S::kPleRowDim;
+        ple.paths = paths;
+        ple.direct_io_requested = false;
+        std::string err;
+        EXTENSA_ASSERT_MSG(ple.io.init(paths, 128, /*use_direct_io=*/false, err), err.c_str());
+
+        auto expected_row = [&](uint64_t gid) -> const uint8_t* {
+            const uint64_t s = gid / kRows;
+            const auto& sl = ple.shards[s];
+            return files[sl.io_file_index].data() + sl.file_offset + (gid - s * kRows) * S::kPleRowDim;
+        };
+        auto wait_resident = [&]() {
+            for (int i = 0; i < 2000 && !ple.is_ram_resident(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            EXTENSA_ASSERT_MSG(ple.is_ram_resident(), "PLE RAM warmer never completed");
+        };
+        auto check_parity = [&](uint32_t n, uint32_t seed) {
+            std::vector<uint64_t> gids(n);
+            uint32_t x = seed;
+            for (auto& g : gids) {
+                x = x * 1664525u + 1013904223u;
+                g = x % ple.total_rows;
+            }
+            gids[0] = 0;
+            gids[n - 1] = ple.total_rows - 1;  // first and last rows
+            std::vector<uint8_t> via_io(static_cast<size_t>(n) * S::kPleRowDim);
+            std::vector<uint8_t> via_ram(via_io.size(), 0);
+            for (uint32_t off = 0; off < n; off += 128u) {
+                const uint32_t cnt = std::min<uint32_t>(128u, n - off);
+                EXTENSA_ASSERT_MSG(ple.fetch_rows(gids.data() + off, cnt, via_io.data() + off * S::kPleRowDim, err),
+                                   err.c_str());
+            }
+            ple.fetch_rows_ram(gids.data(), n, via_ram.data());
+            EXTENSA_ASSERT(std::memcmp(via_io.data(), via_ram.data(), via_io.size()) == 0);
+            uint8_t one[S::kPleRowDim];
+            for (uint32_t i = 0; i < n; ++i) {
+                EXTENSA_ASSERT(std::memcmp(via_ram.data() + i * S::kPleRowDim, expected_row(gids[i]), S::kPleRowDim) == 0);
+            }
+            ple.fetch_row_ram(gids[n / 2], one);
+            EXTENSA_ASSERT(std::memcmp(one, expected_row(gids[n / 2]), S::kPleRowDim) == 0);
+        };
+
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.has_ram_mappings());
+#ifdef _WIN32
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err));
+        ple.start_ram_warm();
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.ram_warm_running());
+        (void)wait_resident;
+        (void)check_parity;
+#else
+        // 1. Freshly written files sit in the page cache: the mincore probe marks them resident (or, on a host that
+        //    already dropped them, the warmer finishes in milliseconds).
+        EXTENSA_ASSERT_MSG(ple.open_ram_mappings(paths, err), err.c_str());
+        EXTENSA_ASSERT(ple.has_ram_mappings() && !ple.is_ram_resident());
+        EXTENSA_ASSERT(ple.open_ram_mappings(paths, err));  // idempotent
+        {
+            // Dense probe: 32 pages per shard over all 128 shards (4,096 samples), freshly written so resident.
+            uint32_t sampled = 0, resident = 0;
+            EXTENSA_ASSERT(ple.probe_ram_residency(sampled, resident));
+            EXTENSA_ASSERT(sampled == S::kPleNumShards * PleTableStore::kRamProbePagesPerShard && sampled == 4096u);
+            EXTENSA_ASSERT(resident <= sampled);
+        }
+        ple.ram_warm_min_avail_bytes = 0;
+        ple.start_ram_warm();
+        wait_resident();
+        ple.stop_ram_warm();
+        EXTENSA_ASSERT(ple.is_ram_resident() && !ple.ram_warm_running());  // stop keeps the resident state
+        {
+            // After a completed warm (or the 100% fast path) every sampled page is in the page cache.
+            uint32_t sampled = 0, resident = 0;
+            EXTENSA_ASSERT(ple.probe_ram_residency(sampled, resident) && sampled == 4096u);
+            EXTENSA_ASSERT(static_cast<uint64_t>(resident) * 100u >= static_cast<uint64_t>(sampled) * 99u);
+        }
+        check_parity(2048u, 7u);
+
+        // 2. Memory pressure aborts the warmer and leaves the store on io_uring reads.
+        ple.close_ram_mappings();
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.has_ram_mappings());
+        EXTENSA_ASSERT(ple.open_ram_mappings(paths, err));
+        ple.ram_warm_skip_probe = true;
+        ple.ram_warm_min_avail_bytes = UINT64_MAX;
+        ple.start_ram_warm();
+        ple.stop_ram_warm();
+        EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.ram_warm_running());
+
+        // 2b. Retry after an abort: let the warmer abort on its own (finished but still joinable), then a second
+        //     start_ram_warm with the pressure floor lifted joins it, respawns and completes.
+        ple.start_ram_warm();
+        for (int i = 0; i < 2000 && ple.ram_warm_running(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXTENSA_ASSERT(!ple.ram_warm_running() && !ple.is_ram_resident());
+        ple.ram_warm_min_avail_bytes = 0;
+        ple.start_ram_warm();
+        wait_resident();
+        EXTENSA_ASSERT(ple.is_ram_resident());
+        check_parity(256u, 42u);
+
+        // 3. A shard that overruns its file is rejected without leaking a mapping.
+        ple.close_ram_mappings();
+        const PleShardLoc saved = ple.shards[S::kPleNumShards - 1u];
+        ple.shards[S::kPleNumShards - 1u].rows = kRows * 1000u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        // rows * kPleRowDim wraps to 128 B: the overflow-safe check must still reject it.
+        ple.shards[S::kPleNumShards - 1u].rows = (1ull << 57) + 1u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        // file_offset beyond the end of the file.
+        ple.shards[S::kPleNumShards - 1u] = saved;
+        ple.shards[S::kPleNumShards - 1u].file_offset = UINT64_MAX - 64u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        // Out-of-range file index.
+        ple.shards[S::kPleNumShards - 1u] = saved;
+        ple.shards[S::kPleNumShards - 1u].io_file_index = 7u;
+        EXTENSA_ASSERT(!ple.open_ram_mappings(paths, err) && !ple.has_ram_mappings());
+        ple.shards[S::kPleNumShards - 1u] = saved;
+
+        // 4. Ten start/stop/close cycles through the background warmer (probe skipped): odd cycles cancel
+        //    immediately, even cycles run to completion and re-check parity.
+        ple.ram_warm_min_avail_bytes = 0;
+        for (uint32_t cycle = 0; cycle < 10u; ++cycle) {
+            EXTENSA_ASSERT_MSG(ple.open_ram_mappings(paths, err), err.c_str());
+            ple.start_ram_warm();
+            ple.start_ram_warm();  // second start while running is a no-op
+            if (cycle & 1u) {
+                ple.stop_ram_warm();
+                EXTENSA_ASSERT(!ple.ram_warm_running());
+            } else {
+                wait_resident();
+                check_parity(256u, 100u + cycle);
+            }
+            ple.close_ram_mappings();
+            EXTENSA_ASSERT(!ple.is_ram_resident() && !ple.has_ram_mappings() && !ple.ram_warm_running());
+        }
+
+        // 5. Destruction with a live mapping and a running warmer is clean.
+        EXTENSA_ASSERT(ple.open_ram_mappings(paths, err));
+        ple.start_ram_warm();
+#endif
+    }
+    fs::remove_all(dir, ec);
+    std::printf("[PASS] ple_ram_resident_store (mmap + 4,096-page mincore/warmer verify, bit-exact vs io_uring, "
+                "pressure abort + retry, overflow-safe bounds, 10 cycles)\n");
+}
+
 // Register independent CPU memory cases under the existing test_main entry.
 void test_p1_ple_cache_layout() {
     constexpr void (*cases[])() = {
         test_ple_cache_layout_cases,
         extensa::test_w2_sc6::test_release_memory_plans,
         test_host_released_prefill_plan,
+        test_ple_ram_policy_and_graph_key,
+        test_ple_ram_resident_store,
     };
     for (auto run : cases) run();
 }
