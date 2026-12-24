@@ -37,6 +37,8 @@ ninja
 ./build/extensa load-test <model_dir>
 ```
 
+On Linux, add `--launcher=ccache` to `configure.py` to cache C++ and CUDA compilations across worktrees (override the shared root with `--ccache-base-dir DIR`).
+
 ## GPU and kernel PRs need receipts
 
 CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8) and `sm_120a` (CUDA 13.1, plus `--enable-vk-igpu`) and runs CPU-only tests (including ASan/UBSan); Windows CI compiles `sm_89` and `sm_61` across 3 MSVC configs (`sm_75`, `sm_86`, `sm_121a`, and `--enable-npu-vision` do not have CI coverage yet). CI cannot check GPU numerics or speed. A PR that touches a CUDA kernel, a CPU expert kernel, weight packing, KV or cache formats, or anything else on the inference path must include, in the PR description:
