@@ -107,4 +107,10 @@ void unified_spec_fill_params(kernels::VerifyAcceptParams& p,
                               const int32_t* verify_ids,
                               const TreeSpecDesc& tree);
 
+// Host-side mirror of kernels::detail::qsa_rope_theta_scale_arg (ops_common.cuh): the QSA RoPE
+// theta scale spec_fold_qsa_compact_and_append_all_layers_dev must receive (NOT raw rope_theta).
+// Pure host math, identical formula; defined in engine_init.cpp so the .cpp orchestration code
+// never has to include the __device__-bearing .cuh.
+float unified_spec_qsa_theta_scale(double rope_theta, uint32_t n_rot);
+
 }  // namespace extensa::models::qwen4_moe

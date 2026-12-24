@@ -328,11 +328,28 @@ public:
     void arm_unified_reseed() { unified_reseed_armed_ = true; }
     void disarm_unified_reseed() { unified_reseed_armed_ = false; }
     bool unified_reseed_armed() const { return unified_reseed_armed_; }
+    // Wave 5C: host-side mirror of a device-published unified commit meta (identical values: the
+    // engine knows count/pos0/branch_b_start/path_packed from the round result). draft() consumes
+    // the device meta and clears this mirror; the non-draft flush sites (forward_token /
+    // forward_chunk / checkpoint / rewind) use has_pending_commit() + flush_pending_commit() to
+    // commit the taps eagerly when draft() has not consumed the meta yet.
+    void set_pending_commit_mirror(uint32_t count, int32_t pos0, uint32_t branch_b_start,
+                                   uint64_t path_packed) {
+        pending_commit_.count = count;
+        pending_commit_.pos0 = pos0;
+        pending_commit_.branch_b_start = branch_b_start;
+        pending_commit_.path_packed = path_packed;
+    }
     // Engine-owned mapped host copy of the BF16 embedding table (device-readable rows for the
     // anchor-embed reseed kernel). nullptr = keep the legacy host upload.
     void set_unified_embed_table(const uint16_t* embed_table_mapped_dev) {
         unified_embed_mapped_dev_ = embed_table_mapped_dev;
     }
+    // Wave 5C: device ctrl-slab slots the spec-fold accept kernel publishes into (flags bit 0):
+    // DFlashCommitMeta / anchor pos [0]=pos [1]=anchor tok / stochastic base_pos.
+    DFlashCommitMeta* unified_commit_meta_dev() const { return d_commit_meta_; }
+    int32_t* unified_anchor_pos_dev() const { return d_anchor_pos_; }
+    DraftStochParams* unified_stoch_params_dev() const { return d_stoch_params_; }
     // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.
     bool commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err);
 

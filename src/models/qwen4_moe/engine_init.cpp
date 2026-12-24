@@ -154,6 +154,13 @@ void unified_spec_fill_params(kernels::VerifyAcceptParams& p,
     p.tree = tree;
 }
 
+// Host-side mirror of kernels::detail::qsa_rope_theta_scale_arg (ops_common.cuh): the QSA RoPE
+// theta scale spec_fold_qsa_compact_and_append_all_layers_dev must receive (NOT raw rope_theta).
+float unified_spec_qsa_theta_scale(double rope_theta, uint32_t n_rot) {
+    if (n_rot == 64u && std::fabs(rope_theta - 1e7) < 1e-3) return -1.0f;
+    return static_cast<float>(std::pow(rope_theta, -2.0 / static_cast<double>(n_rot)));
+}
+
 
 void compute_ple_row_ids(int32_t tok,
                          int32_t prev1,
@@ -289,6 +296,11 @@ void Qwen4Engine::release() {
         cuda_free_pinned_small(w5c_emb_mapped_);
         w5c_emb_mapped_ = nullptr;
         d_w5c_emb_mapped_ = nullptr;
+    }
+    if (drafter_ != nullptr) {
+        // Wave 5C: the mapped table is about to die -- drop the drafter's dangling pointers.
+        drafter_->disarm_unified_reseed();
+        drafter_->set_unified_embed_table(nullptr);
     }
     commit_pending_ = false;
     decode_graphs_.release();
@@ -1093,6 +1105,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
             w5c_emb_mapped_ = static_cast<uint16_t*>(emb_host);
             d_w5c_emb_mapped_ = static_cast<const uint16_t*>(emb_dev);
             std::memcpy(w5c_emb_mapped_, w_->host_embed_tokens.data(), emb_bytes);
+            if (drafter_ != nullptr) {
+                // Wave 5C: the drafter's armed draft() re-seeds the anchor embedding row from this
+                // mapped table on-device (spec_fold_df2_load_anchor_embed_dev).
+                drafter_->set_unified_embed_table(d_w5c_emb_mapped_);
+            }
         }
         w5c_unified_ready_ = (d_w5c_params_ != nullptr && h_w5c_params_ != nullptr);
     }

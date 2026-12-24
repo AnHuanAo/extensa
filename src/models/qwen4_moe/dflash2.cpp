@@ -1440,10 +1440,15 @@ bool DFlash2Drafter::defer_commit(uint32_t count,
 bool DFlash2Drafter::flush_pending_commit(void* stream, std::string& err) {
     if (!loaded_ || pending_commit_.count == 0u) {
         pending_commit_.count = 0u;
+        // Wave 5C: an armed device meta is redundant once its mirror is flushed/cleared.
+        unified_reseed_armed_ = false;
         return true;
     }
     const DFlashCommitMeta m = pending_commit_;
     pending_commit_ = {};
+    // Wave 5C: taps committed eagerly from the host mirror; the device meta (if any) is no
+    // longer needed, so the next draft() must not fuse it a second time.
+    unified_reseed_armed_ = false;
     return commit(m.count, m.pos0, stream, err, m.branch_b_start, m.path_packed);
 }
 
@@ -1594,7 +1599,12 @@ bool DFlash2Drafter::draft(int32_t anchor_tok,
     } else if (pending_commit_.count > 8u) {
         if (!flush_pending_commit(stream, err)) return false;
     }
-    if (unified_armed) unified_reseed_armed_ = false;  // one-shot: consumed by this draft()
+    if (unified_armed) {
+        unified_reseed_armed_ = false;  // one-shot: consumed by this draft()
+        // Wave 5C: the host mirror of the device meta is consumed together with it (the fused
+        // commit kernels below read d_commit_meta_ on-device).
+        pending_commit_ = {};
+    }
 
     // Upload anchor_pos + commit_meta + stoch_params + tree_cfg in ONE contiguous H2D DMA!
     if (unified_armed) {
