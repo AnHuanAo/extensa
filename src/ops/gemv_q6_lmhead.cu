@@ -7,6 +7,9 @@
 
 #include "gemv_q6_internal.cuh"
 #include "extensa/ops/l2.cuh"
+// Wave 5B review B3: EXTENSA_W5_F6 selects the W5A fused screened lm_head chain; the legacy
+// 77dec51 chain runs otherwise.
+#include "extensa/models/qwen4_moe/w5_fusions.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2098,6 +2101,288 @@ q6_screen_compact_survivors_kernel(const uint16_t* __restrict__ ub_f16,
 // launch). The counter self-resets to 0 in the last CTA, so CUDA-graph replay is
 // 100% safe with no host-side re-initialization.
 // -----------------------------------------------------------------------------
+// Wave 5B review B3: legacy screened lm_head chain kernels, restored verbatim from 77dec51
+// (seed_merge + eval_seeds + rescore; W5A had replaced them with the fused chain). They run
+// ONLY when EXTENSA_W5_F6=0; the only addition to each body is the pdl_wait() required by
+// pdl_launch on sm_90+ (zero-op on sm_89).
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(256)
+q6_screen_argmax_seed_merge_kernel(const uint64_t* __restrict__ cta_best_c,
+                                   const uint64_t* __restrict__ cta_best_lb,
+                                   uint32_t num_ctas,
+                                   int32_t* __restrict__ seed_ids,
+                                   float* __restrict__ thr_f32) {
+    // Wave 5B review B3: restored verbatim from 77dec51; pdl_wait is the only
+    // addition (pdl_launch conversion) -- it orders this grid behind its producer.
+    ::extensa::pdl_wait();
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t* rc = cta_best_c + static_cast<size_t>(b) * num_ctas;
+    const uint64_t* rl = cta_best_lb + static_cast<size_t>(b) * num_ctas;
+    uint64_t bc = 0ull, bl = 0ull;
+    for (uint32_t i = tid; i < num_ctas; i += 256u) {
+        const uint64_t kc = rc[i];
+        const uint64_t kl = rl[i];
+        if (kc > bc) bc = kc;
+        if (kl > bl) bl = kl;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t oc = __shfl_xor_sync(0xffffffffu, bc, off, 32);
+        const uint64_t ol = __shfl_xor_sync(0xffffffffu, bl, off, 32);
+        if (oc > bc) bc = oc;
+        if (ol > bl) bl = ol;
+    }
+    __shared__ uint64_t s_c[8], s_l[8];
+    if ((tid & 31u) == 0u) {
+        s_c[tid >> 5] = bc;
+        s_l[tid >> 5] = bl;
+    }
+    __syncthreads();
+    if (tid < 32u) {
+        uint64_t wc = (tid < 8u) ? s_c[tid] : 0ull;
+        uint64_t wl = (tid < 8u) ? s_l[tid] : 0ull;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const uint64_t oc = __shfl_xor_sync(0xffffffffu, wc, off, 32);
+            const uint64_t ol = __shfl_xor_sync(0xffffffffu, wl, off, 32);
+            if (oc > wc) wc = oc;
+            if (ol > wl) wl = ol;
+        }
+        if (tid == 0u) {
+            seed_ids[b] = q6_lmhead_key_to_id(wc);
+            thr_f32[b] = (wl != 0ull) ? q6_lmhead_key_to_f32(wl) : -FLT_MAX;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128)
+q6_screen_eval_seeds_argmax_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
+                                   const Q6Lo2Block1024Pod* __restrict__ p1_base,
+                                   const float* __restrict__ r_scales,
+                                   const uint16_t* __restrict__ x_f16,
+                                   const int32_t* __restrict__ seed_ids,
+                                   float* __restrict__ thr_f32,
+                                   uint32_t batch,
+                                   uint32_t rows,
+                                   uint32_t cols) {
+    // Wave 5B review B3: restored verbatim from 77dec51; pdl_wait is the only
+    // addition (pdl_launch conversion) -- it orders this grid behind its producer.
+    ::extensa::pdl_wait();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+
+    const int32_t sid = (g < batch) ? seed_ids[g] : 0;
+    const uint32_t r0_s = (sid >= 0 && static_cast<uint32_t>(sid) < rows) ? static_cast<uint32_t>(sid) : 0u;
+    const uint32_t nblk = cols >> 10;
+    const Q6ScreenBlock1024Pod* p0_r0 = p0_base + static_cast<size_t>(r0_s) * nblk;
+    const Q6Lo2Block1024Pod* p1_r0 = p1_base + static_cast<size_t>(r0_s) * nblk;
+
+    float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t blk = 0; blk < nblk; ++blk) {
+        const Q6ScreenBlock1024Pod* bp0 = p0_r0 + blk;
+        const Q6Lo2Block1024Pod* lp0 = p1_r0 + blk;
+        const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+
+        for (uint32_t p = warp; p < 8u; p += 4u) {
+            const uint32_t src_lane = (g << 2) | (p >> 1);
+            const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+            const uint2 lo0_ab = lp0->lo2_pair[p * 4u + c];
+            const uint2 hi0_a = bp0->hi4[p * 8u + c];
+            const uint2 hi0_b = bp0->hi4[p * 8u + 4u + c];
+
+            {
+                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                if (g < batch) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(
+                        x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u);
+                    xv0 = xp[0];
+                    xv1 = xp[1];
+                }
+                const uint32_t sh = (c >> 1) * 8u;
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                mma_q6_bp_chunk16(d, hi0_a, lo0_ab.x, sc0, hi0_a, lo0_ab.x, sc0, xv0, xv1);
+            }
+            {
+                uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                if (g < batch) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(
+                        x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u);
+                    xv0 = xp[0];
+                    xv1 = xp[1];
+                }
+                const uint32_t sh = (2u + (c >> 1)) * 8u;
+                const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                mma_q6_bp_chunk16(d, hi0_b, lo0_ab.y, sc0, hi0_b, lo0_ab.y, sc0, xv0, xv1);
+            }
+        }
+    }
+
+    __shared__ float s_red[4][8][8];
+    s_red[warp][g][col0] = d[0];
+    s_red[warp][g][col1] = d[1];
+    __syncthreads();
+
+    if (warp == 0u && c == 0u && g < batch) {
+        const float exact_v = (s_red[0][g][g] + s_red[1][g][g] + s_red[2][g][g] + s_red[3][g][g]) * r_scales[r0_s];
+        const float best_t = fmaxf(thr_f32[g], exact_v);
+        thr_f32[g] = (isfinite(best_t) && best_t > -65504.0f) ? nextafterf(best_t, -FLT_MAX) : -INFINITY;
+    }
+}
+
+__global__ void __launch_bounds__(128, 4)
+q6_screen_rescore_argmax_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
+                                const Q6Lo2Block1024Pod* __restrict__ p1_base,
+                                const float* __restrict__ r_scales,
+                                const uint16_t* __restrict__ x_f16,
+                                const int32_t* __restrict__ surv_ids,
+                                const uint32_t* __restrict__ n_surv_dev,
+                                uint64_t* __restrict__ cta_best,
+                                uint32_t batch,
+                                uint32_t rows,
+                                uint32_t cols) {
+    // Wave 5B review B3: restored verbatim from 77dec51; pdl_wait is the only
+    // addition (pdl_launch conversion) -- it orders this grid behind its producer.
+    ::extensa::pdl_wait();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t g = lane >> 2;
+    const uint32_t c = lane & 3u;
+    const uint32_t col0 = 2u * c;
+    const uint32_t col1 = 2u * c + 1u;
+    const uint32_t nblk = cols >> 10;
+    const uint32_t n_surv = *n_surv_dev;
+    const uint32_t row_stride = gridDim.x * 16u;
+
+    __shared__ float s_red[4][16][8];
+    uint64_t best0 = 0ull, best1 = 0ull;
+
+    const uint32_t start = blockIdx.x * 16u;
+    const uint32_t my_steps = (start < n_surv) ? ((n_surv - start + row_stride - 1u) / row_stride) : 0u;
+
+    for (uint32_t step = 0u; step < my_steps; ++step) {
+        const uint32_t idx0 = start + step * row_stride;
+        const uint32_t i0 = idx0 + g;
+        const uint32_t i1 = idx0 + g + 8u;
+        const bool ok0 = (i0 < n_surv);
+        const bool ok1 = (i1 < n_surv);
+        const uint32_t r0 = ok0 ? static_cast<uint32_t>(surv_ids[i0]) : 0u;
+        const uint32_t r1 = ok1 ? static_cast<uint32_t>(surv_ids[i1]) : 0u;
+        const uint32_t r0_s = (r0 < rows) ? r0 : 0u;
+        const uint32_t r1_s = (r1 < rows) ? r1 : 0u;
+
+        const Q6ScreenBlock1024Pod* p0_r0 = p0_base + static_cast<size_t>(r0_s) * nblk;
+        const Q6ScreenBlock1024Pod* p0_r1 = p0_base + static_cast<size_t>(r1_s) * nblk;
+        const Q6Lo2Block1024Pod* p1_r0 = p1_base + static_cast<size_t>(r0_s) * nblk;
+        const Q6Lo2Block1024Pod* p1_r1 = p1_base + static_cast<size_t>(r1_s) * nblk;
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t blk = 0; blk < nblk; ++blk) {
+            const Q6ScreenBlock1024Pod* bp0 = p0_r0 + blk;
+            const Q6ScreenBlock1024Pod* bp1 = p0_r1 + blk;
+            const Q6Lo2Block1024Pod* lp0 = p1_r0 + blk;
+            const Q6Lo2Block1024Pod* lp1 = p1_r1 + blk;
+            const uint2 gs0_lane = reinterpret_cast<const uint2*>(bp0->gs)[c];
+            const uint2 gs1_lane = reinterpret_cast<const uint2*>(bp1->gs)[c];
+
+            for (uint32_t p = warp; p < 8u; p += 4u) {
+                const uint32_t src_lane = (g << 2) | (p >> 1);
+                const uint32_t gs0_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs0_lane.y : gs0_lane.x, src_lane);
+                const uint32_t gs1_p = __shfl_sync(0xffffffffu, (p & 1u) ? gs1_lane.y : gs1_lane.x, src_lane);
+                const uint2 lo0_ab = lp0->lo2_pair[p * 4u + c];
+                const uint2 lo1_ab = lp1->lo2_pair[p * 4u + c];
+                const uint2 hi0_a = bp0->hi4[p * 8u + c];
+                const uint2 hi1_a = bp1->hi4[p * 8u + c];
+                const uint2 hi0_b = bp0->hi4[p * 8u + 4u + c];
+                const uint2 hi1_b = bp1->hi4[p * 8u + 4u + c];
+
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(
+                            x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + c * 16u);
+                        xv0 = xp[0];
+                        xv1 = xp[1];
+                    }
+                    const uint32_t sh = (c >> 1) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_bp_chunk16(d, hi0_a, lo0_ab.x, sc0, hi1_a, lo1_ab.x, sc1, xv0, xv1);
+                }
+                {
+                    uint4 xv0 = make_uint4(0, 0, 0, 0), xv1 = make_uint4(0, 0, 0, 0);
+                    if (g < batch) {
+                        const uint4* xp = reinterpret_cast<const uint4*>(
+                            x_f16 + static_cast<size_t>(g) * cols + blk * 1024u + p * 128u + 64u + c * 16u);
+                        xv0 = xp[0];
+                        xv1 = xp[1];
+                    }
+                    const uint32_t sh = (2u + (c >> 1)) * 8u;
+                    const __half2 sc0 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs0_p >> sh) & 0xFFu))));
+                    const __half2 sc1 = __half2half2(__half(fp8_e4m3_to_halfraw(static_cast<uint8_t>((gs1_p >> sh) & 0xFFu))));
+                    mma_q6_bp_chunk16(d, hi0_b, lo0_ab.y, sc0, hi1_b, lo1_ab.y, sc1, xv0, xv1);
+                }
+            }
+        }
+
+        s_red[warp][g][col0] = d[0];
+        s_red[warp][g][col1] = d[1];
+        s_red[warp][g + 8u][col0] = d[2];
+        s_red[warp][g + 8u][col1] = d[3];
+        __syncthreads();
+
+        if (warp == 0u) {
+            if (ok0) {
+                const float sc0 = r_scales[r0_s];
+                if (col0 < batch) {
+                    const uint64_t k = q6_lmhead_order_key(
+                        (s_red[0][g][col0] + s_red[1][g][col0] + s_red[2][g][col0] + s_red[3][g][col0]) * sc0, r0_s);
+                    if (k > best0) best0 = k;
+                }
+                if (col1 < batch) {
+                    const uint64_t k = q6_lmhead_order_key(
+                        (s_red[0][g][col1] + s_red[1][g][col1] + s_red[2][g][col1] + s_red[3][g][col1]) * sc0, r0_s);
+                    if (k > best1) best1 = k;
+                }
+            }
+            if (ok1) {
+                const float sc1 = r_scales[r1_s];
+                if (col0 < batch) {
+                    const uint64_t k = q6_lmhead_order_key(
+                        (s_red[0][g + 8u][col0] + s_red[1][g + 8u][col0] + s_red[2][g + 8u][col0] + s_red[3][g + 8u][col0]) * sc1, r1_s);
+                    if (k > best0) best0 = k;
+                }
+                if (col1 < batch) {
+                    const uint64_t k = q6_lmhead_order_key(
+                        (s_red[0][g + 8u][col1] + s_red[1][g + 8u][col1] + s_red[2][g + 8u][col1] + s_red[3][g + 8u][col1]) * sc1, r1_s);
+                    if (k > best1) best1 = k;
+                }
+            }
+        }
+        if (step + 1u < my_steps) __syncthreads();
+    }
+
+    if (warp == 0u) {
+#pragma unroll
+        for (int off = 16; off >= 4; off >>= 1) {
+            const uint64_t o0 = __shfl_xor_sync(0xffffffffu, best0, off, 32);
+            const uint64_t o1 = __shfl_xor_sync(0xffffffffu, best1, off, 32);
+            if (o0 > best0) best0 = o0;
+            if (o1 > best1) best1 = o1;
+        }
+        if (g == 0u) {
+            if (col0 < batch) cta_best[static_cast<size_t>(col0) * gridDim.x + blockIdx.x] = best0;
+            if (col1 < batch) cta_best[static_cast<size_t>(col1) * gridDim.x + blockIdx.x] = best1;
+        }
+    }
+}
+// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(128, 6)
 q6_screen_rescore_finalize_kernel(const Q6ScreenBlock1024Pod* __restrict__ p0_base,
                                   const Q6Lo2Block1024Pod* __restrict__ p1_base,
@@ -2528,6 +2813,7 @@ uint64_t gemv_q6_lmhead_screen_scratch_bytes(uint32_t rows, uint32_t cols, uint3
     total += a256(static_cast<uint64_t>(b) * k * sizeof(float));                 // seed_vals
     total += a256(8ull * sizeof(float));                                         // thr_f32
     total += a256(sizeof(uint32_t));                                             // n_union
+    total += a256(sizeof(uint32_t));                                             // done_ctr (W5A F6 fused chain; legacy chain leaves it unused)
     total += a256(sizeof(uint32_t));                                             // W5A F6 rescore retirement counter (self-resetting)
     total += a256(static_cast<uint64_t>(b) * rows * sizeof(uint16_t));           // ub_f16
     total += a256(static_cast<uint64_t>(rows) * sizeof(int32_t));                // union_surv_ids
@@ -2570,6 +2856,11 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
     const auto* p1_base = reinterpret_cast<const Q6Lo2Block1024Pod*>(
         w.blocks + static_cast<size_t>(total_rows) * nblk * sizeof(Q6ScreenBlock1024Pod));
     const uint32_t compact_ctas = std::min((w.rows + 255u) / 256u, large_blackwell_decode() ? 680u : 520u);
+    // Wave 5B review B3: the W5A fused screened chain runs ONLY with EXTENSA_W5_F6=1; with the
+    // switch off the legacy 77dec51 chain runs (prep_x, pass1, seed_merge, eval, compact,
+    // rescore, finalize -- same kernels and launch order, launched via pdl_launch). Both chains
+    // share one scratch layout (the legacy chain leaves the done_ctr slot unused).
+    const bool f6_chain = extensa::models::qwen4_moe::w5_fusion_switches().f6;
 
     for (uint32_t off = 0u; off < batch; off += 8u) {
         const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
@@ -2589,8 +2880,7 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
         auto* cta_lb = reinterpret_cast<uint64_t*>(base + pos);
         const uint64_t cta_lb_bytes = a256(static_cast<uint64_t>(num_ctas) * b * sizeof(uint64_t));
         pos += cta_lb_bytes;
-        // seed_ids slot: unused since W5A F6 (the fused seed-eval kernel keeps the seed in SMEM);
-        // the slot is still advanced so the scratch layout matches gemv_q6_lmhead_screen_scratch_bytes.
+        auto* seed_ids = reinterpret_cast<int32_t*>(base + pos);
         pos += a256(static_cast<uint64_t>(b) * sizeof(int32_t));
         auto* thr_f32 = reinterpret_cast<float*>(base + pos);
         pos += a256(8ull * sizeof(float));
@@ -2603,17 +2893,45 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
         pos += ub_buf_bytes;
         auto* union_surv_ids = reinterpret_cast<int32_t*>(base + pos);
 
-        // W5A F6: PDL-v2 screened argmax. B=1 with cols <= 2048 fuses prep_x into pass1
-        // (4 launches total); larger cols or B>1 keeps prep_x as its own pdl_launch (5
-        // launches). ::extensa::pdl_launch falls back to a plain <<<>>> launch on sm_89
-        // portable / pre-sm_90 (0-op PDL).
-        if (b == 1u && w.cols <= 2048u) {
-            if (!::extensa::pdl_launch("q6_screen_pass1_b1_fused", err, q6_screen_pass1_argmax_b1_fused_kernel,
+        // Wave 5B review B3: W5A fused chain (EXTENSA_W5_F6=1) vs the legacy 77dec51 chain.
+        if (f6_chain) {
+            // W5A F6: PDL-v2 screened argmax. B=1 with cols <= 2048 fuses prep_x into pass1
+            // (4 launches total); larger cols or B>1 keeps prep_x as its own pdl_launch (5
+            // launches). ::extensa::pdl_launch falls back to a plain <<<>>> launch on sm_89
+            // portable / pre-sm_90 (0-op PDL).
+            if (b == 1u && w.cols <= 2048u) {
+                if (!::extensa::pdl_launch("q6_screen_pass1_b1_fused", err, q6_screen_pass1_argmax_b1_fused_kernel,
+                                           dim3(num_ctas), dim3(128u), 0, cs,
+                                           p0_base, w.row_scales, xb, x_f16, ub_f16, cta_cand, cta_lb,
+                                           n_union, done_ctr, w.rows, w.cols))
+                    return false;
+            } else {
+                if (!::extensa::pdl_launch("q6_screen_prep_x", err, q6_screen_prep_x_kernel,
+                                           dim3(b), dim3(128u), 0, cs,
+                                           xb, x_f16, x_gsum, x_gabs, n_union, done_ctr, w.cols))
+                    return false;
+                if (!::extensa::pdl_launch("q6_screen_pass1", err, q6_screen_pass1_argmax_kernel,
+                                           dim3(num_ctas), dim3(128u), 0, cs,
+                                           p0_base, w.row_scales, x_f16, x_gsum, x_gabs, ub_f16, cta_cand, cta_lb,
+                                           b, w.rows, w.cols))
+                    return false;
+            }
+            if (!::extensa::pdl_launch("q6_screen_seed_merge_eval", err, q6_screen_seed_merge_eval_kernel,
+                                       dim3(b), dim3(128u), 0, cs,
+                                       p0_base, p1_base, w.row_scales, x_f16, cta_cand, cta_lb, num_ctas,
+                                       thr_f32, b, w.rows, w.cols))
+                return false;
+            if (!::extensa::pdl_launch("q6_screen_compact", err, q6_screen_compact_survivors_kernel,
+                                       dim3(compact_ctas), dim3(256u), 0, cs,
+                                       ub_f16, thr_f32, union_surv_ids, n_union, b, w.rows))
+                return false;
+            if (!::extensa::pdl_launch("q6_screen_rescore_finalize", err, q6_screen_rescore_finalize_kernel,
                                        dim3(num_ctas), dim3(128u), 0, cs,
-                                       p0_base, w.row_scales, xb, x_f16, ub_f16, cta_cand, cta_lb,
-                                       n_union, done_ctr, w.rows, w.cols))
+                                       p0_base, p1_base, w.row_scales, x_f16, union_surv_ids, n_union,
+                                       cta_cand, done_ctr, out_b, b, w.rows, w.cols))
                 return false;
         } else {
+            // Legacy 77dec51 chain: prep_x, pass1, seed_merge, eval, compact, rescore, finalize.
             if (!::extensa::pdl_launch("q6_screen_prep_x", err, q6_screen_prep_x_kernel,
                                        dim3(b), dim3(128u), 0, cs,
                                        xb, x_f16, x_gsum, x_gabs, n_union, done_ctr, w.cols))
@@ -2623,21 +2941,29 @@ bool gemv_q6_lmhead_screened_argmax_batch(const Q6Matrix& w,
                                        p0_base, w.row_scales, x_f16, x_gsum, x_gabs, ub_f16, cta_cand, cta_lb,
                                        b, w.rows, w.cols))
                 return false;
+            if (!::extensa::pdl_launch("q6_screen_seed_merge", err, q6_screen_argmax_seed_merge_kernel,
+                                       dim3(b), dim3(256u), 0, cs,
+                                       cta_cand, cta_lb, num_ctas, seed_ids, thr_f32))
+                return false;
+            if (!::extensa::pdl_launch("q6_screen_eval_seeds", err, q6_screen_eval_seeds_argmax_kernel,
+                                       dim3(1u), dim3(128u), 0, cs,
+                                       p0_base, p1_base, w.row_scales, x_f16, seed_ids, thr_f32,
+                                       b, w.rows, w.cols))
+                return false;
+            if (!::extensa::pdl_launch("q6_screen_compact", err, q6_screen_compact_survivors_kernel,
+                                       dim3(compact_ctas), dim3(256u), 0, cs,
+                                       ub_f16, thr_f32, union_surv_ids, n_union, b, w.rows))
+                return false;
+            if (!::extensa::pdl_launch("q6_screen_rescore", err, q6_screen_rescore_argmax_kernel,
+                                       dim3(num_ctas), dim3(128u), 0, cs,
+                                       p0_base, p1_base, w.row_scales, x_f16, union_surv_ids, n_union,
+                                       cta_cand, b, w.rows, w.cols))
+                return false;
+            if (!::extensa::pdl_launch("q6_screen_finalize", err, gemv_q6_lmhead_argmax_finalize_kernel,
+                                       dim3(b), dim3(256u), 0, cs,
+                                       cta_cand, num_ctas, out_b))
+                return false;
         }
-        if (!::extensa::pdl_launch("q6_screen_seed_merge_eval", err, q6_screen_seed_merge_eval_kernel,
-                                   dim3(b), dim3(128u), 0, cs,
-                                   p0_base, p1_base, w.row_scales, x_f16, cta_cand, cta_lb, num_ctas,
-                                   thr_f32, b, w.rows, w.cols))
-            return false;
-        if (!::extensa::pdl_launch("q6_screen_compact", err, q6_screen_compact_survivors_kernel,
-                                   dim3(compact_ctas), dim3(256u), 0, cs,
-                                   ub_f16, thr_f32, union_surv_ids, n_union, b, w.rows))
-            return false;
-        if (!::extensa::pdl_launch("q6_screen_rescore_finalize", err, q6_screen_rescore_finalize_kernel,
-                                   dim3(num_ctas), dim3(128u), 0, cs,
-                                   p0_base, p1_base, w.row_scales, x_f16, union_surv_ids, n_union,
-                                   cta_cand, done_ctr, out_b, b, w.rows, w.cols))
-            return false;
         if (out_survivors_dev != nullptr && off == 0u) {
             const cudaError_t mc = cudaMemcpyAsync(out_survivors_dev, n_union, sizeof(uint32_t), cudaMemcpyDeviceToDevice, cs);
             if (mc != cudaSuccess) {
