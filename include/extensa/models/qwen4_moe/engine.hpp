@@ -6,6 +6,7 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/suffix_cache.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
@@ -978,6 +979,28 @@ private:
     float* d_w5_f1_r_{nullptr};             // kHcStreamDim floats (single-token path)
     float* d_w5_f1_inj_{nullptr};           // kHcCount floats (single-token path)
     uint32_t* d_w5_router_done_{nullptr};   // F2: 4-byte self-resetting router retirement counter (zero at alloc)
+
+    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): device-indirect
+    // accept + state-commit tail. Allocated ONLY when the switch is on at init (zero VRAM delta
+    // when off). Per round: ONE H2D of the pinned h_w5c_params_ into d_w5c_params_, ONE graph
+    // replay of the accept -> GDN/PLE/QSA commit -> DFlash2 reseed tail, ONE D2H of the result
+    // (reuses the existing d_verify_res_/h_verify_res_ slots) + ONE stream sync.
+    bool w5c_unified_ready_{false};
+    kernels::VerifyAcceptParams* d_w5c_params_{nullptr};
+    kernels::VerifyAcceptParams* h_w5c_params_{nullptr};  // pinned host fill slot
+    kernels::QsaLayerCommitDesc* d_w5c_qsa_descs_{nullptr};  // filled once at init (stable views)
+    // Mapped host copy of the BF16 embedding table: device-readable rows for the DFlash2
+    // anchor-embed reseed kernel (spec_fold_df2_load_anchor_embed_dev). nullptr when off.
+    uint16_t* w5c_emb_mapped_{nullptr};
+    const uint16_t* d_w5c_emb_mapped_{nullptr};
+    // Unified spec-tail graph cache: <= 8 keys (bit0 greedy, bit1 GDN f16_inline, bit2 tree).
+    // Everything round-varying flows through the params/result device slots, never recapture.
+    struct W5cSpecGraphSlot {
+        uint8_t key{0xFF};  // 0xFF = empty slot
+        void* exec{nullptr};
+    };
+    std::array<W5cSpecGraphSlot, 8> w5c_graph_slots_{};
+    uint64_t w5c_graph_captures_{0};
 
     uint8_t* d_ple_raw_fp8_{nullptr};
     float* d_ple_emb_{nullptr};
