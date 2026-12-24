@@ -27,10 +27,12 @@ jobs:
             cuda_arch: "61"
             extra_flags: ""
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Setup MSVC x64 developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+        # ilammy/msvc-dev-cmd v1.13.0
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
         with:
           arch: x64
 

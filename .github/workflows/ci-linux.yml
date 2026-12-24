@@ -27,6 +27,7 @@ jobs:
           python3 -B tools/lora_eval_gate.py --self-test
           python3 -B tools/bench_ab.py --self-test
           python3 -B tools/bench_suite.py --self-test
+          python3 -B scripts/check_kernel_resources.py --self-test
 
       - name: Check EXTENSA_* env docs
         run: |
@@ -80,7 +81,7 @@ jobs:
           cuda: ${{ matrix.cuda }}
           method: 'network'
           # Verified package names for CUDA 12.8, 13.0, and 13.1 on Ubuntu 24.04.
-          sub-packages: '["nvcc", "cudart-dev", "cccl"]'
+          sub-packages: '["nvcc", "cudart-dev", "cccl", "cuobjdump"]'
           non-cuda-sub-packages: '["libcublas-dev"]'
           log-file-suffix: '${{ matrix.name }}.txt'
 
@@ -91,6 +92,14 @@ jobs:
       - name: Build extensa and extensa-test
         run: |
           ninja
+
+      - name: Report CUDA kernel stack and local memory
+        if: matrix.name == 'gcc-release' || matrix.name == 'gcc-cuda13-sm120a'
+        continue-on-error: true
+        run: |
+          cuda="${{ matrix.cuda }}"
+          python3 -B scripts/check_kernel_resources.py --report-only \
+            --baseline "scripts/kernel_resources/sm_${{ matrix.cuda_arch }}-cuda${cuda%.*}.txt" build/extensa
 
       - name: Run CPU-only unit, adversarial and loopback HTTP tests
         env:
