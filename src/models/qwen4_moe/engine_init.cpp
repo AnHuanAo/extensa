@@ -37,6 +37,10 @@ namespace {
 W5FusionSwitches g_w5_fusion_switches{};
 bool g_w5_fusions_read{false};
 
+// Wave 5C: EXTENSA_UNIFIED_SPEC_GRAPH -- parsed exactly once, same discipline as the F1..F6 switches.
+bool g_w5c_unified_spec_graph{false};
+bool g_w5c_unified_read{false};
+
 bool read_w5_env(const char* name) {
     const char* v = std::getenv(name);
     if (v == nullptr || v[0] == '\0') return false;
@@ -57,6 +61,97 @@ void w5_fusions_init() {
 
 const W5FusionSwitches& w5_fusion_switches() {
     return g_w5_fusion_switches;
+}
+
+void unified_spec_graph_init() {
+    if (g_w5c_unified_read) return;
+    g_w5c_unified_read = true;
+    g_w5c_unified_spec_graph = read_w5_env("EXTENSA_UNIFIED_SPEC_GRAPH");
+}
+
+bool unified_spec_graph_enabled() {
+    return g_w5c_unified_spec_graph;
+}
+
+// Wave 5C eligibility: one comment per condition. Every condition mirrors a guard the legacy
+// accept path already enforces, so a unified round can never accept differently from legacy.
+bool unified_spec_graph_eligible(const UnifiedSpecGraphInputs& in) {
+    // all_vram large-Blackwell decode: the same guard the flat decode/verify graphs use; hybrid
+    // (8 GB RTX 5060) and small-GPU setups keep the legacy path bit-identically.
+    if (!in.all_vram_large_blackwell) return false;
+    // DFlash2 drafter active: the unified tail reseeds the drafter's commit meta / anchor pos /
+    // stochastic base_pos device slots; without a drafter there is nothing to reseed.
+    if (!in.drafter_active) return false;
+    // No grammar / tool_choice constraint: constrained rounds run the host top-64 selectors.
+    if (in.constrained) return false;
+    // No host repetition penalty: a GPU-applied penalty (gpu_rep_pen_applied) is already folded
+    // into d_logits_ before accept, but a host-side penalty cannot be expressed device-indirectly.
+    if (in.host_rep_pen) return false;
+    // Not EXTENSA_SPEC_RELAXED: the entropy-gated relaxed greedy path has its own accept kernel.
+    if (in.greedy_relaxed) return false;
+    // The GPU accept verify slots (result + draft ids) must be allocated (drafter builds only).
+    if (!in.gpu_accept_ready) return false;
+    // A stochastic draft's proposal distributions must be on-device (GPU selector ran); a CPU
+    // fallback draft keeps the legacy host rejection sampler.
+    if (!in.stoch_dists_ready) return false;
+    // FP16 GDN state only: the spec-fold GDN commit variants are the f16 / f16_inline pair.
+    if (!in.gdn_fp16_state) return false;
+    // Greedy + ReAnchor conflict: the legacy greedy ReAnchor recorder reads the host argmax D2H,
+    // which the unified path does not perform; those rounds stay legacy.
+    if (in.greedy_reanchor_conflict) return false;
+    // eff_k <= 64: the GPU top-k target rows fit the V x eff_k scratch the fold kernels read.
+    if (in.eff_k > 64u) return false;
+    // V <= 16: VerifyAcceptParams.verify_ids holds exactly kMaxVerifyWindow (16) rows.
+    if (in.V == 0u || in.V > 16u) return false;
+    return true;
+}
+
+// Wave 5C: pure-host fill of one host-pinned VerifyAcceptParams. Field-for-field the scalars the
+// legacy greedy host loop and verify_accept_stochastic_batch_ex receive, so the spec-fold kernels
+// reproduce the legacy accept math bit-exactly (same Philox counters, same clamps).
+void unified_spec_fill_params(kernels::VerifyAcceptParams& p,
+                              uint64_t seed,
+                              int32_t base_pos,
+                              uint32_t V,
+                              uint32_t V_A,
+                              uint32_t V_B,
+                              uint32_t eff_k,
+                              uint32_t max_accept,
+                              uint32_t branch_split,
+                              bool has_stoch_draft,
+                              bool use_block_verify,
+                              float temperature,
+                              float top_p,
+                              float spec_relaxed_tau,
+                              float spec_relaxed_entropy,
+                              int32_t eos_id,
+                              int32_t eot_id,
+                              int32_t stop_tool_close_id,
+                              const int32_t* verify_ids,
+                              const TreeSpecDesc& tree) {
+    p = kernels::VerifyAcceptParams{};
+    p.seed = seed;
+    p.base_pos = base_pos;
+    p.V = V;
+    p.V_A = V_A;
+    p.V_B = V_B;
+    p.eff_k = eff_k;
+    p.max_accept = max_accept;
+    p.branch_split = branch_split;
+    p.has_stoch_draft = has_stoch_draft ? 1u : 0u;
+    p.use_block_verify = use_block_verify ? 1u : 0u;
+    p.greedy_relaxed = 0u;  // eligibility excludes the relaxed path
+    p.branch_b_dist_src = 0u;  // Branch-B q lookup uses the c-1 slot offset (legacy default)
+    p.temperature = temperature;
+    p.top_p = top_p;
+    p.spec_relaxed_tau = spec_relaxed_tau;
+    p.spec_relaxed_entropy = spec_relaxed_entropy;
+    p.eos_id = eos_id;
+    p.eot_id = eot_id;
+    p.stop_tool_close_id = stop_tool_close_id;
+    p.flags = 1u;  // also publish DFlashCommitMeta + anchor_pos + stoch base_pos (device slots)
+    for (uint32_t i = 0; i < 16; ++i) p.verify_ids[i] = verify_ids[i];
+    p.tree = tree;
 }
 
 
@@ -441,6 +536,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv);
     // Wave 5B: read EXTENSA_W5_F1..F6 once here (before any W5 scratch allocation); never in the loop.
     w5_fusions_init();
+    // Wave 5C: read EXTENSA_UNIFIED_SPEC_GRAPH once here (same discipline); never in the loop.
+    unified_spec_graph_init();
 
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
