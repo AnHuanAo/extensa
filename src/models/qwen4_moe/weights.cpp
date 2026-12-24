@@ -25,8 +25,6 @@
 
 namespace extensa::models::qwen4_moe {
 
-uint32_t all_vram_prefill_reserve_slots();  // config.cpp: single all-VRAM prefill scratch reserve
-
 bool PleTableStore::fetch_rows(const uint64_t* global_row_ids, size_t count, uint8_t* dst_fp8, std::string& err) {
     if (count == 0) return true;
     std::vector<IoReadReq> reqs(count);

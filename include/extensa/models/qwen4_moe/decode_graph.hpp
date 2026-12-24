@@ -195,7 +195,11 @@ private:
     };
 
     static void destroy_bucket(GraphBucket& b);
+    static bool bucket_is_empty(const GraphBucket& b);
     GraphBucket* find_or_create_bucket(const DecodeGraphKey& key, void* stream, std::string& err);
+    // After a failed capture: drop `bucket` if it holds no executable graph, so a failing shape never pins an
+    // LRU slot (and later rounds never evict healthy buckets to make room for it).
+    void discard_bucket_if_empty(GraphBucket* bucket);
 
     bool capture_layer_conditional(const LayerPreMoeCallbacks& cbs,
                                    void* stream,
@@ -210,6 +214,10 @@ private:
     VramArena params_vram_;
     DecodeGraphParams* d_params_{nullptr};
     DecodeGraphParams* h_params_{nullptr};  // kParamRingSlots contiguous 64 B pinned slots
+    // Per-slot fence: recorded after each async H2D from h_params_[slot]; synced before the slot is rewritten so
+    // the host never overwrites pinned memory a still-queued copy is reading (> kParamRingSlots rounds in flight).
+    std::array<void*, kParamRingSlots> param_events_{};
+    std::array<bool, kParamRingSlots> param_event_recorded_{};
     uint32_t param_ring_idx_{0};
     bool use_conditionals_{false};
     uint64_t lru_tick_{0};

@@ -10,9 +10,8 @@ namespace extensa::models::qwen4_moe {
 // Single source of truth for the 24 GB+ all-VRAM prefill/vision scratch reserve: expert slots kept free above all
 // 10,240 experts + hot KV pages once the host expert arena is released. The worst-case mega-batch layout
 // (B=16,384 with sparse QSA scores at 1M context) borrows ~810 slots, so 1,024 keeps >= 350 MiB of margin.
-// Declared next to each user (weights.cpp, engine_init.cpp, engine_prefill*.cpp); never consulted on 8-16 GB
-// GPUs because the VRAM-limited slot count never exceeds kTotalExperts there.
-uint32_t all_vram_prefill_reserve_slots() { return 1024u; }
+// Never consulted on 8-16 GB GPUs because the VRAM-limited slot count never exceeds kTotalExperts there.
+uint32_t all_vram_prefill_reserve_slots() { return kAllVramPrefillReserveSlots; }
 
 bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& err) {
     const auto parsed = json::parse_file(model_dir + "/config.json");
@@ -196,12 +195,15 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
                                 p.workspace_vram_bytes + p.headroom_vram_bytes;
     const uint64_t avail_vram = dev.vram_free_bytes > 0 ? dev.vram_free_bytes : dev.vram_total_bytes;
     const int sc6_env = sc6_scales_env_override();
-    // On 24+ GB GPUs where all 10,240 legacy 8-bit experts plus >= 1,024 surplus slots already fit
-    // in VRAM, auto-disable SC6 so the 5 CPU-only outlier experts never block the zero-sync all_vram
-    // decode path or keep the 16.41 GiB host expert arena pinned. Explicit EXTENSA_SC6_SCALES overrides.
+    const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
+    // On 24+ GB GPUs where all 10,240 legacy 8-bit experts plus the prefill reserve and >= 1 KV page
+    // already fit in VRAM (the same boundary engine_init uses to release the host arena), auto-disable
+    // SC6 so the 5 CPU-only outlier experts never block the zero-sync all_vram decode path or keep the
+    // 16.41 GiB host expert arena pinned. Explicit EXTENSA_SC6_SCALES overrides.
     const bool all_u8_fit_with_surplus =
         (avail_vram > fixed_vram) &&
-        ((avail_vram - fixed_vram) / S::kExpertSlotBytes >= S::kTotalExperts + all_vram_prefill_reserve_slots());
+        ((avail_vram - fixed_vram) / S::kExpertSlotBytes >=
+         all_vram_host_release_min_slots(static_cast<uint32_t>(slots_per_kv_page)));
     const bool use_sc6 = (dev.cc_major == 0 || dev.cc_major >= 7) &&
                          (sc6_env >= 0 ? (sc6_env != 0) : !all_u8_fit_with_surplus);
     p.sc6_scales = use_sc6;
@@ -209,7 +211,6 @@ MemoryPlan compute_memory_plan(const Qwen4Config& /*cfg*/,
     if (avail_vram > fixed_vram) {
         const uint64_t pool = avail_vram - fixed_vram;
         const uint64_t max_kv_pages = (static_cast<uint64_t>(ctx_tokens) + 1023ull) / 1024ull;
-        const uint64_t slots_per_kv_page = q4_kv ? 4ull : 7ull;
         // Reserve 1,024 scratch slots above experts + KV on 24+ GB GPUs so GPU mega-batch prefill
         // and vision encoding keep borrowing headroom even after the 16.88 GiB host arena is freed.
         const uint64_t max_pool_slots =

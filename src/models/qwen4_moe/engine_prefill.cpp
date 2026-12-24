@@ -32,27 +32,26 @@
 
 namespace extensa::models::qwen4_moe {
 
-namespace kernels {
-// Defined in ops_qsa_prefill.cu: 2-query-per-CTA INT8-KV FP16 tensor-core prefill attention + fused gate.
-bool qsa_prefill_i8_tc_window_supported(uint32_t h_q, uint32_t h_kv, uint32_t head_dim, QsaKvView kv);
-bool qsa_prefill_i8_tc_window(const float* q_dev, const int8_t* k_cache_i8_dev, const uint16_t* k_scales_f16_dev,
-                              const int8_t* v_cache_i8_dev, const uint16_t* v_scales_f16_dev, const float* q_full_dev,
-                              float* out_dev, int32_t base_pos, uint32_t batch, uint32_t h_q, uint32_t h_kv,
-                              uint32_t head_dim, void* stream, std::string& err, const int32_t* selected_cells_batch,
-                              int32_t budget, QsaKvView kv);
-}  // namespace kernels
-
 namespace {
 
 // HC prefill tile width on >= 64 MiB L2 GPUs (see run_hc_tiled).
 constexpr uint32_t kHcBigTile = 1024u;
 
+// Per-device cache of the >= 64 MiB L2 test (2 bits per device: known, allows) for the current CUDA device.
 bool hc_l2_allows_1024_tiles() {
-    static const bool ok = [] {
-        DeviceInfo dev{};
-        std::string derr;
-        return query_device_info(0, dev, derr) && dev.l2_cache_bytes >= (64ull << 20);
-    }();
+    static std::atomic<uint64_t> known_mask{0ull};
+    static std::atomic<uint64_t> allow_mask{0ull};
+    int dev_id = 0;
+    std::string derr;
+    if (!cuda_get_device(dev_id, derr) || dev_id < 0 || dev_id >= 64) return false;
+    const uint64_t bit = 1ull << static_cast<uint32_t>(dev_id);
+    if ((known_mask.load(std::memory_order_acquire) & bit) != 0ull) {
+        return (allow_mask.load(std::memory_order_relaxed) & bit) != 0ull;
+    }
+    DeviceInfo dev{};
+    const bool ok = query_device_info(dev_id, dev, derr) && dev.l2_cache_bytes >= (64ull << 20);
+    if (ok) allow_mask.fetch_or(bit, std::memory_order_relaxed);
+    known_mask.fetch_or(bit, std::memory_order_release);
     return ok;
 }
 
@@ -277,7 +276,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     bool hybrid_cpu_enabled,
                                                     uint32_t max_batch_cap,
                                                     bool pf_f32,
-                                                    uint64_t expert_slot_bytes) {
+                                                    uint64_t expert_slot_bytes,
+                                                    bool host_released) {
     PrefillMegaBatchPlan plan{};
     const uint32_t cap = std::min<uint32_t>(max_batch_cap, PrefillMegaBatchPlan::kHardMaxBatch);
     const uint32_t req = std::min<uint32_t>(requested_batch, cap);
@@ -287,7 +287,11 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
     // Preserve at least 25% of VRAM expert slots (min 64) when sizing large >4K mega-batches
     // so warm resident hits remain high while streaming cold experts once!
     const uint32_t soft_min_keep = std::max<uint32_t>(64u, active_expert_slots / 4u);
-    const uint32_t soft_max_borrow = (active_expert_slots > soft_min_keep) ? (active_expert_slots - soft_min_keep) : hard_max_borrow;
+    // Host arena released (all-VRAM): active_expert_slots is already the pure-scratch view above all 10,240 resident
+    // experts (prefill_plan_slots), so there is no warm residency to protect and the full hard limit is borrowable.
+    const uint32_t soft_max_borrow =
+        host_released ? hard_max_borrow
+                      : ((active_expert_slots > soft_min_keep) ? (active_expert_slots - soft_min_keep) : hard_max_borrow);
 
     auto preferred_stage_bufs = [&](uint32_t b) -> uint32_t {
         // Keep stage buffers <= 4 for large >= 4K batches so 64 extra hot experts stay resident in VRAM
@@ -536,6 +540,33 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
                                       uint32_t vision_emb_count,
                                       const int32_t* d_mrope_pos3d_all,
                                       bool defer_restore) {
+    if (forward_prefill_gpu_impl(token_ids, batch, compute_last_logits, err, cancel, out_cancelled, vision_embs_bf16,
+                                 vision_cursor, vision_emb_count, d_mrope_pos3d_all, defer_restore)) {
+        return true;
+    }
+    // Every failed or cancelled exit restores the deferred low-water tail so no resident expert slot is left
+    // holding prefill scratch.
+    if (deferred_active_slots_ != 0xFFFFFFFFu) {
+        std::string ferr;
+        if (!flush_deferred_borrowed_slots(ferr)) {
+            if (out_cancelled) *out_cancelled = false;
+            err += "; deferred borrowed-slot flush failed: " + ferr;
+        }
+    }
+    return false;
+}
+
+bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
+                                           uint32_t batch,
+                                           bool compute_last_logits,
+                                           std::string& err,
+                                           CancelCheck cancel,
+                                           bool* out_cancelled,
+                                           const uint16_t* vision_embs_bf16,
+                                           uint32_t* vision_cursor,
+                                           uint32_t vision_emb_count,
+                                           const int32_t* d_mrope_pos3d_all,
+                                           bool defer_restore) {
     using S = Qwen4A3BShape;
     constexpr uint32_t kMaxMegaBatch = PrefillMegaBatchPlan::kHardMaxBatch;
     constexpr uint32_t kStageHalf = PrefillMegaBatchPlan::kStageHalf;
@@ -579,55 +610,14 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
 
     const auto pf_setup_t0 = std::chrono::steady_clock::now();
 
-    // Phase 14C: Validate tokens & launch async PLE NVMe fetch IMMEDIATELY at top of forward_prefill_gpu so it
-    // overlaps with ALL of setup (stream syncs, KV page alloc, pinned alloc, embed H2D) + Layer 0!
-    // Uses local copies of prev_tok1_/prev_tok2_ so any fallback to forward_chunk leaves member state untouched.
-    std::vector<uint64_t> ple_rows;
-    int32_t next_prev_tok1 = prev_tok1_;
-    int32_t next_prev_tok2 = prev_tok2_;
-    bool ple_fetch_ok = false;
-    std::string ple_fetch_err;
-    std::thread ple_fetch_thread;
-    std::thread bounce_pref_thread;
-    bool bounce_pref_ok = true;
-    std::string bounce_pref_err;
-    struct PrefillThreadJoinGuard {
-        std::thread& t_ple;
-        std::thread& t_bounce;
-        ~PrefillThreadJoinGuard() {
-            if (t_bounce.joinable()) t_bounce.join();
-            if (t_ple.joinable()) t_ple.join();
+    // Validate the whole batch before any KV/PLE/VRAM side effect.
+    for (uint32_t t = 0; t < batch; ++t) {
+        const int32_t tok = token_ids[t];
+        if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
+            err = "token_id out of vocab range: " + std::to_string(tok);
+            flush_ignore();
+            return false;
         }
-    } prefill_join_guard{ple_fetch_thread, bounce_pref_thread};
-
-    auto start_ple_async = [&]() -> bool {
-        ple_rows.resize(static_cast<size_t>(batch) * S::kPleNumHeads);
-        next_prev_tok1 = prev_tok1_;
-        next_prev_tok2 = prev_tok2_;
-        for (uint32_t t = 0; t < batch; ++t) {
-            const int32_t tok = token_ids[t];
-            if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
-                err = "token_id out of vocab range: " + std::to_string(tok);
-                return false;
-            }
-            compute_ple_row_ids(tok, next_prev_tok1, next_prev_tok2, w_->ple,
-                                ple_rows.data() + static_cast<size_t>(t) * S::kPleNumHeads);
-            next_prev_tok2 = next_prev_tok1;
-            next_prev_tok1 = tok;
-        }
-        const size_t ple_mega_bytes = static_cast<size_t>(batch) * S::kPleEmbedDim;
-        if (ple_mega_buf_.size() < ple_mega_bytes) ple_mega_buf_.resize(ple_mega_bytes);
-        ple_fetch_ok = false;
-        ple_fetch_err.clear();
-        ple_fetch_thread = std::thread([&]() {
-            ple_fetch_ok = fetch_ple_batch_with_cache(ple_rows.data(), batch, ple_mega_buf_.data(), ple_fetch_err);
-        });
-        return true;
-    };
-
-    if (!start_ple_async()) {
-        flush_ignore();
-        return false;
     }
 
     // Drain any in-flight overlapped state commit & LRFU promotions & ensure stream_ is done with tail expert slots before borrowing them!
@@ -647,6 +637,52 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
     if (!cuda_stream_sync(stream_, err)) { flush_ignore(); return false; }
     arm_probe_pending_ = false;  // stream_ synced; ev_arm_start_/end_ free for Stage 57 prefill pacing
 
+    const bool pf_f32 = blas_.is_sm61();
+    const auto& el = w_->expert_layout;
+    const uint32_t NT = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
+    const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
+    const bool host_released = (w_->pinned_experts.host_base() == nullptr);
+
+    auto plan_for = [&](uint32_t slots, bool hybrid) -> PrefillMegaBatchPlan {
+        return compute_prefill_megabatch_plan(batch, prefill_plan_slots(slots, host_released),
+                                              static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT,
+                                              hybrid, kMaxMegaBatch, pf_f32, el.slot_bytes, host_released);
+    };
+    auto plan_fits = [&](const PrefillMegaBatchPlan& p, uint32_t slots) -> bool {
+        return p.mega_batch >= batch && p.n_borrow_slots + 64u <= slots &&
+               !(host_released && slots >= S::kTotalExperts && p.n_borrow_slots > slots - S::kTotalExperts);
+    };
+    // Borrowable scratch only fits a smaller mega-batch: split into GPU sub-batches instead of dropping to 16-token
+    // chunks (each sub-call allocates only its own KV pages and re-plans; strictly smaller batches terminate).
+    auto run_split = [&](uint32_t sub_batch) -> bool {
+        EXTENSA_ASSERT(sub_batch >= kGpuPrefillMinBatch && sub_batch < batch);
+        uint32_t off = 0u;
+        while (off < batch) {
+            const uint32_t c = std::min<uint32_t>(sub_batch, batch - off);
+            const bool last = (off + c == batch);
+            if (!forward_prefill_gpu(token_ids + off, c, last && compute_last_logits, err, cancel, out_cancelled,
+                                     vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all,
+                                     last ? defer_restore : true)) {
+                return false;
+            }
+            off += c;
+        }
+        return true;
+    };
+
+    // Pre-plan against the slot count left after this batch's KV pages are carved, BEFORE allocating them, so an
+    // oversized batch splits immediately without paying full-batch KV allocation.
+    const float env_cpu_share_pre = read_prefill_cpu_share_env();
+    const bool hybrid_candidate = (env_cpu_share_pre != 0.0f) && (cpu_pool_.num_threads() > 0u) &&
+                                  !host_released && (batch >= prefill_hybrid_min_batch(env_cpu_share_pre));
+    {
+        const uint32_t est_slots = estimate_active_slots_after_kv(static_cast<uint32_t>(pos_) + batch);
+        const PrefillMegaBatchPlan pre = plan_for(est_slots, hybrid_candidate);
+        if (!plan_fits(pre, est_slots) && pre.mega_batch >= kGpuPrefillMinBatch && pre.mega_batch < batch) {
+            return run_split(pre.mega_batch);
+        }
+    }
+
     // Ensure KV pages for this chunk only so active_expert_slots_ reflects final borrowable VRAM
     // without pre-allocating empty future pages across a multi-chunk 512K-1M prompt!
     if (!ensure_kv_pages(static_cast<uint32_t>(pos_) + batch, err)) {
@@ -657,7 +693,6 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         deferred_active_slots_ = active_expert_slots_;
     }
 
-    const bool pf_f32 = blas_.is_sm61();
     const float env_cpu_share = read_prefill_cpu_share_env();
     const bool experts_pinned = w_->pinned_experts.is_pinned() || w_->pinned_experts.is_partially_pinned();
     const bool auto_disable_hybrid_pinned_fp4 =
@@ -707,35 +742,11 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
         }
     }
 
-    const auto& el = w_->expert_layout;
-    const uint32_t NT = drafter_ ? static_cast<uint32_t>(drafter_->config().target_layer_ids.size()) : 0u;
-    const uint32_t drafter_win = drafter_ ? drafter_->config().sliding_window : 0u;
     const uint32_t n_slots = active_expert_slots_;
-    const bool host_released = (w_->pinned_experts.host_base() == nullptr);
-    const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
-        batch, prefill_plan_slots(n_slots, host_released), static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-        drafter_win, NT, hybrid_cpu_enabled, kMaxMegaBatch, pf_f32, el.slot_bytes);
+    const PrefillMegaBatchPlan plan = plan_for(n_slots, hybrid_cpu_enabled);
 
-    if (plan.mega_batch < batch || plan.n_borrow_slots + 64u > n_slots ||
-        (host_released && n_slots >= S::kTotalExperts &&
-         plan.n_borrow_slots > n_slots - S::kTotalExperts)) {
-        if (ple_fetch_thread.joinable()) ple_fetch_thread.join();
-        if (plan.mega_batch >= kGpuPrefillMinBatch && plan.mega_batch < batch) {
-            // Borrowable scratch only fits a smaller mega-batch: split into GPU sub-batches instead of dropping
-            // to 16-token chunks (each sub-call re-plans; strictly smaller batches guarantee termination).
-            uint32_t off = 0u;
-            while (off < batch) {
-                const uint32_t c = std::min<uint32_t>(plan.mega_batch, batch - off);
-                const bool last = (off + c == batch);
-                if (!forward_prefill_gpu(token_ids + off, c, last && compute_last_logits, err, cancel, out_cancelled,
-                                         vision_embs_bf16, vision_cursor, vision_emb_count, d_mrope_pos3d_all,
-                                         last ? defer_restore : true)) {
-                    return false;
-                }
-                off += c;
-            }
-            return true;
-        }
+    if (!plan_fits(plan, n_slots)) {
+        if (plan.mega_batch >= kGpuPrefillMinBatch && plan.mega_batch < batch) return run_split(plan.mega_batch);
         // Fallback to standard chunked prefill if VRAM expert pool is tiny (flush deferred tail first).
         warn_chunked_prefill_fallback_once(n_slots, batch);
         if (!flush_deferred_borrowed_slots(err)) return false;
@@ -753,6 +764,57 @@ bool Qwen4Engine::forward_prefill_gpu(const int32_t* token_ids,
             off += c;
         }
         return true;
+    }
+
+    // Phase 14C: the leaf batch is confirmed to run on the GPU path: launch the async PLE fetch now so it overlaps
+    // the pinned/embed setup and layer 0. Uses local copies of prev_tok1_/prev_tok2_ so member state is untouched
+    // until the batch commits.
+    std::vector<uint64_t> ple_rows;
+    int32_t next_prev_tok1 = prev_tok1_;
+    int32_t next_prev_tok2 = prev_tok2_;
+    bool ple_fetch_ok = false;
+    std::string ple_fetch_err;
+    std::thread ple_fetch_thread;
+    std::thread bounce_pref_thread;
+    bool bounce_pref_ok = true;
+    std::string bounce_pref_err;
+    struct PrefillThreadJoinGuard {
+        std::thread& t_ple;
+        std::thread& t_bounce;
+        ~PrefillThreadJoinGuard() {
+            if (t_bounce.joinable()) t_bounce.join();
+            if (t_ple.joinable()) t_ple.join();
+        }
+    } prefill_join_guard{ple_fetch_thread, bounce_pref_thread};
+
+    auto start_ple_async = [&]() -> bool {
+        ple_rows.resize(static_cast<size_t>(batch) * S::kPleNumHeads);
+        next_prev_tok1 = prev_tok1_;
+        next_prev_tok2 = prev_tok2_;
+        for (uint32_t t = 0; t < batch; ++t) {
+            const int32_t tok = token_ids[t];
+            if (tok < 0 || static_cast<uint32_t>(tok) >= S::kVocabSize) {
+                err = "token_id out of vocab range: " + std::to_string(tok);
+                return false;
+            }
+            compute_ple_row_ids(tok, next_prev_tok1, next_prev_tok2, w_->ple,
+                                ple_rows.data() + static_cast<size_t>(t) * S::kPleNumHeads);
+            next_prev_tok2 = next_prev_tok1;
+            next_prev_tok1 = tok;
+        }
+        const size_t ple_mega_bytes = static_cast<size_t>(batch) * S::kPleEmbedDim;
+        if (ple_mega_buf_.size() < ple_mega_bytes) ple_mega_buf_.resize(ple_mega_bytes);
+        ple_fetch_ok = false;
+        ple_fetch_err.clear();
+        ple_fetch_thread = std::thread([&]() {
+            ple_fetch_ok = fetch_ple_batch_with_cache(ple_rows.data(), batch, ple_mega_buf_.data(), ple_fetch_err);
+        });
+        return true;
+    };
+
+    if (!start_ple_async()) {
+        flush_ignore();
+        return false;
     }
 
     const PrefillVramLayout L = compute_prefill_vram_layout(

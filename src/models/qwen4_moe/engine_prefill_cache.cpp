@@ -32,10 +32,6 @@
 
 namespace extensa::models::qwen4_moe {
 
-// engine_prefill.cpp: borrow-aware planner slot view and one-shot chunked-fallback warning.
-uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released);
-void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch);
-
 namespace {
 
 uint32_t read_prefill_max_batch_env() {
@@ -115,7 +111,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
                 rem, prefill_plan_slots(active_expert_slots_, w_->pinned_experts.host_base() == nullptr),
                 static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
+                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes,
+                w_->pinned_experts.host_base() == nullptr);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
@@ -127,6 +124,8 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
                 }
             } else {
                 warn_chunked_prefill_fallback_once(active_expert_slots_, chunk);
+                // forward_chunk reuses the expert slots a deferred GPU sub-batch left as scratch: restore them first.
+                if (!flush_deferred_borrowed_slots(err)) return false;
                 uint32_t sub = 0;
                 while (sub < chunk) {
                     if (check_cancelled()) return false;
@@ -144,6 +143,7 @@ bool Qwen4Engine::forward_batch(const int32_t* token_ids,
     if (count >= gpu_prefill_min && w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots > 0u) {
         warn_chunked_prefill_fallback_once(active_expert_slots_, count);
     }
+    if (!flush_deferred_borrowed_slots(err)) return false;  // no-op unless a GPU prefill left a deferred tail
     uint32_t off = 0;
     while (off < count) {
         if (check_cancelled()) return false;
@@ -607,7 +607,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
             const PrefillMegaBatchPlan plan = compute_prefill_megabatch_plan(
                 rem, prefill_plan_slots(active_expert_slots_, w_->pinned_experts.host_base() == nullptr),
                 static_cast<uint32_t>(pos_), w_->config.indexer_budget,
-                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes);
+                dwin, nt, hybrid_cpu, max_mega_cap, blas_.is_sm61(), w_->expert_layout.slot_bytes,
+                w_->pinned_experts.host_base() == nullptr);
             const uint32_t chunk = (plan.mega_batch >= gpu_prefill_min) ? plan.mega_batch : rem;
             const bool is_last = (off + chunk == count);
             const bool next_uses_gpu_pf = (!is_last && (rem - chunk) >= gpu_prefill_min);
@@ -621,6 +622,8 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
                 }
             } else {
                 warn_chunked_prefill_fallback_once(active_expert_slots_, chunk);
+                // forward_chunk reuses the expert slots a deferred GPU sub-batch left as scratch: restore them first.
+                if (!flush_deferred_borrowed_slots(err)) { ok = false; break; }
                 uint32_t sub = 0;
                 while (sub < chunk) {
                     if (check_cancelled()) { ok = false; break; }
@@ -641,8 +644,9 @@ bool Qwen4Engine::forward_multimodal_batch(const int32_t* token_ids,
         if (count >= gpu_prefill_min && w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots > 0u) {
             warn_chunked_prefill_fallback_once(active_expert_slots_, count);
         }
+        if (!flush_deferred_borrowed_slots(err)) ok = false;  // no-op unless a GPU prefill left a deferred tail
         uint32_t off = 0;
-        while (off < count) {
+        while (ok && off < count) {
             if (check_cancelled()) { ok = false; break; }
             const uint32_t chunk = std::min<uint32_t>(kMaxDecodeChunk, count - off);
             const bool is_last = (off + chunk == count);

@@ -20,9 +20,6 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
-namespace extensa::models::qwen4_moe {
-bool high_ram_ple_host(bool experts_file_backed);  // engine_init.cpp: >= 48 GiB RAM + RAM-resident experts
-}
 #endif
 
 #ifdef EXTENSA_MODEL_INKLING2_MINI
@@ -680,7 +677,10 @@ int cmd_generate_qwen4(const std::string& model_dir,
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv)) {
+    // direct_ple is still true here only for --direct-ple, dump-logits, or hosts outside the high-RAM auto policy,
+    // so it doubles as the "keep the 64 MiB PLE row cache default" signal for Qwen4Engine::init.
+    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv,
+                  /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
@@ -985,7 +985,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
         return 1;
     }
     Qwen4Engine eng;
-    if (!eng.init(&w, ctx_tokens, err, nullptr, 64, ple_cache_mb, q4_kv)) {
+    if (!eng.init(&w, ctx_tokens, err, nullptr, 64, ple_cache_mb, q4_kv, /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
     }
@@ -1172,7 +1172,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         }
         auto eng = std::make_unique<Qwen4Engine>();
         if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr,
-                       vram_headroom_mib, ple_cache_mb, eff_q4_kv)) {
+                       vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple)) {
             eng.reset();  // Engine references weights and drafter, even on partial init.
             w.reset();
             drafter.reset();
@@ -2212,11 +2212,19 @@ int main(int argc, char** argv) {
     if (arch == ModelArch::Qwen4Moe) {
 #ifdef EXTENSA_MODEL_QWEN4_MOE
         const std::string eff_name = model_name.empty() ? "qwen4-35b-a3b" : model_name;
-        if (!ple_mode_explicit && cmd != "inspect" &&
+        // High-RAM auto policy: buffered PLE reads. Never for inspect (no PLE I/O) or dump-logits (KLD gold stays on
+        // the deterministic O_DIRECT path with the default row cache).
+        if (!ple_mode_explicit && cmd != "inspect" && cmd != "dump-logits" &&
             extensa::models::qwen4_moe::high_ram_ple_host(expert_store.mode == extensa::ExpertStoreMode::Mmap)) {
             direct_ple = false;
-            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads + 256 MiB row cache "
-                                 "(>= 48 GiB RAM auto policy; --direct-ple forces O_DIRECT)\n");
+            const bool auto_cache = (ple_cache_mb == 0u) && (std::getenv("EXTENSA_PLE_CACHE_MB") == nullptr);
+#ifndef _WIN32
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
+                                 "--direct-ple forces O_DIRECT)\n", auto_cache ? " + 256 MiB row cache" : "");
+#else
+            std::fprintf(stderr, "[extensa] PLE: buffered page-cache reads%s (>= 48 GiB RAM auto policy; "
+                                 "--direct-ple forces unbuffered reads)\n", auto_cache ? " + 256 MiB row cache" : "");
+#endif
         }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
         if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, ctx_tokens, q4_kv, direct_ple, expert_store);

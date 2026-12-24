@@ -281,7 +281,17 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     bool hybrid_cpu_enabled = false,
                                                     uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
                                                     bool pf_f32 = false,
-                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes);
+                                                    uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes,
+                                                    bool host_released = false);
+
+// Slot count to hand compute_prefill_megabatch_plan(): once the host expert arena is released (24 GB+ all-VRAM)
+// only slots above the 10,240 resident experts are borrowable, so the planner sees exactly that budget (+64).
+uint32_t prefill_plan_slots(uint32_t active_expert_slots, bool host_released);
+// One-shot stderr warning when a GPU-eligible prefill degrades to 16-token chunks.
+void warn_chunked_prefill_fallback_once(uint32_t active_expert_slots, uint32_t batch);
+// True on >= 48 GiB RAM hosts (with >= 32 GiB available) whose experts are RAM-resident (not mmap/file-backed):
+// selects buffered PLE reads and the 256 MiB PLE row cache by default.
+bool high_ram_ple_host(bool experts_file_backed);
 
 struct PrefillMoeSplit {
     uint32_t cpu_experts{0u};
@@ -434,7 +444,8 @@ public:
               DFlash2Drafter* drafter = nullptr,
               uint64_t vram_headroom_mib = 64,
               uint32_t ple_cache_mb = 0,
-              bool q4_kv = false);
+              bool q4_kv = false,
+              bool direct_ple_explicit = false);
     void release();
     bool has_drafter() const { return drafter_ != nullptr && drafter_->is_loaded(); }
 
@@ -663,6 +674,21 @@ private:
                              uint32_t vision_emb_count = 0u,
                              const int32_t* d_mrope_pos3d_all = nullptr,
                              bool defer_restore = false);
+    // forward_prefill_gpu body; the public wrapper flushes deferred borrowed slots on every failed exit.
+    bool forward_prefill_gpu_impl(const int32_t* token_ids,
+                                  uint32_t batch,
+                                  bool compute_last_logits,
+                                  std::string& err,
+                                  CancelCheck cancel,
+                                  bool* out_cancelled,
+                                  const uint16_t* vision_embs_bf16,
+                                  uint32_t* vision_cursor,
+                                  uint32_t vision_emb_count,
+                                  const int32_t* d_mrope_pos3d_all,
+                                  bool defer_restore);
+    // Expert slots that would remain active after ensure_kv_pages(needed_tokens) carves new VRAM KV pages
+    // (simulates the VRAM page branch only; idx_scores growth is re-checked after the real allocation).
+    uint32_t estimate_active_slots_after_kv(uint32_t needed_tokens) const;
     // Safety net for >4K chunked prefill: restores any deferred low-water tail slots from host
     // so cancellation, error, reset, or tiny-VRAM fallback exits never leave corrupted resident experts.
     bool flush_deferred_borrowed_slots(std::string& err);

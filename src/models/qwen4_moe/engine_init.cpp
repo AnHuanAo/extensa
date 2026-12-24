@@ -29,8 +29,6 @@
 
 namespace extensa::models::qwen4_moe {
 
-uint32_t all_vram_prefill_reserve_slots();  // config.cpp: single all-VRAM prefill scratch reserve
-
 void compute_ple_row_ids(int32_t tok,
                          int32_t prev1,
                          int32_t prev2,
@@ -106,16 +104,18 @@ uint32_t compute_promo_burst_limit(float round_miss_rate,
     return std::min<uint32_t>(target, max_burst);
 }
 
-// High-RAM PLE policy: hosts with >= 48 GiB total RAM and RAM-resident (non-mmap) experts read the 19 GiB PLE table
-// through the OS page cache (buffered io_uring) and use a 256 MiB direct-mapped row cache. Smaller hosts (16-32 GiB
-// laptops) and file-backed mmap expert stores keep O_DIRECT + the 8/64 MiB defaults so page cache never competes
-// with expert pages. Called by main.cpp (PLE open mode) and Qwen4Engine::init (row cache size).
+// High-RAM PLE policy: hosts with >= 48 GiB total RAM (and >= 32 GiB currently available) and RAM-resident
+// (non-mmap) experts read the 19 GiB PLE table through the OS page cache (buffered io_uring) and use a 256 MiB
+// direct-mapped row cache. Smaller or memory-pressured hosts (16-32 GiB laptops) and file-backed mmap expert stores
+// keep O_DIRECT + the 8/64 MiB defaults so page cache never competes with expert pages. Called by main.cpp (PLE open
+// mode) and Qwen4Engine::init (row cache size).
 bool high_ram_ple_host(bool experts_file_backed) {
-    constexpr uint64_t kHighRamPleThresholdBytes = 48ull << 30;
+    constexpr uint64_t kHighRamPleTotalBytes = 48ull << 30;
+    constexpr uint64_t kHighRamPleAvailBytes = 32ull << 30;
     if (experts_file_backed) return false;
     uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
     compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-    return mem_tot >= kHighRamPleThresholdBytes;
+    return mem_tot >= kHighRamPleTotalBytes && mem_avail >= kHighRamPleAvailBytes;
 }
 
 uint32_t default_ple_cache_mb_for_host_ram(uint64_t total_host_ram_bytes) {
@@ -383,7 +383,8 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
                        DFlash2Drafter* drafter,
                        uint64_t vram_headroom_mib,
                        uint32_t ple_cache_mb,
-                       bool q4_kv) {
+                       bool q4_kv,
+                       bool direct_ple_explicit) {
     using S = Qwen4A3BShape;
     release();
     w_ = weights;
@@ -394,6 +395,9 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
     if (!cuda_stream_create(commit_stream_, err)) return false;
+    // Prime the per-device large-Blackwell grid hint unconditionally (the drafter and screened lm_head paths also
+    // prime it, but no-drafter + unscreened runs would otherwise keep the small HC grid on RTX 5090-class GPUs).
+    ops::cache_decode_grid_hint();
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
@@ -942,13 +946,17 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         // (surplus - reserve) so the reserve stays free for GPU mega-batch prefill and vision encoding
         // and resident experts are never evicted without host backing.
         const uint32_t slots_pp = kv_slots_per_page();
+        // Release only at all_vram_host_release_min_slots() (10,240 experts + 1,024 reserve + >= 1 KV page), the same
+        // boundary config.cpp uses for the SC6 auto-off, so kv_vram_cap_pages() >= 1 whenever the host arena is gone.
         const uint32_t reserve = all_vram_prefill_reserve_slots();
-        const uint32_t surplus_slots =
-            (w_->expert_cache_slots > S::kTotalExperts) ? (w_->expert_cache_slots - S::kTotalExperts) : 0u;
-        if (surplus_slots >= reserve && w_->sc6_outlier_count == 0u) {
+        if (w_->expert_cache_slots >= all_vram_host_release_min_slots(slots_pp) && w_->sc6_outlier_count == 0u) {
+            const uint32_t surplus_slots = w_->expert_cache_slots - S::kTotalExperts;
             const uint32_t kv_surplus_pages = (surplus_slots - reserve) / slots_pp;
+            EXTENSA_ASSERT(kv_surplus_pages >= kMinAllVramKvPages);
             vram_kv_page_cap_ = std::min<uint32_t>(vram_kv_page_cap_, kv_surplus_pages);
-            w_->pinned_experts.release();
+            if (kv_surplus_pages >= kMinAllVramKvPages && vram_kv_page_cap_ >= kMinAllVramKvPages) {
+                w_->pinned_experts.release();
+            }
         }
     }
 
@@ -992,13 +1000,13 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     }
 #endif  // ENABLE_EXPERIMENTAL_VK_IGPU
 
-    // 6. Initialize direct-mapped in-RAM PLE row cache (256 MiB on >= 48 GiB RAM with RAM experts, 64 MiB on >= 24 GiB,
-    //    else 8 MiB; 1..256 MiB power-of-2)
+    // 6. Initialize direct-mapped in-RAM PLE row cache (256 MiB on >= 48 GiB RAM with RAM experts unless --direct-ple,
+    //    64 MiB on >= 24 GiB, else 8 MiB; 1..256 MiB power-of-2)
     uint32_t req_ple_mb = ple_cache_mb;
     if (req_ple_mb == 0u) {
         uint64_t mem_tot = 0, mem_avail = 0, swap_free = 0;
         compat::query_host_mem_bytes(mem_tot, mem_avail, swap_free);
-        req_ple_mb = high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap)
+        req_ple_mb = (!direct_ple_explicit && high_ram_ple_host(w_->expert_store.mode == ExpertStoreMode::Mmap))
                          ? PleCacheLayout::kMaxMb
                          : default_ple_cache_mb_for_host_ram(mem_tot);
         if (const char* env_ple = std::getenv("EXTENSA_PLE_CACHE_MB"); env_ple && env_ple[0] != '\0') {
@@ -1497,6 +1505,28 @@ bool Qwen4Engine::write_live_kv_page(uint32_t page_idx, const uint8_t* src, std:
     return true;
 }
 
+uint32_t Qwen4Engine::estimate_active_slots_after_kv(uint32_t needed_tokens) const {
+    using S = Qwen4A3BShape;
+    using KV = kernels::QsaKvView;
+    const uint32_t needed_pages = std::max<uint32_t>(1u, (needed_tokens + KV::kPageTokens - 1u) / KV::kPageTokens);
+    uint32_t active = active_expert_slots_;
+    if (needed_pages <= allocated_kv_pages_ || w_ == nullptr || w_->expert_cache_vram.base() == nullptr) return active;
+    const uint32_t slots_per_page = kv_slots_per_page();
+    // Same floor as ensure_kv_pages: hostless all-VRAM never carves into the resident experts + prefill reserve.
+    const uint32_t expert_floor =
+        (w_->pinned_experts.host_base() == nullptr && w_->expert_cache_slots >= S::kTotalExperts)
+            ? std::min<uint32_t>(w_->expert_cache_slots, S::kTotalExperts + all_vram_prefill_reserve_slots())
+            : 0u;
+    uint32_t vram_pages = vram_kv_pages_;
+    for (uint32_t p = allocated_kv_pages_; p < needed_pages; ++p) {
+        if (vram_pages < vram_kv_page_cap_ && active >= std::max<uint32_t>(16u, expert_floor) + slots_per_page) {
+            active -= slots_per_page;
+            ++vram_pages;
+        }
+    }
+    return active;
+}
+
 bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool allow_spill_unwritten) {
     using S = Qwen4A3BShape;
     using KV = kernels::QsaKvView;
@@ -1506,6 +1536,26 @@ bool Qwen4Engine::ensure_kv_pages(uint32_t needed_tokens, std::string& err, bool
         err = "KV page request exceeds max_ctx";
         return false;
     }
+
+    // Captured decode/verify graphs bake in d_idx_scores_ and the all-experts-resident (zero-miss) assumption.
+    // On every exit path, if growth moved d_idx_scores_ or carved resident experts below kTotalExperts, drain the
+    // stream and drop the cached graphs so the next round recaptures against the new layout.
+    struct KvGraphResidencyGuard {
+        Qwen4Engine* self;
+        uint32_t slots_before;
+        const float* idx_scores_before;
+        ~KvGraphResidencyGuard() {
+            const bool lost_residency = slots_before >= Qwen4A3BShape::kTotalExperts &&
+                                        self->active_expert_slots_ < Qwen4A3BShape::kTotalExperts;
+            if (!lost_residency && self->d_idx_scores_ == idx_scores_before) return;
+            std::string sync_err;
+            if (!cuda_stream_sync(self->stream_, sync_err)) {
+                std::fprintf(stderr, "[extensa] warning: stream sync before graph invalidation failed: %s\n",
+                             sync_err.c_str());
+            }
+            self->decode_graphs_.invalidate_graphs();
+        }
+    } kv_graph_guard{this, active_expert_slots_, d_idx_scores_};
 
     // Drain any in-flight overlapped state commit & LRFU promotions before mutating KV pages or tail expert slots!
     if (!sync_commit_stream(err)) return false;
@@ -1900,6 +1950,10 @@ bool Qwen4Engine::release_kv_pages(std::string& err, bool reclaim_host_pool) {
     if (!sync_commit_stream(err)) return false;
     if (!drain_round_promotions(/*blocking=*/true, err)) return false;
     if (!cuda_stream_sync(stream_, err)) return false;
+    // Captured decode/verify graphs bake in d_idx_scores_ and the expert-slot residency; both are about to be reset.
+    if (d_idx_scores_ != d_idx_scores_static_ || (w_ != nullptr && active_expert_slots_ != w_->expert_cache_slots)) {
+        decode_graphs_.invalidate_graphs();
+    }
     for (uint32_t i = 0; i < allocated_kv_pages_; ++i) {
         if (kv_pages_[i].host_ptr) {
             if (reclaim_host_pool) {

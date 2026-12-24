@@ -1071,6 +1071,30 @@ bool qsa_gqa_decode_i8_gated_window(const float* q_dev,
                                     TreeSpecDesc tree = {},
                                     const int32_t* base_pos_dev = nullptr);
 
+// INT8-KV prefill attention: 2 queries per CTA over the sorted union of their selected 4-token blocks, exact
+// INT8->FP16 tensor-core QK/PV, fused sigmoid output gate. Requires sm_80+, h_q=16, h_kv=2, head_dim=256 and
+// INT8 KV (query with qsa_prefill_i8_tc_window_supported first). selected_cells_batch uses the cells layout
+// ([batch][budget] absolute token positions, budget % 4 == 0); nullptr / seq_len <= budget runs dense causal.
+bool qsa_prefill_i8_tc_window_supported(uint32_t h_q, uint32_t h_kv, uint32_t head_dim, QsaKvView kv);
+
+bool qsa_prefill_i8_tc_window(const float* q_dev,
+                              const int8_t* k_cache_i8_dev,
+                              const uint16_t* k_scales_f16_dev,
+                              const int8_t* v_cache_i8_dev,
+                              const uint16_t* v_scales_f16_dev,
+                              const float* q_full_dev,
+                              float* out_dev,
+                              int32_t base_pos,
+                              uint32_t batch,
+                              uint32_t h_q,
+                              uint32_t h_kv,
+                              uint32_t head_dim,
+                              void* stream,
+                              std::string& err,
+                              const int32_t* selected_cells_batch = nullptr,
+                              int32_t budget = 0,
+                              QsaKvView kv = {});
+
 // Phase 8A: Prefill INT4-KV FP8-TC attention reading pre-quantized FP8 Q + compact BF16 gate + optional compact
 // block list (stride budget >> 2), writing BF16 gated output directly (4Q/CTA dense, pipelined 2Q/CTA sparse).
 bool qsa_prefill_i4_tc_fp8q_bf16_window(const uint8_t* q_fp8_dev,

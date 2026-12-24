@@ -15,13 +15,9 @@ std::atomic<int> g_decode_graph_override{-1};
 bool decode_graph_enabled(bool all_vram) {
     const int ov = g_decode_graph_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    // Read once: queried every decode round. -1 = unset (use the all_vram-only default).
-    static const int env_mode = []() {
-        const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
-        if (env == nullptr || env[0] == '\0') return -1;
-        return (std::atoi(env) != 0) ? 1 : 0;
-    }();
-    if (env_mode >= 0) return env_mode != 0;
+    // Read live (~20 ns per round) so in-process tests and callers that change the environment see the new mode.
+    const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     return all_vram;
 }
 
@@ -46,6 +42,13 @@ bool DecodeGraphManager::init(std::string& err) {
         h_params_[i] = DecodeGraphParams{};
     }
     param_ring_idx_ = 0u;
+    for (size_t i = 0; i < kParamRingSlots; ++i) {
+        if (!cuda_event_create_disable_timing(param_events_[i], err)) {
+            release();
+            return false;
+        }
+        param_event_recorded_[i] = false;
+    }
     if (!cuda_copy_h2d(d_params_, &h_params_[0], sizeof(DecodeGraphParams), err)) {
         release();
         return false;
@@ -70,6 +73,23 @@ void DecodeGraphManager::destroy_bucket(GraphBucket& b) {
     }
 }
 
+bool DecodeGraphManager::bucket_is_empty(const GraphBucket& b) {
+    for (const auto& sl : b.layers) {
+        if (sl.unified_exec != nullptr || sl.sparse_exec != nullptr) return false;
+    }
+    for (const auto& seg : b.all_vram) {
+        if (seg.unified_exec != nullptr || seg.sparse_exec != nullptr) return false;
+    }
+    return true;
+}
+
+void DecodeGraphManager::discard_bucket_if_empty(GraphBucket* bucket) {
+    if (bucket == nullptr || !bucket_is_empty(*bucket)) return;
+    const auto it = buckets_.begin() + (bucket - buckets_.data());
+    EXTENSA_ASSERT(it >= buckets_.begin() && it < buckets_.end());
+    buckets_.erase(it);
+}
+
 void DecodeGraphManager::invalidate_graphs() {
     for (auto& b : buckets_) {
         destroy_bucket(b);
@@ -86,6 +106,11 @@ void DecodeGraphManager::release() {
     }
     params_vram_.release();
     d_params_ = nullptr;
+    for (size_t i = 0; i < kParamRingSlots; ++i) {
+        if (param_events_[i] != nullptr) cuda_event_destroy(param_events_[i]);
+        param_events_[i] = nullptr;
+        param_event_recorded_[i] = false;
+    }
     param_ring_idx_ = 0u;
     use_conditionals_ = false;
 }
@@ -97,8 +122,13 @@ bool DecodeGraphManager::update_round_params(const DecodeGraphParams& params, vo
     }
     const uint32_t slot = param_ring_idx_;
     param_ring_idx_ = (param_ring_idx_ + 1u) % static_cast<uint32_t>(kParamRingSlots);
+    // Fence: the previous async H2D that read this pinned slot must have completed before it is overwritten.
+    if (param_event_recorded_[slot] && !cuda_event_sync(param_events_[slot], err)) return false;
     h_params_[slot] = params;
-    return cuda_copy_h2d_async(d_params_, &h_params_[slot], sizeof(DecodeGraphParams), stream, err);
+    if (!cuda_copy_h2d_async(d_params_, &h_params_[slot], sizeof(DecodeGraphParams), stream, err)) return false;
+    if (!cuda_event_record(param_events_[slot], stream, err)) return false;
+    param_event_recorded_[slot] = true;
+    return true;
 }
 
 DecodeGraphManager::GraphBucket* DecodeGraphManager::find_or_create_bucket(const DecodeGraphKey& key,
@@ -275,14 +305,12 @@ bool DecodeGraphManager::run_or_capture_layer_pre_moe(const DecodeGraphKey& key,
     void*& target_exec = (!use_cond && cbs.is_qsa && is_sparse_now) ? slot.sparse_exec : slot.unified_exec;
 
     if (target_exec == nullptr) {
-        if (use_cond) {
-            if (!capture_layer_conditional(cbs, stream, target_exec, err)) {
-                return false;
-            }
-        } else {
-            if (!capture_layer_linear(cbs, is_sparse_now, stream, target_exec, err)) {
-                return false;
-            }
+        const bool cap_ok = use_cond ? capture_layer_conditional(cbs, stream, target_exec, err)
+                                     : capture_layer_linear(cbs, is_sparse_now, stream, target_exec, err);
+        if (!cap_ok) {
+            target_exec = nullptr;
+            discard_bucket_if_empty(bucket);
+            return false;
         }
         ++total_captures_;
     }
@@ -332,7 +360,7 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     const bool use_cond = use_conditionals_ && !key.dense_only;
     void*& target_exec = (!use_cond && is_sparse_now) ? seg.sparse_exec : seg.unified_exec;
 
-    if (target_exec == nullptr) {
+    auto capture = [&]() -> bool {
         if (!cuda_stream_sync(stream, err)) return false;
 
         if (use_cond) {
@@ -397,6 +425,15 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
                 return false;
             }
             target_exec = exec;
+        }
+        return true;
+    };
+    if (target_exec == nullptr) {
+        if (!capture()) {
+            target_exec = nullptr;
+            if (seg.unified_exec == nullptr && seg.sparse_exec == nullptr) seg = AllVramSegment{};
+            discard_bucket_if_empty(bucket);
+            return false;
         }
         ++total_captures_;
     }

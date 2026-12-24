@@ -7,6 +7,7 @@
 
 #include "ops_qsa_common.cuh"
 
+#include <atomic>
 #include <mutex>
 
 namespace extensa::models::qwen4_moe::kernels {
@@ -2941,6 +2942,7 @@ qsa_prefill_sparse_i4_tc_4q_bn64_kernel(const void* __restrict__ q_in,
 // FP32 summation order.
 // Grid: (h_kv, (batch + 1) / 2), Block: 128. Requires sm_80+ (mma.m16n8k16 + ldmatrix.trans), head_dim 256,
 // h_q 16, h_kv 2.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint32_t qsa_i8x2_to_f16x2(uint32_t biased, uint32_t sel) {
     // biased = int8 bytes ^ 0x80 -> 0x64XX f16 bit pattern = 1024 + (x + 128) exactly; subtract 1152.
     const uint32_t r = __byte_perm(biased, 0x64646464u, sel);
@@ -2956,8 +2958,8 @@ __device__ __forceinline__ uint4 qsa_i8x8_to_f16x8(uint2 w) {
     return make_uint4(qsa_i8x2_to_f16x2(a, 0x4140u), qsa_i8x2_to_f16x2(a, 0x4342u),
                       qsa_i8x2_to_f16x2(b, 0x4140u), qsa_i8x2_to_f16x2(b, 0x4342u));
 }
+#endif  // __CUDA_ARCH__ >= 800
 
-template <bool CompactBlocks>
 __global__ void __launch_bounds__(128, 3)
 qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
                                    const int8_t* __restrict__ k_cache,
@@ -2996,7 +2998,9 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
             int32_t s_tail_pending;
         } kv;                                       // ~26.6 KiB
     };
-    static_assert(sizeof(QsaI8Prefill2QSmem) <= 28672u, "QsaI8Prefill2QSmem must fit 3 CTAs/SM");
+    // Static smem budget includes s_qsc + s_inv_l (2 x 16 floats = 128 B) below.
+    static_assert(sizeof(QsaI8Prefill2QSmem) + 2u * 16u * sizeof(float) <= 28672u,
+                  "QsaI8Prefill2QSmem + s_qsc + s_inv_l must fit 3 CTAs/SM");
     __shared__ QsaI8Prefill2QSmem sm;
     __shared__ float s_qsc[16];
     __shared__ float s_inv_l[16];
@@ -3022,8 +3026,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
 
     const bool use_sp0 = (selected_batch != nullptr && budget > 0 && seq_len0 > budget);
     const bool use_sp1 = (has_q1 && selected_batch != nullptr && budget > 0 && seq_len1 > budget);
-    const size_t sel_stride = CompactBlocks ? static_cast<size_t>(static_cast<uint32_t>(budget) >> 2)
-                                            : static_cast<size_t>(static_cast<uint32_t>(budget));
+    const size_t sel_stride = static_cast<size_t>(static_cast<uint32_t>(budget));  // cells layout [batch][budget]
     const int32_t* sel0 = use_sp0 ? (selected_batch + static_cast<size_t>(step0) * sel_stride) : nullptr;
     const int32_t* sel1 = use_sp1 ? (selected_batch + static_cast<size_t>(step1) * sel_stride) : nullptr;
 
@@ -3163,6 +3166,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
                 }
                 if (tail_pend && bm == tail_blk) {
                     if (tail0 > 0) m0 |= (((1u << tail0) - 1u) << (nb_tile * 4));
+                    if (tail1 > 0) m1 |= (((1u << tail1) - 1u) << (nb_tile * 4));
                     tail_pend = false;
                 }
                 ++nb_tile;
@@ -3188,8 +3192,9 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
 #pragma unroll
         for (uint32_t step_b = 0u; step_b < 2u; ++step_b) {
             const uint32_t b_idx = d_grp + step_b * 4u;
-            if (static_cast<int32_t>(b_idx) < nb_t) {
-                const int32_t abs_base = sm.kv.s_blk[src_buf][b_idx];
+            const int32_t abs_base = (static_cast<int32_t>(b_idx) < nb_t) ? sm.kv.s_blk[src_buf][b_idx] : -1;
+            // abs_base < 0 (empty slot or invalid selection) loads zeros instead of indexing out of bounds.
+            if (abs_base >= 0) {
                 const uint8_t* pg = (kv.pages != nullptr)
                                         ? kv_layer_page_ro(kv, static_cast<uint32_t>(abs_base) >> QsaKvView::kPageShift)
                                         : nullptr;
@@ -3246,12 +3251,12 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
     if (tid < 64u) {
         const int32_t idx = static_cast<int32_t>(tid);
         if (idx < n_blk0) {
-            sm.kv.s_sel0[tid] = sel0 ? (CompactBlocks ? sel0[idx] : sel0[idx * 4]) : (idx * 4);
+            sm.kv.s_sel0[tid] = sel0 ? sel0[idx * 4] : (idx * 4);
         }
     } else {
         const int32_t idx = static_cast<int32_t>(tid - 64u);
         if (idx < n_blk1) {
-            sm.kv.s_sel1[tid - 64u] = sel1 ? (CompactBlocks ? sel1[idx] : sel1[idx * 4]) : (idx * 4);
+            sm.kv.s_sel1[tid - 64u] = sel1 ? sel1[idx * 4] : (idx * 4);
         }
     }
     if (tid == 0u) {
@@ -3307,7 +3312,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
             if (tid < 64u) {
                 const int32_t idx = cur_i0 + static_cast<int32_t>(tid);
                 if (idx < n_blk0) {
-                    sm.kv.s_sel0[tid] = sel0 ? (CompactBlocks ? sel0[idx] : sel0[idx * 4]) : (idx * 4);
+                    sm.kv.s_sel0[tid] = sel0 ? sel0[idx * 4] : (idx * 4);
                 }
             }
             base0 = cur_i0;
@@ -3316,7 +3321,7 @@ qsa_prefill_sparse_i8_tc_2q_kernel(const float* __restrict__ q_all,
             if (tid >= 64u) {
                 const int32_t idx = cur_i1 + static_cast<int32_t>(tid - 64u);
                 if (idx < n_blk1) {
-                    sm.kv.s_sel1[tid - 64u] = sel1 ? (CompactBlocks ? sel1[idx] : sel1[idx * 4]) : (idx * 4);
+                    sm.kv.s_sel1[tid - 64u] = sel1 ? sel1[idx * 4] : (idx * 4);
                 }
             }
             base1 = cur_i1;
@@ -3722,12 +3727,23 @@ bool qsa_prefill_i8_tc_window(const float* q_dev,
                               QsaKvView kv) {
     if (batch == 0u) return true;
     EXTENSA_ASSERT(qsa_prefill_i8_tc_window_supported(h_q, h_kv, head_dim, kv));
-    static std::once_flag once;
-    std::call_once(once, [] {
-        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i8_tc_2q_kernel<false>));
-    });
+    // Sparse selections are 4-token blocks in the cells layout; the kernel reads every 4th cell.
+    EXTENSA_ASSERT(selected_cells_batch == nullptr || budget <= 0 || (budget & 3) == 0);
+    // cudaFuncSetAttribute is per device: track configured devices in a bitmask (multi-GPU safe).
+    static std::atomic<uint64_t> smem_configured_devices{0ull};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        err = "qsa_prefill_i8_tc_window: cudaGetDevice failed";
+        return false;
+    }
+    EXTENSA_ASSERT(dev >= 0 && dev < 64);
+    const uint64_t dev_bit = 1ull << static_cast<uint32_t>(dev);
+    if ((smem_configured_devices.load(std::memory_order_acquire) & dev_bit) == 0ull) {
+        qsa_set_max_smem(reinterpret_cast<const void*>(qsa_prefill_sparse_i8_tc_2q_kernel));
+        smem_configured_devices.fetch_or(dev_bit, std::memory_order_acq_rel);
+    }
     auto cs = static_cast<cudaStream_t>(stream);
-    qsa_prefill_sparse_i8_tc_2q_kernel<false><<<dim3(h_kv, (batch + 1u) >> 1), 128u, 0, cs>>>(
+    qsa_prefill_sparse_i8_tc_2q_kernel<<<dim3(h_kv, (batch + 1u) >> 1), 128u, 0, cs>>>(
         q_dev, k_cache_i8_dev, k_scales_f16_dev, v_cache_i8_dev, v_scales_f16_dev,
         q_full_dev, out_dev, base_pos, batch, h_q, h_kv, selected_cells_batch, budget, kv);
     return check_launch("qsa_prefill_sparse_i8_tc_2q", err);

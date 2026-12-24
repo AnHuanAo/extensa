@@ -119,6 +119,22 @@ struct MemoryPlan {
     DenseNvfp4Policy nvfp4_policy{};
 };
 
+// All-VRAM prefill scratch reserve: expert slots kept above the 10,240 resident experts
+// when the host expert arena is released, so megabatch prefill can always borrow scratch.
+inline constexpr uint32_t kAllVramPrefillReserveSlots = 1024u;
+// Minimum KV pages that must fit in the surplus before the host expert arena may be released.
+inline constexpr uint32_t kMinAllVramKvPages = 1u;
+
+uint32_t all_vram_prefill_reserve_slots();
+
+// Smallest expert-slot count at which the host arena may be released (all experts resident,
+// full prefill reserve, and at least kMinAllVramKvPages of KV). INT8 (7/page) -> 11,271;
+// INT4 (4/page) -> 11,268.
+inline constexpr uint32_t all_vram_host_release_min_slots(uint32_t slots_per_kv_page) {
+    return Qwen4A3BShape::kTotalExperts + kAllVramPrefillReserveSlots +
+           kMinAllVramKvPages * slots_per_kv_page;
+}
+
 bool load_config(const std::string& model_dir, Qwen4Config& out, std::string& err);
 MemoryPlan compute_memory_plan(const Qwen4Config& cfg,
                                const DeviceInfo& dev,

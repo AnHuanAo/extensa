@@ -2428,7 +2428,11 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
         gkey.branch_split = branch_split;
         // The 64 B TreeSpecDesc is passed by value into tree-aware kernels, so its bytes are baked into the graph.
         static_assert(sizeof(TreeSpecDesc) == sizeof(gkey.tree_bytes));
-        std::memcpy(gkey.tree_bytes.data(), &tree, sizeof(TreeSpecDesc));
+        // det_mask only steers host-side stochastic acceptance and is never read by captured kernels: zero it in the key
+        // so per-round mask changes do not spawn duplicate (otherwise identical) graph buckets.
+        TreeSpecDesc tree_key = tree;
+        tree_key.det_mask = 0u;
+        std::memcpy(gkey.tree_bytes.data(), &tree_key, sizeof(TreeSpecDesc));
         EXTENSA_ASSERT(!gkey.dense_only || !is_sparse_now_g);
 
         if (all_vram_g) {
@@ -2952,13 +2956,20 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
             if (!drafter_->commit(batch, base_pos, stream_, err)) return false;
         }
         if (compute_last_logits) {
-            const float* last_R = d_b_R_ + (batch - 1u) * S::kHcStreamDim;
             const auto& hc = w_->final_hc_mixer;
-            if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
-            if (!ops::gemv_q6(hc.down, d_xn_, d_hc_lo_, stream_, err)) return false;
+            // The all_vram graph already fused final_hc_mixer.hc_norm into layer 39's combine (d_b_xn_, per-row
+            // 8192-float stride), so reuse that row instead of running the final RMSNorm a second time.
+            const float* last_xn = d_xn_;
+            if (attn_xn_ready) {
+                last_xn = d_b_xn_ + static_cast<size_t>(batch - 1u) * S::kHcStreamDim;
+            } else {
+                const float* last_R = d_b_R_ + (batch - 1u) * S::kHcStreamDim;
+                if (!kernels::rmsnorm_per_stream(last_R, hc.hc_norm, d_xn_, S::kHiddenSize, S::kHcCount, eps, stream_, err)) return false;
+            }
+            if (!ops::gemv_q6(hc.down, last_xn, d_hc_lo_, stream_, err)) return false;
             if (!kernels::gr_down_silu(d_hc_lo_, S::kHcLowRank, S::kHcCount, stream_, err)) return false;
             if (!ops::gemv_fp8(hc.up, d_hc_lo_, d_hc_gate_, stream_, err)) return false;
-            if (!kernels::gr_pre_gated_mix(d_xn_, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
+            if (!kernels::gr_pre_gated_mix(last_xn, d_hc_gate_, d_mixed_, S::kHiddenSize, S::kHcCount, stream_, err)) return false;
             if (!ops::gemv_q6(w_->lm_head, d_mixed_, d_logits_, stream_, err)) return false;
         }
     }
