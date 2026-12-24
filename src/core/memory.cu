@@ -1412,6 +1412,24 @@ bool cuda_stream_begin_capture(void* stream, std::string& err) {
                       "cudaStreamBeginCapture", err);
 }
 
+bool cuda_stream_recover_capture(void* stream, std::string& err) {
+    // Consume the failed capture's last-error slot before an eager kernel checks it.
+    const cudaError_t pending = cudaGetLastError();
+    if (is_fatal_cuda_error(pending)) return check_cuda(pending, "cudaGetLastError", err);
+    if (!cuda_is_healthy()) {
+        err = cuda_fatal_error_message();
+        return false;
+    }
+    cudaStreamCaptureStatus status{};
+    if (!check_cuda(cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &status),
+                    "cudaStreamIsCapturing", err)) return false;
+    if (status != cudaStreamCaptureStatusNone) {
+        err = "Cannot run eager tail while stream capture is active or invalidated";
+        return false;
+    }
+    return cuda_stream_sync(stream, err);
+}
+
 bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err) {
     out_graph_exec = nullptr;
     cudaGraph_t graph = nullptr;

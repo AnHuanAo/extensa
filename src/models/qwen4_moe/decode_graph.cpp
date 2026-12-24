@@ -10,15 +10,25 @@ namespace extensa::models::qwen4_moe {
 
 namespace {
 std::atomic<int> g_decode_graph_override{-1};
+
+int decode_graph_env_mode() {
+    const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
+    return env && env[0] != '\0' ? int(std::atoi(env) != 0) : -1;
+}
+
+bool resolve_graph_mode(int env_mode, bool all_vram) {
+    const int ov = g_decode_graph_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    return env_mode >= 0 ? env_mode != 0 : all_vram;
+}
 }  // namespace
 
 bool decode_graph_enabled(bool all_vram) {
-    const int ov = g_decode_graph_override.load(std::memory_order_relaxed);
-    if (ov >= 0) return ov != 0;
-    // Read live (~20 ns per round) so in-process tests and callers that change the environment see the new mode.
-    const char* env = std::getenv("EXTENSA_DECODE_GRAPH");
-    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
-    return all_vram;
+    return resolve_graph_mode(decode_graph_env_mode(), all_vram);
+}
+
+bool DecodeGraphManager::enabled(bool all_vram) const {
+    return resolve_graph_mode(env_mode_, all_vram);
 }
 
 void decode_graph_set_override(int mode) {
@@ -27,6 +37,7 @@ void decode_graph_set_override(int mode) {
 
 bool DecodeGraphManager::init(std::string& err) {
     release();
+    env_mode_ = decode_graph_env_mode();
     if (!params_vram_.init(256ull, err)) {
         return false;
     }

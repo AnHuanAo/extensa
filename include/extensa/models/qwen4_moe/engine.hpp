@@ -631,7 +631,7 @@ public:
         spec_relaxed_override_ = true;
     }
     SpecRelaxedConfig spec_relaxed() const {
-        return spec_relaxed_override_ ? spec_relaxed_ : spec_relaxed_from_env();
+        return spec_relaxed_;
     }
     CrossRequestSuffixCache& suffix_cache() { return suffix_cache_; }
     const CrossRequestSuffixCache& suffix_cache() const { return suffix_cache_; }
@@ -854,6 +854,14 @@ private:
     uint32_t spec_window_{8};
     SpecRelaxedConfig spec_relaxed_{};
     bool spec_relaxed_override_{false};
+    int adaptive_v_mode_{0};
+    float draft_scale_{0.6f};
+    float draft_top_p_{0.9f};
+    float trim_override_{0.0f};
+    bool sam_skip_on_{true};
+    uint32_t sam_min_match_{5};
+    bool sam_min_explicit_{false};
+    bool draft_vocab_explicit_{false};
     CrossRequestSuffixCache suffix_cache_{};
     std::vector<int32_t> suffix_req_buf_;
     int32_t suffix_req_last_pos_{-1};
@@ -996,7 +1004,7 @@ private:
     // Unified spec-tail graph cache: <= 8 keys (bit0 greedy, bit1 GDN f16_inline, bit2 tree).
     // Everything round-varying flows through the params/result device slots, never recapture.
     struct W5cSpecGraphSlot {
-        uint8_t key{0xFF};  // 0xFF = empty slot
+        bool capture_failed{false};  // Eager until release for this key.
         void* exec{nullptr};
     };
     std::array<W5cSpecGraphSlot, 8> w5c_graph_slots_{};

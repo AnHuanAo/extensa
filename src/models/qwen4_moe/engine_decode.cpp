@@ -5,6 +5,7 @@
 // Targets: single-token & batch<=8 decode across all-VRAM device plan and PCIe-streaming CPU/GPU hybrid paths.
 
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "engine_internal.hpp"
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
@@ -157,18 +158,6 @@ inline uint64_t host_tsc_per_us() { return 3000ull; }
 inline void host_umwait_c02_u32_lt(uint32_t*, uint32_t, uint64_t) { host_cpu_pause(); }
 #define EXTENSA_DECODE_HAS_WAITPKG 0
 #endif
-
-uint32_t device_join_spin_us() {
-    static const uint32_t spin_us = []() -> uint32_t {
-        const char* env_v = std::getenv("EXTENSA_PCORE_SPIN_US");
-        if (env_v != nullptr && env_v[0] != '\0') {
-            const int v = std::atoi(env_v);
-            return static_cast<uint32_t>(std::clamp(v, 0, 500));
-        }
-        return 35u;
-    }();
-    return spin_us;
-}
 
 bool wait_mapped_seq_u32(uint32_t& field, uint32_t target, void* stream, bool kick_on_wait, std::string& err) {
     std::atomic_ref<uint32_t> ref(field);
@@ -667,7 +656,7 @@ bool Qwen4Engine::forward_token(int32_t token_id, bool compute_logits, std::stri
                                    w_->sc6_outlier_count == 0u && d_expert_to_slot_ != nullptr &&
                                    w_->expert_cache_vram.base() != nullptr);
         // Pascal (sm_61) all_vram keeps the eager B=1 path: its batched Q8 B=1 graph is not validated.
-        if (all_vram_tok && !blas_.is_sm61() && decode_graph_enabled(/*all_vram=*/true) && decode_graphs_.is_initialized() &&
+        if (all_vram_tok && !blas_.is_sm61() && decode_graphs_.enabled(/*all_vram=*/true) && decode_graphs_.is_initialized() &&
             !profile_ && !has_nvme_spilled_kv() && rope_delta_ == 0 && d_idx_scores_ == d_idx_scores_static_ &&
             static_cast<uint64_t>(pos_) + 1ull <= kStaticIdxScoresMaxCtx) {
             ScopedB1GraphRedirect redirect;
@@ -2316,7 +2305,7 @@ bool Qwen4Engine::forward_chunk(const int32_t* token_ids,
     // *base_pos_dev and take branch_split/tree by value, so sparse branching bodies are replay-safe past 2,048 ctx.
     const bool has_branch_g = (branch_split > 0u || tree.has_branch());
     // Auto-on only for all_vram on sm_75+; EXTENSA_DECODE_GRAPH=0/1 overrides everywhere (incl. sm_61, hybrid).
-    const bool use_decode_graph = (decode_graph_enabled(all_vram_g && !blas_.is_sm61()) && decode_graphs_.is_initialized() &&
+    const bool use_decode_graph = (decode_graphs_.enabled(all_vram_g && !blas_.is_sm61()) && decode_graphs_.is_initialized() &&
                                    dev_plan_ready_g && batch >= 1u && batch <= 8u &&
                                    (!has_branch_g || all_vram_g) &&
                                    !profile_ && !has_nvme_spilled_kv() && vision_embs_bf16 == nullptr &&

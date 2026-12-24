@@ -153,6 +153,7 @@ bool screened_lmhead_enabled();
 // Prime the per-device grid hint at model load. Unprimed devices use the small grids.
 void cache_decode_grid_hint();
 bool large_blackwell_decode();
+bool moe_stream8_enabled();
 
 inline uint32_t lmhead_screen_ctas() {
     return large_blackwell_decode() ? 336u : 104u;

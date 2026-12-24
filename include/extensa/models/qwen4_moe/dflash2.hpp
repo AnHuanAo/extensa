@@ -132,6 +132,7 @@ struct SpecCostModel {
     // Engine-set: true only when large_all_vram_spec && EXTENSA_ALL_VRAM_ADAPTIVE_V > 0. Gates the
     // online slope + {3,5,8} ladder so 8 GB hybrid / RTX 5060 never activate the adaptive path.
     bool all_vram_{false};
+    int adaptive_mode_{0};
     uint32_t cost_obs{0u};
     float dflash2_acc_ema{0.0f};
     uint32_t dflash2_acc_obs{0u};
@@ -148,7 +149,7 @@ struct SpecCostModel {
     // Wave 5A: engine syncs live expert residency. Projects the 0.42 ms/token GPU-MoE slope prior
     // into the exact 10-85% band on the false->true transition and clears it on true->false
     // (no-op when unchanged).
-    void set_all_vram(bool resident);
+    void set_all_vram(bool resident, int mode = adaptive_v_mode());
     bool all_vram() const { return all_vram_; }
 
     float predict_step_ms(uint32_t W) const;

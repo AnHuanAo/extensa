@@ -134,6 +134,7 @@ public:
     // Destroy all cached cudaGraphExec_t handles while keeping DecodeGraphParams allocated.
     void invalidate_graphs();
 
+    bool enabled(bool all_vram) const;
     bool is_initialized() const { return d_params_ != nullptr && h_params_ != nullptr; }
     bool uses_conditional_nodes() const { return use_conditionals_; }
     DecodeGraphParams* device_params() const { return d_params_; }
@@ -192,6 +193,7 @@ public:
     uint64_t total_evictions() const { return total_evictions_; }
 
 private:
+    int env_mode_{-1};
     struct LayerSlot {
         void* unified_exec{nullptr};  // Used for GDN layers AND CUDA 12.8+ conditional QSA layers
         void* sparse_exec{nullptr};   // Used for QSA sparse fallback when CUDA < 12.8

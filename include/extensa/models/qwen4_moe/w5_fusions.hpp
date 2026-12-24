@@ -5,12 +5,13 @@
 
 // Wave 5B: EXTENSA_W5_F1..EXTENSA_W5_F6 fusion switches.
 //
-// Every Wave 5A fused kernel path in engine_decode.cpp sits behind one of these independent
-// switches. ALL DEFAULT OFF: with every switch unset (or =0) the engine runs the exact
-// pre-Wave-5 kernels, launch counts and CUDA graphs, with zero VRAM delta (the W5 scratch
-// buffers are only allocated when their switch is on).
+// F1..F6 default off (no F1/F2 scratch). Relative to 77dec51, eligible large-Blackwell
+// non-bitplane B=1 Q6 uses a new PDL v2 warp kernel and some unfused lm_head and HC/PLE
+// launches use PDL. With PDL enabled, v2 defaults on at CC >= 120, including HC and
+// stream8 on 8 GB sm_120. EXTENSA_PDL_EARLY_TRIGGER controls P1-P4 and P6 timing only.
+// P2/P4 preloads and fixed PLE/tail triggers (including cluster inject) remain when disabled.
 //
-// Switch map (each also covers the PDL levers listed in docs/ENV.md):
+// Switch map:
 //   EXTENSA_W5_F1 = q6 hc_down fused residual+RMSNorm HC read (ResMode 1/2). P1 hc_up early
 //                   trigger stays governed by EXTENSA_PDL_EARLY_TRIGGER independently.
 //   EXTENSA_W5_F2 = fused BF16 router GEMV + top-8 + device route plan (batch <= 8 only;
@@ -26,7 +27,7 @@
 //                   verify/spec keeps the 3-kernel path), graphed embed+L0 RMSNorm, and the
 //                   W5A fused screened lm_head chain inside gemv_q6_lmhead_screened_argmax_batch
 //                   (pass1 B==1 fused when w.cols <= 2048, seed_merge_eval, rescore_finalize).
-//                   EXTENSA_W5_F6=0 restores the legacy 77dec51 screened lm_head chain
+//                   EXTENSA_W5_F6=0 keeps the unfused screened lm_head stages
 //                   (prep_x, pass1, seed_merge, eval, compact, rescore, finalize).
 //
 // Wave 5C scope note: the spec-fold verify-accept kernel (ops_spec_fold.cu) is wired into the

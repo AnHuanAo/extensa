@@ -163,9 +163,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (!ngram_hit && !constrained_active && !has_rep_pen && max_V >= 4u && history_tokens_.size() >= 12u) {
         const size_t n = history_tokens_.size();
         const bool is_stoch_req = (params.temperature > 0.0f);
-        const bool sam_skip_on = SamSkipController::env_enabled();
-        const uint32_t sam_min_match = SamSkipController::env_min_match();
-        const bool sam_min_explicit = SamSkipController::env_min_match_explicit();
         auto& sam_ctrl = drafter_->sam_skip(is_stoch_req);
         if (sam_ctrl.prompt_len == 0u) sam_ctrl.prompt_len = n;
         int32_t match_pos = -1;
@@ -178,13 +175,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             // escalating to V<=16 on proven full-window copy streaks) and backs off immediately to
             // hybrid DFlash2+SAM Branch B if recent SAM-skip acceptance drops below 50%.
             const bool from_prompt = (i < sam_ctrl.prompt_len);
-            if (sam_skip_on && sam_ctrl.should_skip(match_len, sam_min_match, is_stoch_req, n, sam_min_explicit, from_prompt)) {
+            if (sam_skip_on_ && sam_ctrl.should_skip(match_len, sam_min_match_, is_stoch_req, n, sam_min_explicit_, from_prompt)) {
                 const uint32_t min_take = 3u;
                 const uint32_t base_cap = is_stoch_req
                     ? std::min<uint32_t>(max_V, kMaxLogitsRows)
                     : max_V;
                 const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                    match_len, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
+                    match_len, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
                 const uint32_t sam_cap = std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx});
                 if (sam_cap >= min_take + 1u && i + min_take < n) {
                     const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(sam_cap - 1u, n - 1u - i));
@@ -242,12 +239,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                             (sh_prop.match_bytes >= 32u && sh_prop.count >= 4u &&
                               static_cast<float>(sh_prop.count) * 0.70f >
                                   std::max(2.0f, drafter_->cost_model(true).expected_accepted_ema()));
-                        if (sam_skip_on && sh_prop.count >= 3u && stoch_shadow_ok &&
-                            sam_ctrl.should_skip(equiv_match_toks, sam_min_match, is_stoch_req, n,
-                                                 sam_min_explicit, sh_prop.from_prompt)) {
+                        if (sam_skip_on_ && sh_prop.count >= 3u && stoch_shadow_ok &&
+                            sam_ctrl.should_skip(equiv_match_toks, sam_min_match_, is_stoch_req, n,
+                                                 sam_min_explicit_, sh_prop.from_prompt)) {
                             const uint32_t base_cap = is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : max_V;
                             const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                                equiv_match_toks, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow,
+                                equiv_match_toks, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow,
                                 sh_prop.from_prompt);
                             const uint32_t take = std::min<uint32_t>(
                                 sh_prop.count, std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx}) - 1u);
@@ -339,11 +336,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // SpecCostModel variable term for an online GPU-MoE unique-expert slope over a {3, 5, 8} ladder;
     // mode 2 snaps the causal trim window to the same ladder. Both stay strictly gated on all_vram so
     // 8 GB hybrid / RTX 5060 setups keep bit-identical legacy output.
-    const int adaptive_v_mode = SpecCostModel::adaptive_v_mode();
+    const int adaptive_v_mode = adaptive_v_mode_;
     const bool adaptive_vram = large_all_vram_spec && adaptive_v_mode > 0;
     if (drafter_) {
-        drafter_->cost_model(false).set_all_vram(adaptive_vram);
-        drafter_->cost_model(true).set_all_vram(adaptive_vram);
+        drafter_->cost_model(false).set_all_vram(adaptive_vram, adaptive_v_mode);
+        drafter_->cost_model(true).set_all_vram(adaptive_vram, adaptive_v_mode);
     }
     // Gate check (not a tautology): both cost models must report exactly the adaptive gate after
     // the set_all_vram() sync, so adaptive verify width can never activate off all_vram
@@ -396,8 +393,8 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // Wave 5A: draft shaping knobs are env-tunable (EXTENSA_DRAFT_TEMP_SCALE / EXTENSA_DRAFT_TOP_P)
         // but ONLY on all_vram large-Blackwell; hybrid / RTX 5060 keep the historical 0.60 / 0.90
         // shaping constants bit-identically even when the env vars are set.
-        const float fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec);
-        const float eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec);
+        const float fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec, draft_scale_);
+        const float eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec, draft_top_p_);
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
@@ -476,7 +473,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         } else if (adaptive_v_mode == 2 && adaptive_vram) {
             // Wave 5A mode 2: causal prefix-confidence trim snapped to the {3, 5, 8} all_vram ladder.
             const bool is_greedy_v = (params.temperature <= 0.0f && !has_rep_pen);
-            const float trim_tau = all_vram_trim_tau(is_greedy_v);
+            const float trim_tau = all_vram_trim_tau(is_greedy_v, trim_override_);
             const uint32_t trimmed = compute_causal_trim_window(
                 draft_conf, draft_conf_exp, max_V, is_greedy_v, trim_tau, /*kmin=*/2u);
             V = quantize_all_vram_verify_width(trimmed, max_V);
@@ -1195,36 +1192,36 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             }
             return true;
         };
-        Qwen4Engine::W5cSpecGraphSlot* w5c_slot = nullptr;
-        for (auto& slot : w5c_graph_slots_) {
-            if (slot.key == w5c_key) { w5c_slot = &slot; break; }
-        }
-        if (w5c_slot == nullptr) {
-            for (auto& slot : w5c_graph_slots_) {
-                if (slot.exec == nullptr) { w5c_slot = &slot; break; }
-            }
-            EXTENSA_ASSERT(w5c_slot != nullptr);  // key space is <= 8 by construction
-        }
-        if (w5c_slot != nullptr && w5c_slot->exec == nullptr) {
-            // Lazy capture on the decode stream (same discipline as the DecodeGraphManager buckets).
-            if (!cuda_stream_begin_capture(stream_, err)) return false;
-            const bool rec_ok = record_w5c_tail();
+        EXTENSA_ASSERT(w5c_key < w5c_graph_slots_.size());
+        auto& slot = w5c_graph_slots_[w5c_key];
+        if (!slot.exec && !slot.capture_failed) {
             std::string end_err;
-            void* exec = nullptr;
-            const bool end_ok = cuda_stream_end_capture_instantiate(stream_, exec, end_err);
-            if (rec_ok && end_ok && exec != nullptr) {
-                w5c_slot->key = w5c_key;
-                w5c_slot->exec = exec;
-                ++w5c_graph_captures_;
-            } else {
-                if (exec != nullptr) cuda_graph_exec_destroy(exec);
-                // Capture failed: never drop a round -- run the tail eagerly on the stream and
-                // leave the slot unpopulated so a later round retries the capture.
-                if (!record_w5c_tail()) return false;
+            if (cuda_stream_begin_capture(stream_, err)) {
+                const bool recorded = record_w5c_tail();
+                // Always end a successful begin, even after a recording error.
+                void* exec = nullptr;
+                const bool ended = cuda_stream_end_capture_instantiate(stream_, exec, end_err);
+                if (recorded && ended && exec) {
+                    slot.exec = exec;
+                    ++w5c_graph_captures_;
+                } else if (exec) {
+                    cuda_graph_exec_destroy(exec);
+                }
+            }
+            if (!slot.exec) {
+                slot.capture_failed = true;
+                std::fprintf(stderr, "Unified spec graph key %u disabled: %s%s%s\n",
+                             static_cast<unsigned>(w5c_key), err.c_str(),
+                             !err.empty() && !end_err.empty() ? ", " : "", end_err.c_str());
+                if (!cuda_stream_recover_capture(stream_, err)) return false;
+                err.clear();
             }
         }
-        if (w5c_slot != nullptr && w5c_slot->exec != nullptr) {
-            if (!cuda_graph_launch(w5c_slot->exec, stream_, err)) return false;
+        if (slot.exec) {
+            // A failed launch may have submitted work. Never retry it eagerly.
+            if (!cuda_graph_launch(slot.exec, stream_, err)) return false;
+        } else if (!record_w5c_tail()) {
+            return false;
         }
         // 4. ONE D2H of the result + ONE stream sync (the host emits tokens from it below).
         if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult),
@@ -1855,7 +1852,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
     if (drafter_) {
         const uint32_t cur_lim = drafter_->draft_vocab_limit();
-        if (cur_lim > 0u && !std::getenv("EXTENSA_DRAFT_VOCAB")) {
+        if (cur_lim > 0u && !draft_vocab_explicit_) {
             ++draft_oov_rounds_;
             if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
                 bonus_tok >= static_cast<int32_t>(cur_lim) &&
