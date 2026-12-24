@@ -1834,6 +1834,283 @@ __global__ void gemv_bf16_f16in_batch_fallback_kernel(const uint16_t* __restrict
 // writes FP16 inter_f16 directly -> ZERO __syncthreads() in K loop, 275+ GB/s on GDDR7!).
 
 
+// =============================================================================
+// Wave 5A F2: Fused BF16 Router GEMV + Top-8 Softmax + Device Route Plan.
+// Replaces the 2-launch pair [ops::gemv_bf16_batch(router_gate, ...) (64 CTAs at B=1,
+// ZERO PDL) + dflash2_kernels::moe_router_top8_and_plan_batch (1 CTA)] with ONE
+// 256-CTA x 256-thread PDL launch:
+//   - CTA e computes logits[b, e] for b = 0..batch-1 with the bit-exact accumulation
+//     order of gemv_bf16_warp_kernel (B=1) / gemv_bf16_batch_block_kernel (B>=2),
+//     preloading row e's first BF16 weight chunk before pdl_wait().
+//   - The last CTA to finish (done_cnt protocol, self-resetting -> CUDA-graph-replay
+//     safe with zero memset) runs the exact top-8 + unique-expert plan of
+//     moe_router_top8_and_plan_batch_kernel and pdl_trigger()s the downstream
+//     nvfp4_grouped_gate_up_stream8 launch. Its pdl_wait() still blocks until this
+//     grid fully completes, so the plan is race-free.
+// =============================================================================
+
+// Bit-exact replicas of the dflash2_ops.cu order-key helpers (df2_f32_id_order_key /
+// df2_order_key_to_f32 / df2_order_key_to_id): the fused kernel must select the exact
+// same top-8 experts as the unfused router, ties broken by smallest expert id.
+__device__ __forceinline__ uint64_t w5_router_f32_id_order_key(float v, uint32_t id) {
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t bits = __float_as_uint(v);
+    const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+    return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - id);
+}
+
+__device__ __forceinline__ float w5_router_order_key_to_f32(uint64_t key) {
+    const uint32_t ordered = static_cast<uint32_t>(key >> 32);
+    const uint32_t bits = (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ int32_t w5_router_order_key_to_id(uint64_t key) {
+    return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key & 0xFFFFFFFFull));
+}
+
+template <int B>
+__global__ void __launch_bounds__(256)
+moe_router_bf16_top8_plan_batch_kernel(const uint16_t* __restrict__ w_bf16,
+                                       const float* __restrict__ x,
+                                       float* __restrict__ logits_out,
+                                       int32_t* __restrict__ ids,
+                                       float* __restrict__ weights,
+                                       const int32_t* __restrict__ layer_expert_to_slot,
+                                       const uint8_t* cache_base,
+                                       uint64_t slot_bytes,
+                                       uint32_t batch,
+                                       uint32_t* __restrict__ done_cnt,
+                                       const uint8_t** __restrict__ out_unique_slots,
+                                       uint32_t* __restrict__ out_unique_off,
+                                       uint32_t* __restrict__ out_unique_cnt,
+                                       uint32_t* __restrict__ out_pair_tok,
+                                       float* __restrict__ out_pair_w,
+                                       uint32_t* __restrict__ out_num_unique_hits) {
+    constexpr uint32_t kExperts = 256u;
+    constexpr uint32_t kCols = 2048u;
+    const uint32_t e = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5;
+
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(e) * kCols);
+
+    // PDL prefetch: row e's first BF16 weight chunk (uint4 = 8 BF16/lane) is independent
+    // of the predecessor grid, so issue it before pdl_wait() and overlap it with the wait.
+    const uint4 w_first = w_vec[tid];
+
+    ::extensa::pdl_wait();
+    asm volatile("" ::: "memory");
+
+    // batch <= 8 -> at most 64 pair slots (8 tokens x top-8); the reference's [128]
+    // arrays exist only for its batch <= 16 contract.
+    __shared__ float s_red[B > 1 ? B : 1][4];
+    __shared__ uint32_t s_is_last;
+
+    // --- Phase A: bit-exact BF16 router GEMV for expert row e ---
+    if constexpr (B == 1) {
+        // Exact replica of gemv_bf16_warp_kernel (1 warp per row, lane stride 32):
+        // only warp 0 accumulates; its lane 0 (= thread 0) stores the logit.
+        if (warp == 0u) {
+            float acc = 0.0f;
+            for (uint32_t v = lane; v < (kCols >> 3); v += 32u) {
+                const uint4 wb = (v == lane) ? w_first : w_vec[v];
+                const float4 x0 = ld_coherent_f4(x + v * 8u);
+                const float4 x1 = ld_coherent_f4(x + v * 8u + 4u);
+                const float2 a0 = bf16x2_to_f32x2(wb.x);
+                const float2 a1 = bf16x2_to_f32x2(wb.y);
+                const float2 a2 = bf16x2_to_f32x2(wb.z);
+                const float2 a3 = bf16x2_to_f32x2(wb.w);
+                acc = fmaf(a0.x, x0.x, acc);
+                acc = fmaf(a0.y, x0.y, acc);
+                acc = fmaf(a1.x, x0.z, acc);
+                acc = fmaf(a1.y, x0.w, acc);
+                acc = fmaf(a2.x, x1.x, acc);
+                acc = fmaf(a2.y, x1.y, acc);
+                acc = fmaf(a3.x, x1.z, acc);
+                acc = fmaf(a3.y, x1.w, acc);
+            }
+            acc = warp_sum(acc);
+            if (lane == 0u) logits_out[e] = acc;
+        }
+    } else {
+        // Exact replica of gemv_bf16_batch_block_kernel<B> (128 threads, stride 128):
+        // threads 0..127 accumulate chunks v = tid, tid+128 into acc[b]; warps 0..3
+        // reduce via warp_sum into s_red; thread 0 applies the reference's final
+        // cross-warp tree (s0 + s2) + (s1 + s3). One token per pass keeps a single
+        // FP32 accumulator live (REG budget); the per-acc[b] FMA order (chunk tid,
+        // then chunk tid+128) is identical to the reference.
+        if (tid < 128u) {
+#pragma unroll 1
+            for (uint32_t b = 0; b < B; ++b) {
+                float acc = 0.0f;
+                const float* xb = x + static_cast<size_t>(b) * kCols + tid * 8u;
+                // Chunk v = tid (preloaded before pdl_wait as w_first).
+                {
+                    const float2 a0 = bf16x2_to_f32x2(w_first.x);
+                    const float2 a1 = bf16x2_to_f32x2(w_first.y);
+                    const float2 a2 = bf16x2_to_f32x2(w_first.z);
+                    const float2 a3 = bf16x2_to_f32x2(w_first.w);
+                    const float4 x0 = ld_coherent_f4(xb);
+                    const float4 x1 = ld_coherent_f4(xb + 4u);
+                    acc = fmaf(a0.x, x0.x, acc);
+                    acc = fmaf(a0.y, x0.y, acc);
+                    acc = fmaf(a1.x, x0.z, acc);
+                    acc = fmaf(a1.y, x0.w, acc);
+                    acc = fmaf(a2.x, x1.x, acc);
+                    acc = fmaf(a2.y, x1.y, acc);
+                    acc = fmaf(a3.x, x1.z, acc);
+                    acc = fmaf(a3.y, x1.w, acc);
+                }
+                // Chunk v = tid + 128.
+                {
+                    const uint4 wb = w_vec[tid + 128u];
+                    const float2 a0 = bf16x2_to_f32x2(wb.x);
+                    const float2 a1 = bf16x2_to_f32x2(wb.y);
+                    const float2 a2 = bf16x2_to_f32x2(wb.z);
+                    const float2 a3 = bf16x2_to_f32x2(wb.w);
+                    const float* xb2 = xb + 1024u;  // 128 chunks * 8 floats
+                    const float4 x0 = ld_coherent_f4(xb2);
+                    const float4 x1 = ld_coherent_f4(xb2 + 4u);
+                    acc = fmaf(a0.x, x0.x, acc);
+                    acc = fmaf(a0.y, x0.y, acc);
+                    acc = fmaf(a1.x, x0.z, acc);
+                    acc = fmaf(a1.y, x0.w, acc);
+                    acc = fmaf(a2.x, x1.x, acc);
+                    acc = fmaf(a2.y, x1.y, acc);
+                    acc = fmaf(a3.x, x1.z, acc);
+                    acc = fmaf(a3.y, x1.w, acc);
+                }
+                const float s = warp_sum(acc);
+                if (lane == 0u) s_red[b][warp] = s;
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                // The reference reduces smem[b][0..3] via warp_sum over (tid < 4 ? smem : 0):
+                // the xor-16/8/4/2/1 tree collapses to (s0 + s2) + (s1 + s3) on lane 0.
+                logits_out[static_cast<size_t>(b) * kExperts + e] =
+                    (s_red[b][0] + s_red[b][2]) + (s_red[b][1] + s_red[b][3]);
+            }
+        }
+    }
+
+    // --- Phase B: done-counter protocol (256 CTAs; thread 0 both stores and counts) ---
+    if (tid == 0u) {
+        __threadfence();
+        const uint32_t old = atomicAdd(done_cnt, 1u);
+        s_is_last = (old == kExperts - 1u) ? 1u : 0u;
+    }
+    __syncthreads();
+    if (s_is_last == 0u) return;
+
+    // --- Phase C: last CTA — reset the counter, then the exact top-8 + route plan ---
+    if (tid == 0u) *done_cnt = 0u;  // self-reset: CUDA-graph-replay safe with zero memset.
+
+    __shared__ int32_t s_ids[64];
+    __shared__ float s_w[64];
+    __shared__ uint32_t s_num_u;
+    __shared__ uint32_t s_tot_p;
+    if (tid == 0u) {
+        s_num_u = 0u;
+        s_tot_p = 0u;
+    }
+    const int32_t slot = layer_expert_to_slot[tid];
+
+    // Phase C1: exact replica of moe_router_top8_and_plan_batch_kernel phase 1
+    // (warp-per-token top-8 via 64-bit order keys + softmax renormalize; 8 warps =
+    // 1 warp/token for batch <= 8). Logits were written by sibling CTAs: read them
+    // with coherent loads after the done_cnt fence.
+    for (uint32_t b = warp; b < batch; b += 8u) {
+        const float* lr = logits_out + static_cast<size_t>(b) * kExperts;
+        int32_t* id_out = ids + static_cast<size_t>(b) * 8u;
+        float* w_out = weights + static_cast<size_t>(b) * 8u;
+        uint64_t keys[8];
+        uint64_t lane_best = 0ull;
+#pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            float v = ld_coherent_f32(lr + lane + i * 32u);
+            if (isnan(v)) v = -FLT_MAX;
+            keys[i] = w5_router_f32_id_order_key(v, lane + i * 32u);
+            if (keys[i] > lane_best) lane_best = keys[i];
+        }
+
+        float sel_logit = -FLT_MAX;
+        for (uint32_t rank = 0u; rank < 8u; ++rank) {
+            uint64_t best_k = lane_best;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ok = __shfl_xor_sync(0xffffffffu, best_k, off, 32);
+                if (ok > best_k) best_k = ok;
+            }
+            const int32_t best_id = w5_router_order_key_to_id(best_k);
+            const float best_v = w5_router_order_key_to_f32(best_k);
+            if ((best_id & 31) == static_cast<int32_t>(lane)) {
+                const uint32_t best_slot = static_cast<uint32_t>(best_id >> 5);
+                lane_best = 0ull;
+#pragma unroll
+                for (uint32_t i = 0u; i < 8u; ++i) {
+                    if (i == best_slot) keys[i] = 0ull;
+                    if (keys[i] > lane_best) lane_best = keys[i];
+                }
+                id_out[rank] = best_id;
+                s_ids[b * 8u + rank] = best_id;
+            }
+            if (rank == lane) sel_logit = best_v;
+        }
+        // Top-8-before-softmax (256 -> 8 expf() calls per token, exact expert IDs).
+        const float max_l = __shfl_sync(0xffffffffu, sel_logit, 0, 32);
+        float sel_w = (lane < 8u) ? expf(sel_logit - max_l) : 0.0f;
+        float sel_sum = sel_w;
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 4, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 2, 32);
+        sel_sum += __shfl_xor_sync(0xffffffffu, sel_sum, 1, 32);
+        sel_sum = fmaxf(sel_sum, 6.103515625e-5f);
+        if (lane < 8u) {
+            const float wn = sel_w / sel_sum;
+            w_out[lane] = wn;
+            s_w[b * 8u + lane] = wn;
+        }
+    }
+    __syncthreads();
+
+    // Phase C2: exact replica of the device route planner over s_ids/s_w in SMEM
+    // (zero global reload). atomicAdd claim order is scheduling-dependent (same as
+    // the reference kernel); every emitted value is bit-identical.
+    const uint32_t total_pairs = batch * 8u;
+    if (slot >= 0) {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < total_pairs; ++i) {
+            if (s_ids[i] == static_cast<int32_t>(tid)) ++cnt;
+        }
+        if (cnt > 0u) {
+            const uint32_t u = atomicAdd(&s_num_u, 1u);
+            uint32_t base = atomicAdd(&s_tot_p, cnt);
+            out_unique_slots[u] = cache_base + static_cast<uint64_t>(slot) * slot_bytes;
+            out_unique_off[u] = base;
+            out_unique_cnt[u] = cnt;
+            for (uint32_t i = 0u; i < total_pairs; ++i) {
+                if (s_ids[i] == static_cast<int32_t>(tid)) {
+                    out_pair_tok[base] = i >> 3;
+                    out_pair_w[base] = s_w[i];
+                    ++base;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        *out_num_unique_hits = s_num_u;
+    }
+    __threadfence();
+    // Trigger the downstream nvfp4_grouped_gate_up_stream8 launch immediately.
+    ::extensa::pdl_trigger();
+}
+
+
 }  // namespace
 
 namespace detail {
@@ -2283,6 +2560,57 @@ bool gemv_bf16_batch(const uint16_t* w_bf16_dev,
         return false;
     }
     return true;
+}
+
+// Wave 5A F2: fused BF16 router GEMV + top-8 softmax + device route plan (1 <= batch <= 8).
+// Replaces ops::gemv_bf16_batch(router_gate, ...) + dflash2_kernels::moe_router_top8_and_plan_batch(...)
+// with ONE 256-CTA x 256-thread PDL launch. `logits_out_dev` is the [batch, 256] FP32 logits
+// scratch (the same buffer gemv_bf16_batch would write). `done_cnt_dev` is a 4-byte device
+// uint32 that MUST be 0 on entry; the last CTA resets it to 0 before exiting, so repeated
+// launches (including CUDA graph replay) need zero memsets.
+bool moe_router_bf16_top8_plan_batch(const uint16_t* router_gate_bf16_dev,
+                                     const float* x_dev,
+                                     float* logits_out_dev,
+                                     int32_t* ids_dev,
+                                     float* weights_dev,
+                                     const int32_t* layer_expert_to_slot_dev,
+                                     const uint8_t* cache_base,
+                                     uint64_t slot_bytes,
+                                     uint32_t batch,
+                                     uint32_t* done_cnt_dev,
+                                     const uint8_t** out_unique_slots_dev,
+                                     uint32_t* out_unique_off_dev,
+                                     uint32_t* out_unique_cnt_dev,
+                                     uint32_t* out_pair_tok_dev,
+                                     float* out_pair_w_dev,
+                                     uint32_t* out_num_unique_hits_dev,
+                                     void* stream,
+                                     std::string& err) {
+    if (batch == 0u || batch > 8u) {
+        err = "moe_router_bf16_top8_plan_batch requires 1 <= batch <= 8";
+        return false;
+    }
+    auto cs = static_cast<cudaStream_t>(stream);
+    auto launch = [&](auto b_tag) -> bool {
+        constexpr int B = decltype(b_tag)::value;
+        return ::extensa::pdl_launch("moe_router_bf16_top8_plan_batch", err,
+                                     moe_router_bf16_top8_plan_batch_kernel<B>,
+                                     dim3(256u), dim3(256u), 0, cs,
+                                     router_gate_bf16_dev, x_dev, logits_out_dev, ids_dev, weights_dev,
+                                     layer_expert_to_slot_dev, cache_base, slot_bytes, batch, done_cnt_dev,
+                                     out_unique_slots_dev, out_unique_off_dev, out_unique_cnt_dev,
+                                     out_pair_tok_dev, out_pair_w_dev, out_num_unique_hits_dev);
+    };
+    switch (batch) {
+        case 1: return launch(std::integral_constant<int, 1>{});
+        case 2: return launch(std::integral_constant<int, 2>{});
+        case 3: return launch(std::integral_constant<int, 3>{});
+        case 4: return launch(std::integral_constant<int, 4>{});
+        case 5: return launch(std::integral_constant<int, 5>{});
+        case 6: return launch(std::integral_constant<int, 6>{});
+        case 7: return launch(std::integral_constant<int, 7>{});
+        default: return launch(std::integral_constant<int, 8>{});
+    }
 }
 
 bool gemv_bf16_pair_batch(const uint16_t* w_a_bf16_dev,
