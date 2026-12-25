@@ -3674,16 +3674,22 @@ int run_openai_server(const ServerHooks& hooks,
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
             if (hooks.idle_maintenance) hooks.idle_maintenance();
             const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
-            if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now &&
-                (hooks.is_awake() || retry_failed)) {
+            // Without idle sleep (e.g. --lazy-start alone) a failed wake's unconfirmed teardown is
+            // still retried, every kTeardownRetrySec, so partial GPU state is not held indefinitely.
+            constexpr uint32_t kTeardownRetrySec = 30;
+            const bool awake_now = hooks.is_awake && hooks.is_awake();
+            const bool idle_sleep_on = cfg.idle_sleep_sec > 0;
+            const uint32_t retry_sec = idle_sleep_on ? cfg.idle_sleep_sec : kTeardownRetrySec;
+            if (hooks.is_awake && hooks.sleep_now &&
+                (idle_sleep_on ? (awake_now || retry_failed) : (retry_failed && !awake_now))) {
                 const auto now = Clock::now();
                 const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count();
                 const bool retry_due =
                     !retry_failed ||
                     last_sleep_attempt == Clock::time_point::min() ||
                     std::chrono::duration_cast<std::chrono::seconds>(now - last_sleep_attempt).count() >=
-                        static_cast<int64_t>(cfg.idle_sleep_sec);
-                if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec) && retry_due) {
+                        static_cast<int64_t>(retry_sec);
+                if ((!idle_sleep_on || idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) && retry_due) {
                     if (prepare_teardown() && hooks.sleep_now()) {
                         metrics.hit_ratio = -1;
                         metrics.stats = {};

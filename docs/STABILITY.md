@@ -100,14 +100,23 @@ The prefill gate is therefore:
 1. **Repeatability (exact).** `dump-logits` enables `EXTENSA_DETERMINISTIC_PREFILL` by default, so on an all-VRAM GPU two runs of the probe below must agree to mean KLD `<= 1e-6` against each other. Every row with a prefix of at least 96 tokens must be bitwise identical. The RTX 5090 reference measured 2.8e-8 with 50 of 51 rows identical; the one differing row is the 64-token probe, which runs through chunked decode. Hybrid CPU/GPU expert layouts are exempt because their CPU share is timing-paced.
 2. **Accuracy against gold (tolerance).** Mean KLD `<= 0.10`, and at most `0.07` above decode KLD at the same rows (the mean of rows 63, 127, ... in the decode gate's `--per-row-out` file). The RTX 5090 reference measured 0.075 (p95 0.314, max 0.467) against decode 0.031 at the same rows, an excess of 0.044. Report `p95` and `max` alongside the mean.
 
+Both parts are pass/fail only when every check below exits 0. `eval_kld.py` enforces only a mean, so the bitwise and excess checks are separate commands. `dec.f32` is the decode gate's `dump-logits` output, and a row is 248,320 float32 values (993,280 bytes).
+
 ```sh
-./build/extensa dump-logits M --prompt-file tools/suites/kld_gate_corpus.txt --kv-mode int8 --prefill-stride 64 --out pf.f32
-./build/extensa dump-logits M --prompt-file tools/suites/kld_gate_corpus.txt --kv-mode int8 --prefill-stride 64 --out pf2.f32
-python3 tools/eval_kld.py pf.f32 pf2.f32 --limit 1e-6                   # 1. repeatability
-python3 tools/eval_kld.py gold.f32 pf.f32 --gold-stride 64 --limit 0.10 # 2. accuracy
+C=tools/suites/kld_gate_corpus.txt
+./build/extensa dump-logits M --prompt-file $C --kv-mode int8 --prefill-stride 64 --out pf.f32
+./build/extensa dump-logits M --prompt-file $C --kv-mode int8 --prefill-stride 64 --out pf2.f32
+# 1. Repeatability: mean KLD, then bitwise rows (row 0 is the 64-token chunked-decode probe).
+python3 tools/eval_kld.py pf.f32 pf2.f32 --limit 1e-6
+cmp <(tail -c +993281 pf.f32) <(tail -c +993281 pf2.f32)
+# 2. Accuracy: absolute mean, then excess over decode at the same rows (gold rows 63, 127, ...).
+python3 tools/eval_kld.py gold.f32 dec.f32 --per-row-out dec_rows.txt
+python3 tools/eval_kld.py gold.f32 pf.f32 --gold-stride 64 --limit 0.10 --per-row-out pf_rows.txt
+python3 -c 'import sys; d=[float(x) for x in open("dec_rows.txt")][63::64]; p=[float(x) for x in open("pf_rows.txt")]
+e=sum(p)/len(p)-sum(d[:len(p)])/len(p); print(f"prefill excess over decode {e:.4f}"); sys.exit(e > 0.07)'
 ```
 
-These are the v1.0.0 baselines. Like the decode gate, tightening them is allowed in a minor release and loosening them is a major change. Serving keeps float-atomic MoE prefill by default: the exact sum costs about 13% prefill throughput, and its output differs from the default path only by summation order.
+These are the v1.0.0 baselines. Like the decode gate, tightening them is allowed in a minor release and loosening them is a major change. Serving keeps float-atomic MoE prefill by default because the exact sum costs about 13% prefill throughput. The exact path rounds each routed-expert contribution to a multiple of 2^-26 before an order-independent fixed-point sum, and falls back to float atomics for split tails under 64 tokens and for NaN, Inf or contributions of magnitude 2^15 or more. Its results therefore differ from the default path by that rounding as well as by summation order.
 
 With `--rows-from R` (default 0) and `--prefill-stride N` (N >= 1), each probe resets sequence state and prefills from token zero without prefix cache reuse. It writes the last row at prefix lengths R+N, R+2N, ... up to the prompt length. Pass `--gold-offset R` to select zero-based gold rows R+N-1, R+2N-1, and so on. The candidate must contain exactly one row per selected gold row.
 

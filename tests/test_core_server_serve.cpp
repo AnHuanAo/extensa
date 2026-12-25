@@ -2578,8 +2578,9 @@ void test_track_a_security_and_protocols() {
         // 9m. serve --lazy-start with --idle-sleep 0 (PR #28 + review fixes). Startup launches no fast-load
         // GPU thread, the server starts asleep and only an authenticated inference POST loads. A failed
         // cold load must still release its partial CUDA state (cleanup is no longer gated on idle sleep),
-        // answer 503 and leave the server cleanly asleep. A retry then loads once for two simultaneous
-        // POSTs, and with idle sleep off the engine stays resident afterwards.
+        // answer 503 and leave the server cleanly asleep; a failed teardown is confirmed before the next
+        // load. A retry then loads once for two simultaneous POSTs, and with idle sleep off the engine
+        // stays resident afterwards.
         {
             using extensa::server::serve_failed_wake_needs_cleanup;
             using extensa::server::serve_launch_initial_fast_load;
@@ -2602,32 +2603,42 @@ void test_track_a_security_and_protocols() {
             lcfg.idle_sleep_sec = kIdleSleep;
             lcfg.api_keys = {"lazy-key"};
 
-            // Mirrors cmd_serve_qwen4: load_engine() returns the live facade when loaded; a failed load
-            // leaves a partial CUDA context that only the wake_up() cleanup branch releases.
+            // The wake path is the production serve_wake_attempt(); the mock load leaves a partial CUDA
+            // context on failure that only its cleanup/reset releases, and sleep_now mirrors
+            // cmd_serve_qwen4 (no owners and no pending teardown -> nothing to reset).
             std::mutex load_mu;
             bool loaded = false;
             bool partial_cuda_ctx = false;
+            bool teardown_pending = false;
             std::atomic<int> loads{0};
-            std::atomic<int> cleanups{0};
+            std::atomic<int> resets{0};
             std::atomic<bool> fail_load{true};
+            std::atomic<bool> reset_ok{true};
             mock.cuda_healthy = true;
-            ServerHooks lhooks;
-            lhooks.ensure_awake = [&](std::string& err) -> ServeEngine* {
-                std::lock_guard<std::mutex> lk(load_mu);
+            auto mock_reset = [&]() -> bool {
+                resets.fetch_add(1, std::memory_order_acq_rel);
+                if (!reset_ok.load(std::memory_order_acquire)) return false;
+                partial_cuda_ctx = false;
+                return true;
+            };
+            auto mock_load = [&](std::string& err) -> ServeEngine* {
                 if (loaded) return &eng;
                 loads.fetch_add(1, std::memory_order_acq_rel);
+                EXTENSA_ASSERT(!partial_cuda_ctx);  // never load on top of an unconfirmed teardown
                 partial_cuda_ctx = true;
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));  // cold load
                 if (fail_load.load(std::memory_order_acquire)) {
                     err = "injected cold-load failure";
-                    if (serve_failed_wake_needs_cleanup(kIdleSleep, kLazy)) {
-                        partial_cuda_ctx = false;
-                        cleanups.fetch_add(1, std::memory_order_acq_rel);
-                    }
                     return nullptr;
                 }
                 loaded = true;
                 return &eng;
+            };
+            ServerHooks lhooks;
+            lhooks.ensure_awake = [&](std::string& err) -> ServeEngine* {
+                std::lock_guard<std::mutex> lk(load_mu);
+                return extensa::server::serve_wake_attempt(mock_load, mock_reset, mock_reset, kIdleSleep, kLazy,
+                                                           teardown_pending, err);
             };
             lhooks.is_awake = [&]() -> bool {
                 std::lock_guard<std::mutex> lk(load_mu);
@@ -2639,9 +2650,10 @@ void test_track_a_security_and_protocols() {
             };
             lhooks.sleep_now = [&]() -> bool {
                 std::lock_guard<std::mutex> lk(load_mu);
+                if (!loaded && !teardown_pending) return true;
                 loaded = false;
-                partial_cuda_ctx = false;
-                return true;
+                teardown_pending = !mock_reset();
+                return !teardown_pending;
             };
             lhooks.on_listening = [&](uint16_t p) {
                 {
@@ -2686,21 +2698,42 @@ void test_track_a_security_and_protocols() {
             EXTENSA_ASSERT(post(false).find("401 Unauthorized") != std::string::npos);
             EXTENSA_ASSERT(loads.load() == 0);
 
+            auto health_sleeping = [&](const char* want_status, bool want_sleeping) {
+                const std::string r = get("/health", false);
+                EXTENSA_ASSERT_MSG(http_headers_of(r).find(want_status) != std::string::npos, r.c_str());
+                const auto j = extensa::json::parse(http_body_of(r));
+                EXTENSA_ASSERT_MSG(j.ok && j.value.get("sleeping") && j.value.get("sleeping")->as_bool() == want_sleeping,
+                                   r.c_str());
+            };
+
             // 2) Failed cold load with idle sleep off: 503, partial CUDA state released, cleanly asleep.
             const std::string r1 = post(true);
             EXTENSA_ASSERT_MSG(http_headers_of(r1).find("503 Service Unavailable") != std::string::npos, r1.c_str());
             EXTENSA_ASSERT(http_body_of(r1).find("injected cold-load failure") != std::string::npos);
-            EXTENSA_ASSERT(loads.load() == 1 && cleanups.load() == 1);
+            EXTENSA_ASSERT(loads.load() == 1 && resets.load() == 1);
             {
                 std::lock_guard<std::mutex> lk(load_mu);
-                EXTENSA_ASSERT(!partial_cuda_ctx && !loaded);
+                EXTENSA_ASSERT(!partial_cuda_ctx && !loaded && !teardown_pending);
             }
-            const std::string h1 = get("/health", false);
-            EXTENSA_ASSERT_MSG(http_headers_of(h1).find("200 OK") != std::string::npos, h1.c_str());
+            health_sleeping("200 OK", true);
 
-            // 3) Retry: two simultaneous first POSTs share one load and both succeed.
+            // 3) Failed load whose teardown also fails: 503 and unhealthy (never "sleeping").
+            reset_ok.store(false, std::memory_order_release);
+            const std::string r2 = post(true);
+            EXTENSA_ASSERT_MSG(http_headers_of(r2).find("503 Service Unavailable") != std::string::npos, r2.c_str());
+            EXTENSA_ASSERT(loads.load() == 2);
+            {
+                std::lock_guard<std::mutex> lk(load_mu);
+                EXTENSA_ASSERT(partial_cuda_ctx && teardown_pending);
+            }
+            health_sleeping("503 Service Unavailable", false);
+
+            // 4) Retry: the pending teardown is confirmed before loading, then two simultaneous POSTs
+            // share one load and both succeed.
+            reset_ok.store(true, std::memory_order_release);
             fail_load.store(false, std::memory_order_release);
             mock.queue_tokens({267, 'o', 'k', 261});
+            const int resets_before_retry = resets.load();
             std::string ra, rb;
             std::thread ta([&] { ra = post(true); });
             std::thread tb([&] { rb = post(true); });
@@ -2708,9 +2741,9 @@ void test_track_a_security_and_protocols() {
             tb.join();
             EXTENSA_ASSERT_MSG(http_headers_of(ra).find("200 OK") != std::string::npos, ra.c_str());
             EXTENSA_ASSERT_MSG(http_headers_of(rb).find("200 OK") != std::string::npos, rb.c_str());
-            EXTENSA_ASSERT(loads.load() == 2 && cleanups.load() == 1);
+            EXTENSA_ASSERT(loads.load() == 3 && resets.load() == resets_before_retry + 1);
 
-            // 4) --idle-sleep 0: stays resident after the lazy load.
+            // 5) --idle-sleep 0: stays resident after the lazy load.
             std::this_thread::sleep_for(std::chrono::milliseconds(1200));
             {
                 std::lock_guard<std::mutex> lk(load_mu);

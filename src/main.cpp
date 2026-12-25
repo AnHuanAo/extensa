@@ -1367,16 +1367,15 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return false;
     };
     auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
-        auto* result = load_engine(werr);
-        // All local owners (including the GPU wake thread) must unwind before reset.
-        if (!result && server::serve_failed_wake_needs_cleanup(idle_sleep_sec, lazy_start)) {
-            sleeping.clear();
-            drafter.reset();
-            teardown_pending = !reset_context();
-        } else if (result) {
-            teardown_pending = false;
-        }
-        return result;
+        // All local owners (including the GPU wake thread) unwind inside load_engine before cleanup.
+        return server::serve_wake_attempt(
+            load_engine, reset_context,
+            [&]() {
+                sleeping.clear();
+                drafter.reset();
+                return reset_context();
+            },
+            idle_sleep_sec, lazy_start, teardown_pending, werr);
     };
 
     auto flush_before_teardown = [&]() {
