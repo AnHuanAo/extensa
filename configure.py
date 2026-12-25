@@ -10,6 +10,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+
+def git_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "--short=12", "HEAD"], stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
 CORE_CXX = [
     "src/core/json.cpp",
     "src/core/agent_setup.cpp",
@@ -401,6 +411,7 @@ def generate_windows_ninja(args, models, cxx_sources, cu_sources, defines, exper
 
     main_obj = "build/obj/src/main.cpp.obj"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
+    lines.append(f'  cxxflags = $cxxflags /DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
     for src in TEST_CXX:
         obj = f"build/obj/{src}.obj"
@@ -513,6 +524,7 @@ def generate_linux_ninja(args, models, cxx_sources, cu_sources, defines, experim
 
     main_obj = "build/obj/src/main.cpp.o"
     lines.append(f"build {main_obj}: cxx src/main.cpp")
+    lines.append(f'  cxxflags = $cxxflags -DEXTENSA_REVISION=\\"{git_revision()}\\"')
     test_objs = []
     for src in TEST_CXX:
         obj = f"build/obj/{src}.o"
