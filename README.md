@@ -35,11 +35,13 @@ python3 configure.py --models=qwen4_moe
 ninja
 ```
 
+For a headless build, pass the target architecture explicitly, for example `python3 configure.py --cuda-arch=89` for an RTX 40-series GPU. Automatic detection stops if the driver query fails or reports an unsupported capability.
+
 Pull the raw Hugging Face safetensors with the Hugging Face CLI (`hf`, from `huggingface_hub`) — no GGUF conversion or repacking needed (~44 GB on disk for target shards/metadata + ~2 GB for the optional DFlash2 drafter; omit `--dflash` below if you skip the drafter):
 
 ```bash
-hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir ~/.local/share/models/qwen4-35b-a3b-nvfp4
-hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwen4-35b-a3b-dflash2
+hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir ~/.local/share/extensa/base
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/extensa/dflash2
 ```
 
 <details>
@@ -47,7 +49,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
 
 - **GPU:** NVIDIA Blackwell (`sm_120a`, primary target; `sm_121a` on x86_64 hosts; `sm_100a`/`sm_103a` B200 builds from source), Hopper (`sm_90a` H100 builds from source), Ada/Ampere (`sm_89`/`sm_86`, plus `sm_80` A100 from source), Turing (`sm_75`), or Pascal (`sm_61` via `__dp4a`, CUDA 12.x), `>= 8 GB` VRAM. Cards with `>= 24 GB` hold all experts in VRAM and automatically free the 16.88 GiB host expert arena.
 - **CPU & RAM:** x86_64 with `AVX2` + `FMA` + `F16C` (`AVX-VNNI` auto-detected); 32 GB RAM recommended for 8–16 GB GPUs, or pass `--expert-store mmap` on 16 GB Linux hosts.
-- **Storage:** ~46 GB NVMe free (`~44 GB` target repo + `~2 GB` DFlash2 drafter). Pass `--buffered-ple` on filesystems without `O_DIRECT` (ZFS, overlayfs, tmpfs, WSL2).
+- **Storage:** Allow 55 GB of free NVMe space for weights and cache. The installer adds 19 GB for `mmap` on low-RAM hosts and 1 GB for the coding preset. Pass `--buffered-ple` on filesystems without `O_DIRECT` (ZFS, overlayfs, tmpfs, WSL2).
 - **Linux build deps** (CUDA 13.0+ for Blackwell source builds — 13.1+ for `sm_120a` release parity — or 12.x for `sm_61`–`sm_89`, `g++` C++20, `python3` for `configure.py` only):
   - Arch / Omarchy: `sudo pacman -S ninja liburing pcre2`
   - Ubuntu / Debian: `sudo apt install ninja-build liburing-dev libpcre2-dev`
@@ -68,30 +70,34 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ~/.local/share/models/qwe
 From an unpacked prebuilt release archive:
 
 ```bash
-./extensa serve ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
-  --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 \
+./extensa serve ~/.local/share/extensa/base \
+  --dflash ~/.local/share/extensa/dflash2 \
   --ctx 131072 --idle-sleep 300
 ```
 
 Or from a source build (`./build/extensa`):
 
 ```bash
-./build/extensa serve ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
-  --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 \
+./build/extensa serve ~/.local/share/extensa/base \
+  --dflash ~/.local/share/extensa/dflash2 \
   --ctx 131072 --idle-sleep 300
 ```
 
 Listens on `http://127.0.0.1:8087` (`qwen4-35b-a3b`), auto-selects `--kv-mode int4` on `<= 10 GiB` GPUs at `--ctx >= 32768` (else `int8`), and releases `100%` of VRAM after 300 s idle (host expert RAM stays cached by default for fast wake; set `EXTENSA_FAST_LOAD=0` to release host RAM too).
 
+v1.0.0 serves one inference request at a time. Concurrent requests queue until the active request finishes.
+
 ### 3. Wire your coding agent
+
+Both `serve` and `setup` default to 16,384 tokens. Match the server above by passing `--ctx 131072` to `setup`.
 
 Extensa ships a built-in zero-dependency setup helper for **Pi**, **Oh My Pi (`omp`)**, **Claude Code**, **Codex CLI**, and **OpenCode** (previews changes by default; writes atomically with `0600` permissions on POSIX; refuses to overwrite conflicting entries unless `--force` is passed). For `omp`, it targets `~/.omp/agent/models.yml` (falling back to legacy `models.json` only when `models.yml` does not exist). JSON configs are parsed as strict JSON — JSONC comments (for example in `opencode.json`) are rejected cleanly without modifying the file:
 
 ```bash
 # Use ./extensa instead of ./build/extensa when running from a prebuilt release archive.
 ./build/extensa setup --list
-./build/extensa setup <pi|omp|claude-code|codex|opencode>          # dry-run preview
-./build/extensa setup <pi|omp|claude-code|codex|opencode> --apply  # apply (--check / --uninstall supported)
+./build/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072          # dry-run preview
+./build/extensa setup <pi|omp|claude-code|codex|opencode> --ctx 131072 --apply  # apply (--check / --uninstall supported)
 ```
 
 Or connect any OpenAI (`/v1`) or Anthropic Messages client directly (these client env vars satisfy SDK key checks; pass `--api-key-file PATH` to `extensa serve` if you want server-side authentication):
@@ -112,9 +118,11 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 | 10.4K long-context (`tools/bench_suite.py`, `T=0.7`) | **162.4 tok/s** decode | **5,723 tok/s** cold prefill (`1.82 s`) |
 | Greedy decode (`T=0.0`) | **286.1 tok/s** | **293.8 tok/s** greedy peak · `329 tok/s` 2-turn coding edits |
 | Long-context retrieval (470K & 650K NIAH) | **155.9 tok/s** @ 470K | `3/3` needles at 470K & 650K (`--ctx 1048576`) · `236.5K tok/s` NVMe restore |
-| Output fidelity (`tools/eval_kld.py`, 4K INT8 KV vs BF16 gold) | **KLD = 0.0237 <= 0.025** | `100%` top-5 · deterministic `0.0001` run-to-run noise |
+| Output fidelity (`tools/eval_kld.py`, 4K INT8 KV vs BF16 gold) | **KLD = 0.0237 <= 0.025** | `100%` top-5 |
 
 **Verification & honest scope:**
+Determinism applies specifically to `dump-logits` all-VRAM batched prefill. Hybrid layouts, decode and speculative verification can vary between runs.
+
 - **Reproducible tools:** Run [`tools/bench_suite.py`](tools/bench_suite.py) (`--frozen-profile` for isolated runs) for end-to-end chat + 10.4K timings, [`tools/bench_ab.py`](tools/bench_ab.py) for interleaved `A/B/B/A` comparisons (supports `--dflash-a/-b` and `--extra-args-a/-b`), [`tools/eval_kld.py`](tools/eval_kld.py) (emits mean, `p95`, and `max`) against a raw BF16 dense gold reference (`EXTENSA_DENSE_BF16=1`), and [`tools/lora_eval_gate.py`](tools/lora_eval_gate.py) for LoRA release gating.
 - **Prefill checks** in `./build/extensa-test` compare batched INT8 attention against FP64 and decode outputs and check fused hyper-connection (HC) kernels on supported GPUs. The [KLD release gate](docs/STABILITY.md#numerical-fidelity-gate) covers token-by-token decode.
 - **Single-machine disclosure:** CI compiles Linux CUDA 12.8 `sm_89` and CUDA 13.1 `sm_120a` (plus the experimental Vulkan iGPU path), and runs CPU/loopback tests on Linux (including ASan/UBSan) and Windows (3 MSVC configs). There is no GPU CI runner yet — all GPU figures come from one laptop.
@@ -133,13 +141,13 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 ### Subcommands & One-Shot Examples
 
 ```bash
-./build/extensa generate ~/.local/share/models/qwen4-35b-a3b-nvfp4 \
-  --dflash ~/.local/share/models/qwen4-35b-a3b-dflash2 \
+./build/extensa generate ~/.local/share/extensa/base \
+  --dflash ~/.local/share/extensa/dflash2 \
   --prompt "Write a C++20 lock-free ring buffer." --effort low --temp 0.0 --max-tokens 512
 
-./build/extensa inspect ~/.local/share/models/qwen4-35b-a3b-nvfp4 --ctx 16384
-./build/extensa tokenize ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt "Hello"
-./build/extensa dump-logits ~/.local/share/models/qwen4-35b-a3b-nvfp4 --prompt-file prompt.txt --rows-from 0 --out out.f32
+./build/extensa inspect ~/.local/share/extensa/base --ctx 16384
+./build/extensa tokenize ~/.local/share/extensa/base --prompt "Hello"
+./build/extensa dump-logits ~/.local/share/extensa/base --prompt-file prompt.txt --rows-from 0 --out out.f32
 ./build/extensa --version
 ./build/extensa-test              # full unit & GPU parity suite (--cpu-only for host-only)
 ```
@@ -148,8 +156,9 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 
 | Flag | Default | Description |
 |---|---|---|
-| `--dflash <dir>` | none | Path to `RadixArk/Qwen4-35B-A3B-Dflash2` drafter checkpoint |
+| `--dflash <dir>` | none | Path to `RadixArk/Qwen4-35B-A3B-Dflash2` drafter checkpoint. A load failure warns and disables speculation |
 | `--lora <dir>` / `--lora-scale <F>` | none / `1.0` | Merge a PEFT LoRA adapter on-load (no persistent extra VRAM or decode overhead after merge; transient staging is freed during load) |
+| `--lora-allow-unapplied` | off | Skip unsupported routed-expert tensors and validate all remaining LoRA targets |
 | `--ctx <N>` | `16384` | Maximum context length (elastic demand-paged KV + host/NVMe spill up to `1M`) |
 | `--kv-mode auto\|int8\|int4` | `auto` | Auto-selects `int4` on `<= 10 GiB` VRAM at `--ctx >= 32768`, else `int8` |
 | `--spec-window <N>` / `--spec-relaxed <TAU[/H]>` | `8` / off | Max DFlash2 verify window (suffix cache widens to `16`); opt-in non-exact relaxed accept |
@@ -161,8 +170,9 @@ Single-stream (`c=1`), single device: **NVIDIA RTX 5060 Laptop 8 GB (`sm_120a`, 
 | `--json-object` / `--json-schema <PATH>` | off | Compiled PDA grammar enforcement with forced-token speculation (`generate`) |
 | `--host` / `--port` / `--model-name` | `127.0.0.1` / `8087` / `qwen4-35b-a3b` | Server bind address, port, and advertised `/v1/models` ID (`serve`) |
 | `--api-key-file <PATH>` / `--cors-origin <ORIGIN>` | none / off | Constant-time Bearer / `x-api-key` auth on `/v1/*` and `/metrics`; opt-in CORS |
+| `--lazy-start` | off | Listen immediately and load on the first inference request |
 | `--idle-sleep <SEC>` | `0` (off) | Release `100%` of VRAM after `SEC` idle seconds (retains host expert RAM by default for fast wake; `EXTENSA_FAST_LOAD=0` frees host RAM too); auto-wake on request |
-| `--sse-keepalive-ms <N>` | `15000` | SSE `: keepalive` comment period during streaming prefill (`0` disables, `serve`) |
+| `--sse-keepalive-ms <N>` | `15000` | SSE `: keepalive` comment period during cold load and streaming prefill (`0` disables, `serve`) |
 | `--prefix-cache-disk-mib <N>` / `--prefix-cache-dir <PATH>` | auto (`2048` in `serve` if `>= 16 GiB` free) | Lazy page-deduped NVMe Radix Prefix Cache (`0` to disable; `$XDG_CACHE_HOME/extensa/prefix-cache`) |
 | `--expert-store ram\|mmap` / `--expert-store-path <PATH>` | `ram` | Linux-only `mmap` fallback for 16 GB RAM hosts (`MADV_WILLNEED` prefetched) |
 | `--vram-headroom <MiB>` / `--ple-cache-mb <N>` | `64` / auto | VRAM desktop reserve and in-RAM PLE row cache (1–256 MiB) |

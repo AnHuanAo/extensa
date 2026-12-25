@@ -72,7 +72,7 @@ struct ServerConfig {
     std::string api_key;              // empty = no Bearer/x-api-key auth required (single-key legacy)
     std::vector<std::string> api_keys;  // optional multi-key list (rotation); combined with api_key if non-empty
     std::string cors_origin;          // empty = CORS disabled (no wildcard Access-Control-Allow-Origin)
-    uint32_t sse_keepalive_ms{15000};  // SSE ": keepalive" comment period while streaming prefill runs; 0 = off
+    uint32_t sse_keepalive_ms{15000};  // SSE ": keepalive" comment period during cold load and streaming prefill; 0 = off
 };
 
 struct ServerHooks {

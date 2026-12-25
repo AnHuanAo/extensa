@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 
 namespace extensa::models::qwen4_moe {
@@ -84,21 +85,21 @@ void DecodeGraphManager::destroy_bucket(GraphBucket& b) {
     }
 }
 
-bool DecodeGraphManager::bucket_is_empty(const GraphBucket& b) {
-    for (const auto& sl : b.layers) {
-        if (sl.unified_exec != nullptr || sl.sparse_exec != nullptr) return false;
-    }
-    for (const auto& seg : b.all_vram) {
-        if (seg.unified_exec != nullptr || seg.sparse_exec != nullptr) return false;
-    }
-    return true;
+bool DecodeGraphManager::eager_only(const DecodeGraphKey& key) const {
+    return std::find(failed_keys_.begin(), failed_keys_.end(), key) != failed_keys_.end();
 }
 
-void DecodeGraphManager::discard_bucket_if_empty(GraphBucket* bucket) {
-    if (bucket == nullptr || !bucket_is_empty(*bucket)) return;
-    const auto it = buckets_.begin() + (bucket - buckets_.data());
-    EXTENSA_ASSERT(it >= buckets_.begin() && it < buckets_.end());
-    buckets_.erase(it);
+bool DecodeGraphManager::recover_capture(GraphBucket* bucket, void* stream, std::string& err) {
+    // Never retry a launch failure: the graph may already have modified recurrent state.
+    if (!cuda_stream_recover_capture(stream, err)) return false;
+    std::fprintf(stderr, "[extensa] WARNING: CUDA graph capture/instantiation failed (batch=%u, all_vram=%d): %s. "
+                         "Using eager decode for this bucket for the session.\n",
+                 bucket->key.batch, int(bucket->key.all_vram), err.c_str());
+    failed_keys_.push_back(bucket->key);
+    destroy_bucket(*bucket);
+    buckets_.erase(buckets_.begin() + (bucket - buckets_.data()));
+    err.clear();
+    return true;
 }
 
 void DecodeGraphManager::invalidate_graphs() {
@@ -111,6 +112,7 @@ void DecodeGraphManager::invalidate_graphs() {
 
 void DecodeGraphManager::release() {
     invalidate_graphs();
+    failed_keys_.clear();
     if (h_params_ != nullptr) {
         cuda_free_pinned_small(h_params_);
         h_params_ = nullptr;
@@ -188,7 +190,6 @@ bool DecodeGraphManager::capture_layer_conditional(const LayerPreMoeCallbacks& c
                                                    void*& out_exec,
                                                    std::string& err) {
     out_exec = nullptr;
-    if (!cuda_stream_sync(stream, err)) return false;
 
     void* graph = nullptr;
     if (!cuda_graph_create(graph, err)) return false;
@@ -264,15 +265,7 @@ bool DecodeGraphManager::capture_layer_conditional(const LayerPreMoeCallbacks& c
     return inst_ok;
 }
 
-bool DecodeGraphManager::capture_layer_linear(const LayerPreMoeCallbacks& cbs,
-                                              bool is_sparse,
-                                              void* stream,
-                                              void*& out_exec,
-                                              std::string& err) {
-    out_exec = nullptr;
-    if (!cuda_stream_sync(stream, err)) return false;
-    if (!cuda_stream_begin_capture(stream, err)) return false;
-
+static bool enqueue_layer(const LayerPreMoeCallbacks& cbs, bool is_sparse, std::string& err) {
     bool ok = true;
     if (ok && cbs.record_pre_branch) ok = cbs.record_pre_branch(err);
     if (ok && cbs.is_qsa) {
@@ -281,7 +274,18 @@ bool DecodeGraphManager::capture_layer_linear(const LayerPreMoeCallbacks& cbs,
         if (ok && cbs.record_post_qsa_to_shared) ok = cbs.record_post_qsa_to_shared(err);
     }
     if (ok && cbs.record_moe_hits) ok = cbs.record_moe_hits(err);
+    return ok;
+}
 
+bool DecodeGraphManager::capture_layer_linear(const LayerPreMoeCallbacks& cbs,
+                                              bool is_sparse,
+                                              void* stream,
+                                              void*& out_exec,
+                                              std::string& err) {
+    out_exec = nullptr;
+    if (!cuda_stream_begin_capture(stream, err)) return false;
+
+    const bool ok = enqueue_layer(cbs, is_sparse, err);
     std::string end_err;
     void* exec = nullptr;
     const bool end_ok = cuda_stream_end_capture_instantiate(stream, exec, end_err);
@@ -308,6 +312,7 @@ bool DecodeGraphManager::run_or_capture_layer_pre_moe(const DecodeGraphKey& key,
         return false;
     }
 
+    if (eager_only(key)) return enqueue_layer(cbs, is_sparse_now, err);
     GraphBucket* bucket = find_or_create_bucket(key, stream, err);
     if (bucket == nullptr) return false;
     LayerSlot& slot = bucket->layers[layer_idx];
@@ -316,12 +321,12 @@ bool DecodeGraphManager::run_or_capture_layer_pre_moe(const DecodeGraphKey& key,
     void*& target_exec = (!use_cond && cbs.is_qsa && is_sparse_now) ? slot.sparse_exec : slot.unified_exec;
 
     if (target_exec == nullptr) {
+        if (!cuda_stream_sync(stream, err)) return false;
         const bool cap_ok = use_cond ? capture_layer_conditional(cbs, stream, target_exec, err)
                                      : capture_layer_linear(cbs, is_sparse_now, stream, target_exec, err);
         if (!cap_ok) {
             target_exec = nullptr;
-            discard_bucket_if_empty(bucket);
-            return false;
+            return recover_capture(bucket, stream, err) && enqueue_layer(cbs, is_sparse_now, err);
         }
         ++total_captures_;
     }
@@ -363,6 +368,19 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     EXTENSA_ASSERT(key.b1_lmhead_mode <= 2u && (key.b1_lmhead_mode == 0u || !key.verify_mode));
     EXTENSA_ASSERT(!with_tail || static_cast<bool>(cbs.record_tail));
 
+    // Execute the same callbacks without capture. Never repeat an earlier segment.
+    auto enqueue_segment = [&]() {
+        bool ok = true;
+        for (uint32_t l = layer_begin; l < layer_end && ok; ++l) {
+            const bool qsa = cbs.is_qsa_layer ? cbs.is_qsa_layer(l) : false;
+            ok = cbs.record_pre_qsa(l, err);
+            if (ok && qsa) ok = cbs.record_qsa_body(l, is_sparse_now, err);
+            if (ok) ok = cbs.record_post_qsa(l, err);
+        }
+        if (ok && with_tail) ok = cbs.record_tail(err);
+        return ok;
+    };
+    if (eager_only(key)) return enqueue_segment();
     GraphBucket* bucket = find_or_create_bucket(key, stream, err);
     if (bucket == nullptr) return false;
     AllVramSegment& seg = bucket->all_vram[segment];
@@ -380,8 +398,6 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
     void*& target_exec = (!use_cond && is_sparse_now) ? seg.sparse_exec : seg.unified_exec;
 
     auto capture = [&]() -> bool {
-        if (!cuda_stream_sync(stream, err)) return false;
-
         if (use_cond) {
             void* graph = nullptr;
             if (!cuda_graph_create(graph, err)) return false;
@@ -429,14 +445,7 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
             if (!iok) return false;
         } else {
             if (!cuda_stream_begin_capture(stream, err)) return false;
-            bool ok = true;
-            for (uint32_t l = layer_begin; l < layer_end && ok; ++l) {
-                const bool qsa = cbs.is_qsa_layer ? cbs.is_qsa_layer(l) : false;
-                ok = cbs.record_pre_qsa(l, err);
-                if (ok && qsa) ok = cbs.record_qsa_body(l, is_sparse_now, err);
-                if (ok) ok = cbs.record_post_qsa(l, err);
-            }
-            if (ok && with_tail) ok = cbs.record_tail(err);
+            const bool ok = enqueue_segment();
             std::string ee;
             void* exec = nullptr;
             const bool eok = cuda_stream_end_capture_instantiate(stream, exec, ee);
@@ -453,11 +462,10 @@ bool DecodeGraphManager::run_or_capture_all_vram_segment(const DecodeGraphKey& k
         return true;
     };
     if (target_exec == nullptr) {
+        if (!cuda_stream_sync(stream, err)) return false;
         if (!capture()) {
             target_exec = nullptr;
-            if (seg.unified_exec == nullptr && seg.sparse_exec == nullptr) seg = AllVramSegment{};
-            discard_bucket_if_empty(bucket);
-            return false;
+            return recover_capture(bucket, stream, err) && enqueue_segment();
         }
         ++total_captures_;
     }

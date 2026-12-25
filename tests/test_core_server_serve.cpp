@@ -1134,9 +1134,21 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
     std::condition_variable port_cv;
     uint16_t port = 0;
     ServerHooks hooks;
-    hooks.ensure_awake = [&](std::string&) -> ServeEngine* { return &eng; };
-    hooks.is_awake = [] { return true; };
-    hooks.peek_engine = [&]() -> ServeEngine* { return &eng; };
+    std::atomic<bool> cold{false}, fail_wake{false};
+    hooks.ensure_awake = [&](std::string& err) -> ServeEngine* {
+        if (cold) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (fail_wake) {
+                err = "injected cold load failure";
+                return nullptr;
+            }
+            cold = false;
+        }
+        return &eng;
+    };
+    hooks.is_awake = [&] { return !cold; };
+    hooks.peek_engine = [&]() -> ServeEngine* { return cold ? nullptr : &eng; };
+    hooks.sleep_now = [] { return true; };
     hooks.on_listening = [&](uint16_t p) {
         {
             std::lock_guard<std::mutex> lk(port_mu);
@@ -1204,6 +1216,28 @@ void test_sse_prefill_keepalives(const extensa::tokenizer::TiktokenTokenizer& sy
         }
         return events;
     };
+
+    // Only the wake is slow. Validate chunk framing through both success and failure.
+    for (const auto& pr : protos) {
+        cold = fail_wake = true;
+        const auto failed = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
+        EXTENSA_ASSERT(failed.size() >= 3 && failed[1].first == ":");
+        const auto& error = failed[failed.size() - (failed.back().second == "[DONE]" ? 2 : 1)];
+        EXTENSA_ASSERT(error.second.find("injected cold load failure") != std::string::npos);
+        fail_wake = false;
+        mock.queue_tokens({'H', 'i', 261});
+        const auto events = parse_sse(send_loopback_http(port, raw_request(pr)), pr.name);
+        EXTENSA_ASSERT(events.size() >= 3 && events[1].first == ":");
+        EXTENSA_ASSERT(events.back().second == "[DONE]" || events.back().first == "message_stop" ||
+                       events.back().first == "response.completed");
+    }
+
+    // Validation errors after wake must also stay inside the committed stream.
+    cold = true;
+    const Proto invalid{"missing messages", "/v1/chat/completions", R"({"stream":true})"};
+    const auto rejected = parse_sse(send_loopback_http(port, raw_request(invalid)), invalid.name);
+    EXTENSA_ASSERT(rejected.size() >= 2 && rejected.back().second == "[DONE]");
+    EXTENSA_ASSERT(rejected[rejected.size() - 2].second.find("invalid_request_error") != std::string::npos);
 
     // 1. Keepalives arrive before the first data frame during a slow prefill and never split a JSON frame.
     for (const auto& pr : protos) {

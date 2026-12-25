@@ -186,14 +186,16 @@ void print_usage() {
         "  minimal->low and medium->high and maps numbers onto those levels.\n"
         "  Warm expert profile (generate/serve, override with --expert-profile): $XDG_CACHE_HOME/extensa/warm-cache/<model>-<hash>.bin\n"
         "  (~/.cache/... without XDG_CACHE_HOME), read fallback <model_dir>/.extensa-warm-cache.bin.\n"
+        "  --lora-allow-unapplied: skip unsupported routed-expert tensors in --lora (default: strict).\n"
+        "  --dflash: if the optional drafter fails to load, warn and continue without speculation.\n"
         "  --spec-relaxed (qwen4_moe): bare, 1, on or true = preset 0.5/1.2; 1.0 = tau 1; 0 or off disables.\n"
         "  dump-logits --rows-from R writes decode rows >= R (default 0).\n"
         "  --prefill-stride N instead prefills from scratch at lengths R+N, R+2N, ... and writes each last row.\n"
         "  Prefixes under 96 tokens use chunked decode. Larger ones use GPU prefill when resources permit.\n"
         "  generate --deterministic-promotions (qwen4_moe): drain async expert-cache promotions at fixed boundaries (removes cache-timing races; not bit-exact text across batched GPU reductions); off by default.\n"
-        "  serve --sse-keepalive-ms N: SSE keepalive comment period while streaming prefill runs (default 15000, 0 disables).\n"
+        "  serve --sse-keepalive-ms N: SSE keepalive comment period during cold load and streaming prefill (default 15000, 0 disables).\n"
         "  serve --lazy-start: listen (READY) with 0 MiB VRAM and load on the first inference POST; that request pays the\n"
-        "  cold load (set client timeouts accordingly) and bad weights surface there as HTTP 503. Combine with --idle-sleep.\n"
+        "  cold load. Load errors return HTTP 503 or an in-stream error after SSE opens. Combine with --idle-sleep.\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
         kExtensaVersion, mods.c_str());
 }
@@ -478,6 +480,7 @@ int cmd_inspect_qwen4(const std::string& model_dir, uint32_t ctx_tokens, bool q4
 int cmd_load_test_qwen4(const std::string& model_dir,
                         const std::string& lora_dir,
                         float lora_scale,
+                        bool lora_allow_unapplied,
                         uint32_t ctx_tokens,
                         bool q4_kv,
                         bool direct_ple,
@@ -492,6 +495,7 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     w.q4_kv = q4_kv;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
+    w.lora_allow_unapplied = lora_allow_unapplied;
 
     const auto t_total0 = std::chrono::steady_clock::now();
     if (fast_load_env_enabled()) {
@@ -589,9 +593,28 @@ int cmd_load_test_qwen4(const std::string& model_dir,
     return 0;
 }
 
+std::unique_ptr<extensa::models::qwen4_moe::DFlash2Drafter> load_optional_drafter(
+        const std::string& dir, extensa::tokenizer::Qwen4Tokenizer& tok) {
+    if (dir.empty()) return nullptr;
+    auto df = std::make_unique<extensa::models::qwen4_moe::DFlash2Drafter>();
+    std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dir.c_str());
+    std::string err;
+    if (!df->load(dir, err)) {
+        std::fprintf(stderr, "[extensa] WARNING: DFlash2 load failed: %s. Continuing without speculation.\n",
+                     err.c_str());
+        return nullptr;
+    }
+    df->set_shadow_tokenizer(&tok);
+    std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (block=%u, layers=%u, loaded in %.2fs)\n",
+                 static_cast<double>(df->vram_bytes()) / (1024.0 * 1024.0),
+                 df->block_size(), df->config().num_hidden_layers, df->load_sec());
+    return df;
+}
+
 int cmd_generate_qwen4(const std::string& model_dir,
                        const std::string& lora_dir,
                        float lora_scale,
+                       bool lora_allow_unapplied,
                        const std::string& dflash_dir,
                        uint32_t spec_window,
                        bool spec_relaxed_set,
@@ -683,6 +706,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     w.expert_store = expert_store;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
+    w.lora_allow_unapplied = lora_allow_unapplied;
     if (use_fast_load) {
         if (!w.preload_host(model_dir, direct_ple, &gpu_wake.done, err)) {
             std::fprintf(stderr, "load error: %s\n", err.c_str());
@@ -709,18 +733,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
                      ctx_tokens, AutoConfigPolicy::kInt4AutoCtxThreshold);
     }
 
-    DFlash2Drafter drafter;
-    if (!dflash_dir.empty()) {
-        std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
-        if (!drafter.load(dflash_dir, err)) {
-            std::fprintf(stderr, "dflash2 load error: %s\n", err.c_str());
-            return 1;
-        }
-        drafter.set_shadow_tokenizer(&tok);
-        std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (block=%u, layers=%u, loaded in %.2fs)\n",
-                     static_cast<double>(drafter.vram_bytes()) / (1024.0 * 1024.0),
-                     drafter.block_size(), drafter.config().num_hidden_layers, drafter.load_sec());
-    }
+    auto drafter = load_optional_drafter(dflash_dir, tok);
 
     std::fprintf(stderr, "[extensa] loading model from %s (ctx=%u, prompt=%zu tok)...\n",
                  model_dir.c_str(), ctx_tokens, prompt_ids.size());
@@ -731,7 +744,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
     Qwen4Engine eng;
     // direct_ple is still true here only for --direct-ple, dump-logits, or hosts outside the high-RAM auto policy,
     // so it doubles as the "keep the 64 MiB PLE row cache default" signal for Qwen4Engine::init.
-    if (!eng.init(&w, ctx_tokens, err, drafter.is_loaded() ? &drafter : nullptr, vram_headroom_mib, ple_cache_mb, q4_kv,
+    if (!eng.init(&w, ctx_tokens, err, drafter.get(), vram_headroom_mib, ple_cache_mb, q4_kv,
                   /*direct_ple_explicit=*/direct_ple)) {
         std::fprintf(stderr, "engine init error: %s\n", err.c_str());
         return 1;
@@ -747,7 +760,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
         const bool dense_bf16 = (bf16_env != nullptr && std::atoi(bf16_env) != 0);
         const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
         const uint64_t model_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                            dflash_dir, dense_bf16, dense_pol_bits);
+                                                            drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
         std::string derr;
         if (!eng.configure_disk_prefix_cache(prefix_cache_opts, model_fp, derr)) {
             std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
@@ -989,6 +1002,7 @@ int cmd_generate_qwen4(const std::string& model_dir,
 int cmd_dump_logits_qwen4(const std::string& model_dir,
                           const std::string& lora_dir,
                           float lora_scale,
+                          bool lora_allow_unapplied,
                           const std::string& prompt,
                           const std::vector<int32_t>& pretokenized_ids,
                           const std::string& out_path,
@@ -1037,6 +1051,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     w.q4_kv = q4_kv;
     w.lora_dir = lora_dir;
     w.lora_scale = lora_scale;
+    w.lora_allow_unapplied = lora_allow_unapplied;
     if (!w.load(model_dir, dev, ctx_tokens, direct_ple, err)) {
         std::fprintf(stderr, "load error: %s\n", err.c_str());
         return 1;
@@ -1107,6 +1122,7 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
 int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& lora_dir,
                     float lora_scale,
+                    bool lora_allow_unapplied,
                     const std::string& dflash_dir,
                     uint32_t spec_window,
                     bool spec_relaxed_set,
@@ -1212,6 +1228,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         w->expert_store = expert_store;
         w->lora_dir = lora_dir;
         w->lora_scale = lora_scale;
+        w->lora_allow_unapplied = lora_allow_unapplied;
 
         if (use_fast_load) {
             std::unique_ptr<AsyncGpuWake> gpu_wake = std::move(initial_gpu_wake);
@@ -1242,15 +1259,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         }
         w->q4_kv = eff_q4_kv;
 
-        if (!dflash_dir.empty()) {
-            auto df = std::make_unique<DFlash2Drafter>();
-            std::fprintf(stderr, "[extensa] loading DFlash2 drafter from %s...\n", dflash_dir.c_str());
-            if (!df->load(dflash_dir, werr)) return nullptr;
-            df->set_shadow_tokenizer(&tok);
-            std::fprintf(stderr, "[extensa] dflash2 ready: %.1f MiB VRAM (loaded in %.2fs)\n",
-                         static_cast<double>(df->vram_bytes()) / (1024.0 * 1024.0), df->load_sec());
-            drafter = std::move(df);
-        }
+        drafter = load_optional_drafter(dflash_dir, tok);
 
         std::fprintf(stderr, "[extensa] loading %s for OpenAI server (ctx=%u)...\n", model_dir.c_str(), ctx_tokens);
         if (!w->load(model_dir, dev, ctx_tokens, direct_ple, werr, /*extra_vram_reserve_bytes=*/0ull, /*defer_expert_cache=*/true)) {
@@ -1258,7 +1267,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
             return nullptr;
         }
         auto eng = std::make_unique<Qwen4Engine>();
-        if (!eng->init(w.get(), ctx_tokens, werr, (drafter && drafter->is_loaded()) ? drafter.get() : nullptr,
+        if (!eng->init(w.get(), ctx_tokens, werr, drafter.get(),
                        vram_headroom_mib, ple_cache_mb, eff_q4_kv, /*direct_ple_explicit=*/direct_ple)) {
             eng.reset();  // Engine references weights and drafter, even on partial init.
             w.reset();
@@ -1272,7 +1281,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
         if (prefix_cache_opts.enabled()) {
             const uint32_t dense_pol_bits = dense_packing_fingerprint_bits(dev, dense_bf16);
             const uint64_t disk_fp = compute_model_fingerprint("qwen4_moe", model_dir, lora_dir, lora_scale,
-                                                               dflash_dir, dense_bf16, dense_pol_bits);
+                                                               drafter ? dflash_dir : "", dense_bf16, dense_pol_bits);
             std::string derr;
             if (!eng->configure_disk_prefix_cache(prefix_cache_opts, disk_fp, derr)) {
                 std::fprintf(stderr, "[extensa] prefix-cache disk warning: %s\n", derr.c_str());
@@ -1516,6 +1525,7 @@ int main(int argc, char** argv) {
     std::string out_path;
     std::string lora_dir;
     float lora_scale = 1.0f;
+    bool lora_allow_unapplied = false;
     std::string dflash_dir;
     uint32_t spec_window = 8;
     bool spec_relaxed_set = false;
@@ -1573,6 +1583,8 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--lora" && i + 1 < argc) {
             lora_dir = argv[++i];
+        } else if (a == "--lora-allow-unapplied") {
+            lora_allow_unapplied = true;
         } else if (a == "--lora-scale" && i + 1 < argc) {
             if (!parse_f32_cli(argv[++i], lora_scale)) {
                 std::fprintf(stderr, "invalid --lora-scale (must be finite)\n");
@@ -1744,6 +1756,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (lora_allow_unapplied && lora_dir.empty()) {
+        std::fprintf(stderr, "error: --lora-allow-unapplied requires --lora <dir>\n");
+        return 2;
+    }
     if (deterministic_promotions && cmd != "generate") {
         std::fprintf(stderr, "error: --deterministic-promotions is only valid for generate\n");
         return 2;
@@ -1897,13 +1913,13 @@ int main(int argc, char** argv) {
 #endif
         }
         if (cmd == "inspect") return cmd_inspect_qwen4(model_dir, ctx_tokens, q4_kv);
-        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, ctx_tokens, q4_kv, direct_ple, expert_store);
+        if (cmd == "load-test") return cmd_load_test_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, ctx_tokens, q4_kv, direct_ple, expert_store);
         if (cmd == "generate") {
             if (prompt.empty() && pretokenized_ids.empty() && image_paths.empty()) {
                 std::fprintf(stderr, "generate requires --prompt TEXT, --prompt-file PATH, --prompt-ids-file PATH, or --image PATH\n");
                 return 2;
             }
-            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
+            return cmd_generate_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
                                       spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                       expert_profile, deterministic_promotions, prompt,
                                       pretokenized_ids, image_paths, effort, ctx_tokens, q4_kv, kv_mode_explicit,
@@ -1916,12 +1932,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "dump-logits requires (--prompt|--prompt-file|--prompt-ids-file) and --out FILE.f32\n");
                 return 2;
             }
-            return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, prompt, pretokenized_ids, out_path,
+            return cmd_dump_logits_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, prompt, pretokenized_ids, out_path,
                                          rows_from, prefill_stride, ctx_tokens, q4_kv, direct_ple, ple_cache_mb, expert_store);
         }
         if (cmd == "serve") {
             const float serve_temp = temp_set ? temperature : 0.7f;
-            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
+            return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, lora_allow_unapplied, dflash_dir, spec_window,
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
                                    eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,

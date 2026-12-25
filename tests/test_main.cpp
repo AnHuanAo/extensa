@@ -13,6 +13,7 @@
 #endif
 #include "test_fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/lora.hpp"
 #include "test_w1_cpu.hpp"
 #include "test_w2_sc6.hpp"
 #include "test_w2_spec.hpp"
@@ -24,6 +25,41 @@
 #include <cstring>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_lora_partial_cpu() {
+    namespace fs = std::filesystem;
+    using namespace extensa::models::qwen4_moe;
+    const auto dir = fs::temp_directory_path() / ("extensa_partial_" + std::to_string(extensa::compat::current_pid()));
+    fs::create_directories(dir);
+    std::ofstream(dir / "adapter_config.json") << R"({"peft_type":"LORA","r":1,"lora_alpha":1})";
+    const std::string header = R"({
+        "model.layers.0.mlp.experts.base_layer.lora_A.weight":{"dtype":"F32","shape":[2,1],"data_offsets":[0,8]},
+        "model.layers.0.mlp.experts.base_layer.lora_B.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[8,16]},
+        "model.layers.0.mlp.shared_expert.up_proj.lora_A.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[16,20]},
+        "model.layers.0.mlp.shared_expert.up_proj.lora_B.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[20,24]}
+    })";
+    {
+        std::ofstream out(dir / "adapter_model.safetensors", std::ios::binary);
+        const uint64_t len = header.size();
+        const float values[] = {1, 1, 1, 1, 1, 1};
+        out.write(reinterpret_cast<const char*>(&len), sizeof(len));
+        out.write(header.data(), header.size());
+        out.write(reinterpret_cast<const char*>(values), sizeof(values));
+    }
+    LoraAdapter adapter;
+    std::string err;
+    EXTENSA_ASSERT(!adapter.load(dir.string(), 1, err) && err.find("rank mismatch") != std::string::npos);
+    err.clear();
+    EXTENSA_ASSERT_MSG(adapter.load(dir.string(), 1, err, true), err.c_str());
+    EXTENSA_ASSERT(adapter.pair_count() == 1 && !adapter.verify_all_applied(err));
+    err.clear();
+    uint16_t weight = 0;
+    EXTENSA_ASSERT(adapter.maybe_merge_cpu(&weight, "model.layers.0.mlp.shared_expert.up_proj.weight", 1, 1, err));
+    EXTENSA_ASSERT(weight == 0x3f80 && adapter.verify_all_applied(err));
+    adapter.close();
+    fs::remove_all(dir);
+    std::printf("[PASS] strict and partial routed-expert LoRA loading and shared-expert CPU merge\n");
+}
+
 static void test_decode_abort_and_restore() {
     using namespace extensa::models::qwen4_moe;
     using namespace extensa::server;
@@ -187,6 +223,7 @@ static void test_agent_setup() {
     namespace fs = std::filesystem;
     using namespace extensa::setup;
 
+    EXTENSA_ASSERT(SetupOptions{}.context_window == 16384u);
     const auto agents = list_agents();
     EXTENSA_ASSERT(agents.size() == 5u);
 
@@ -1450,6 +1487,7 @@ static void test_cli_flag_parsing(const char* argv0) {
     }
     expect(gen + "--spec-relaxed --effort high", 1, nullptr, "invalid");
     // --deterministic-promotions is generate-only; --rows-from and --prefill-stride are dump-logits-only.
+    expect(gen + "--lora-allow-unapplied", 2, "requires --lora", nullptr);
     expect(gen + "--deterministic-promotions", 1, nullptr, "deterministic-promotions");
     expect(srv + "--deterministic-promotions", 2, "only valid for generate", nullptr);
 #else
@@ -1607,6 +1645,7 @@ int main(int argc, char** argv) {
     test_p1_iouring_timeout_and_pread_fallback();
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_lora_partial_cpu();
     test_decode_abort_and_restore();
     test_sleeping_weights();
     test_p1_ple_cache_layout();

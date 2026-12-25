@@ -14,15 +14,19 @@ These verbs, and the flags listed in the table below, keep their names and meani
 |---|---|
 | `inspect <model_dir>` | `--ctx`, `--kv-mode auto\|int8\|int4` |
 | `tokenize <model_dir>` | `--prompt`, `--prompt-file`, `--effort` |
-| `load-test <model_dir>` | `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--buffered-ple`, `--direct-ple` |
-| `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--direct-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
-| `dump-logits <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--out`, `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--ple-cache-mb`, `--rows-from`, `--prefill-stride` |
-| `serve <model_dir>` | `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--host`, `--port`, `--model-name`, `--api-key-file`, `--cors-origin`, `--idle-sleep`, `--sse-keepalive-ms`, `--temp`, `--top-p`, `--top-k`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--effort`, `--buffered-ple`, `--direct-ple`, `--prefix-cache-dir`, `--prefix-cache-disk-mib` |
+| `load-test <model_dir>` | `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--ctx`, `--kv-mode`, `--buffered-ple`, `--direct-ple` |
+| `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--direct-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
+| `dump-logits <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--out`, `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--ctx`, `--kv-mode`, `--ple-cache-mb`, `--rows-from`, `--prefill-stride` |
+| `serve <model_dir>` | `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--dflash`, `--spec-window`, `--host`, `--port`, `--model-name`, `--api-key-file`, `--cors-origin`, `--idle-sleep`, `--lazy-start`, `--sse-keepalive-ms`, `--temp`, `--top-p`, `--top-k`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--effort`, `--buffered-ple`, `--direct-ple`, `--prefix-cache-dir`, `--prefix-cache-disk-mib` |
 | `doctor` | No flags. Diagnostic text can change between releases. |
 | `setup` | `--list`, `<agent>` (`pi`, `omp`, `claude-code`, `codex`, `opencode`), `--dry-run`, `--apply`, `--check`, `--uninstall`, `--force`, `--url`, `--model`, `--provider`, `--api-key`, `--ctx`, `--config-path` |
 | `--help`, `--version` | |
 
 `--buffered-ple` selects buffered PLE reads and `--direct-ple` selects direct reads. Without an explicit mode, Qwen4 uses buffered reads for RAM-backed experts on hosts with at least 48 GiB total and 32 GiB available RAM. These hosts default to a 256 MiB row cache when eligible. Direct reads use the standard 8 or 64 MiB default. An explicit `--ple-cache-mb` overrides automatic sizing. `dump-logits` retains direct reads by default for fidelity comparisons.
+
+`setup` and `serve` default to a 16,384-token context. Pass the same `--ctx` to both when changing it.
+
+A failed `--dflash` load prints a warning and generation continues without speculation. LoRA loading is strict by default. With `--lora-allow-unapplied`, Extensa warns and skips routed-expert tensors. All remaining targets must validate and merge, and at least one pair must remain.
 
 Also frozen:
 
@@ -34,6 +38,10 @@ Also frozen:
 Human-readable output on stdout and stderr (progress lines, warnings, `inspect` and `load-test` reports) is not frozen. Do not parse it.
 
 ### HTTP API (`serve`)
+
+v1.0.0 is single-client for inference. Concurrent requests queue and the server processes them one at a time.
+
+`--lazy-start` defers model loading until the first inference POST. During that load or a wake after `--idle-sleep`, streaming clients receive early SSE headers and keepalive comments at the configured interval. After headers are sent, errors arrive in the stream. Non-streaming clients receive HTTP 503 on load failure.
 
 | Route | Protocol |
 |---|---|
@@ -115,6 +123,8 @@ python3 tools/eval_kld.py gold.f32 pf.f32 --gold-stride 64 --limit 0.10 --per-ro
 python3 -c 'import sys; d=[float(x) for x in open("dec_rows.txt")][63::64]; p=[float(x) for x in open("pf_rows.txt")]
 e=sum(p)/len(p)-sum(d[:len(p)])/len(p); print(f"prefill excess over decode {e:.4f}"); sys.exit(e > 0.07)'
 ```
+
+The determinism guarantee applies specifically to `dump-logits` all-VRAM batched prefill. Hybrid execution, decode and speculative verification can vary across runs.
 
 These are the v1.0.0 baselines. Like the decode gate, tightening them is allowed in a minor release and loosening them is a major change. Serving keeps float-atomic MoE prefill by default because the exact sum costs about 13% prefill throughput. The exact path rounds each routed-expert contribution to a multiple of 2^-26 before an order-independent fixed-point sum, and falls back to float atomics for split tails under 64 tokens and for NaN, Inf or contributions of magnitude 2^15 or more. Its results therefore differ from the default path by that rounding as well as by summation order.
 

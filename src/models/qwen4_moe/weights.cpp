@@ -1612,7 +1612,7 @@ bool Qwen4Weights::load(const std::string& model_dir,
 
     LoraAdapter lora;
     if (!lora_dir.empty()) {
-        if (!lora.load(lora_dir, lora_scale, err)) return false;
+        if (!lora.load(lora_dir, lora_scale, err, lora_allow_unapplied)) return false;
     }
 
     SafeTensorsArchive local_ar;

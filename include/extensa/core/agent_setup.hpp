@@ -31,7 +31,7 @@ struct SetupOptions {
     std::string model_id{"qwen4-35b-a3b"};
     std::string provider_id{"extensa"};
     std::string api_key{"local-extensa"};
-    uint32_t context_window{131072};
+    uint32_t context_window{16384};
     uint32_t max_tokens{16384};
     std::string config_path_override;  // optional explicit target file (used in tests/custom setups)
     Mode mode{Mode::DryRun};

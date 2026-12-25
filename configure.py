@@ -294,14 +294,12 @@ def detect_cuda_arch():
             cc = out[0].strip()
             if cc in cc_map:
                 return cc_map[cc]
-            print(
-                f"WARNING: unrecognized GPU compute capability '{cc}'; falling back to sm_120a "
-                "(pass --cuda-arch=... explicitly to override)",
-                file=sys.stderr,
-            )
-    except Exception:
-        pass
-    return "120a"
+            reason = f"unsupported GPU compute capability '{cc}'"
+        else:
+            reason = "nvidia-smi returned no GPUs"
+    except (OSError, subprocess.SubprocessError) as exc:
+        reason = f"nvidia-smi failed ({exc})"
+    sys.exit(f"Cannot detect CUDA architecture: {reason}. Pass --cuda-arch=... explicitly for the target GPU.")
 
 
 def detect_cpu_flags(portable=False):
