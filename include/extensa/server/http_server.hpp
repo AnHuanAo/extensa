@@ -91,6 +91,18 @@ struct ServerHooks {
     std::function<void()> idle_maintenance;
 };
 
+// `serve --lazy-start` policy, kept pure so the CLI boundary is unit-testable.
+// The startup async GPU wake (CUDA device query) and DFlash prefetch run only for an eager
+// first load: a lazily started server must hold no CUDA context until the first inference POST.
+constexpr bool serve_launch_initial_fast_load(bool use_fast_load, bool lazy_start) {
+    return use_fast_load && !lazy_start;
+}
+// A failed wake must reset partial CUDA state whenever the server keeps running asleep
+// afterwards: with idle sleep, or with lazy start (a failed first load no longer exits the process).
+constexpr bool serve_failed_wake_needs_cleanup(uint32_t idle_sleep_sec, bool lazy_start) {
+    return idle_sleep_sec != 0 || lazy_start;
+}
+
 struct HttpRequest {
     std::string method;
     std::string path;

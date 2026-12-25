@@ -173,7 +173,7 @@ void print_usage() {
         "                      [--lora <lora_dir>] [--lora-scale F] [--ctx N] [--kv-mode auto|int8|int4] [--ple-cache-mb N] [--rows-from R] [--prefill-stride N]\n"
         "  extensa serve       <model_dir> [--lora <lora_dir>] [--lora-scale F] [--dflash <dflash_dir>] [--spec-window N] [--spec-relaxed TAU[/H]]\n"
         "                      [--host 127.0.0.1] [--port 8087] [--model-name ID] [--api-key-file PATH] [--cors-origin ORIGIN] [--idle-sleep SEC]\n"
-        "                      [--sse-keepalive-ms N]\n"
+        "                      [--lazy-start] [--sse-keepalive-ms N]\n"
         "                      [--temp F] [--top-p F] [--top-k N] [--ctx N] [--kv-mode auto|int8|int4] [--vram-headroom MiB] [--ple-cache-mb N] [--effort LEVEL] [--buffered-ple|--direct-ple]\n"
         "                      [--prefix-cache-dir PATH] [--prefix-cache-disk-mib N]\n"
         "  extensa doctor      Print system diagnostics for bug reports\n"
@@ -192,6 +192,8 @@ void print_usage() {
         "  Prefixes under 96 tokens use chunked decode. Larger ones use GPU prefill when resources permit.\n"
         "  generate --deterministic-promotions (qwen4_moe): drain async expert-cache promotions at fixed boundaries (removes cache-timing races; not bit-exact text across batched GPU reductions); off by default.\n"
         "  serve --sse-keepalive-ms N: SSE keepalive comment period while streaming prefill runs (default 15000, 0 disables).\n"
+        "  serve --lazy-start: listen (READY) with 0 MiB VRAM and load on the first inference POST; that request pays the\n"
+        "  cold load (set client timeouts accordingly) and bad weights surface there as HTTP 503. Combine with --idle-sleep.\n"
         "  --host takes an IPv4 address or 'localhost'; serve warns when it binds a non-loopback address without --api-key-file.\n",
         kExtensaVersion, mods.c_str());
 }
@@ -1102,8 +1104,6 @@ int cmd_dump_logits_qwen4(const std::string& model_dir,
     return 0;
 }
 
-static bool g_lazy_start = false;
-
 int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& lora_dir,
                     float lora_scale,
@@ -1119,6 +1119,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
                     const std::string& api_key_file,
                     const std::string& cors_origin,
                     uint32_t idle_sleep_sec,
+                    bool lazy_start,
                     uint32_t sse_keepalive_ms,
                     float default_temp,
                     float default_top_p,
@@ -1159,7 +1160,8 @@ int cmd_serve_qwen4(const std::string& model_dir,
     std::string err;
     const bool use_fast_load = fast_load_env_enabled();
     std::unique_ptr<AsyncGpuWake> initial_gpu_wake;
-    if (use_fast_load) {
+    // --lazy-start: no device query or draft prefetch until the first request (0 MiB VRAM while idle).
+    if (server::serve_launch_initial_fast_load(use_fast_load, lazy_start)) {
         initial_gpu_wake = std::make_unique<AsyncGpuWake>();
         initial_gpu_wake->start(0);
         prefetch_dflash_async(dflash_dir);
@@ -1367,7 +1369,7 @@ int cmd_serve_qwen4(const std::string& model_dir,
     auto wake_up = [&](std::string& werr) -> server::ServeEngine* {
         auto* result = load_engine(werr);
         // All local owners (including the GPU wake thread) must unwind before reset.
-        if (!result && idle_sleep_sec) {
+        if (!result && server::serve_failed_wake_needs_cleanup(idle_sleep_sec, lazy_start)) {
             sleeping.clear();
             drafter.reset();
             teardown_pending = !reset_context();
@@ -1416,7 +1418,9 @@ int cmd_serve_qwen4(const std::string& model_dir,
         return true;
     };
 
-    if (!g_lazy_start && !wake_up(err)) {
+    if (lazy_start) {
+        std::fprintf(stderr, "[extensa] lazy start: model loads on the first inference request (0 MiB VRAM until then)\n");
+    } else if (!wake_up(err)) {
         std::fprintf(stderr, "startup load error: %s\n", err.c_str());
         return 1;
     }
@@ -1529,6 +1533,7 @@ int main(int argc, char** argv) {
     std::string api_key_file;
     std::string cors_origin;
     uint32_t idle_sleep_sec = 0;
+    bool lazy_start = false;
     uint32_t sse_keepalive_ms = 15000;  // ServerConfig default; 0 disables
     bool sse_keepalive_set = false;
     bool direct_ple = true;
@@ -1673,7 +1678,7 @@ int main(int argc, char** argv) {
         } else if (a == "--cors-origin" && i + 1 < argc) {
             cors_origin = argv[++i];
         } else if (a == "--lazy-start") {
-            g_lazy_start = true;
+            lazy_start = true;
         } else if (a == "--idle-sleep" && i + 1 < argc) {
             if (!parse_u32_cli(argv[++i], idle_sleep_sec, 0u, UINT32_MAX)) {
                 std::fprintf(stderr, "invalid --idle-sleep (expected unsigned integer seconds)\n");
@@ -1742,6 +1747,10 @@ int main(int argc, char** argv) {
 
     if (deterministic_promotions && cmd != "generate") {
         std::fprintf(stderr, "error: --deterministic-promotions is only valid for generate\n");
+        return 2;
+    }
+    if (lazy_start && cmd != "serve") {
+        std::fprintf(stderr, "error: --lazy-start is only valid for serve\n");
         return 2;
     }
     if (sse_keepalive_set && cmd != "serve") {
@@ -1916,7 +1925,7 @@ int main(int argc, char** argv) {
             return cmd_serve_qwen4(model_dir, lora_dir, lora_scale, dflash_dir, spec_window,
                                    spec_relaxed_set, spec_relaxed_tau, spec_relaxed_entropy,
                                    expert_profile, host, port,
-                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
+                                   eff_name, api_key_file, cors_origin, idle_sleep_sec, lazy_start, sse_keepalive_ms, serve_temp, top_p, top_k, effort,
                                    ctx_tokens, q4_kv, kv_mode_explicit, direct_ple, vram_headroom_mib, ple_cache_mb,
                                    expert_store, prefix_cache_opts, prefix_cache_explicit);
         }

@@ -2574,6 +2574,157 @@ void test_track_a_security_and_protocols() {
             wt.join();
             EXTENSA_ASSERT_MSG(wrc == 0, werr.c_str());
         }
+
+        // 9m. serve --lazy-start with --idle-sleep 0 (PR #28 + review fixes). Startup launches no fast-load
+        // GPU thread, the server starts asleep and only an authenticated inference POST loads. A failed
+        // cold load must still release its partial CUDA state (cleanup is no longer gated on idle sleep),
+        // answer 503 and leave the server cleanly asleep. A retry then loads once for two simultaneous
+        // POSTs, and with idle sleep off the engine stays resident afterwards.
+        {
+            using extensa::server::serve_failed_wake_needs_cleanup;
+            using extensa::server::serve_launch_initial_fast_load;
+            static_assert(serve_launch_initial_fast_load(true, false));
+            static_assert(!serve_launch_initial_fast_load(true, true));
+            static_assert(!serve_launch_initial_fast_load(false, false));
+            static_assert(!serve_launch_initial_fast_load(false, true));
+            static_assert(!serve_failed_wake_needs_cleanup(0u, false));  // eager startup failure exits
+            static_assert(serve_failed_wake_needs_cleanup(0u, true));
+            static_assert(serve_failed_wake_needs_cleanup(300u, false));
+            static_assert(serve_failed_wake_needs_cleanup(300u, true));
+
+            constexpr uint32_t kIdleSleep = 0u;
+            constexpr bool kLazy = true;
+            uint16_t lazy_port = 0;
+            ServerConfig lcfg;
+            lcfg.host = "127.0.0.1";
+            lcfg.port = 0;
+            lcfg.model_id = "lazy-start-test";
+            lcfg.idle_sleep_sec = kIdleSleep;
+            lcfg.api_keys = {"lazy-key"};
+
+            // Mirrors cmd_serve_qwen4: load_engine() returns the live facade when loaded; a failed load
+            // leaves a partial CUDA context that only the wake_up() cleanup branch releases.
+            std::mutex load_mu;
+            bool loaded = false;
+            bool partial_cuda_ctx = false;
+            std::atomic<int> loads{0};
+            std::atomic<int> cleanups{0};
+            std::atomic<bool> fail_load{true};
+            mock.cuda_healthy = true;
+            ServerHooks lhooks;
+            lhooks.ensure_awake = [&](std::string& err) -> ServeEngine* {
+                std::lock_guard<std::mutex> lk(load_mu);
+                if (loaded) return &eng;
+                loads.fetch_add(1, std::memory_order_acq_rel);
+                partial_cuda_ctx = true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));  // cold load
+                if (fail_load.load(std::memory_order_acquire)) {
+                    err = "injected cold-load failure";
+                    if (serve_failed_wake_needs_cleanup(kIdleSleep, kLazy)) {
+                        partial_cuda_ctx = false;
+                        cleanups.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                    return nullptr;
+                }
+                loaded = true;
+                return &eng;
+            };
+            lhooks.is_awake = [&]() -> bool {
+                std::lock_guard<std::mutex> lk(load_mu);
+                return loaded;
+            };
+            lhooks.peek_engine = [&]() -> ServeEngine* {
+                std::lock_guard<std::mutex> lk(load_mu);
+                return loaded ? &eng : nullptr;
+            };
+            lhooks.sleep_now = [&]() -> bool {
+                std::lock_guard<std::mutex> lk(load_mu);
+                loaded = false;
+                partial_cuda_ctx = false;
+                return true;
+            };
+            lhooks.on_listening = [&](uint16_t p) {
+                {
+                    std::lock_guard<std::mutex> lk(port_mu);
+                    lazy_port = p;
+                }
+                port_cv.notify_all();
+            };
+
+            std::string lerr;
+            int lrc = -1;
+            std::thread lt([&]() { lrc = run_openai_server(lhooks, synth_tok, lcfg, lerr); });
+            {
+                std::unique_lock<std::mutex> lk(port_mu);
+                EXTENSA_ASSERT(port_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return lazy_port != 0; }));
+            }
+            auto get = [&](const std::string& path, bool auth) {
+                return send_loopback_http(lazy_port, "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" +
+                                                         (auth ? "X-Api-Key: lazy-key\r\n" : "") +
+                                                         "Connection: close\r\n\r\n");
+            };
+            const std::string body = R"({"model":"m","max_tokens":4,"messages":[{"role":"user","content":"hi"}]})";
+            auto post = [&](bool auth) {
+                return send_loopback_http(lazy_port,
+                    std::string("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n") +
+                    (auth ? "X-Api-Key: lazy-key\r\n" : "") + "Content-Type: application/json\r\nContent-Length: " +
+                    std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+            };
+
+            // 1) Starts asleep; probes and unauthorized POSTs never load.
+            const std::string h0 = get("/health", false);
+            EXTENSA_ASSERT_MSG(http_headers_of(h0).find("200 OK") != std::string::npos, h0.c_str());
+            {
+                const auto j = extensa::json::parse(http_body_of(h0));
+                EXTENSA_ASSERT_MSG(j.ok && j.value.get("sleeping") && j.value.get("sleeping")->as_bool(), h0.c_str());
+            }
+            EXTENSA_ASSERT(http_headers_of(get("/v1/models", true)).find("200 OK") != std::string::npos);
+            {
+                const auto j = extensa::json::parse(http_body_of(get("/metrics", true)));
+                EXTENSA_ASSERT(j.ok && j.value.get("status")->as_string() == "sleeping");
+            }
+            EXTENSA_ASSERT(post(false).find("401 Unauthorized") != std::string::npos);
+            EXTENSA_ASSERT(loads.load() == 0);
+
+            // 2) Failed cold load with idle sleep off: 503, partial CUDA state released, cleanly asleep.
+            const std::string r1 = post(true);
+            EXTENSA_ASSERT_MSG(http_headers_of(r1).find("503 Service Unavailable") != std::string::npos, r1.c_str());
+            EXTENSA_ASSERT(http_body_of(r1).find("injected cold-load failure") != std::string::npos);
+            EXTENSA_ASSERT(loads.load() == 1 && cleanups.load() == 1);
+            {
+                std::lock_guard<std::mutex> lk(load_mu);
+                EXTENSA_ASSERT(!partial_cuda_ctx && !loaded);
+            }
+            const std::string h1 = get("/health", false);
+            EXTENSA_ASSERT_MSG(http_headers_of(h1).find("200 OK") != std::string::npos, h1.c_str());
+
+            // 3) Retry: two simultaneous first POSTs share one load and both succeed.
+            fail_load.store(false, std::memory_order_release);
+            mock.queue_tokens({267, 'o', 'k', 261});
+            std::string ra, rb;
+            std::thread ta([&] { ra = post(true); });
+            std::thread tb([&] { rb = post(true); });
+            ta.join();
+            tb.join();
+            EXTENSA_ASSERT_MSG(http_headers_of(ra).find("200 OK") != std::string::npos, ra.c_str());
+            EXTENSA_ASSERT_MSG(http_headers_of(rb).find("200 OK") != std::string::npos, rb.c_str());
+            EXTENSA_ASSERT(loads.load() == 2 && cleanups.load() == 1);
+
+            // 4) --idle-sleep 0: stays resident after the lazy load.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+            {
+                std::lock_guard<std::mutex> lk(load_mu);
+                EXTENSA_ASSERT(loaded);
+            }
+            {
+                const auto j = extensa::json::parse(http_body_of(get("/metrics", true)));
+                EXTENSA_ASSERT(j.ok && j.value.get("status")->as_string() == "awake");
+            }
+
+            request_server_stop();
+            lt.join();
+            EXTENSA_ASSERT_MSG(lrc == 0, lerr.c_str());
+        }
     }
 
     test_sse_prefill_keepalives(synth_tok);

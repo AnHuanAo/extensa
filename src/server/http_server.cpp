@@ -3739,6 +3739,8 @@ int run_openai_server(const ServerHooks& hooks,
                 teardown_failed = false;
                 last_sleep_attempt = Clock::time_point::min();
             }
+            // A cold load can take longer than --idle-sleep; restart the idle interval once awake.
+            if (eng) last_activity = Clock::now();
             metrics.publish(teardown_failed);
             sleep_failed_flag.store(teardown_failed, std::memory_order_release);
             sleeping_flag.store(!awake && !teardown_failed, std::memory_order_release);
