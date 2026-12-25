@@ -21,6 +21,7 @@ python3 -B tools/eval_kld.py --self-test
 python3 -B tools/lora_eval_gate.py --self-test
 python3 -B tools/bench_ab.py --self-test
 python3 -B tools/bench_suite.py --self-test
+python3 -B scripts/check_kernel_resources.py --self-test
 python3 -B scripts/check_env_docs.py --self-test
 python3 -B scripts/check_env_docs.py
 ```
@@ -37,13 +38,15 @@ ninja
 ./build/extensa load-test <model_dir>
 ```
 
+On Linux, add `--launcher=ccache` to `configure.py` to cache C++ and CUDA compilations across worktrees (override the shared root with `--ccache-base-dir DIR`).
+
 ## GPU and kernel PRs need receipts
 
 CI has no GPU runner: Linux CI compiles `sm_89` (CUDA 12.8) and `sm_120a` (CUDA 13.1, plus `--enable-vk-igpu`) and runs CPU-only tests (including ASan/UBSan); Windows CI compiles `sm_89` and `sm_61` across 3 MSVC configs (`sm_75`, `sm_86`, `sm_121a`, and `--enable-npu-vision` do not have CI coverage yet). CI cannot check GPU numerics or speed. A PR that touches a CUDA kernel, a CPU expert kernel, weight packing, KV or cache formats, or anything else on the inference path must include, in the PR description:
 
 1. **Fidelity:** `tools/eval_kld.py` output comparing `dump-logits` from the change against a BF16 weights + INT8 KV gold run on the same prompt IDs. Report mean KLD (must be `<= 0.025`), `p95` and `max`, plus the GPU, model and prompt set.
 2. **Speed:** `tools/bench_ab.py` paired A/B/B/A output, old binary as A and the new one as B, on the same machine, with the GPU and settings stated. A change that claims a speedup also needs the A/A noise floor (`--aa`) so the gain can be told apart from noise.
-3. **Prefill:** `dump-logits` checks the decode path only (see the known gap in [docs/STABILITY.md](docs/STABILITY.md)). If the change touches prefill code, say so and add evidence for it: the relevant `extensa-test` GPU parity results and a generation comparison on a long prompt.
+3. **Prefill:** For prefill changes, also run the [prefill fidelity gate](docs/STABILITY.md#prefill-fidelity) with `dump-logits --prefill-stride N` and `tools/eval_kld.py --gold-stride N` against the same full decode gold. Report the stride, mean KLD (must be `<= 0.025`), `p95` and `max`. Include prefixes long enough to exercise GPU prefill (at least 96 tokens).
 
 A PR without these receipts can still be reviewed, but it will not be merged until someone with suitable hardware has produced them.
 

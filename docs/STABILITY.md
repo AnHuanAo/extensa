@@ -14,25 +14,34 @@ These verbs, and the flags listed in the table below, keep their names and meani
 |---|---|
 | `inspect <model_dir>` | `--ctx`, `--kv-mode auto\|int8\|int4` |
 | `tokenize <model_dir>` | `--prompt`, `--prompt-file`, `--effort` |
-| `load-test <model_dir>` | `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--buffered-ple`, `--direct-ple` |
-| `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--direct-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
-| `dump-logits <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--out`, `--lora`, `--lora-scale`, `--ctx`, `--kv-mode`, `--ple-cache-mb`, `--rows-from` |
-| `serve <model_dir>` | `--lora`, `--lora-scale`, `--dflash`, `--spec-window`, `--host`, `--port`, `--model-name`, `--api-key-file`, `--cors-origin`, `--idle-sleep`, `--sse-keepalive-ms`, `--temp`, `--top-p`, `--top-k`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--effort`, `--buffered-ple`, `--direct-ple`, `--prefix-cache-dir`, `--prefix-cache-disk-mib` |
+| `load-test <model_dir>` | `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--ctx`, `--kv-mode`, `--buffered-ple`, `--direct-ple` |
+| `generate <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--image`, `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--dflash`, `--spec-window`, `--max-tokens`, `--temp`, `--top-p`, `--top-k`, `--rep-penalty`, `--seed`, `--effort`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--buffered-ple`, `--direct-ple`, `--raw`, `--profile`, `--prefix-cache-dir`, `--prefix-cache-disk-mib`, `--json-object`, `--json-schema`, `--expert-profile` |
+| `dump-logits <model_dir>` | `--prompt`, `--prompt-file`, `--prompt-ids-file`, `--out`, `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--ctx`, `--kv-mode`, `--ple-cache-mb`, `--rows-from`, `--prefill-stride` |
+| `serve <model_dir>` | `--lora`, `--lora-scale`, `--lora-allow-unapplied`, `--dflash`, `--spec-window`, `--host`, `--port`, `--model-name`, `--api-key-file`, `--cors-origin`, `--idle-sleep`, `--lazy-start`, `--sse-keepalive-ms`, `--temp`, `--top-p`, `--top-k`, `--ctx`, `--kv-mode`, `--vram-headroom`, `--ple-cache-mb`, `--effort`, `--buffered-ple`, `--direct-ple`, `--prefix-cache-dir`, `--prefix-cache-disk-mib` |
+| `doctor` | No flags. Diagnostic text can change between releases. |
 | `setup` | `--list`, `<agent>` (`pi`, `omp`, `claude-code`, `codex`, `opencode`), `--dry-run`, `--apply`, `--check`, `--uninstall`, `--force`, `--url`, `--model`, `--provider`, `--api-key`, `--ctx`, `--config-path` |
 | `--help`, `--version` | |
 
 `--buffered-ple` selects buffered PLE reads and `--direct-ple` selects direct reads. Without an explicit mode, Qwen4 uses buffered reads for RAM-backed experts on hosts with at least 48 GiB total and 32 GiB available RAM. These hosts default to a 256 MiB row cache when eligible. Direct reads use the standard 8 or 64 MiB default. An explicit `--ple-cache-mb` overrides automatic sizing. `dump-logits` retains direct reads by default for fidelity comparisons.
+
+`setup` and `serve` default to a 16,384-token context. Pass the same `--ctx` to both when changing it.
+
+A failed `--dflash` load prints a warning and generation continues without speculation. LoRA loading is strict by default. With `--lora-allow-unapplied`, Extensa warns and skips routed-expert tensors. All remaining targets must validate and merge, and at least one pair must remain.
 
 Also frozen:
 
 - Exit status `0` on success, `2` on a usage error, and non-zero on any other failure.
 - `serve` defaults: binds `127.0.0.1:8087`; `--host` takes an IPv4 literal or `localhost`.
 - `--effort` levels: `off`/`none`/`disabled`, `minimal`, `low`, `medium`, `high`, `xhigh`/`max`, or a number in `[0, 1]`.
-- The `dump-logits` output format: headerless native `float32` (little-endian on every supported platform), one row of logits per token, rows from `--rows-from` on.
+- The `dump-logits` output format: headerless native `float32` (little-endian on every supported platform), one row per token from `--rows-from` onward by default, or one row per [prefill probe](#prefill-fidelity).
 
 Human-readable output on stdout and stderr (progress lines, warnings, `inspect` and `load-test` reports) is not frozen. Do not parse it.
 
 ### HTTP API (`serve`)
+
+v1.0.0 is single-client for inference. Concurrent requests queue and the server processes them one at a time.
+
+`--lazy-start` defers model loading until the first inference POST. During that load or a wake after `--idle-sleep`, streaming clients receive early SSE headers and keepalive comments at the configured interval. After headers are sent, errors arrive in the stream. Non-streaming clients receive HTTP 503 on load failure.
 
 | Route | Protocol |
 |---|---|
@@ -65,7 +74,7 @@ Each protocol route accepts the subset of its upstream request schema that Exten
 
 A release, and any change to numerics, must pass `tools/eval_kld.py` against a BF16 weights + INT8 KV gold run of `dump-logits` on the same prompts:
 
-- mean KL divergence `<= 0.025`, the tool's fixed `LIMIT`;
+- mean KL divergence `<= 0.025`, the tool's default `--limit`;
 - per-row `p95` and `max` KL reported alongside the mean, so a regression in the tail is visible even when the mean passes.
 
 The threshold and the gold configuration are part of the contract. Tightening the threshold is allowed in a minor release; loosening it is a major change.
@@ -77,7 +86,7 @@ These may change or disappear in any release, with no deprecation period:
 - **Every `EXTENSA_*` environment variable.** They are tuning and diagnostic knobs; [ENV.md](ENV.md) lists all of them. Use a frozen CLI flag where one exists.
 - **The Intel NPU vision backend** (`--enable-npu-vision`, `EXTENSA_NPU_VISION*`) and **the Vulkan iGPU MoE co-processor** (`--enable-vk-igpu`, `EXTENSA_IGPU*`). Both are off by default, and neither has CI hardware coverage.
 - **`--spec-relaxed TAU[/H]`** (and `EXTENSA_SPEC_RELAXED`). Relaxed acceptance trades exactness for speed: output no longer follows the target distribution exactly, and the flag's syntax and presets may change.
-- **`--deterministic-promotions`.** Drains async expert-cache promotions synchronously at fixed boundaries to remove promotion-timing races (the same mechanism `dump-logits` uses); it does not guarantee byte-identical `generate` text, because batched prefill/verify GPU kernels use floating-point `atomicAdd` reductions and dynamic VRAM cache sizing can vary across runs. Its semantics may change.
+- **`--deterministic-promotions`.** Drains async expert-cache promotions synchronously at fixed boundaries to remove promotion-timing races (the same mechanism `dump-logits` uses); it does not guarantee byte-identical `generate` text, because serving prefill (unless `EXTENSA_DETERMINISTIC_PREFILL=1`), chunked decode and speculative verify GPU kernels use floating-point `atomicAdd` reductions and dynamic VRAM cache sizing can vary across runs. Its semantics may change.
 - **`--expert-store`, `--expert-store-path`**, other flags not in the frozen table above, and any flag that only exists for one model.
 - **`/metrics` diagnostic keys** beyond those listed above.
 - **Performance figures.** Throughput, latency and memory use are not part of the contract.
@@ -87,14 +96,38 @@ These may change or disappear in any release, with no deprecation period:
 
 The `extensa.*` name prefix (in request and response JSON, such as an `extensa` extension object or `extensa.`-prefixed fields) and the `X-Extensa-*` HTTP header prefix are reserved for Extensa extensions planned for `v1.1` (DeLaForge). Nothing in `v1.0.0` defines keys in them. Clients must not send fields or headers in these namespaces, because their meaning will be assigned later.
 
-## Known gap: prefill fidelity is not independently gated
+## Prefill fidelity
 
-`dump-logits`, and therefore the `eval_kld.py` gate, runs every prompt token through the decode path, one `forward_token` call at a time. It does not exercise batched prefill (`forward_prefill_gpu` with its megabatch plan, grouped MoE prefill kernels, FP8/FP4 tensor-core prefill GEMMs, the chunkwise Gated DeltaNet prefill and QSA prefill attention).
+By default, `dump-logits` runs each token through decode, and the [decode gate](#numerical-fidelity-gate) above (`<= 0.025`) applies to that. Batched prefill is checked against the same full BF16 + INT8 KV decode gold with identical prompt IDs and matching strides, but under its own two-part gate. The 0.025 decode limit is not achievable for prefill on this release, for two measured reasons:
 
-Consequences:
+- **W4A4 MoE prefill.** On Blackwell the grouped MoE prefill kernels quantize activations to FP4 as well as weights. This is the largest systematic part of the prefill gap: with FP16 MoE activations the same probe scores 0.034–0.037 instead of about 0.052.
+- **A chaotic 51-row metric.** The stride-64 sweep of the gate corpus has 51 rows, and a few rows at 0.1–0.4 dominate the mean. Bit-level arithmetic changes that do not change accuracy (two exact-sum designs that differ only in sub-ULP rounding) moved it between 0.052 and 0.075. Decode at the same 51 positions already scores about 0.031.
 
-- A change that alters batched prefill numerics can pass the KLD gate unchanged.
-- In real `generate` and `serve` runs, the prompt goes through batched prefill and only the generated tokens go through decode. The gate measures the second half of that path.
-- On supported GPUs, `extensa-test` compares batched INT8 QSA prefill against both an independent FP64 attention reference and the decode kernel. It covers 16- and 17-token batches, contiguous and paged KV, and dense and sparse attention. Separate tests check INT4 attention and fused hyper-connection (HC) prefill operations. These kernel tests do not measure end-to-end prefill KLD against BF16 gold logits.
+The prefill gate is therefore:
 
-Until a prefill-logits gate exists, PRs that touch prefill code must say so and include their own evidence, such as parity-test results and generation comparisons (see [CONTRIBUTING.md](../CONTRIBUTING.md)). Closing this gap is planned before the gate is treated as covering the whole inference path.
+1. **Repeatability (exact).** `dump-logits` enables `EXTENSA_DETERMINISTIC_PREFILL` by default, so on an all-VRAM GPU two runs of the probe below must agree to mean KLD `<= 1e-6` against each other. Every row with a prefix of at least 96 tokens must be bitwise identical. The RTX 5090 reference measured 2.8e-8 with 50 of 51 rows identical; the one differing row is the 64-token probe, which runs through chunked decode. Hybrid CPU/GPU expert layouts are exempt because their CPU share is timing-paced.
+2. **Accuracy against gold (tolerance).** Mean KLD `<= 0.10`, and at most `0.07` above decode KLD at the same rows (the mean of rows 63, 127, ... in the decode gate's `--per-row-out` file). The RTX 5090 reference measured 0.075 (p95 0.314, max 0.467) against decode 0.031 at the same rows, an excess of 0.044. Report `p95` and `max` alongside the mean.
+
+Both parts are pass/fail only when every check below exits 0. `eval_kld.py` enforces only a mean, so the bitwise and excess checks are separate commands. `dec.f32` is the decode gate's `dump-logits` output, and a row is 248,320 float32 values (993,280 bytes).
+
+```sh
+C=tools/suites/kld_gate_corpus.txt
+./build/extensa dump-logits M --prompt-file $C --kv-mode int8 --prefill-stride 64 --out pf.f32
+./build/extensa dump-logits M --prompt-file $C --kv-mode int8 --prefill-stride 64 --out pf2.f32
+# 1. Repeatability: mean KLD, then bitwise rows (row 0 is the 64-token chunked-decode probe).
+python3 tools/eval_kld.py pf.f32 pf2.f32 --limit 1e-6
+cmp <(tail -c +993281 pf.f32) <(tail -c +993281 pf2.f32)
+# 2. Accuracy: absolute mean, then excess over decode at the same rows (gold rows 63, 127, ...).
+python3 tools/eval_kld.py gold.f32 dec.f32 --per-row-out dec_rows.txt
+python3 tools/eval_kld.py gold.f32 pf.f32 --gold-stride 64 --limit 0.10 --per-row-out pf_rows.txt
+python3 -c 'import sys; d=[float(x) for x in open("dec_rows.txt")][63::64]; p=[float(x) for x in open("pf_rows.txt")]
+e=sum(p)/len(p)-sum(d[:len(p)])/len(p); print(f"prefill excess over decode {e:.4f}"); sys.exit(e > 0.07)'
+```
+
+The determinism guarantee applies specifically to `dump-logits` all-VRAM batched prefill. Hybrid execution, decode and speculative verification can vary across runs.
+
+These are the v1.0.0 baselines. Like the decode gate, tightening them is allowed in a minor release and loosening them is a major change. Serving keeps float-atomic MoE prefill by default because the exact sum costs about 13% prefill throughput. The exact path rounds each routed-expert contribution to a multiple of 2^-26 before an order-independent fixed-point sum, and falls back to float atomics for split tails under 64 tokens and for NaN, Inf or contributions of magnitude 2^15 or more. Its results therefore differ from the default path by that rounding as well as by summation order.
+
+With `--rows-from R` (default 0) and `--prefill-stride N` (N >= 1), each probe resets sequence state and prefills from token zero without prefix cache reuse. It writes the last row at prefix lengths R+N, R+2N, ... up to the prompt length. Pass `--gold-offset R` to select zero-based gold rows R+N-1, R+2N-1, and so on. The candidate must contain exactly one row per selected gold row.
+
+Prefixes shorter than 96 tokens use chunked decode, including the first probe above. Longer prefixes use GPU prefill when the engine's memory and expert layout permit it.

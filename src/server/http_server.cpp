@@ -327,6 +327,35 @@ bool send_sse_done(socket_t fd) {
     return send_chunked_eof(fd);
 }
 
+// A cold streaming request may have committed HTTP 200 before request validation.
+struct InferenceSocket {
+    socket_t fd;
+    bool sse_open{false};
+    bool responses{false};
+    operator socket_t() const { return fd; }
+};
+
+void send_error_response(InferenceSocket client, bool anthropic, int status, const char* status_text,
+                         std::string_view type, std::string_view msg, std::string_view cors_origin) {
+    if (!client.sse_open) {
+        send_error_response(client.fd, anthropic, status, status_text, type, msg, cors_origin);
+        return;
+    }
+    if (anthropic) {
+        send_chunked_frame(client, "event: error\ndata: " + format_anthropic_error(type, msg) + "\n\n");
+    } else if (client.responses) {
+        send_chunked_frame(client, "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":"
+                                   "{\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"" +
+                                   json_escape(type) + "\",\"message\":\"" + json_escape(msg) + "\"}}}\n\n");
+    } else {
+        send_sse_chunk(client, "{\"error\":{\"message\":\"" + json_escape(msg) +
+                               "\",\"type\":\"" + json_escape(type) + "\"}}");
+        send_sse_done(client);
+        return;
+    }
+    send_chunked_eof(client);
+}
+
 // Extract the longest complete valid UTF-8 prefix of `buf`, replacing any invalid UTF-8 bytes
 // with U+FFFD and leaving only genuinely incomplete valid multi-byte prefixes in `buf`.
 std::string drain_valid_utf8(std::string& buf) {
@@ -1746,7 +1775,7 @@ bool parse_and_validate_openai_sampling(const json::Value& root,
     return true;
 }
 
-void handle_chat_completions(socket_t fd,
+void handle_chat_completions(InferenceSocket fd,
                              const std::string& body,
                              ServeEngine& engine,
                              const tokenizer::TiktokenTokenizer& tok,
@@ -2066,7 +2095,7 @@ void handle_chat_completions(socket_t fd,
     if (stream) {
         cb.on_stream_open = [&]() -> bool {
             stream_committed = true;
-            return send_str(fd, sse_response_headers(cfg.cors_origin));
+            return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
         };
         cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
@@ -2226,7 +2255,7 @@ void handle_anthropic_count_tokens(socket_t fd,
                        cfg.cors_origin);
 }
 
-void handle_anthropic_messages(socket_t fd,
+void handle_anthropic_messages(InferenceSocket fd,
                                const std::string& body,
                                ServeEngine& engine,
                                const tokenizer::TiktokenTokenizer& tok,
@@ -2320,7 +2349,7 @@ void handle_anthropic_messages(socket_t fd,
     if (areq.stream) {
         cb.on_stream_open = [&]() -> bool {
             stream_committed = true;
-            return send_str(fd, sse_response_headers(cfg.cors_origin));
+            return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
         };
         cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t prompt_tokens, uint32_t cached_tokens) -> bool {
@@ -2429,7 +2458,7 @@ void handle_anthropic_messages(socket_t fd,
     }
 }
 
-void handle_openai_responses(socket_t fd,
+void handle_openai_responses(InferenceSocket fd,
                              const std::string& body,
                              ServeEngine& engine,
                              const tokenizer::TiktokenTokenizer& tok,
@@ -2816,7 +2845,7 @@ void handle_openai_responses(socket_t fd,
     if (stream) {
         cb.on_stream_open = [&]() -> bool {
             stream_committed = true;
-            return send_str(fd, sse_response_headers(cfg.cors_origin));
+            return fd.sse_open || send_str(fd, sse_response_headers(cfg.cors_origin));
         };
         cb.keepalive_ms = cfg.sse_keepalive_ms;
         cb.on_prefill_done = [&](uint32_t, uint32_t) -> bool {
@@ -3680,16 +3709,22 @@ int run_openai_server(const ServerHooks& hooks,
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Timeout) {
             if (hooks.idle_maintenance) hooks.idle_maintenance();
             const bool retry_failed = sleep_failed_flag.load(std::memory_order_acquire);
-            if (cfg.idle_sleep_sec > 0 && hooks.is_awake && hooks.sleep_now &&
-                (hooks.is_awake() || retry_failed)) {
+            // Without idle sleep (e.g. --lazy-start alone) a failed wake's unconfirmed teardown is
+            // still retried, every kTeardownRetrySec, so partial GPU state is not held indefinitely.
+            constexpr uint32_t kTeardownRetrySec = 30;
+            const bool awake_now = hooks.is_awake && hooks.is_awake();
+            const bool idle_sleep_on = cfg.idle_sleep_sec > 0;
+            const uint32_t retry_sec = idle_sleep_on ? cfg.idle_sleep_sec : kTeardownRetrySec;
+            if (hooks.is_awake && hooks.sleep_now &&
+                (idle_sleep_on ? (awake_now || retry_failed) : (retry_failed && !awake_now))) {
                 const auto now = Clock::now();
                 const auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count();
                 const bool retry_due =
                     !retry_failed ||
                     last_sleep_attempt == Clock::time_point::min() ||
                     std::chrono::duration_cast<std::chrono::seconds>(now - last_sleep_attempt).count() >=
-                        static_cast<int64_t>(cfg.idle_sleep_sec);
-                if (idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec) && retry_due) {
+                        static_cast<int64_t>(retry_sec);
+                if ((!idle_sleep_on || idle_s >= static_cast<int64_t>(cfg.idle_sleep_sec)) && retry_due) {
                     if (prepare_teardown() && hooks.sleep_now()) {
                         metrics.hit_ratio = -1;
                         metrics.stats = {};
@@ -3717,8 +3752,8 @@ int run_openai_server(const ServerHooks& hooks,
         }
         if (pop_st == BoundedQueue<ParsedWorkItem>::PopStatus::Closed) break;
 
-        socket_t cfd = item.fd;
         const HttpRequest& req = item.req;
+        InferenceSocket cfd{item.fd, false, req.path == "/v1/responses"};
         const bool is_anthropic_path = (req.path == "/v1/messages");
 
         if (is_client_disconnected(cfd)) {
@@ -3731,8 +3766,23 @@ int run_openai_server(const ServerHooks& hooks,
         if (req.method == "POST" &&
             (req.path == "/v1/chat/completions" || req.path == "/v1/messages" || req.path == "/v1/responses")) {
             last_activity = Clock::now();
+            // Authentication and routing have completed on the parser thread.
+            std::optional<SseKeepalive> wake_keepalive;
+            if (hooks.is_awake && !hooks.is_awake()) {
+                const auto parsed = json::parse(req.body);
+                const auto* stream = parsed.ok && parsed.value.is_object() ? parsed.value.get("stream") : nullptr;
+                if (stream && stream->as_bool(false)) {
+                    if (!send_str(cfd, sse_response_headers(cfg.cors_origin))) {
+                        compat::close_socket(cfd);
+                        continue;
+                    }
+                    cfd.sse_open = true;
+                    if (cfg.sse_keepalive_ms) wake_keepalive.emplace(cfd.fd, cfg.sse_keepalive_ms);
+                }
+            }
             std::string wake_err;
             ServeEngine* eng = hooks.ensure_awake ? hooks.ensure_awake(wake_err) : nullptr;
+            const bool connected = !wake_keepalive || wake_keepalive->finish();
             const bool awake = hooks.is_awake ? hooks.is_awake() : (eng != nullptr);
             bool teardown_failed = sleep_failed_flag.load(std::memory_order_acquire);
             if (!eng) {
@@ -3745,9 +3795,15 @@ int run_openai_server(const ServerHooks& hooks,
                 teardown_failed = false;
                 last_sleep_attempt = Clock::time_point::min();
             }
+            // A cold load can take longer than --idle-sleep; restart the idle interval once awake.
+            if (eng) last_activity = Clock::now();
             metrics.publish(teardown_failed);
             sleep_failed_flag.store(teardown_failed, std::memory_order_release);
             sleeping_flag.store(!awake && !teardown_failed, std::memory_order_release);
+            if (!connected) {
+                compat::close_socket(cfd);
+                continue;
+            }
             if (!eng) {
                 send_error_response(cfd, is_anthropic_path, 503, "Service Unavailable",
                                     is_anthropic_path ? "overloaded_error" : "server_error",

@@ -80,7 +80,7 @@ struct ServerConfig {
     std::string api_key;              // empty = no Bearer/x-api-key auth required (single-key legacy)
     std::vector<std::string> api_keys;  // optional multi-key list (rotation); combined with api_key if non-empty
     std::string cors_origin;          // empty = CORS disabled (no wildcard Access-Control-Allow-Origin)
-    uint32_t sse_keepalive_ms{15000};  // SSE ": keepalive" comment period while streaming prefill runs; 0 = off
+    uint32_t sse_keepalive_ms{15000};  // SSE ": keepalive" comment period during cold load and streaming prefill; 0 = off
 };
 
 struct ServerHooks {
@@ -98,6 +98,40 @@ struct ServerHooks {
     // GPU owner thread only. Must not initialize CUDA while asleep.
     std::function<void()> idle_maintenance;
 };
+
+// `serve --lazy-start` policy, kept pure so the CLI boundary is unit-testable.
+// The startup async GPU wake (CUDA device query) and DFlash prefetch run only for an eager
+// first load: a lazily started server must hold no CUDA context until the first inference POST.
+constexpr bool serve_launch_initial_fast_load(bool use_fast_load, bool lazy_start) {
+    return use_fast_load && !lazy_start;
+}
+// A failed wake must reset partial CUDA state whenever the server keeps running asleep
+// afterwards: with idle sleep, or with lazy start (a failed first load no longer exits the process).
+constexpr bool serve_failed_wake_needs_cleanup(uint32_t idle_sleep_sec, bool lazy_start) {
+    return idle_sleep_sec != 0 || lazy_start;
+}
+// One wake attempt of `serve`, shared by cmd_serve_qwen4 and its tests. An unconfirmed earlier
+// teardown is retried with `reset()` before loading, so a reload never stacks on a half-reset
+// device. A failed load runs `cleanup()` (returns true once teardown is confirmed) whenever the
+// server keeps running asleep. `teardown_pending` tracks an unconfirmed teardown.
+template <class Load, class Reset, class Cleanup>
+ServeEngine* serve_wake_attempt(Load&& load, Reset&& reset, Cleanup&& cleanup, uint32_t idle_sleep_sec,
+                                bool lazy_start, bool& teardown_pending, std::string& err) {
+    if (teardown_pending) {
+        if (!reset()) {
+            err = "previous GPU teardown is not confirmed; retry later";
+            return nullptr;
+        }
+        teardown_pending = false;
+    }
+    ServeEngine* result = load(err);
+    if (!result && serve_failed_wake_needs_cleanup(idle_sleep_sec, lazy_start)) {
+        teardown_pending = !cleanup();
+    } else if (result) {
+        teardown_pending = false;
+    }
+    return result;
+}
 
 struct HttpRequest {
     std::string method;

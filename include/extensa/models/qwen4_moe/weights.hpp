@@ -274,6 +274,7 @@ struct Qwen4Weights : Qwen4HostWeights {
     // Set before load(): optional PEFT LoRA adapter directory merged on GPU into dense BF16 weights before quantization.
     std::string lora_dir;
     float lora_scale{1.0f};
+    bool lora_allow_unapplied{false};
     bool lora_loaded{false};
     uint32_t lora_rank{0};
     float lora_alpha{0.0f};

@@ -53,6 +53,11 @@ public:
         return true;
     }
 
+    void cache_env_setting() {
+        std::lock_guard<std::mutex> lock(mu_);
+        env_mode_ = env_enabled() ? 1 : 0;
+    }
+
     static double expected_accepted_for(double p, size_t count) noexcept {
         double sum = 0.0;
         double run = 1.0;
@@ -293,11 +298,12 @@ private:
 
     bool is_enabled_unlocked() const noexcept {
         if (enabled_override_ >= 0) return enabled_override_ != 0;
-        return env_enabled();
+        return env_mode_ >= 0 ? env_mode_ != 0 : env_enabled();
     }
 
     mutable std::mutex mu_;
     int enabled_override_{-1};
+    int env_mode_{-1};
     std::vector<int32_t> ring_;
     uint64_t pos_{0ull};
     std::array<HistoryTable, kWindows.size()> tables_{};

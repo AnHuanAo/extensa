@@ -75,7 +75,7 @@ public:
     LoraAdapter& operator=(const LoraAdapter&) = delete;
 
     // Parse adapter_config.json and open/validate adapter_model.safetensors in `lora_dir`.
-    bool load(const std::string& lora_dir, float lora_scale, std::string& err);
+    bool load(const std::string& lora_dir, float lora_scale, std::string& err, bool allow_unapplied = false);
     void close();
 
     bool is_loaded() const { return loaded_; }

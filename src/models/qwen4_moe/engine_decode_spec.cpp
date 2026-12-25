@@ -8,6 +8,7 @@
 #include "extensa/core/assert.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/w5_fusions.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
@@ -162,9 +163,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     if (!ngram_hit && !constrained_active && !has_rep_pen && max_V >= 4u && history_tokens_.size() >= 12u) {
         const size_t n = history_tokens_.size();
         const bool is_stoch_req = (params.temperature > 0.0f);
-        const bool sam_skip_on = SamSkipController::env_enabled();
-        const uint32_t sam_min_match = SamSkipController::env_min_match();
-        const bool sam_min_explicit = SamSkipController::env_min_match_explicit();
         auto& sam_ctrl = drafter_->sam_skip(is_stoch_req);
         if (sam_ctrl.prompt_len == 0u) sam_ctrl.prompt_len = n;
         int32_t match_pos = -1;
@@ -177,13 +175,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             // escalating to V<=16 on proven full-window copy streaks) and backs off immediately to
             // hybrid DFlash2+SAM Branch B if recent SAM-skip acceptance drops below 50%.
             const bool from_prompt = (i < sam_ctrl.prompt_len);
-            if (sam_skip_on && sam_ctrl.should_skip(match_len, sam_min_match, is_stoch_req, n, sam_min_explicit, from_prompt)) {
+            if (sam_skip_on_ && sam_ctrl.should_skip(match_len, sam_min_match_, is_stoch_req, n, sam_min_explicit_, from_prompt)) {
                 const uint32_t min_take = 3u;
                 const uint32_t base_cap = is_stoch_req
                     ? std::min<uint32_t>(max_V, kMaxLogitsRows)
                     : max_V;
                 const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                    match_len, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
+                    match_len, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow, from_prompt);
                 const uint32_t sam_cap = std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx});
                 if (sam_cap >= min_take + 1u && i + min_take < n) {
                     const uint32_t avail = static_cast<uint32_t>(std::min<size_t>(sam_cap - 1u, n - 1u - i));
@@ -241,12 +239,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                             (sh_prop.match_bytes >= 32u && sh_prop.count >= 4u &&
                               static_cast<float>(sh_prop.count) * 0.70f >
                                   std::max(2.0f, drafter_->cost_model(true).expected_accepted_ema()));
-                        if (sam_skip_on && sh_prop.count >= 3u && stoch_shadow_ok &&
-                            sam_ctrl.should_skip(equiv_match_toks, sam_min_match, is_stoch_req, n,
-                                                 sam_min_explicit, sh_prop.from_prompt)) {
+                        if (sam_skip_on_ && sh_prop.count >= 3u && stoch_shadow_ok &&
+                            sam_ctrl.should_skip(equiv_match_toks, sam_min_match_, is_stoch_req, n,
+                                                 sam_min_explicit_, sh_prop.from_prompt)) {
                             const uint32_t base_cap = is_stoch_req ? std::min<uint32_t>(max_V, kMaxLogitsRows) : max_V;
                             const uint32_t target_cap = sam_ctrl.max_skip_verify_window(
-                                equiv_match_toks, sam_min_match, is_stoch_req, base_cap, kMaxVerifyWindow,
+                                equiv_match_toks, sam_min_match_, is_stoch_req, base_cap, kMaxVerifyWindow,
                                 sh_prop.from_prompt);
                             const uint32_t take = std::min<uint32_t>(
                                 sh_prop.count, std::min<uint32_t>({target_cap, max_new_tokens, rem_ctx}) - 1u);
@@ -316,6 +314,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     }
 
     DraftPosDist draft_dists[kMaxDraftRows]{};
+    // Wave 5A mode 2: causal prefix-confidence rows (populated by the GPU selector / CPU fallback in
+    // DFlash2Drafter::draft) that drive compute_causal_trim_window for the snapped {3, 5, 8} ladder.
+    float draft_conf[kMaxVerifyWindow]{};
+    float draft_conf_exp[kMaxVerifyWindow]{};
     bool has_stochastic_draft = false;
     bool gpu_stoch_used = false;
     int32_t pos0_alt_tok = -1;
@@ -330,6 +332,23 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const bool large_all_vram_spec = (active_expert_slots_ >= S::kTotalExperts &&
                                       free_slot_cursor_ >= S::kTotalExperts && w_->sc6_outlier_count == 0u &&
                                       ops::large_blackwell_decode());
+    // Wave 5A: all_vram adaptive verify width (EXTENSA_ALL_VRAM_ADAPTIVE_V). Mode 1 swaps the collapsed
+    // SpecCostModel variable term for an online GPU-MoE unique-expert slope over a {3, 5, 8} ladder;
+    // mode 2 snaps the causal trim window to the same ladder. Both stay strictly gated on all_vram so
+    // 8 GB hybrid / RTX 5060 setups keep bit-identical legacy output.
+    const int adaptive_v_mode = adaptive_v_mode_;
+    const bool adaptive_vram = large_all_vram_spec && adaptive_v_mode > 0;
+    if (drafter_) {
+        drafter_->cost_model(false).set_all_vram(adaptive_vram, adaptive_v_mode);
+        drafter_->cost_model(true).set_all_vram(adaptive_vram, adaptive_v_mode);
+    }
+    // Gate check (not a tautology): both cost models must report exactly the adaptive gate after
+    // the set_all_vram() sync, so adaptive verify width can never activate off all_vram
+    // (8 GB hybrid / RTX 5060) even if the residency sync is ever broken or drifts.
+    EXTENSA_ASSERT_MSG(!drafter_ ||
+                           (drafter_->cost_model(false).all_vram() == adaptive_vram &&
+                            drafter_->cost_model(true).all_vram() == adaptive_vram),
+                       "w5a: adaptive verify width must never activate off all_vram (8 GB hybrid / RTX 5060)");
     // Lossless stochastic multi-branch drafting (6-template DP + SpecTr-GBV verify): the drafter emits the tree in
     // node order (draft_ids[c - 1] / draft dists[c - 1] = node c), sized by its own cost DP, so V = tree.n_nodes.
     bool draft_tree_mode = false;
@@ -371,8 +390,11 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         // When temperature > 0, uses exact GPU stochastic draft sampling q(·; T, top_p, top_k, rep_penalty)
         // for lossless Leviathan-Chen / Block Verification rejection sampling!
         const bool use_stoch = (params.temperature > 0.0f);
-        const float fixed_mult = use_stoch ? 0.60f : 0.0f;
-        const float eff_draft_top_p = use_stoch ? std::min(params.top_p, 0.90f) : 1.0f;
+        // Wave 5A: draft shaping knobs are env-tunable (EXTENSA_DRAFT_TEMP_SCALE / EXTENSA_DRAFT_TOP_P)
+        // but ONLY on all_vram large-Blackwell; hybrid / RTX 5060 keep the historical 0.60 / 0.90
+        // shaping constants bit-identically even when the env vars are set.
+        const float fixed_mult = draft_shaping_fixed_mult(use_stoch, large_all_vram_spec, draft_scale_);
+        const float eff_draft_top_p = draft_shaping_eff_top_p(params.top_p, use_stoch, large_all_vram_spec, draft_top_p_);
         const uint32_t target_top_k = (params.top_k > 0 && static_cast<uint32_t>(params.top_k) < S::kVocabSize)
                                           ? static_cast<uint32_t>(params.top_k)
                                           : 64u;
@@ -381,18 +403,6 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         DraftTreeConfig draft_cfg{};
         draft_cfg.tree_enabled = 0u;
         draft_cfg.kcand32_enabled = 0u;
-        // 6-template stochastic DP stays opt-in (EXTENSA_STOCH_TREE=1): RTX 5090 A/B/B/A showed the
-        // ~15-20 distinct TreeSpecDesc graph shapes cost +0.70-1.79 ms/r in graph capture churn for +0.02 AL,
-        // while the 2-branch residual tree captures branching gain with only 2-3 graph buckets.
-        const bool stoch_tree_req = large_all_vram_spec && use_stoch && stoch_tree_enabled() && tree_spec_enabled &&
-                                    !has_rep_pen && wait_think_end < 0 && eff_k_cfg >= 4u && eff_k_cfg <= 64u &&
-                                    max_V >= 6u && d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr;
-        if (stoch_tree_req) {
-            const auto& cm = drafter_->cost_model(true);
-            configure_stoch_tree(draft_cfg, std::min<uint32_t>(max_V, TreeSpecDesc::kMaxNodes), 3u,
-                                 cm.sigma, SpecCostModel::kMaxSlots,
-                                 cm.draft_overhead_ms, cm.verify_fixed_ms, cm.verify_var_unit_ms);
-        }
         if (use_stoch && ReAnchorState::enabled()) {
             const auto& ra = drafter_->reanchor_state();
             if (ra.bonus_anchor == anchor_tok && ra.stoch_rej_count > 0u && ra.stoch_rej_tok >= 0) {
@@ -444,16 +454,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
                              /*beta_low_h_p1=*/0.75f,
                              /*beta_high_h_p1=*/0.85f,
                              use_stoch ? &draft_cfg : nullptr,
-                             stoch_tree_req ? &drafted_tree : nullptr)) {
+                             nullptr,
+                             draft_conf,
+                             draft_conf_exp)) {
             return false;
         }
         has_stochastic_draft = use_stoch;
-        // The GPU selector is the only path that honours tree_cfg (CPU fallback stays linear).
-        draft_tree_mode = stoch_tree_req && gpu_stoch_used;
-        if (draft_tree_mode) {
-            EXTENSA_ASSERT_MSG(drafted_tree_valid(drafted_tree, std::min<uint32_t>(max_V, TreeSpecDesc::kMaxNodes)),
-                               "speculative_step: drafter emitted an invalid speculation tree");
-        }
         round_draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
         stats_.prof_dflash_draft_ms += round_draft_ms;
         if (anchor_ple_submitted) {
@@ -464,8 +470,22 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         if (draft_tree_mode) {
             // Tree mode drafts ONLY tree.n_nodes - 1 slots (the rest are -1): the drafter's DP already chose V.
             V = drafted_tree.n_nodes;
+        } else if (adaptive_v_mode == 2 && adaptive_vram) {
+            // Wave 5A mode 2: causal prefix-confidence trim snapped to the {3, 5, 8} all_vram ladder.
+            const bool is_greedy_v = (params.temperature <= 0.0f && !has_rep_pen);
+            const float trim_tau = all_vram_trim_tau(is_greedy_v, trim_override_);
+            const uint32_t trimmed = compute_causal_trim_window(
+                draft_conf, draft_conf_exp, max_V, is_greedy_v, trim_tau, /*kmin=*/2u);
+            V = quantize_all_vram_verify_width(trimmed, max_V);
         } else {
-            const uint32_t min_v = (has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u;
+            // Mode 1 (adaptive_vram): the {3,5,8} ladder's own floor is rung 3, so the stochastic
+            // min-4 sample must never skip rung 3 or return an off-ladder 4; hybrid / mode 0 keep
+            // the legacy sampled min. choose_verify_window also clamps its floor to the ladder.
+            const uint32_t min_v = (adaptive_vram && adaptive_v_mode == 1)
+                                       ? 3u
+                                       : ((has_stochastic_draft && draft_probs[0] >= 0.35f) ? 4u : 3u);
+            // Mode 1 (adaptive_vram): choose_verify_window internally evaluates the {3, 5, 8} ladder
+            // against the online GPU-MoE slope; hybrid / mode 0 keep the legacy full sweep.
             V = drafter_->cost_model(has_stochastic_draft).choose_verify_window(
                 draft_probs, max_V, min_v, has_stochastic_draft);
         }
@@ -527,7 +547,10 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     bool stoch_alt_branch_used = false;
     const DFlash2Drafter::StochAltBranch stoch_alt =
         (drafter_ != nullptr && has_stochastic_draft) ? drafter_->last_stoch_alt() : DFlash2Drafter::StochAltBranch{};
-    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u && !draft_tree_mode) {
+    if (tree_spec_enabled && !ngram_hit && !has_rep_pen && max_new_tokens >= 2u && !draft_tree_mode &&
+        // Wave 5A Dead End #33: the adaptive {3,5,8} ladder's minimal V==3 window must never branch
+        // (choose_stoch_alt_branch_width requires V >= 4); scoped to adaptive_vram so hybrid stays legacy.
+        !(adaptive_vram && V == 3u)) {
         const uint32_t max_total_V = std::min<uint32_t>({kMaxLogitsRows, rem_ctx, max_V});
         if (!is_greedy && has_stochastic_draft && gpu_stoch_used && eff_k_cfg <= 64u &&
             wait_think_end < 0 &&
@@ -705,7 +728,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         ops::screened_lmhead_enabled() && ops::q6_is_bitplane(w_->lm_head) &&
         w_->lm_head.bf16_ref == nullptr;
     auto* d_fused_tk_ids = use_fused_lmhead_topk ? reinterpret_cast<int32_t*>(d_b_tmp4096_) : nullptr;
-    auto* d_fused_tk_vals = use_fused_lmhead_topk ? (d_b_tmp4096_ + static_cast<size_t>(V) * lmhead_topk_k) : nullptr;
+    // Graph nodes retain pointer arguments. Leave space for the largest ID grid
+    // so both top-k producers write values at one address across V and k changes.
+    constexpr size_t w5c_values_offset = kMaxVerifyWindow * 64u;
+    static_assert(2u * w5c_values_offset <= kMaxPrefillBatch * S::kGdnValDim);
+    const size_t values_offset = w5c_unified_ready_ && !use_greedy_relaxed
+                                     ? w5c_values_offset : static_cast<size_t>(V) * lmhead_topk_k;
+    auto* d_fused_tk_vals = use_fused_lmhead_topk ? d_b_tmp4096_ + values_offset : nullptr;
     const double cpu_ms_before_verify = stats_.miss_h2d_ms;
     const auto t_v0 = Clock::now();
     if (!forward_chunk(verify_ids, V, /*compute_last_logits=*/true, err, /*verify_mode=*/true, is_greedy && !use_greedy_relaxed,
@@ -768,6 +797,33 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     uint64_t win_path_packed = 0ull;
     bool use_gpu_accept_ran = false;
     int32_t bonus_tok = -1;
+    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): ONE eligibility
+    // decision per round; false keeps every legacy branch below byte-identical.
+    bool w5c_unified_ran = false;
+    uint32_t w5c_accepted = 1;
+    bool w5c_stopped_on_eos = false;
+    bool w5c_unified = false;
+    if (unified_spec_graph_enabled() && w5c_unified_ready_ && drafter_ != nullptr &&
+        !constrained_active && large_all_vram_spec && gdn_state_fp16_ && !use_greedy_relaxed) {
+        UnifiedSpecGraphInputs w5c_in{};
+        // forward_chunk may have borrowed expert slots for a new KV page.
+        w5c_in.all_vram_large_blackwell = large_all_vram_spec && active_expert_slots_ >= S::kTotalExperts &&
+                                          free_slot_cursor_ >= S::kTotalExperts;
+        w5c_in.drafter_active = true;
+        w5c_in.constrained = constrained_active;
+        w5c_in.host_rep_pen = has_rep_pen && !gpu_rep_pen_applied;
+        w5c_in.greedy_relaxed = use_greedy_relaxed;
+        w5c_in.gpu_accept_ready = (d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr);
+        w5c_in.stoch_dists_ready = (!has_stochastic_draft || gpu_stoch_used);
+        w5c_in.gdn_fp16_state = gdn_state_fp16_;
+        // Greedy ReAnchor records rejected rows from the host argmax D2H, which the unified path
+        // does not perform; those rounds stay legacy (stochastic ReAnchor reads the result struct).
+        w5c_in.dynamic_rope = rope_delta_ != 0;
+        w5c_in.greedy_reanchor_conflict = (params.temperature <= 0.0f && w5c_reanchor_);
+        w5c_in.eff_k = eff_k_cfg;
+        w5c_in.V = V;
+        w5c_unified = unified_spec_graph_eligible(w5c_in);
+    }
 
     if (grammar_active) {
         // Grammar-Guided Verification: GPU top-64 fast path + rare single-row full-vocab fallback!
@@ -1013,6 +1069,176 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         win_branch = h_verify_res_->win_branch;
         win_leaf = h_verify_res_->win_leaf;
         win_path_packed = h_verify_res_->win_path_packed;
+    } else if (w5c_unified) {
+        // Wave 5C unified spec graph: the whole accept -> GDN/PLE/QSA state-commit -> DFlash2
+        // reseed tail runs as device-indirect spec-fold kernels captured into ONE lazily-built
+        // CUDA graph (<= 8 keys). Per round: ONE H2D of the pinned params into the persistent
+        // device slot, ONE graph replay, ONE D2H of VerifyAcceptResult + ONE stream sync.
+        use_gpu_accept_ran = true;
+        const bool w5c_greedy = (params.temperature <= 0.0f);
+        // Invariants: the switch-only slots must exist (w5c_unified_ready_ gates this branch) and
+        // the verify window must fit the 16-row params block.
+        EXTENSA_ASSERT(d_w5c_params_ != nullptr && h_w5c_params_ != nullptr && d_w5c_qsa_descs_ != nullptr);
+        EXTENSA_ASSERT(d_verify_res_ != nullptr && d_verify_draft_ids_ != nullptr);
+        EXTENSA_ASSERT(V >= 1u && V <= kMaxVerifyWindow);
+        static_assert(sizeof(kernels::VerifyAcceptParams) == 224u, "VerifyAcceptParams layout drift");
+        // 1. Target top-k / argmax source: the SAME launches the legacy branches run.
+        int32_t* d_w5c_tk_ids = nullptr;
+        float* d_w5c_tk_vals = nullptr;
+        if (w5c_greedy) {
+            if (!use_fused_lmhead_argmax) {
+                if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_,
+                                               stream_, err)) {
+                    return false;
+                }
+            }
+        } else {
+            d_w5c_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
+            d_w5c_tk_vals = d_b_tmp4096_ + w5c_values_offset;
+            if (!use_fused_lmhead_topk) {
+                if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k_cfg, d_b_tmp8192_, d_w5c_tk_ids,
+                                             d_w5c_tk_vals, stream_, err)) {
+                    return false;
+                }
+            }
+        }
+        // 2. Fill the pinned params slot + ONE H2D upload (the only per-round host scalar traffic).
+        const int32_t w5c_stop_tool_close =
+            (tool_choice != nullptr && tool_choice->is_active() && tool_choice->disable_parallel())
+                ? tool_choice->tool_call_close_id()
+                : -1;
+        unified_spec_fill_params(*h_w5c_params_, params.seed, base_pos, V, V_A, V_B, eff_k_cfg,
+                                 max_new_tokens, branch_split, has_stochastic_draft,
+                                 /*use_block_verify=*/!w5c_greedy, params.temperature, params.top_p,
+                                 spec_rel.tau, spec_rel.min_entropy, S::kEosTokenId, S::kEotTokenId,
+                                 w5c_stop_tool_close, verify_ids, active_tree);
+        if (!cuda_copy_h2d_async(d_w5c_params_, h_w5c_params_, sizeof(kernels::VerifyAcceptParams),
+                                 stream_, err)) {
+            return false;
+        }
+        // 3. Capture-once / replay-every-round spec-tail graph. Key: greedy/stochastic x GDN
+        //    f16/f16_inline x tree/linear (<= 8 slots); everything round-varying flows through
+        //    the params/result device slots, never through launch config.
+        const bool w5c_gdn_inline = (d_verify_gdn_qkv_ == nullptr && d_gdn_conv_w_ptrs_ != nullptr);
+        const uint8_t w5c_key = static_cast<uint8_t>((w5c_greedy ? 1u : 0u) | (w5c_gdn_inline ? 2u : 0u) |
+                                                     (active_tree.has_branch() ? 4u : 0u));
+        auto record_w5c_tail = [&]() -> bool {
+            // accept (flags bit 0 also publishes DFlashCommitMeta + anchor pos + stoch base_pos
+            // into the drafter's device ctrl slab for the NEXT round's draft()).
+            if (w5c_greedy) {
+                if (!kernels::spec_fold_verify_accept_greedy_dev(
+                        d_verify_argmax_ids_, d_w5c_params_, d_verify_res_,
+                        drafter_->unified_commit_meta_dev(), drafter_->unified_anchor_pos_dev(),
+                        drafter_->unified_stoch_params_dev(), stream_, err)) {
+                    return false;
+                }
+            } else {
+                // SAM/suffix rounds share this graph. has_stoch_draft in the
+                // device params gates reads, so always capture the stable slot.
+                const DraftPosDist* w5c_dists = drafter_->draft_dists_dev();
+                EXTENSA_ASSERT(w5c_dists != nullptr);
+                if (!kernels::spec_fold_verify_accept_stochastic_dev(
+                        d_w5c_tk_ids, d_w5c_tk_vals, w5c_dists, d_w5c_params_, d_verify_res_,
+                        drafter_->unified_commit_meta_dev(), drafter_->unified_anchor_pos_dev(),
+                        drafter_->unified_stoch_params_dev(), stream_, err)) {
+                    return false;
+                }
+            }
+            // GDN ReplaySSM deferred commit: the same variant the legacy commit tail picks.
+            if (w5c_gdn_inline) {
+                if (!kernels::spec_fold_gdn_commit_all_layers_f16_inline_dev(
+                        reinterpret_cast<uint16_t*>(d_state_base_), gdn_state_layer_stride_elems_,
+                        d_verify_gdn_conv_in_, d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_,
+                        d_gdn_conv_w_ptrs_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                        S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, S::kGdnKeyDim,
+                        S::kGdnKeyHeads, S::kGdnValHeads, w_->config.rms_norm_eps,
+                        d_verify_res_, d_w5c_params_, stream_, err)) {
+                    return false;
+                }
+            } else {
+                if (!kernels::spec_fold_gdn_commit_all_layers_f16_dev(
+                        reinterpret_cast<uint16_t*>(d_state_base_), gdn_state_layer_stride_elems_,
+                        d_verify_gdn_qkv_, d_verify_gdn_gate_, d_verify_gdn_beta_,
+                        S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, S::kGdnKeyDim,
+                        S::kGdnKeyHeads, S::kGdnValHeads, d_verify_res_, d_w5c_params_, stream_, err)) {
+                    return false;
+                }
+            }
+            if (!kernels::spec_fold_gdn_commit_conv_hist_all_layers_dev(
+                    d_gdn_conv_hist_[0], gdn_conv_layer_stride_floats_, d_verify_gdn_conv_in_,
+                    S::kNumGdnLayers, kMaxVerifyWindow, S::kGdnQkvDim, d_verify_res_, d_w5c_params_,
+                    stream_, err)) {
+                return false;
+            }
+            if (!kernels::spec_fold_ple_commit_hist_window_dev(d_ple_hist_, d_verify_ple_norm_,
+                                                               S::kHcStreamDim, d_verify_res_,
+                                                               d_w5c_params_, stream_, err)) {
+                return false;
+            }
+            // QSA idx-tail restore + winning-path compact/append. theta_scale MUST be
+            // qsa_rope_theta_scale_arg(rope_theta, n_rot), NOT raw rope_theta.
+            if (!kernels::spec_fold_qsa_restore_idx_tail_dev(
+                    reinterpret_cast<float*>(d_idx_tail_base_), d_verify_idx_tail_snaps_[0],
+                    idx_tail_snap_stride_bytes_, idx_tail_total_bytes_, d_verify_res_, d_w5c_params_,
+                    stream_, err)) {
+                return false;
+            }
+            if (!kernels::spec_fold_qsa_compact_and_append_all_layers_dev(
+                    d_w5c_qsa_descs_, S::kNumQsaLayers, S::kIdxHeadDim, S::kQsaRopeDim,
+                    S::kQsaKvHeads, S::kQsaHeadDim, w_->config.rms_norm_eps,
+                    unified_spec_qsa_theta_scale(w_->config.rope_theta, S::kQsaRopeDim), rope_delta_,
+                    d_verify_res_, d_w5c_params_, stream_, err)) {
+                return false;
+            }
+            return true;
+        };
+        EXTENSA_ASSERT(w5c_key < w5c_graph_slots_.size());
+        auto& slot = w5c_graph_slots_[w5c_key];
+        if (!slot.exec && !slot.capture_failed) {
+            std::string end_err;
+            if (cuda_stream_begin_capture(stream_, err)) {
+                const bool recorded = record_w5c_tail();
+                // Always end a successful begin, even after a recording error.
+                void* exec = nullptr;
+                const bool ended = cuda_stream_end_capture_instantiate(stream_, exec, end_err);
+                if (recorded && ended && exec) {
+                    slot.exec = exec;
+                    ++w5c_graph_captures_;
+                } else if (exec) {
+                    cuda_graph_exec_destroy(exec);
+                }
+            }
+            if (!slot.exec) {
+                slot.capture_failed = true;
+                std::fprintf(stderr, "Unified spec graph key %u disabled: %s%s%s\n",
+                             static_cast<unsigned>(w5c_key), err.c_str(),
+                             !err.empty() && !end_err.empty() ? ", " : "", end_err.c_str());
+                if (!cuda_stream_recover_capture(stream_, err)) return false;
+                err.clear();
+            }
+        }
+        if (slot.exec) {
+            // A failed launch may have submitted work. Never retry it eagerly.
+            if (!cuda_graph_launch(slot.exec, stream_, err)) return false;
+        } else if (!record_w5c_tail()) {
+            return false;
+        }
+        // 4. ONE D2H of the result + ONE stream sync (the host emits tokens from it below).
+        if (!cuda_copy_d2h_async(h_verify_res_, d_verify_res_, sizeof(kernels::VerifyAcceptResult),
+                                 stream_, err)) {
+            return false;
+        }
+        if (!cuda_stream_sync(stream_, err)) return false;
+        matched_drafts = h_verify_res_->matched_drafts;
+        bonus_tok = h_verify_res_->bonus_tok;
+        win_branch = h_verify_res_->win_branch;
+        win_leaf = h_verify_res_->win_leaf;
+        win_path_packed = h_verify_res_->win_path_packed;
+        w5c_accepted = h_verify_res_->accepted;
+        w5c_stopped_on_eos = (h_verify_res_->stopped_on_eos != 0u);
+        EXTENSA_ASSERT(w5c_accepted >= 1u && w5c_accepted <= V && w5c_accepted <= max_new_tokens);
+        w5c_unified_ran = true;
+        ++w5c_unified_rounds_;
     } else if (params.temperature <= 0.0f && (!has_rep_pen || gpu_rep_pen_applied)) {
         if (!use_fused_lmhead_argmax) {
             if (!kernels::argmax_batch_f32(d_logits_, V, S::kVocabSize, d_b_tmp8192_, d_verify_argmax_ids_, stream_, err)) {
@@ -1054,12 +1280,12 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         const bool use_gpu_accept = use_gpu_topk && d_verify_res_ && d_verify_draft_ids_ &&
                                     (!has_stochastic_draft || gpu_stoch_used);
 
-        // Drafter trees are only consumable by the GPU SpecTr-GBV accept (gated in stoch_tree_req above).
+        // Drafter trees are only consumable by the GPU SpecTr-GBV accept (stoch-tree path retired).
         EXTENSA_ASSERT(!draft_tree_mode || use_gpu_accept);
         if (use_gpu_accept) {
             use_gpu_accept_ran = true;
             auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
-            auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+            auto* d_tk_vals = use_fused_lmhead_topk ? d_fused_tk_vals : d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
             if (!use_fused_lmhead_topk) {
                 if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
                                              stream_, err)) {
@@ -1110,7 +1336,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
             std::vector<float> all_logits;
             if (use_gpu_topk) {
                 auto* d_tk_ids = reinterpret_cast<int32_t*>(d_b_tmp4096_);
-                auto* d_tk_vals = d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
+                auto* d_tk_vals = use_fused_lmhead_topk ? d_fused_tk_vals : d_b_tmp4096_ + static_cast<size_t>(V) * eff_k;
                 if (!use_fused_lmhead_topk) {
                     if (!kernels::topk_batch_f32(d_logits_, V, S::kVocabSize, eff_k, d_b_tmp8192_, d_tk_ids, d_tk_vals,
                                                  stream_, err)) {
@@ -1298,19 +1524,30 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
         (tool_choice != nullptr && tool_choice->is_active() && tool_choice->disable_parallel())
             ? tool_choice->tool_call_close_id()
             : -1;
-    if (matched_drafts >= max_new_tokens) {
-        matched_drafts = max_new_tokens - 1u;
-    }
     uint32_t accepted = matched_drafts + 1u;
     bool stopped_on_draft_eos = false;
-    for (uint32_t i = 0; i < matched_drafts; ++i) {
-        const int32_t dt = win_drafts[i];
-        out_tokens.push_back(dt);
-        if (dt == S::kEosTokenId || dt == S::kEotTokenId ||
-            (stop_tool_close_id >= 0 && dt == stop_tool_close_id)) {
-            accepted = i + 1u;
-            stopped_on_draft_eos = true;
-            break;
+    if (w5c_unified_ran) {
+        // The spec-fold accept kernel applied the max_accept clamp + EOS/EOT/tool-close scan and
+        // published the authoritative accepted count itself; mirror it from the result
+        // (bit-identical to the host scan below) and emit the winning path's tokens.
+        accepted = w5c_accepted;
+        stopped_on_draft_eos = w5c_stopped_on_eos;
+        const uint32_t n_push = stopped_on_draft_eos ? accepted : (accepted - 1u);
+        for (uint32_t i = 0; i < n_push; ++i) out_tokens.push_back(win_drafts[i]);
+    } else {
+        if (matched_drafts >= max_new_tokens) {
+            matched_drafts = max_new_tokens - 1u;
+        }
+        accepted = matched_drafts + 1u;
+        for (uint32_t i = 0; i < matched_drafts; ++i) {
+            const int32_t dt = win_drafts[i];
+            out_tokens.push_back(dt);
+            if (dt == S::kEosTokenId || dt == S::kEotTokenId ||
+                (stop_tool_close_id >= 0 && dt == stop_tool_close_id)) {
+                accepted = i + 1u;
+                stopped_on_draft_eos = true;
+                break;
+            }
         }
     }
     if (!stopped_on_draft_eos) {
@@ -1330,7 +1567,26 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     const uint64_t inline_gdn_path =
         (win_path_packed != 0ull) ? TreeSpecDesc::pack_path_nibbles(win_path_packed, accepted) : 0ull;
     double round_rollback_ms = 0.0;
-    {
+    if (w5c_unified_ran) {
+        // Wave 5C: the GDN/PLE/QSA state commits + idx-tail restore ran inside the unified spec
+        // graph on stream_ (no commit_stream_ fork -- everything is stream-ordered). Host
+        // bookkeeping identical to the legacy commit tail (rollback_verify_state semantics for
+        // linear; win_drafts push for tree / Branch B).
+        const int32_t* w5c_win = use_gpu_tree_tokens ? h_verify_res_->win_tokens
+                                                    : ((win_branch == 1u) ? branch_b_ids : draft_ids);
+        pos_ = base_pos + static_cast<int32_t>(accepted);
+        history_tokens_.resize(base_hist_size);
+        history_tokens_.push_back(anchor_tok);
+        for (uint32_t t = 0; t + 1u < accepted; ++t) history_tokens_.push_back(w5c_win[t]);
+        prev_tok1_ = base_prev1;
+        prev_tok2_ = base_prev2;
+        for (uint32_t t = 0; t < accepted; ++t) {
+            prev_tok2_ = prev_tok1_;
+            prev_tok1_ = history_tokens_[base_hist_size + t];
+        }
+        if (win_branch == 1u && (active_tree.has_branch() || branch_b_commit > 0u)) ++stats_.spec_branch_b_wins;
+        ngram_index_range(base_hist_size, base_hist_size + accepted);
+    } else {
         const auto t_r0 = Clock::now();
         auto launch_deferred_commit = [&]() -> bool {
             if (!cuda_event_record(ev_commit_fork_, stream_, err)) return false;
@@ -1504,7 +1760,13 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // 6. Track C2: Defer committing `accepted` real target taps into DFlash2's KV ring so they fuse into
     //    the next round's draft() CUDA Graph.
     const auto t_c0 = Clock::now();
+    // Reuse the legacy pending slot for non-draft flushes. Overflow (>8) commits
+    // immediately here and never consumes the device's count=0 overflow marker.
     if (!drafter_->defer_commit(accepted, base_pos, stream_, err, branch_b_commit, win_path_packed)) return false;
+    if (w5c_unified_ran && accepted <= 8u) {
+        EXTENSA_ASSERT(drafter_->has_pending_commit() && !out_tokens.empty());
+        drafter_->arm_unified_reseed(out_tokens.back());
+    }
     const double round_commit_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_c0).count();
     stats_.prof_dflash_commit_ms += round_commit_ms;
 
@@ -1590,7 +1852,7 @@ bool Qwen4Engine::speculative_step(int32_t anchor_tok,
     // Feed newly emitted tokens into dynamic draft supplement + online vocab widening hysteresis
     if (drafter_) {
         const uint32_t cur_lim = drafter_->draft_vocab_limit();
-        if (cur_lim > 0u && !std::getenv("EXTENSA_DRAFT_VOCAB")) {
+        if (cur_lim > 0u && !draft_vocab_explicit_) {
             ++draft_oov_rounds_;
             if (!stopped_on_draft_eos && matched_drafts < n_draft_verify &&
                 bonus_tok >= static_cast<int32_t>(cur_lim) &&

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <regex>
@@ -336,7 +337,7 @@ float LoraAdapter::default_effective_scale() const {
     return static_cast<float>((static_cast<double>(cfg_.lora_alpha) / denom) * static_cast<double>(lora_scale_));
 }
 
-bool LoraAdapter::load(const std::string& lora_dir, float lora_scale, std::string& err) {
+bool LoraAdapter::load(const std::string& lora_dir, float lora_scale, std::string& err, bool allow_unapplied) {
     close();
     if (!std::isfinite(lora_scale)) {
         err = "--lora-scale must be a finite float";
@@ -364,6 +365,7 @@ bool LoraAdapter::load(const std::string& lora_dir, float lora_scale, std::strin
     constexpr std::string_view kSuffixA = ".lora_A.weight";
     constexpr std::string_view kSuffixB = ".lora_B.weight";
 
+    size_t skipped = 0;
     for (const auto& t : archive_.tensors()) {
         std::string_view key = t.name;
         if (key.starts_with(kBasePrefix)) {
@@ -385,6 +387,13 @@ bool LoraAdapter::load(const std::string& lora_dir, float lora_scale, std::strin
             return false;
         }
 
+        // PEFT flattens the expert dimension into the rank for target_parameters.
+        // Leave shared_expert and every supported module subject to strict validation.
+        if (allow_unapplied && (target_mod.ends_with(".mlp.experts") ||
+                                target_mod.find(".mlp.experts.") != std::string_view::npos)) {
+            ++skipped;
+            continue;
+        }
         if (target_mod.empty()) {
             err = "empty target module name for LoRA tensor: '" + t.name + "'";
             close();
@@ -434,6 +443,10 @@ bool LoraAdapter::load(const std::string& lora_dir, float lora_scale, std::strin
         }
     }
 
+    if (skipped) {
+        std::fprintf(stderr, "[extensa] WARNING: --lora-allow-unapplied skipped %zu routed-expert tensors in %s\n",
+                     skipped, lora_dir.c_str());
+    }
     if (pairs_.empty()) {
         err = "LoRA adapter in " + lora_dir + " contains 0 LoRA pairs";
         close();

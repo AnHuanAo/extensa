@@ -11,27 +11,40 @@
 
 namespace extensa::models::qwen4_moe {
 
-// Retired env toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool stoch_calib_enabled() { return true; }
-bool stoch_kcand32_enabled() { return false; }
-bool stoch_tree_enabled() { return false; }
-bool stoch_ema_enabled() { return true; }
-bool draft_shaping_enabled() { return true; }
-float draft_shaping_scale() { return 0.6f; }
-float draft_shaping_top_p() { return 0.9f; }
-bool causal_trim_enabled() { return false; }
+// Live draft-shaping knobs (env-backed) and the causal-trim default tau.
+float draft_shaping_scale() {
+    const char* env = std::getenv("EXTENSA_DRAFT_TEMP_SCALE");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v)) {
+            return std::clamp(v, 0.2f, 1.5f);
+        }
+    }
+    return 0.6f;
+}
+float draft_shaping_top_p() {
+    const char* env = std::getenv("EXTENSA_DRAFT_TOP_P");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return std::min(v, 1.0f);
+        }
+    }
+    return 0.9f;
+}
+// Wave 5A: the env shaping overrides apply ONLY on all_vram large-Blackwell; hybrid / RTX 5060
+// keep the historical 0.60 / 0.90 shaping constants bit-identically even when the env vars are set.
+float draft_shaping_fixed_mult(bool use_stoch, bool all_vram, float scale) {
+    if (!use_stoch) return 0.0f;
+    return all_vram ? scale : 0.60f;
+}
+float draft_shaping_eff_top_p(float params_top_p, bool use_stoch, bool all_vram, float top_p) {
+    if (!use_stoch) return 1.0f;
+    return all_vram ? std::min(params_top_p, top_p) : std::min(params_top_p, 0.90f);
+}
 float causal_trim_tau(bool greedy) { return greedy ? 0.25f : 0.35f; }
-uint32_t causal_trim_kmin() { return 2u; }
-bool df2_p0_kcand40_enabled() { return false; }
-bool df2_slot_shaping_enabled() { return false; }
-bool causal_6p2_tree_enabled() { return false; }
-float causal_6p2_entropy_thresh() { return 2.0f; }
-bool online_spec_bias_enabled() { return false; }
-float online_spec_alpha() { return 0.35f; }
-bool sam_shadow_view_enabled() { return true; }
-bool moe_tail_mask_enabled() { return false; }
-float moe_tail_mask_tau() { return 0.10f; }
-bool overlap_q8_router_enabled() { return true; }
 
 void configure_stoch_tree(DraftTreeConfig& cfg,
                           uint32_t max_nodes,
@@ -106,7 +119,7 @@ uint32_t compute_causal_trim_window(const float* conf,
     if (max_V <= 2u || conf == nullptr || conf_expected == nullptr) return max_V;
     const uint32_t max_drafts = max_V - 1u;
     const float tau = (tau_override >= 0.0f) ? tau_override : causal_trim_tau(greedy);
-    const uint32_t kmin = (kmin_override > 0u) ? kmin_override : causal_trim_kmin();
+    const uint32_t kmin = (kmin_override > 0u) ? kmin_override : 2u;
     if (tau <= 0.0f) return max_V;
     double run = 1.0;
     uint32_t k = 0u;
@@ -116,6 +129,42 @@ uint32_t compute_causal_trim_window(const float* conf,
     }
     const uint32_t keep = std::min<uint32_t>(max_drafts, std::max<uint32_t>(k, kmin));
     return keep + 1u;
+}
+
+uint32_t quantize_all_vram_verify_width(uint32_t V, uint32_t max_V) {
+    // Wave 5A all_vram ladder: {2,3}->3, {4,5}->5, {6,7,8}->8. Cap at the largest fitting bucket
+    // BEFORE snapping so a saturated cap (4/6/7) returns 3/5/5 instead of an off-ladder width.
+    static constexpr uint32_t kLadder[3] = {3u, 5u, 8u};
+    uint32_t q;
+    if (V <= 3u) {
+        q = 3u;
+    } else if (V <= 5u) {
+        q = 5u;
+    } else {
+        q = 8u;
+    }
+    if (q <= max_V) return q;
+    // Snapped bucket exceeds the cap: fall back to the largest bucket that fits under max_V.
+    for (uint32_t i = 3u; i-- > 0u;) {
+        if (kLadder[i] <= max_V) return kLadder[i];
+    }
+    return max_V;  // cap below the smallest rung: keep the cap itself
+}
+
+float all_vram_trim_override() {
+    const char* env = std::getenv("EXTENSA_ALL_VRAM_TRIM_TAU");
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (end != env && std::isfinite(v) && v > 0.0f) {
+            return v;
+        }
+    }
+    return 0.0f;
+}
+
+float all_vram_trim_tau(bool greedy, float override_tau) {
+    return override_tau > 0.0f ? override_tau : (greedy ? 0.22f : 0.30f);
 }
 
 bool parse_spec_relaxed_spec(const char* raw, SpecRelaxedConfig& out) {

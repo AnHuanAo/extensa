@@ -59,6 +59,87 @@ __global__ void replicate_embed_kernel(const uint16_t* __restrict__ emb_bf16,
     }
 }
 
+// W5A graphed Embed + L0 Norm: replicates BF16 embeddings [batch, hidden] into the FP32
+// residual R[batch, hc, hidden] AND immediately computes the Layer-0 attn_hc.hc_norm
+// RMSNorm(R[c]) * gamma[c] into xn[batch, hc, hidden]. Fuses replicate_embed_kernel +
+// rmsnorm_per_stream (2 launches -> 1 PDL-v2 launch, grid dim3(hc, batch) x 256).
+// hidden==2048 fast path (Qwen4); bit-exact with the two-launch sequence. pdl_trigger()
+// lets the dependent L0 hc_down grid schedule and overlap its pre-wait prologue.
+__global__ void replicate_embed_and_rmsnorm_l0_kernel(const uint16_t* __restrict__ emb_bf16,
+                                                       float* __restrict__ R,
+                                                       float* __restrict__ xn_out,
+                                                       const float* __restrict__ gamma_l0,
+                                                       uint32_t hidden,
+                                                       uint32_t hc,
+                                                       float eps) {
+    const uint32_t c = blockIdx.x;  // HC stream 0..hc-1
+    const uint32_t b = blockIdx.y;  // token
+    const uint32_t tid = threadIdx.x;
+    const size_t io_base = (static_cast<size_t>(b) * hc + c) * hidden;
+    const size_t emb_base = static_cast<size_t>(b) * hidden;
+    const size_t gamma_base = static_cast<size_t>(c) * hidden;
+    // PDL-v2: emb_bf16 was produced by the embedding lookup grid.
+    ::extensa::pdl_wait();
+
+    if (hidden == 2048u) {
+        const uint32_t d0 = tid * 4u;
+        const uint32_t d1 = d0 + 1024u;
+        const uint2 raw0 = *reinterpret_cast<const uint2*>(emb_bf16 + emb_base + d0);
+        const uint2 raw1 = *reinterpret_cast<const uint2*>(emb_bf16 + emb_base + d1);
+        const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.x));
+        const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw0.y));
+        const float2 f45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.x));
+        const float2 f67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw1.y));
+        const float4 v0 = make_float4(f01.x, f01.y, f23.x, f23.y);
+        const float4 v1 = make_float4(f45.x, f45.y, f67.x, f67.y);
+        st_cs_f4(reinterpret_cast<float4*>(R + io_base + d0), v0);
+        st_cs_f4(reinterpret_cast<float4*>(R + io_base + d1), v1);
+
+        float sum_sq = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w +
+                       v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+        __shared__ float smem[8];
+        sum_sq = warp_sum(sum_sq);
+        if ((tid & 31u) == 0u) smem[tid >> 5] = sum_sq;
+        __syncthreads();
+        float total = (tid < 8u) ? smem[tid] : 0.0f;
+        total = warp_sum(total);
+        __shared__ float inv_rms;
+        if (tid == 0u) inv_rms = rsqrtf(total * (1.0f / 2048.0f) + eps);
+        __syncthreads();
+        const float sc = inv_rms;
+        const float4 g0 = *reinterpret_cast<const float4*>(gamma_l0 + gamma_base + d0);
+        const float4 g1 = *reinterpret_cast<const float4*>(gamma_l0 + gamma_base + d1);
+        const float4 y0 = make_float4(v0.x * sc * g0.x, v0.y * sc * g0.y, v0.z * sc * g0.z, v0.w * sc * g0.w);
+        const float4 y1 = make_float4(v1.x * sc * g1.x, v1.y * sc * g1.y, v1.z * sc * g1.z, v1.w * sc * g1.w);
+        *reinterpret_cast<float4*>(xn_out + io_base + d0) = y0;
+        *reinterpret_cast<float4*>(xn_out + io_base + d1) = y1;
+        ::extensa::pdl_trigger();
+        return;
+    }
+
+    // General path (hidden != 2048): replicate + scalar per-stream RMSNorm.
+    float sum_sq = 0.0f;
+    for (uint32_t d = tid; d < hidden; d += 256u) {
+        const float v = bf16_to_f32(emb_bf16[emb_base + d]);
+        R[io_base + d] = v;
+        sum_sq += v * v;
+    }
+    __shared__ float smem_g[8];
+    sum_sq = warp_sum(sum_sq);
+    if ((tid & 31u) == 0u) smem_g[tid >> 5] = sum_sq;
+    __syncthreads();
+    float total_g = (tid < 8u) ? smem_g[tid] : 0.0f;
+    total_g = warp_sum(total_g);
+    __shared__ float inv_rms_g;
+    if (tid == 0u) inv_rms_g = rsqrtf(total_g / static_cast<float>(hidden) + eps);
+    __syncthreads();
+    const float sc_g = inv_rms_g;
+    for (uint32_t d = tid; d < hidden; d += 256u) {
+        xn_out[io_base + d] = R[io_base + d] * sc_g * gamma_l0[gamma_base + d];
+    }
+    ::extensa::pdl_trigger();
+}
+
 // 1 block of 256 threads per (stream c = blockIdx.x, token b = blockIdx.y).
 // Fast register-cached float4 path for hidden==2048 reads R ONCE (2x less bandwidth) and optionally emits BF16 in-register!
 __global__ void rmsnorm_per_stream_kernel(const float* __restrict__ in,
@@ -556,7 +637,8 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
                                                 uint32_t hidden,
                                                 uint32_t hc,
                                                 float eps,
-                                                bool vectorized) {
+                                                bool vectorized,
+                                                bool early_trigger) {
     const uint32_t c = blockIdx.x;
     const uint32_t b = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -565,31 +647,36 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
     const size_t bo_base = static_cast<size_t>(b) * hidden;
     const uint32_t d0 = tid * 4u;
     const uint32_t d1 = d0 + 1024u;
-    float4 g0, g1;
-    if constexpr (Large) {
-        // Gamma is static; only the residual inputs depend on the previous grid.
-        g0 = __ldg(reinterpret_cast<const float4*>(next_gamma + gamma_base + d0));
-        g1 = __ldg(reinterpret_cast<const float4*>(next_gamma + gamma_base + d1));
-    }
     using ::extensa::ops::detail::ld_coherent_f4;
     using ::extensa::ops::detail::ld_coherent_f32;
     using ::extensa::ops::detail::pdl_coherent;
-    pdl_wait();
-    const float* inj = inject + static_cast<size_t>(b) * hc + c;
-    const float gate = Large ? ld_coherent_f32(pdl_coherent(inj)) : *inj;
+
+    // W5A P4: strictly preload immutable next_gamma, residual R (r0/r1), and inject
+    // BEFORE pdl_wait() so their latency hides behind the predecessor grid. block_out is
+    // written by the immediate predecessor and is NEVER preloaded (read after the wait).
+    // Astra review: guard the float4 preloads with (Large || vectorized) — the scalar
+    // fallback (hidden != 2048 or unaligned) must never issue misaligned or out-of-bounds
+    // float4 reads (d0/d1 assume hidden == 2048 and 16 B alignment).
+    float4 g0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 g1 = g0, r0 = g0, r1 = g0;
+    if (Large || vectorized) {
+        const float* gp = pdl_coherent(next_gamma + gamma_base);
+        g0 = ld_coherent_f4(gp + d0);
+        g1 = ld_coherent_f4(gp + d1);
+        const float* rp = pdl_coherent(R + r_base + d0);
+        r0 = ld_coherent_f4(rp);
+        r1 = ld_coherent_f4(rp + 1024);
+    }
+    const float gate = ld_coherent_f32(pdl_coherent(inject + static_cast<size_t>(b) * hc + c));
     const float w = 2.0f * sigmoidf(gate / static_cast<float>(hc));
 
+    pdl_wait();
+    if (early_trigger) pdl_trigger();
+
     if (Large || vectorized) {
-        const float* r = R + r_base + d0;
-        const float* bo = block_out + bo_base + d0;
-        if constexpr (Large) {
-            r = pdl_coherent(r);
-            bo = pdl_coherent(bo);
-        }
-        const float4 r0 = Large ? ld_coherent_f4(r) : *reinterpret_cast<const float4*>(r);
-        const float4 r1 = Large ? ld_coherent_f4(r + 1024) : *reinterpret_cast<const float4*>(r + 1024);
-        const float4 bo0 = Large ? ld_coherent_f4(bo) : *reinterpret_cast<const float4*>(bo);
-        const float4 bo1 = Large ? ld_coherent_f4(bo + 1024) : *reinterpret_cast<const float4*>(bo + 1024);
+        const float* bo = pdl_coherent(block_out + bo_base + d0);
+        const float4 bo0 = ld_coherent_f4(bo);
+        const float4 bo1 = ld_coherent_f4(bo + 1024);
         const float4 rv0 = make_float4(fmaf(bo0.x, w, r0.x), fmaf(bo0.y, w, r0.y), fmaf(bo0.z, w, r0.z), fmaf(bo0.w, w, r0.w));
         const float4 rv1 = make_float4(fmaf(bo1.x, w, r1.x), fmaf(bo1.y, w, r1.y), fmaf(bo1.z, w, r1.z), fmaf(bo1.w, w, r1.w));
         *reinterpret_cast<float4*>(R + r_base + d0) = rv0;
@@ -614,8 +701,6 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
             if (tid == 0u) inv_rms = rsqrtf(total * (1.0f / 2048.0f) + eps);
             __syncthreads();
             sc = inv_rms;
-            g0 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d0);
-            g1 = *reinterpret_cast<const float4*>(next_gamma + gamma_base + d1);
         }
         const float4 y0 = make_float4(rv0.x * sc * g0.x, rv0.y * sc * g0.y, rv0.z * sc * g0.z, rv0.w * sc * g0.w);
         const float4 y1 = make_float4(rv1.x * sc * g1.x, rv1.y * sc * g1.y, rv1.z * sc * g1.z, rv1.w * sc * g1.w);
@@ -631,7 +716,7 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
             *reinterpret_cast<uint2*>(xn_bf16_out + r_base + d1) =
                 make_uint2(*reinterpret_cast<const uint32_t*>(&b10), *reinterpret_cast<const uint32_t*>(&b11));
         }
-        pdl_trigger();
+        if (!early_trigger) pdl_trigger();
         return;
     }
 
@@ -659,7 +744,7 @@ __global__ void gr_post_residual_rmsnorm_kernel(float* __restrict__ R,
             xn_bf16_out[r_base + d] = *reinterpret_cast<const uint16_t*>(&bv);
         }
     }
-    pdl_trigger();
+    if (!early_trigger) pdl_trigger();
 }
 
 __global__ void ple_dequant_fp8_kernel(const uint8_t* __restrict__ raw,
@@ -667,7 +752,10 @@ __global__ void ple_dequant_fp8_kernel(const uint8_t* __restrict__ raw,
                                        float* __restrict__ out,
                                        uint32_t n) {
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    // PDL-v2 (W5A P7): raw was produced by the preceding PLE prep grid.
+    ::extensa::pdl_wait();
     if (i < n) out[i] = fp8_e4m3_to_f32(raw[i]) * scale;
+    ::extensa::pdl_trigger();
 }
 
 // 1 block of 256 threads per (stream c = 0..hc-1, token b = 0..batch-1).
@@ -682,6 +770,8 @@ __global__ void ple_gate_broadcast_kernel(const float* __restrict__ key,
     const uint32_t tid = threadIdx.x;
     const size_t base = (static_cast<size_t>(b) * hc + c) * hidden;
     const float* val_b = val + static_cast<size_t>(b) * hidden;
+    // PDL-v2 (W5A P7): key/query/val were produced by the preceding projection grids.
+    ::extensa::pdl_wait();
     float dot = 0.0f;
     for (uint32_t d = tid; d < hidden; d += 256u) {
         dot += key[base + d] * query[base + d];
@@ -704,6 +794,7 @@ __global__ void ple_gate_broadcast_kernel(const float* __restrict__ key,
     for (uint32_t d = tid; d < hidden; d += 256u) {
         gated[base + d] = val_b[d] * g;
     }
+    ::extensa::pdl_trigger();
 }
 
 // Phase 8C: 1 block of 256 threads per (stream c = blockIdx.x, token b = blockIdx.y).
@@ -733,6 +824,8 @@ __global__ void ple_norm_gate_conv_norm_kernel(const float* __restrict__ key_raw
     __shared__ float sm_b[8];
     __shared__ float s_scalars[3];
 
+    // PDL-v2 (W5A P7): key_raw/R/val were produced by the preceding projection grids.
+    ::extensa::pdl_wait();
     if (hidden == 2048u) {
         const uint32_t d0 = tid * 4u;
         const uint32_t d1 = d0 + 1024u;
@@ -815,6 +908,7 @@ __global__ void ple_norm_gate_conv_norm_kernel(const float* __restrict__ key_raw
             make_float4(v0.x * sc * gc0.x, v0.y * sc * gc0.y, v0.z * sc * gc0.z, v0.w * sc * gc0.w);
         *reinterpret_cast<float4*>(norm_out + io_base + d1) =
             make_float4(v1.x * sc * gc1.x, v1.y * sc * gc1.y, v1.z * sc * gc1.z, v1.w * sc * gc1.w);
+        ::extensa::pdl_trigger();
         return;
     }
 
@@ -875,6 +969,207 @@ __global__ void ple_norm_gate_conv_norm_kernel(const float* __restrict__ key_raw
     for (uint32_t d = tid; d < hidden; d += 256u) {
         norm_out[io_base + d] = val[val_base + d] * sc * norm_conv[gamma_base + d];
     }
+    ::extensa::pdl_trigger();
+}
+
+// W5A PLE-2: ple_norm_gate_conv_norm + 9-tap dilated conv residual + Layer-1
+// attn_hc.hc_norm RMSNorm fused into ONE PDL-v2 kernel (3 launches -> 1). Grid
+// dim3(hc) x 256; CTA c owns HC stream c and loops t = 0..batch-1. Decode path
+// (history written back canonical). The 9-slot conv history lives in the global
+// hist ring (off = t % 9; taps at off/off+3/off+6; cur overwrites off) and is
+// un-rotated to canonical order once at the end. Bit-exact with the three-launch
+// sequence for hidden==2048 (same FP order in norm/gate/conv/rmsnorm).
+__global__ void ple_norm_gate_conv_res_rmsnorm_kernel(const float* __restrict__ key_raw,
+                                                      float* __restrict__ R,
+                                                      const float* __restrict__ val,
+                                                      const float* __restrict__ norm_key,
+                                                      const float* __restrict__ norm_query,
+                                                      const float* __restrict__ norm_conv,
+                                                      float* __restrict__ hist,
+                                                      const float* __restrict__ conv_w,
+                                                      const float* __restrict__ gamma_l1,
+                                                      float* __restrict__ xn_out,
+                                                      float* __restrict__ gate_scalars_out,
+                                                      uint32_t hidden,
+                                                      uint32_t hc,
+                                                      float eps,
+                                                      uint32_t batch) {
+    const uint32_t c = blockIdx.x;  // HC stream 0..hc-1
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const size_t gamma_base = static_cast<size_t>(c) * hidden;
+    const uint32_t d0 = tid * 4u;
+    const uint32_t d1 = d0 + 1024u;
+
+    __shared__ float sm_a[8];
+    __shared__ float sm_b[8];
+    __shared__ float s_scalars[3];
+    __shared__ float s_g;
+
+    // PDL-v2: key_raw/val come from the projection grids; R/hist are persistent.
+    ::extensa::pdl_wait();
+
+    for (uint32_t t = 0u; t < batch; ++t) {
+        const size_t io_base = (static_cast<size_t>(t) * hc + c) * hidden;
+        const size_t val_base = static_cast<size_t>(t) * hidden;
+
+        // --- Step 1: norm_gate_conv (mirrors ple_norm_gate_conv_norm_kernel, hidden==2048) ---
+        const float4 k0 = *reinterpret_cast<const float4*>(key_raw + io_base + d0);
+        const float4 k1 = *reinterpret_cast<const float4*>(key_raw + io_base + d1);
+        const float4 q0 = *reinterpret_cast<const float4*>(R + io_base + d0);
+        const float4 q1 = *reinterpret_cast<const float4*>(R + io_base + d1);
+
+        float ssk = k0.x * k0.x + k0.y * k0.y + k0.z * k0.z + k0.w * k0.w +
+                    k1.x * k1.x + k1.y * k1.y + k1.z * k1.z + k1.w * k1.w;
+        float ssq = q0.x * q0.x + q0.y * q0.y + q0.z * q0.z + q0.w * q0.w +
+                    q1.x * q1.x + q1.y * q1.y + q1.z * q1.z + q1.w * q1.w;
+        ssk = warp_sum(ssk);
+        ssq = warp_sum(ssq);
+        if (lane == 0u) {
+            sm_a[wid] = ssk;
+            sm_b[wid] = ssq;
+        }
+        __syncthreads();
+        if (wid == 0u) {
+            float tk = (lane < 8u) ? sm_a[lane] : 0.0f;
+            float tq = (lane < 8u) ? sm_b[lane] : 0.0f;
+            tk = warp_sum(tk);
+            tq = warp_sum(tq);
+            if (lane == 0u) {
+                s_scalars[0] = rsqrtf(tk * (1.0f / 2048.0f) + eps);
+                s_scalars[1] = rsqrtf(tq * (1.0f / 2048.0f) + eps);
+            }
+        }
+        __syncthreads();
+
+        const float inv_k = s_scalars[0];
+        const float inv_q = s_scalars[1];
+
+        // Gate dot: identical single expression to the reference kernel
+        // ple_norm_gate_conv_norm_kernel above, so the exact compare cannot depend
+        // on FMA contraction. No cross-half register arrays (Opus review item 6).
+        const float4 gk0 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d0);
+        const float4 gk1 = *reinterpret_cast<const float4*>(norm_key + gamma_base + d1);
+        const float4 gq0 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d0);
+        const float4 gq1 = *reinterpret_cast<const float4*>(norm_query + gamma_base + d1);
+
+        float dot = (k0.x * inv_k * gk0.x) * (q0.x * inv_q * gq0.x) +
+                    (k0.y * inv_k * gk0.y) * (q0.y * inv_q * gq0.y) +
+                    (k0.z * inv_k * gk0.z) * (q0.z * inv_q * gq0.z) +
+                    (k0.w * inv_k * gk0.w) * (q0.w * inv_q * gq0.w) +
+                    (k1.x * inv_k * gk1.x) * (q1.x * inv_q * gq1.x) +
+                    (k1.y * inv_k * gk1.y) * (q1.y * inv_q * gq1.y) +
+                    (k1.z * inv_k * gk1.z) * (q1.z * inv_q * gq1.z) +
+                    (k1.w * inv_k * gk1.w) * (q1.w * inv_q * gq1.w);
+
+        const float4 v0 = *reinterpret_cast<const float4*>(val + val_base + d0);
+        const float4 v1 = *reinterpret_cast<const float4*>(val + val_base + d1);
+        float ssv = v0.x * v0.x + v0.y * v0.y + v0.z * v0.z + v0.w * v0.w +
+                    v1.x * v1.x + v1.y * v1.y + v1.z * v1.z + v1.w * v1.w;
+
+        dot = warp_sum(dot);
+        ssv = warp_sum(ssv);
+        if (lane == 0u) {
+            sm_a[wid] = dot;
+            sm_b[wid] = ssv;
+        }
+        __syncthreads();
+        if (wid == 0u) {
+            float td = (lane < 8u) ? sm_a[lane] : 0.0f;
+            float tv = (lane < 8u) ? sm_b[lane] : 0.0f;
+            td = warp_sum(td);
+            tv = warp_sum(tv);
+            if (lane == 0u) {
+                const float s = td * rsqrtf(2048.0f);
+                const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+                const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+                const float g = sigmoidf(sgn * mag);
+                gate_scalars_out[static_cast<size_t>(t) * hc + c] = g;
+                s_g = g;
+                s_scalars[2] = g * rsqrtf((tv * (g * g)) * (1.0f / 2048.0f) + eps);
+            }
+        }
+        __syncthreads();
+
+        const float sc = s_scalars[2];
+        const float g = s_g;
+
+        // --- Step 2: 9-tap dilated conv residual + gated val, global history ring.
+        // Exact FP order of the 3-launch reference: R = qa + (va*g + act). sum_sq for
+        // the Layer-1 RMSNorm accumulates here. Each float4 half is processed in turn;
+        // no nva/qa/va/rva arrays survive across the halves (Opus review item 6).
+        const uint32_t off = t % 9u;
+        const uint32_t off3 = (off + 3u) % 9u;
+        const uint32_t off6 = (off + 6u) % 9u;
+        float sum_sq = 0.0f;
+#pragma unroll 1
+        for (uint32_t h = 0u; h < 2u; ++h) {
+            const float4 qh = h ? q1 : q0;
+            const float4 vh = h ? v1 : v0;
+            const uint32_t dbase = h ? d1 : d0;
+            const float4 gch = *reinterpret_cast<const float4*>(norm_conv + gamma_base + dbase);
+            const float qa_h[4] = {qh.x, qh.y, qh.z, qh.w};
+            const float va_h[4] = {vh.x, vh.y, vh.z, vh.w};
+            const float gc_h[4] = {gch.x, gch.y, gch.z, gch.w};
+#pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                const uint32_t dd = dbase + j;
+                const uint32_t hdim = c * hidden + dd;
+                float* hp = hist + static_cast<size_t>(hdim) * 9u;
+                const float* wp = conv_w + static_cast<size_t>(hdim) * 4u;
+                const float r0 = hp[off], r3 = hp[off3], r6 = hp[off6];
+                const float nva_j = va_h[j] * sc * gc_h[j];
+                const float sum = r0 * wp[0] + r3 * wp[1] + r6 * wp[2] + nva_j * wp[3];
+                const float act = sum * sigmoidf(sum);
+                const float rv = qa_h[j] + (va_h[j] * g + act);
+                R[io_base + dd] = rv;
+                hp[off] = nva_j;
+                sum_sq += rv * rv;
+            }
+        }
+
+        // --- Step 3: Layer-1 attn_hc.hc_norm RMSNorm(R) * gamma_l1 -> xn ---
+        // Reload the R halves this thread just wrote (same-thread read-after-write,
+        // bit-identical); no rva[8] array survives the reduction barrier.
+        __shared__ float smem_r[8];
+        sum_sq = warp_sum(sum_sq);
+        if ((tid & 31u) == 0u) smem_r[tid >> 5] = sum_sq;
+        __syncthreads();
+        float total_r = (tid < 8u) ? smem_r[tid] : 0.0f;
+        total_r = warp_sum(total_r);
+        __shared__ float inv_rms_r;
+        if (tid == 0u) inv_rms_r = rsqrtf(total_r * (1.0f / 2048.0f) + eps);
+        __syncthreads();
+        const float sc_r = inv_rms_r;
+        const float4 r0v = *reinterpret_cast<const float4*>(R + io_base + d0);
+        const float4 r1v = *reinterpret_cast<const float4*>(R + io_base + d1);
+        const float4 gl0 = *reinterpret_cast<const float4*>(gamma_l1 + gamma_base + d0);
+        const float4 gl1 = *reinterpret_cast<const float4*>(gamma_l1 + gamma_base + d1);
+        const float4 y0 = make_float4(r0v.x * sc_r * gl0.x, r0v.y * sc_r * gl0.y,
+                                      r0v.z * sc_r * gl0.z, r0v.w * sc_r * gl0.w);
+        const float4 y1 = make_float4(r1v.x * sc_r * gl1.x, r1v.y * sc_r * gl1.y,
+                                      r1v.z * sc_r * gl1.z, r1v.w * sc_r * gl1.w);
+        *reinterpret_cast<float4*>(xn_out + io_base + d0) = y0;
+        *reinterpret_cast<float4*>(xn_out + io_base + d1) = y1;
+    }
+
+    // Un-rotate the history ring to canonical order (oldest at phys[0]) for the next step.
+    // Astra review: dims computed on the fly (no dda[8] array) so the t loop carries no
+    // extra register state.
+    const uint32_t off_final = batch % 9u;
+#pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        const uint32_t dd = (i < 4u) ? (d0 + i) : (d1 + (i - 4u));
+        const uint32_t hdim = c * hidden + dd;
+        float* h = hist + static_cast<size_t>(hdim) * 9u;
+        float t0 = h[(0u + off_final) % 9u], t1 = h[(1u + off_final) % 9u], t2 = h[(2u + off_final) % 9u];
+        float t3 = h[(3u + off_final) % 9u], t4 = h[(4u + off_final) % 9u], t5 = h[(5u + off_final) % 9u];
+        float t6 = h[(6u + off_final) % 9u], t7 = h[(7u + off_final) % 9u], t8 = h[(8u + off_final) % 9u];
+        h[0] = t0; h[1] = t1; h[2] = t2; h[3] = t3; h[4] = t4;
+        h[5] = t5; h[6] = t6; h[7] = t7; h[8] = t8;
+    }
+    ::extensa::pdl_trigger();
 }
 
 template <bool HasBranch>
@@ -898,6 +1193,9 @@ __global__ void ple_dilated_conv_residual_gated_window_kernel(float* __restrict_
     if (c >= hc_dim) return;
     const uint32_t stream_c = c / hidden;
     const uint32_t d = c - stream_c * hidden;
+    // PDL-v2 (W5A P7): norm/gate_scalars come from ple_norm_gate_conv_norm, val from the
+    // projection grid; hist/conv_w are persistent/static. Wait before any of these reads.
+    ::extensa::pdl_wait();
     float* h = hist + static_cast<size_t>(c) * 9u;
     float r0 = h[0], r1 = h[1], r2 = h[2], r3 = h[3], r4 = h[4], r5 = h[5], r6 = h[6], r7 = h[7], r8 = h[8];
     float f0_0 = 0.0f, f0_1 = 0.0f, f0_2 = 0.0f, f0_3 = 0.0f, f0_4 = 0.0f, f0_5 = 0.0f, f0_6 = 0.0f, f0_7 = 0.0f, f0_8 = 0.0f;
@@ -935,6 +1233,7 @@ __global__ void ple_dilated_conv_residual_gated_window_kernel(float* __restrict_
     if (write_hist) {
         h[0] = r0; h[1] = r1; h[2] = r2; h[3] = r3; h[4] = r4; h[5] = r5; h[6] = r6; h[7] = r7; h[8] = r8;
     }
+    ::extensa::pdl_trigger();
 }
 
 __global__ void ple_dilated_conv_residual_kernel(float* __restrict__ hist,
@@ -1912,6 +2211,9 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
     const float inv_t = greedy_relaxed ? 1.0f : (1.0f / fmaxf(temperature, 1e-6f));
     const float eff_top_p = greedy_relaxed ? 1.0f : top_p;
 
+    // PDL-v2 (W5A P7): tk_ids/tk_vals/draft_ids/draft_dists come from the lm_head/top-k grids.
+    ::extensa::pdl_wait();
+
     // 1. All 8 warps build exact normalized target distributions p_0 .. p_{V-1} in parallel
     for (uint32_t r = wid; r < V; r += 8u) {
         if (lane == 0u) {
@@ -2483,6 +2785,7 @@ __global__ void verify_accept_stochastic_kernel(const int32_t* __restrict__ tk_i
             }
         }
     }
+    ::extensa::pdl_trigger();
 }
 
 
@@ -3515,6 +3818,18 @@ bool replicate_embed_bf16_to_hc(const uint16_t* emb_bf16_dev, float* R_dev, uint
     return check_launch("replicate_embed", err);
 }
 
+// W5A graphed Embed + L0 Norm: one PDL-v2 launch replicates the BF16 embedding into the
+// 4 HC streams of R AND emits the Layer-0 attn_hc.hc_norm RMSNorm into xn (replaces
+// replicate_embed_bf16_to_hc + rmsnorm_per_stream). gamma_l0_dev is [hc, hidden].
+bool replicate_embed_and_rmsnorm_l0(const uint16_t* emb_bf16_dev, float* R_dev, float* xn_out_dev,
+                                    const float* gamma_l0_dev, uint32_t hidden, uint32_t hc, float eps,
+                                    void* stream, std::string& err, uint32_t batch) {
+    if (batch == 0u) return true;
+    return pdl_launch("replicate_embed_and_rmsnorm_l0", err, replicate_embed_and_rmsnorm_l0_kernel,
+                      dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      emb_bf16_dev, R_dev, xn_out_dev, gamma_l0_dev, hidden, hc, eps);
+}
+
 bool rmsnorm_per_stream(const float* in_dev, const float* gamma_dev, float* out_dev,
                         uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err, uint32_t batch,
                         uint16_t* out_bf16_dev) {
@@ -3658,22 +3973,23 @@ bool gr_post_residual_rmsnorm(float* R_dev, const float* block_out_dev, const fl
     const auto kernel = large ? gr_post_residual_rmsnorm_kernel<true> : gr_post_residual_rmsnorm_kernel<false>;
     return pdl_launch("gr_post_residual_rmsnorm", err, kernel,
                       dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
-                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized);
+                      R_dev, block_out_dev, inject_dev, next_gamma_dev, xn_out_dev, xn_bf16_out_dev, hidden, hc, eps, vectorized,
+                      ::extensa::ops::pdl_early_trigger_enabled());
 }
 
 bool ple_dequant_fp8(const uint8_t* raw_fp8_dev, float weight_scale, float* out_f32_dev,
                      uint32_t count, void* stream, std::string& err) {
-    ple_dequant_fp8_kernel<<<(count + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        raw_fp8_dev, weight_scale, out_f32_dev, count);
-    return check_launch("ple_dequant_fp8", err);
+    return pdl_launch("ple_dequant_fp8", err, ple_dequant_fp8_kernel,
+                      dim3((count + 255u) / 256u), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      raw_fp8_dev, weight_scale, out_f32_dev, count);
 }
 
 bool ple_gate_broadcast(const float* key_dev, const float* query_dev, const float* val_dev,
                         float* gated_dev, uint32_t hidden, uint32_t hc, void* stream, std::string& err, uint32_t batch) {
     if (batch == 0u) return true;
-    ple_gate_broadcast_kernel<<<dim3(hc, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        key_dev, query_dev, val_dev, gated_dev, hidden, hc);
-    return check_launch("ple_gate_broadcast", err);
+    return pdl_launch("ple_gate_broadcast", err, ple_gate_broadcast_kernel,
+                      dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      key_dev, query_dev, val_dev, gated_dev, hidden, hc);
 }
 
 bool ple_norm_gate_conv_norm(const float* key_raw_dev, const float* R_dev, const float* val_dev,
@@ -3681,10 +3997,54 @@ bool ple_norm_gate_conv_norm(const float* key_raw_dev, const float* R_dev, const
                              float* norm_out_dev, float* gate_scalars_dev,
                              uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err, uint32_t batch) {
     if (batch == 0u) return true;
-    ple_norm_gate_conv_norm_kernel<<<dim3(hc, batch), 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-        key_raw_dev, R_dev, val_dev, norm_key_dev, norm_query_dev, norm_conv_dev,
-        norm_out_dev, gate_scalars_dev, hidden, hc, eps);
-    return check_launch("ple_norm_gate_conv_norm", err);
+    return pdl_launch("ple_norm_gate_conv_norm", err, ple_norm_gate_conv_norm_kernel,
+                      dim3(hc, batch), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      key_raw_dev, R_dev, val_dev, norm_key_dev, norm_query_dev, norm_conv_dev,
+                      norm_out_dev, gate_scalars_dev, hidden, hc, eps);
+}
+
+// W5A PLE-2: one PDL-v2 launch fuses ple_norm_gate_conv_norm + the 9-tap dilated conv
+// residual (updates R in place, history ring written back canonical) + the Layer-1
+// attn_hc.hc_norm RMSNorm into xn (replaces 3 launches). Decode path; gamma_l1_dev is
+// the Layer-1 attn_hc.hc_norm [hc, hidden]; hist_dev is [hc*hidden, 9].
+// Astra review: the fused kernel is bit-identical to the 3-launch sequence ONLY for
+// hidden == 2048 with 16 B-aligned float4 buffers, it always writes the hist ring, and
+// it has no speculation-tree/verify semantics. Everything else (hidden != 2048,
+// write_hist=false, tree.has_branch(), or any verify/spec path) falls back to
+// ple_norm_gate_conv_norm + ple_dilated_conv_residual_gated_window + rmsnorm_per_stream;
+// the gated-window kernel honors write_hist and trees, so the fallback never mutates
+// persistent history when write_hist=false. The fallback needs a caller-provided norm
+// scratch of batch*hc*hidden floats (norm_scratch_dev) and rejects when it is missing.
+bool ple_norm_gate_conv_res_rmsnorm(const float* key_raw_dev, float* R_dev, const float* val_dev,
+                                    const float* norm_key_dev, const float* norm_query_dev,
+                                    const float* norm_conv_dev, float* hist_dev, const float* conv_w_dev,
+                                    const float* gamma_l1_dev, float* xn_out_dev, float* gate_scalars_dev,
+                                    uint32_t hidden, uint32_t hc, float eps, void* stream, std::string& err,
+                                    uint32_t batch, bool write_hist, float* norm_scratch_dev,
+                                    TreeSpecDesc tree, bool verify) {
+    if (batch == 0u) return true;
+    const uintptr_t align4 = reinterpret_cast<uintptr_t>(key_raw_dev) | reinterpret_cast<uintptr_t>(R_dev) |
+                             reinterpret_cast<uintptr_t>(val_dev) | reinterpret_cast<uintptr_t>(norm_key_dev) |
+                             reinterpret_cast<uintptr_t>(norm_query_dev) | reinterpret_cast<uintptr_t>(norm_conv_dev) |
+                             reinterpret_cast<uintptr_t>(gamma_l1_dev) | reinterpret_cast<uintptr_t>(xn_out_dev);
+    if (hidden == 2048u && write_hist && (align4 & 15u) == 0u && !tree.has_branch() && !verify) {
+        return pdl_launch("ple_norm_gate_conv_res_rmsnorm", err, ple_norm_gate_conv_res_rmsnorm_kernel,
+                          dim3(hc), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                          key_raw_dev, R_dev, val_dev, norm_key_dev, norm_query_dev, norm_conv_dev,
+                          hist_dev, conv_w_dev, gamma_l1_dev, xn_out_dev, gate_scalars_dev, hidden, hc, eps, batch);
+    }
+    if (norm_scratch_dev == nullptr) {
+        err = "ple_norm_gate_conv_res_rmsnorm: fused path ineligible (hidden != 2048, write_hist=false, tree branch, verify) and norm_scratch_dev is null";
+        return false;
+    }
+    if (!ple_norm_gate_conv_norm(key_raw_dev, R_dev, val_dev, norm_key_dev, norm_query_dev, norm_conv_dev,
+                                 norm_scratch_dev, gate_scalars_dev, hidden, hc, eps, stream, err, batch))
+        return false;
+    if (!ple_dilated_conv_residual_gated_window(hist_dev, norm_scratch_dev, conv_w_dev, val_dev,
+                                                gate_scalars_dev, R_dev, hidden, hc, batch, stream, err,
+                                                write_hist, 0u, tree))
+        return false;
+    return rmsnorm_per_stream(R_dev, gamma_l1_dev, xn_out_dev, hidden, hc, eps, stream, err, batch);
 }
 
 bool ple_dilated_conv_residual_gated_window(float* hist_dev, const float* norm_dev, const float* conv_w_dev,
@@ -3696,15 +4056,15 @@ bool ple_dilated_conv_residual_gated_window(float* hist_dev, const float* norm_d
     const uint32_t hc_dim = hidden * hc;
     const bool has_branch = tree.has_branch() || (branch_split > 0u);
     if (has_branch) {
-        ple_dilated_conv_residual_gated_window_kernel<true><<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-            hist_dev, norm_dev, conv_w_dev, val_dev, gate_scalars_dev, R_dev, hidden, hc, batch, write_hist,
-            tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask, branch_split);
-    } else {
-        ple_dilated_conv_residual_gated_window_kernel<false><<<(hc_dim + 255u) / 256u, 256u, 0, static_cast<cudaStream_t>(stream)>>>(
-            hist_dev, norm_dev, conv_w_dev, val_dev, gate_scalars_dev, R_dev, hidden, hc, batch, write_hist,
-            0u, 0u, 0u, 0u, 0u);
+        return pdl_launch("ple_dilated_conv_residual_gated_window", err, ple_dilated_conv_residual_gated_window_kernel<true>,
+                          dim3((hc_dim + 255u) / 256u), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                          hist_dev, norm_dev, conv_w_dev, val_dev, gate_scalars_dev, R_dev, hidden, hc, batch, write_hist,
+                          tree.save_slot0_mask, tree.save_slot1_mask, tree.load_slot0_mask, tree.load_slot1_mask, branch_split);
     }
-    return check_launch("ple_dilated_conv_residual_gated_window", err);
+    return pdl_launch("ple_dilated_conv_residual_gated_window", err, ple_dilated_conv_residual_gated_window_kernel<false>,
+                      dim3((hc_dim + 255u) / 256u), dim3(256u), 0, static_cast<cudaStream_t>(stream),
+                      hist_dev, norm_dev, conv_w_dev, val_dev, gate_scalars_dev, R_dev, hidden, hc, batch, write_hist,
+                      0u, 0u, 0u, 0u, 0u);
 }
 
 bool ple_dilated_conv_residual(float* hist_dev, const float* norm_dev, const float* conv_w_dev,
@@ -3924,14 +4284,16 @@ bool verify_accept_stochastic_batch_ex(const int32_t* tk_ids_dev,
         return false;
     }
     auto cs = static_cast<cudaStream_t>(stream);
-    const bool dual_ema = dual_shaping_ema_enabled();
-    const float shaped_top_p = (dual_ema && draft_shaping_enabled()) ? fminf(top_p, draft_shaping_top_p()) : top_p;
-    verify_accept_stochastic_kernel<<<1u, 256u, 0, cs>>>(
-        tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,
-        has_stoch_draft, use_block_verify, temperature, top_p, seed, base_pos,
-        eos_id, eot_id, out_res_dev, tree, spec_relaxed_tau, spec_relaxed_entropy, greedy_relaxed,
-        dual_ema, shaped_top_p);
-    return check_launch("verify_accept_stochastic_batch", err);
+    // Retired shaping toggles folded to their unset defaults: dual-shaping EMA off, so the
+    // kernel keeps the legacy beta grid and raw top_p.
+    const bool dual_ema = false;
+    const float shaped_top_p = top_p;
+    return pdl_launch("verify_accept_stochastic_batch", err, verify_accept_stochastic_kernel,
+                      dim3(1u), dim3(256u), 0, cs,
+                      tk_ids_dev, tk_vals_dev, V, eff_k, draft_ids_dev, draft_dists_dev,
+                      has_stoch_draft, use_block_verify, temperature, top_p, seed, base_pos,
+                      eos_id, eot_id, out_res_dev, tree, spec_relaxed_tau, spec_relaxed_entropy, greedy_relaxed,
+                      dual_ema, shaped_top_p);
 }
 
 bool verify_accept_stochastic_batch(const int32_t* tk_ids_dev,

@@ -8,6 +8,7 @@
 #include "extensa/models/qwen4_moe/decode_graph.hpp"
 #include "extensa/models/qwen4_moe/dflash2.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/ops_spec_fold.hpp"
 #include "extensa/models/qwen4_moe/suffix_cache.hpp"
 #include "extensa/models/qwen4_moe/vision.hpp"
 #include "extensa/models/qwen4_moe/weights.hpp"
@@ -55,6 +56,9 @@ struct LayerJoinStats {
 
 struct EngineStats {
     uint64_t tokens_processed{0};
+    // Prompt-path coverage: tokens that ran a forward_prefill_gpu leaf batch vs tokens that entered forward_chunk.
+    uint64_t prefill_gpu_tokens{0};
+    uint64_t chunk_forward_tokens{0};
     uint64_t expert_cache_hits{0};
     uint64_t expert_cache_misses{0};
     uint64_t decode_expert_hits{0};
@@ -297,7 +301,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t max_batch_cap = PrefillMegaBatchPlan::kHardMaxBatch,
                                                     bool pf_f32 = false,
                                                     uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes,
-                                                    bool host_released = false);
+                                                    bool host_released = false,
+                                                    bool deterministic_prefill = false);
 
 // Slot count to hand compute_prefill_megabatch_plan(): once the host expert arena is released (24 GB+ all-VRAM)
 // only slots above the 10,240 resident experts are borrowable, so the planner sees exactly that budget (+64).
@@ -639,6 +644,9 @@ public:
     void set_profile(bool enabled) { profile_ = enabled; }
     void set_deterministic_promotions(bool enabled) { deterministic_promotions_ = enabled; }
     bool deterministic_promotions() const { return deterministic_promotions_; }
+    // All-VRAM batched prefill sums routed experts exactly, so repeat runs give identical bits (costs prefill speed).
+    void set_deterministic_prefill(bool enabled) { deterministic_prefill_ = enabled; }
+    bool deterministic_prefill() const { return deterministic_prefill_; }
     void set_spec_window(uint32_t w) { spec_window_ = std::clamp(w, 2u, kMaxVerifyWindow); }
     uint32_t spec_window() const { return spec_window_; }
     void set_spec_relaxed(float tau, float min_entropy = 1.2f) {
@@ -647,7 +655,7 @@ public:
         spec_relaxed_override_ = true;
     }
     SpecRelaxedConfig spec_relaxed() const {
-        return spec_relaxed_override_ ? spec_relaxed_ : spec_relaxed_from_env();
+        return spec_relaxed_;
     }
     CrossRequestSuffixCache& suffix_cache() { return suffix_cache_; }
     const CrossRequestSuffixCache& suffix_cache() const { return suffix_cache_; }
@@ -876,9 +884,18 @@ private:
     bool commit_pending_{false};
     bool profile_{false};
     bool deterministic_promotions_{false};
+    bool deterministic_prefill_{false};  // EXTENSA_DETERMINISTIC_PREFILL at init; dump-logits turns it on
     uint32_t spec_window_{8};
     SpecRelaxedConfig spec_relaxed_{};
     bool spec_relaxed_override_{false};
+    int adaptive_v_mode_{0};
+    float draft_scale_{0.6f};
+    float draft_top_p_{0.9f};
+    float trim_override_{0.0f};
+    bool sam_skip_on_{true};
+    uint32_t sam_min_match_{5};
+    bool sam_min_explicit_{false};
+    bool draft_vocab_explicit_{false};
     CrossRequestSuffixCache suffix_cache_{};
     std::vector<int32_t> suffix_req_buf_;
     int32_t suffix_req_last_pos_{-1};
@@ -995,6 +1012,39 @@ private:
     float* d_mixed_{nullptr};
     float* d_block_out_{nullptr};
 
+    // Wave 5B W5 scratch: allocated ONLY when the matching EXTENSA_W5_F* switch is on at init
+    // (zero VRAM delta when every switch is off). F1 ping-pong R/inject outputs: the fused
+    // hc_read_fused_q6_fp8_batch_with_residual kernel forbids R_in == R_out (designated writer
+    // CTAs publish R_new while other CTAs still stream R_in), so R_out lands in this scratch and
+    // the updated residual/inject are copied back to d_R_/d_hc_inject_ once per HC read.
+    // Partial R overlap is unsupported. Graph-capture safe (fixed pointers, D2D copies only).
+    float* d_w5_f1_r_{nullptr};             // kHcStreamDim floats (single-token path)
+    float* d_w5_f1_inj_{nullptr};           // kHcCount floats (single-token path)
+    uint32_t* d_w5_router_done_{nullptr};   // F2: 4-byte self-resetting router retirement counter (zero at alloc)
+
+    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH, default OFF): device-indirect
+    // accept + state-commit tail. Allocated ONLY when the switch is on at init (zero VRAM delta
+    // when off). Per round: ONE H2D of the pinned h_w5c_params_ into d_w5c_params_, ONE graph
+    // replay of the accept -> GDN/PLE/QSA commit -> DFlash2 reseed tail, ONE D2H of the result
+    // (reuses the existing d_verify_res_/h_verify_res_ slots) + ONE stream sync.
+    bool w5c_unified_ready_{false};
+    bool w5c_reanchor_{false};
+    kernels::VerifyAcceptParams* d_w5c_params_{nullptr};
+    kernels::VerifyAcceptParams* h_w5c_params_{nullptr};  // pinned host fill slot
+    kernels::QsaLayerCommitDesc* d_w5c_qsa_descs_{nullptr};  // filled once at init (stable views)
+    // Registered host BF16 embedding table: device-readable rows for the DFlash2
+    // anchor-embed reseed kernel (spec_fold_df2_load_anchor_embed_dev). nullptr when off.
+    uint16_t* w5c_emb_mapped_{nullptr};
+    // Unified spec-tail graph cache: <= 8 keys (bit0 greedy, bit1 GDN f16_inline, bit2 tree).
+    // Everything round-varying flows through the params/result device slots, never recapture.
+    struct W5cSpecGraphSlot {
+        bool capture_failed{false};  // Eager until release for this key.
+        void* exec{nullptr};
+    };
+    std::array<W5cSpecGraphSlot, 8> w5c_graph_slots_{};
+    uint64_t w5c_graph_captures_{0};
+    uint64_t w5c_unified_rounds_{0};
+
     uint8_t* d_ple_raw_fp8_{nullptr};
     float* d_ple_emb_{nullptr};
     float* d_ple_key_raw_{nullptr};
@@ -1103,6 +1153,9 @@ private:
     float* d_b_hc_lo_{nullptr};            // 32 x 256
     float* d_b_hc_gate_{nullptr};          // 32 x 8192
     float* d_b_hc_inject_{nullptr};        // 32 x 4
+    // Wave 5B F1 batched ping-pong scratch (chunk path; the fused launcher caps at 8 tokens/call):
+    float* d_b_w5_f1_r_{nullptr};          // 8 x kHcStreamDim
+    float* d_b_w5_f1_inj_{nullptr};        // 8 x kHcCount
     float* d_b_mixed_{nullptr};            // 32 x 2048
     float* d_b_block_out_{nullptr};        // 32 x 2048
     float* d_b_tmp8192_{nullptr};          // 32 x 8192 (reused for ple_key/query/gated/norm, gdn_qkv, qsa_qfull)
@@ -1388,7 +1441,7 @@ inline uint64_t nvfp4_opt_inter_scratch_bytes(uint32_t max_pairs,
 // Compute-bound 1-term Blackwell sm_120a mxf4nvf4 grouped MoE prefill kernel:
 // Exact GPU tile table (0 empty CTAs, handles ALL cnt >= 1 uniformly with 0 F16 fallback),
 // ldmatrix.x4/x2, L2 Evict::first weights, redux.sync.max.abs.f32 quantization, opaque() pin,
-// and coalesced float2 relaxed atomicAdd epilogue.
+// and coalesced float2 relaxed atomicAdd epilogue. fixed_acc_dev has the nvfp4_experts_batch_grouped contract.
 bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      const uint32_t* unique_off_dev,
                                      const uint32_t* unique_cnt_dev,
@@ -1415,7 +1468,8 @@ bool nvfp4_experts_batch_grouped_opt(const uint8_t* const* unique_slots_dev,
                                      uint8_t* x_opt_scratch_dev,
                                      bool x_opt_ready,
                                      uint8_t* inter_opt_scratch_dev,
-                                     uint32_t wave_total_pairs);
+                                     uint32_t wave_total_pairs,
+                                     float* fixed_acc_dev = nullptr);
 
 // Full-rate QMMA.SF (2.0x FP8-TC) dense prefill GEMM (M >= 64, long-K, zero-softmax, fused outer-vec scales):
 // Y[batch, rows] = alpha * (X_fp8[batch, cols] @ W_fp8[rows, cols]^T) * w_row_scales[rows] * x_tok_scales[batch].

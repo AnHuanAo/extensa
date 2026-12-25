@@ -2385,7 +2385,7 @@ void print_setup_usage() {
         "  --model <ID>         Model ID advertised by extensa serve (default: qwen4-35b-a3b)\n"
         "  --provider <NAME>    Provider key for pi/omp/codex/opencode (default: extensa)\n"
         "  --api-key <KEY>      API key/token value (default: local-extensa)\n"
-        "  --ctx <N>            Advertised context window (default: 131072)\n"
+        "  --ctx <N>            Advertised context window (default: 16384)\n"
         "  --config-path <PATH> Override target config file path\n");
 }
 

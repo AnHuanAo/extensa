@@ -108,6 +108,12 @@ inline constexpr float kDualShapingBetaGrid[kStochBetaGridSize] = {
 struct SpecCostModel {
     static constexpr uint32_t kMaxSlots = 15u;
     static constexpr uint32_t kTcTileN = 8u;
+    // Wave 5A mode 1: cold-start GPU-MoE slope prior (ms/token, projected into the exact 10-85%
+    // slope band on activation/reset) and the hard floor for the online verify fixed cost. The
+    // floor keeps verify_fixed_ms positive so the slope band clamp
+    // [0.10 * verify_fixed_ms, 0.85 * verify_fixed_ms] never sees lo > hi (std::clamp UB).
+    static constexpr float kGpuSlopePriorMs = 0.42f;
+    static constexpr float kVerifyFixedFloorMs = 0.5f;
 
     float sigma[kMaxSlots]{};
     float draft_p_ema[kMaxSlots]{};
@@ -116,6 +122,17 @@ struct SpecCostModel {
     float draft_overhead_ms{1.2f};
     float verify_fixed_ms{11.5f};
     float verify_var_unit_ms{0.85f};
+    // Wave 5A (EXTENSA_ALL_VRAM_ADAPTIVE_V): online 2-parameter GPU-MoE unique-expert slope for
+    // all_vram verify rounds (cpu_miss_ms == 0), basis phi(W) = (W^0.72 - 1) / (8^0.72 - 1).
+    // The engine projects the 0.42 ms/token prior into the exact 10-85% slope band via
+    // set_all_vram() when every routed expert is VRAM-resident; hybrid setups keep 0.0f so the
+    // legacy CPU miss slope keeps carrying the variable cost and output stays bit-identical.
+    float gpu_var_unit_ms{0.0f};
+    uint32_t gpu_slope_obs{0u};
+    // Engine-set: true only when large_all_vram_spec && EXTENSA_ALL_VRAM_ADAPTIVE_V > 0. Gates the
+    // online slope + {3,5,8} ladder so 8 GB hybrid / RTX 5060 never activate the adaptive path.
+    bool all_vram_{false};
+    int adaptive_mode_{0};
     uint32_t cost_obs{0u};
     float dflash2_acc_ema{0.0f};
     uint32_t dflash2_acc_obs{0u};
@@ -125,6 +142,15 @@ struct SpecCostModel {
     void reset_all();
 
     static bool enabled();
+
+    // Wave 5A: EXTENSA_ALL_VRAM_ADAPTIVE_V mode (0 = legacy SpecCostModel, 1 = online GPU-MoE slope
+    // + {3,5,8} bucketed ladder, 2 = causal trim snapped to {3,5,8}). Default 0 for clean A/B bring-up.
+    static int adaptive_v_mode();
+    // Wave 5A: engine syncs live expert residency. Projects the 0.42 ms/token GPU-MoE slope prior
+    // into the exact 10-85% band on the false->true transition and clears it on true->false
+    // (no-op when unchanged).
+    void set_all_vram(bool resident, int mode = adaptive_v_mode());
+    bool all_vram() const { return all_vram_; }
 
     float predict_step_ms(uint32_t W) const;
     float calibrated_slot_prob(uint32_t j, float raw_p) const;
@@ -243,14 +269,6 @@ struct SamSkipController {
     void tick_dflash_round();
 };
 
-// Retired runtime toggles hardcoded to their exact unset defaults (kept as temporary wrappers for engine callers).
-bool decode_fuse_v2_enabled();          // true
-bool causal_alpha_fix_enabled();        // false
-bool no_det_branch_b_stoch_enabled();   // true
-bool dual_shaping_ema_enabled();        // false
-bool suffix_stoch_guard_enabled();      // true
-bool ple_early_submit_enabled();        // false
-
 class DFlash2Drafter {
 public:
     DFlash2Drafter() = default;
@@ -291,6 +309,30 @@ public:
     }
     bool flush_pending_commit(void* stream, std::string& err);
     bool has_pending_commit() const { return pending_commit_.count > 0u; }
+    // Wave 5C unified spec graph (EXTENSA_UNIFIED_SPEC_GRAPH): the previous round's device-indirect
+    // spec-fold accept kernel published this drafter's commit meta + anchor pos + stochastic
+    // base_pos directly into the device ctrl slab (d_commit_meta_ / d_anchor_pos_ /
+    // d_stoch_params_). arm_unified_reseed() makes the NEXT draft() consume them: fused_commit
+    // from the device meta (no host pending_commit_ roundtrip), no ctrl-slab upload for the
+    // device-filled regions, and the anchor embedding row re-seeded on-device by
+    // spec_fold_df2_load_anchor_embed_dev instead of the host memcpy + H2D. One-shot: draft()
+    // disarms after consumption; overflow rounds (accepted > 8) never arm and keep the unfused
+    // commit()/flush_pending_commit path.
+    void arm_unified_reseed(int32_t next_anchor) {
+        unified_anchor_ = next_anchor;
+        unified_reseed_armed_ = true;
+    }
+    void disarm_unified_reseed() { unified_reseed_armed_ = false; }
+    // Engine-managed host mapping of the BF16 embedding table (device-readable rows for the
+    // anchor-embed reseed kernel). nullptr = keep the legacy host upload.
+    void set_unified_embed_table(const uint16_t* embed_table_mapped_dev) {
+        unified_embed_mapped_dev_ = embed_table_mapped_dev;
+    }
+    // Wave 5C: device ctrl-slab slots the spec-fold accept kernel publishes into (flags bit 0):
+    // DFlashCommitMeta / anchor pos [0]=pos [1]=anchor tok / stochastic base_pos.
+    DFlashCommitMeta* unified_commit_meta_dev() const { return d_commit_meta_; }
+    int32_t* unified_anchor_pos_dev() const { return d_anchor_pos_; }
+    DraftStochParams* unified_stoch_params_dev() const { return d_stoch_params_; }
     // Commit `count` (<= 32) tap rows from an external device buffer `[count, NT, H]` into KV ring.
     bool commit_from_taps(const float* taps_dev, uint32_t count, int32_t pos0, void* stream, std::string& err);
 
@@ -514,6 +556,10 @@ private:
     TreeSpecDesc* h_out_tree_{nullptr};
     DFlashCommitMeta* h_commit_meta_{nullptr};
     DFlashCommitMeta pending_commit_{};
+    // Wave 5C unified spec graph reseed state (see arm_unified_reseed()).
+    bool unified_reseed_armed_{false};
+    int32_t unified_anchor_{-1};
+    const uint16_t* unified_embed_mapped_dev_{nullptr};
     int32_t* h_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* d_anchor_pos_{nullptr};   // [0]=pos, [1]=anchor_tok
     int32_t* h_supp_ids_{nullptr};     // [kMaxSuppTokens]

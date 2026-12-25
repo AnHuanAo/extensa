@@ -504,7 +504,7 @@ inline void test_gdn_wy_v4_prefill(cudaStream_t stream) {
 
     // Verify scratch size fits engine_prefill's existing 5.00 MiB d_wy_scratch_super budget!
     const uint64_t v4_scratch_bytes = V4::gdn_wy_v4_scratch_bytes(kBatch, kHv, kHk);
-    const uint64_t v3_scratch_bytes = K::gdn_wy_prefill_scratch_bytes(kBatch, kHv, 0);
+    const uint64_t v3_scratch_bytes = K::gdn_wy_prefill_scratch_bytes(kBatch, kHv);
     EXTENSA_ASSERT(v4_scratch_bytes <= (5ull << 20));
 
     Rng rng(0xabcdef0123456789ull);

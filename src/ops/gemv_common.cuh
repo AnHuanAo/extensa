@@ -680,5 +680,60 @@ bool launch_hc_up_silu_mix_4sk_q6_256(const Fp8Matrix& up,
                                       cudaStream_t cs,
                                       std::string& err);
 
+// Routed-MoE output accumulation. Each token's eight expert contributions arrive from different CTAs, so float
+// atomics sum them in scheduling order and repeat runs differ. The fixed-point accumulator instead holds each
+// element as v * 2^26 rounded to an integer, split into two 21-bit limbs stored as floats ([hi, lo] per element).
+// Float adds of integers stay exact while every partial sum is below 2^24, which eight limbs below 2^21 guarantee,
+// so the sum is independent of order and still uses vector float reductions (see moe_fixed_acc_add_f32).
+// Contributions that are not finite or reach 2^15 keep the float atomic on out, so NaN/Inf still propagate.
+__device__ __forceinline__ bool moe_fixed_limbs(float v, float& hi, float& lo) {
+    if (!(fabsf(v) < 0x1p15f)) return false;
+    const long long c = __float2ll_rn(v * 0x1p26f);  // |c| <= 2^41
+    hi = static_cast<float>(c >> 21);                // |hi| <= 2^20, exact
+    lo = static_cast<float>(c & 0x1fffffll);         // 0 <= lo < 2^21, exact
+    return true;
+}
+
+__device__ __forceinline__ void moe_out_add(float* out, float* acc, size_t idx, float v) {
+    float hi, lo;
+    if (acc == nullptr || !moe_fixed_limbs(v, hi, lo)) {
+        atomicAdd(out + idx, v);
+        return;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};" :: "l"(acc + 2 * idx), "f"(hi), "f"(lo) : "memory");
+#else
+    atomicAdd(acc + 2 * idx, hi);
+    atomicAdd(acc + 2 * idx + 1, lo);
+#endif
+}
+
+__device__ __forceinline__ void moe_out_add2(float* out, float* acc, size_t idx, float v0, float v1) {
+    if (acc != nullptr) {
+        float h0, l0, h1, l1;
+        if (!moe_fixed_limbs(v0, h0, l0) || !moe_fixed_limbs(v1, h1, l1)) {
+            moe_out_add(out, acc, idx, v0);
+            moe_out_add(out, acc, idx + 1, v1);
+            return;
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("red.relaxed.gpu.global.add.v4.f32 [%0], {%1, %2, %3, %4};"
+                     :: "l"(acc + 2 * idx), "f"(h0), "f"(l0), "f"(h1), "f"(l1) : "memory");
+#else
+        atomicAdd(acc + 2 * idx, h0);
+        atomicAdd(acc + 2 * idx + 1, l0);
+        atomicAdd(acc + 2 * idx + 2, h1);
+        atomicAdd(acc + 2 * idx + 3, l1);
+#endif
+        return;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.relaxed.gpu.global.add.v2.f32 [%0], {%1, %2};" :: "l"(out + idx), "f"(v0), "f"(v1) : "memory");
+#else
+    atomicAdd(out + idx, v0);
+    atomicAdd(out + idx + 1, v1);
+#endif
+}
+
 }  // namespace detail
 }  // namespace extensa::ops

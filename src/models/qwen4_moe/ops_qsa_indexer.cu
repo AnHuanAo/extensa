@@ -41,93 +41,15 @@ __global__ void qsa_indexer_append_k_window_kernel(const float* __restrict__ idx
                                                    const int32_t* __restrict__ base_pos_dev = nullptr) {
     if (base_pos_dev != nullptr) base_pos = *base_pos_dev;
     const uint32_t d = threadIdx.x;
-    if (d >= idx_dim) return;
-    const float k_ln_d = k_ln[d];
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor is
+    // still writing. Waiting first keeps the chain ordered on every path.
     pdl_wait();
-    float t0 = tail[d];
-    float t1 = tail[idx_dim + d];
-    float t2 = tail[2u * idx_dim + d];
-    __shared__ float smem[4];
-    __shared__ float normed[128];
-    const uint32_t half_rot = n_rot >> 1;
-
-    for (uint32_t step = 0; step < batch; ++step) {
-        const uint32_t src_row = (path_packed != 0ull && (step + 1u) < 8u)
-                                     ? static_cast<uint32_t>((path_packed >> (8u * (step + 1u))) & 0xFFu)
-                                     : step;
-        const float incoming = idx_qk[static_cast<size_t>(src_row) * idx_qk_stride + idx_k_off + d];
-        if (save_k_raw != nullptr) {
-            save_k_raw[static_cast<size_t>(step) * idx_dim + d] = incoming;
-        }
-        if (tree.has_branch()) {
-            if (step > 0u) continue;
-        } else if (branch_split > 0u && step >= branch_split) {
-            continue;
-        }
-        const int32_t pos = base_pos + static_cast<int32_t>(step);
-        const uint32_t slot = static_cast<uint32_t>(pos) & 3u;
-        if (slot == 0u) t0 = incoming;
-        else if (slot == 1u) t1 = incoming;
-        else if (slot == 2u) t2 = incoming;
-        else {
-            const float mean = 0.25f * (t0 + t1 + t2 + incoming);
-            float ss = warp_sum(mean * mean);
-            if ((d & 31u) == 0) smem[d >> 5] = ss;
-            __syncthreads();
-            const float total = smem[0] + smem[1] + smem[2] + smem[3];
-            const float inv_rms = rsqrtf(total / static_cast<float>(idx_dim) + eps);
-            normed[d] = mean * inv_rms * k_ln_d;
-            __syncthreads();
-
-            const uint32_t b = static_cast<uint32_t>(pos) >> 2;
-            const uint32_t grp_start = b << 2;
-            float y = normed[d];
-            if (d < n_rot) {
-                const uint32_t pair = (d < half_rot) ? d : (d - half_rot);
-                const int32_t p_axis = (mrope_pos_3d_all != nullptr)
-                                           ? mrope_pos_3d_all[static_cast<size_t>(grp_start) * 3u + (pair % 3u)]
-                                           : (static_cast<int32_t>(grp_start) + rope_delta);
-                float s_ang, c_ang;
-                qsa_rope_sincos(p_axis, pair, theta_scale, s_ang, c_ang);
-                const float a = normed[pair];
-                const float z = normed[pair + half_rot];
-                y = (d < half_rot) ? (a * c_ang - z * s_ang) : (a * s_ang + z * c_ang);
-            }
-            if (kv.idx_fp8) {
-                __syncthreads();
-                const float am = warp_max(fabsf(y));
-                if ((d & 31u) == 0u) smem[d >> 5] = am;
-                __syncthreads();
-                const float gm = fmaxf(fmaxf(smem[0], smem[1]), fmaxf(smem[2], smem[3]));
-                const __half h_sc = __float2half(fmaxf(gm * (1.0f / 448.0f), 1e-6f));
-                const float sc = fmaxf(__half2float(h_sc), 1e-6f);
-                const uint8_t q8 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(y / sc, __NV_SATFINITE, __NV_E4M3));
-                uint8_t* ip = kv_layer_idx_fp8_rw(kv, b >> QsaKvView::kPageIdxShift);
-                const uint32_t lb = b & QsaKvView::kPageIdxMask;
-                ip[static_cast<size_t>(lb) * idx_dim + d] = q8;
-                if (d == 0u) {
-                    reinterpret_cast<uint16_t*>(ip + QsaKvView::kIdxFp8ScaleOff)[lb] =
-                        *reinterpret_cast<const uint16_t*>(&h_sc);
-                }
-            } else if (kv.pages != nullptr) {
-                float* pk = kv_layer_idx_pool_rw(kv, b >> QsaKvView::kPageIdxShift);
-                pk[static_cast<size_t>(b & QsaKvView::kPageIdxMask) * idx_dim + d] = y;
-            } else {
-                pooled_k[static_cast<size_t>(b) * idx_dim + d] = y;
-            }
-            __syncthreads();
-        }
-        if (snap_base != nullptr && (step + 1u) < batch) {
-            float* st = reinterpret_cast<float*>(
-                snap_base + static_cast<size_t>(step) * snap_stride_bytes + idx_tail_small_off_bytes);
-            st[d] = t0;
-            st[idx_dim + d] = t1;
-            st[2u * idx_dim + d] = t2;
-        }
-    }
-    tail[d] = t0;
-    tail[idx_dim + d] = t1;
-    tail[2u * idx_dim + d] = t2;
+    if (d >= idx_dim) return;
+    qsa_indexer_append_k_window_body(d, idx_qk, idx_qk_stride, idx_k_off, k_ln, tail, pooled_k,
+                                     base_pos, batch, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
+                                     save_k_raw, rope_delta, mrope_pos_3d_all, tree, path_packed,
+                                     snap_base, snap_stride_bytes, idx_tail_small_off_bytes);
     pdl_trigger();
 }
 
@@ -633,6 +555,7 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
     __shared__ float s_q[8][4][128];  // 16 KB (fits up to 6 CTAs/SM)
     __shared__ float s_norm[2][128];
     __shared__ float s_red[8];
+    pdl_wait();
 
     // 1. Prepare RMSNorm + RoPE queries for all active sparse verify rows (<= 8)
     for (uint32_t step = 0u; step < batch; ++step) {
@@ -729,6 +652,7 @@ __global__ void qsa_indexer_score_tiled_window_kernel(const float* __restrict__ 
             }
         }
     }
+    pdl_trigger();
 }
 
 // 26/52-CTA FP8-TC QSA Indexer Scorer for compressed group-4 FP8-E4M3 + FP16 scale K_idx (batch <= 8).
@@ -769,7 +693,8 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     __shared__ IdxFp8TcSmem sm;
 
     const uint32_t y_off = blockIdx.y * 8u;
-    if (y_off >= batch || idx_heads == 0u || idx_heads > 4u || idx_dim != 128u) return;
+    // NOTE (steer/Opus review round 2): the y_off/n_tiles guards moved AFTER pdl_wait() below -- a PDL-launched
+    // kernel must not return without synchronizing. Everything up to the wait is pure arithmetic/pointers.
     const uint32_t local_batch = min(8u, batch - y_off);
     const float* q_chunk = idx_qk_batch + static_cast<size_t>(y_off) * idx_qk_stride;
     float* scores_chunk = block_scores_batch + static_cast<size_t>(y_off) * scores_stride;
@@ -781,7 +706,6 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     const uint32_t max_seq = static_cast<uint32_t>(orig_base_pos) + (full_tree ? 1u : eff_step_off + local_batch);
     const uint32_t max_blocks = max_seq >> 2;
     const uint32_t n_tiles = (max_blocks + 31u) >> 5;
-    if (blockIdx.x >= n_tiles) return;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wid = tid >> 5;
@@ -801,7 +725,12 @@ qsa_indexer_score_fp8tc_window_kernel(const float* __restrict__ idx_qk_batch,
     const float qln1 = q_ln[lane + 32u];
     const float qln2 = q_ln[lane + 64u];
     const float qln3 = q_ln[lane + 96u];
+    // pdl_wait BEFORE the early returns (steer/Opus review round 2): a PDL-launched kernel that returns
+    // without synchronizing lets a downstream pdl_wait observe this kernel's completion while the
+    // predecessor is still writing block_scores. The zero+prefetch above still overlaps the wait.
     pdl_wait();
+    if (y_off >= batch || idx_heads == 0u || idx_heads > 4u || idx_dim != 128u) return;
+    if (blockIdx.x >= n_tiles) return;
     __syncthreads();
 
     // 1. 8-warp-parallel in-register RMSNorm + RoPE + FP8-E4M3 Q-prep (1 barrier total vs 64!).
@@ -1076,6 +1005,11 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
     const bool is_tree = (tree.has_branch() && gstep < tree.n_nodes);
     const bool is_b = !is_tree && (branch_split > 0u && gstep >= branch_split);
     const uint32_t seq_len = static_cast<uint32_t>(qsa_tree_seq_len(orig_base_pos, gstep, branch_split, tree));
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): same transitive-dependency rationale as
+    // the radix compact blocks kernel below -- a PDL-launched kernel that returns without synchronizing lets
+    // a downstream pdl_wait observe THIS kernel's completion while the predecessor is still writing
+    // block_scores. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (budget <= 0 || static_cast<int32_t>(seq_len) <= budget) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1087,7 +1021,6 @@ __global__ void qsa_indexer_radix_compact_window_kernel(const float* __restrict_
 
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[11];
-    pdl_wait();
     // No radix threshold exists for rank zero. For tiny budgets discard
     // complete groups from the oldest end, matching decode's cell count.
     const int32_t tail = qsa_tree_total_tail(orig_base_pos, gstep, branch_split, tree);
@@ -1130,6 +1063,11 @@ __global__ void qsa_indexer_radix_compact_blocks_kernel(const float* __restrict_
                                                         int32_t budget) {
     const uint32_t step = blockIdx.x;
     const uint32_t seq_len = static_cast<uint32_t>(orig_base_pos + static_cast<int32_t>(step) + 1);
+    // pdl_wait BEFORE the early return (steer/Opus review): a kernel launched with programmatic stream
+    // serialization that returns without synchronizing lets a downstream pdl_wait observe THIS kernel's
+    // completion while the predecessor is still writing block_scores, breaking the transitive dependency
+    // when seq_len <= budget. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (static_cast<int32_t>(seq_len) <= budget) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1147,6 +1085,7 @@ __global__ void qsa_indexer_radix_compact_blocks_kernel(const float* __restrict_
     __shared__ uint32_t s_hist[256];
     __shared__ uint32_t s_meta[11];
     radix_select_and_compact_256<true>(block_scores, n_blocks, need_blocks, seq_len, out_blocks, tid, wid, lane, s_hist, s_meta);
+    pdl_trigger();
 }
 
 // =================================================================================================
@@ -1458,10 +1397,13 @@ qsa_radix_par_hist_kernel(const float* __restrict__ block_scores_batch,
     const uint32_t lane = tid & 31u;
 
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // prior radix pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active || g.need_blocks == 0u) return;
 
     QsaRadixParRowState* st = states + step;
-    pdl_wait();
 
     uint32_t prefix = 0u;
     uint32_t rem_need = g.need_blocks;
@@ -1605,10 +1547,13 @@ qsa_radix_par_count_kernel(const float* __restrict__ block_scores_batch,
     const uint32_t lane = tid & 31u;
 
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, step_off + step, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // histogram pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active || g.need_blocks == 0u) return;
 
     QsaRadixParRowState* st = states + step;
-    pdl_wait();
 
     const uint32_t thresh = st->prefix;
     const uint32_t eq_quota = st->rem_need;
@@ -1731,13 +1676,16 @@ qsa_radix_par_compact_kernel(const float* __restrict__ block_scores_batch,
 
     const uint32_t gstep = step_off + step;
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, gstep, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // count pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active) return;
 
     const uint32_t out_stride = CompactBlocks ? (static_cast<uint32_t>(budget) >> 2)
                                               : static_cast<uint32_t>(budget);
     int32_t* out_cells = out_batch + static_cast<size_t>(step) * out_stride;
 
-    pdl_wait();
     if constexpr (!CompactBlocks) {
         if (p == 0u) {
             if (tid < g.comm_tail_len) {
@@ -2084,6 +2032,10 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
 
     const uint32_t gstep = step_off + step;
     const RadixRowGeom g = compute_radix_row_geom(orig_base_pos, gstep, budget, branch_split, tree);
+    // pdl_wait BEFORE the early return (steer/Opus review round 2): a PDL-launched kernel that exits without
+    // synchronizing lets a downstream pdl_wait observe this kernel's completion while the predecessor (the
+    // GVR guess pass) is still writing row state. Waiting first keeps the chain ordered on every path.
+    pdl_wait();
     if (!g.active) return;
 
     const uint32_t out_stride = CompactBlocks ? (static_cast<uint32_t>(budget) >> 2)
@@ -2104,7 +2056,6 @@ qsa_gvr_collect_refine_kernel(const float* __restrict__ block_scores_batch,
         }
     };
 
-    pdl_wait();
     if (g.need_blocks == 0u) {
         if (p == 0u) write_tails();
         pdl_trigger();
@@ -2763,9 +2714,10 @@ static bool launch_radix_par_window_chunk(const float* block_scores_batch_dev,
     }
     if (states == nullptr) {
         if (compact_blocks) {
-            qsa_indexer_radix_compact_blocks_kernel<<<b, 256u, 0, cs>>>(
-                block_scores_batch_dev, scores_stride, out_batch_dev, orig_base_pos + static_cast<int32_t>(step_off), budget);
-            return check_launch("qsa_indexer_radix_compact_blocks_fb", err);
+            return pdl_launch("qsa_indexer_radix_compact_blocks_fb", err, qsa_indexer_radix_compact_blocks_kernel,
+                              dim3(b), dim3(256u), 0, cs,
+                              block_scores_batch_dev, scores_stride, out_batch_dev,
+                              orig_base_pos + static_cast<int32_t>(step_off), budget);
         }
         return pdl_launch("qsa_indexer_radix_compact_window_fb", err, qsa_indexer_radix_compact_window_kernel,
                           dim3(b), dim3(256u), 0, cs,
@@ -2833,9 +2785,10 @@ static bool launch_gvr_window_chunk(const float* block_scores_batch_dev,
     }
     if (states == nullptr) {
         if (compact_blocks) {
-            qsa_indexer_radix_compact_blocks_kernel<<<b, 256u, 0, cs>>>(
-                block_scores_batch_dev, scores_stride, out_batch_dev, orig_base_pos + static_cast<int32_t>(step_off), budget);
-            return check_launch("qsa_indexer_radix_compact_blocks_fb", err);
+            return pdl_launch("qsa_indexer_radix_compact_blocks_fb", err, qsa_indexer_radix_compact_blocks_kernel,
+                              dim3(b), dim3(256u), 0, cs,
+                              block_scores_batch_dev, scores_stride, out_batch_dev,
+                              orig_base_pos + static_cast<int32_t>(step_off), budget);
         }
         return pdl_launch("qsa_indexer_radix_compact_window_fb", err, qsa_indexer_radix_compact_window_kernel,
                           dim3(b), dim3(256u), 0, cs,
@@ -3233,12 +3186,12 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
             const uint32_t b = (batch - off > 8u) ? 8u : (batch - off);
             const uint32_t max_blocks = static_cast<uint32_t>(base_pos + static_cast<int32_t>(off + b)) >> 2;
             const uint32_t n_tiles = std::max<uint32_t>(1u, std::min<uint32_t>(128u, (max_blocks + 7u) >> 3));
-            qsa_indexer_score_tiled_window_kernel<<<n_tiles, 256u, 0, cs>>>(
-                idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
-                block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
-                idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
-                rope_delta, mrope_pos_3d_all_dev, tree);
-            if (!check_launch("qsa_indexer_score_tiled_window", err)) return false;
+            if (!pdl_launch("qsa_indexer_score_tiled_window", err, qsa_indexer_score_tiled_window_kernel,
+                            dim3(n_tiles), dim3(256u), 0, cs,
+                            idx_qk_batch_dev + static_cast<size_t>(off) * idx_qk_stride, idx_qk_stride, idx_q_ln_dev, idx_pooled_k_dev,
+                            block_scores_batch_dev, scores_stride, base_pos, off, b, budget,
+                            idx_heads, idx_dim, n_rot, eps, theta_scale, kv, branch_split,
+                            rope_delta, mrope_pos_3d_all_dev, tree)) return false;
             if ((budget > 0) && ((budget >> 2) <= 1024) && max_blocks > kGvrMinBlocks) {
                 if (!launch_gvr_window_chunk(
                         block_scores_batch_dev, scores_stride,
@@ -3256,11 +3209,11 @@ bool qsa_indexer_select_window(const float* idx_qk_batch_dev,
                     return false;
                 }
             } else {
-                qsa_indexer_radix_compact_window_kernel<<<b, 256u, 0, cs>>>(
-                    block_scores_batch_dev, scores_stride,
-                    out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
-                    base_pos, off, budget, branch_split, tree);
-                if (!check_launch("qsa_indexer_radix_compact_window", err)) return false;
+                if (!pdl_launch("qsa_indexer_radix_compact_window", err, qsa_indexer_radix_compact_window_kernel,
+                                dim3(b), dim3(256u), 0, cs,
+                                block_scores_batch_dev, scores_stride,
+                                out_cells_batch_dev + static_cast<size_t>(off) * static_cast<uint32_t>(budget),
+                                base_pos, off, budget, branch_split, tree, static_cast<const int32_t*>(nullptr))) return false;
             }
         }
         return true;

@@ -302,6 +302,8 @@ bool cuda_event_query_ready(void* event);
 float cuda_event_elapsed_ms(void* start_ev, void* end_ev);
 bool cuda_stream_wait_event(void* stream, void* event, std::string& err);
 bool cuda_stream_begin_capture(void* stream, std::string& err);
+// Only after a failed capture attempt, before any graph launch.
+bool cuda_stream_recover_capture(void* stream, std::string& err);
 bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err);
 bool cuda_graph_conditionals_supported();
 bool cuda_graph_create(void*& out_graph, std::string& err);

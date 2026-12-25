@@ -13,16 +13,53 @@
 #endif
 #include "test_fp16_scalar.hpp"
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+#include "extensa/models/qwen4_moe/lora.hpp"
 #include "test_w1_cpu.hpp"
 #include "test_w2_sc6.hpp"
 #include "test_w2_spec.hpp"
 #include "test_w2_lmhead.hpp"
 #include "test_w2_prefill.hpp"
+#include "test_w5c_unified_spec.hpp"
 #endif
 
 #include <cstring>
 
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+static void test_lora_partial_cpu() {
+    namespace fs = std::filesystem;
+    using namespace extensa::models::qwen4_moe;
+    const auto dir = fs::temp_directory_path() / ("extensa_partial_" + std::to_string(extensa::compat::current_pid()));
+    fs::create_directories(dir);
+    std::ofstream(dir / "adapter_config.json") << R"({"peft_type":"LORA","r":1,"lora_alpha":1})";
+    const std::string header = R"({
+        "model.layers.0.mlp.experts.base_layer.lora_A.weight":{"dtype":"F32","shape":[2,1],"data_offsets":[0,8]},
+        "model.layers.0.mlp.experts.base_layer.lora_B.weight":{"dtype":"F32","shape":[1,2],"data_offsets":[8,16]},
+        "model.layers.0.mlp.shared_expert.up_proj.lora_A.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[16,20]},
+        "model.layers.0.mlp.shared_expert.up_proj.lora_B.weight":{"dtype":"F32","shape":[1,1],"data_offsets":[20,24]}
+    })";
+    {
+        std::ofstream out(dir / "adapter_model.safetensors", std::ios::binary);
+        const uint64_t len = header.size();
+        const float values[] = {1, 1, 1, 1, 1, 1};
+        out.write(reinterpret_cast<const char*>(&len), sizeof(len));
+        out.write(header.data(), header.size());
+        out.write(reinterpret_cast<const char*>(values), sizeof(values));
+    }
+    LoraAdapter adapter;
+    std::string err;
+    EXTENSA_ASSERT(!adapter.load(dir.string(), 1, err) && err.find("rank mismatch") != std::string::npos);
+    err.clear();
+    EXTENSA_ASSERT_MSG(adapter.load(dir.string(), 1, err, true), err.c_str());
+    EXTENSA_ASSERT(adapter.pair_count() == 1 && !adapter.verify_all_applied(err));
+    err.clear();
+    uint16_t weight = 0;
+    EXTENSA_ASSERT(adapter.maybe_merge_cpu(&weight, "model.layers.0.mlp.shared_expert.up_proj.weight", 1, 1, err));
+    EXTENSA_ASSERT(weight == 0x3f80 && adapter.verify_all_applied(err));
+    adapter.close();
+    fs::remove_all(dir);
+    std::printf("[PASS] strict and partial routed-expert LoRA loading and shared-expert CPU merge\n");
+}
+
 static void test_prompt_undo_guards() {
     using namespace extensa::models::qwen4_moe;
     constexpr int32_t page = kernels::QsaKvView::kPageTokens;
@@ -241,6 +278,7 @@ static void test_agent_setup() {
     namespace fs = std::filesystem;
     using namespace extensa::setup;
 
+    EXTENSA_ASSERT(SetupOptions{}.context_window == 16384u);
     const auto agents = list_agents();
     EXTENSA_ASSERT(agents.size() == 5u);
 
@@ -1503,7 +1541,8 @@ static void test_cli_flag_parsing(const char* argv0) {
         expect(gen + "--spec-relaxed '" + bad + "'", 2, "invalid --spec-relaxed", "unknown flag");
     }
     expect(gen + "--spec-relaxed --effort high", 1, nullptr, "invalid");
-    // --deterministic-promotions is generate-only; --rows-from is dump-logits-only.
+    // --deterministic-promotions is generate-only; --rows-from and --prefill-stride are dump-logits-only.
+    expect(gen + "--lora-allow-unapplied", 2, "requires --lora", nullptr);
     expect(gen + "--deterministic-promotions", 1, nullptr, "deterministic-promotions");
     expect(srv + "--deterministic-promotions", 2, "only valid for generate", nullptr);
 #else
@@ -1515,6 +1554,11 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(dump + "--rows-from x", 2, "invalid --rows-from", nullptr);
     expect(dump + "--rows-from", 2, "missing value for --rows-from", nullptr);
     expect(gen + "--rows-from 4", 2, "only valid for dump-logits", nullptr);
+    expect(dump + "--prefill-stride 1", 1, nullptr, "prefill-stride");
+    expect(dump + "--prefill-stride 0", 2, "invalid --prefill-stride", nullptr);
+    expect(dump + "--prefill-stride x", 2, "invalid --prefill-stride", nullptr);
+    expect(dump + "--prefill-stride", 2, "missing value for --prefill-stride", nullptr);
+    expect(gen + "--prefill-stride 64", 2, "only valid for dump-logits", nullptr);
     // --sse-keepalive-ms: serve-only, unsigned ms in [0, 3600000] (0 disables keepalives).
     for (const char* ok : {"0", "15000", "3600000"}) {
         expect(srv + "--sse-keepalive-ms " + ok, 1, nullptr, "sse-keepalive-ms");
@@ -1525,7 +1569,7 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(srv + "--sse-keepalive-ms", 2, "missing value for --sse-keepalive-ms", "unknown flag");
     expect(gen + "--sse-keepalive-ms 100", 2, "--sse-keepalive-ms is only valid for serve", nullptr);
     // --version / --help: version string and the warm-profile location line.
-    expect("--version", 0, "extensa 0.8.2", nullptr);
+    expect("--version", 0, "extensa 0.9.0", nullptr);
     expect("--help", 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
     expect("--help", 0, "[--sse-keepalive-ms N]", nullptr);
     expect("--help", 0, "[--config-path PATH]", nullptr);
@@ -1614,7 +1658,7 @@ static void test_cli_flag_parsing(const char* argv0) {
         std::printf("[PASS] qwen4 encoded effort (medium -> high, minimal -> low)\n");
     }
     std::printf("[PASS] cli flag parsing (--effort table, tokenize dispatch, missing values, --spec-relaxed, "
-                "--deterministic-promotions, --rows-from, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
+                "--deterministic-promotions, --rows-from, --prefill-stride, --sse-keepalive-ms, --version/--help, --host, auth warning)\n");
 }
 #endif
 
@@ -1656,6 +1700,7 @@ int main(int argc, char** argv) {
     test_p1_iouring_timeout_and_pread_fallback();
     test_b0_a2_pcie_link_calibration();
 #ifdef EXTENSA_MODEL_QWEN4_MOE
+    test_lora_partial_cpu();
     test_prompt_undo_guards();
     test_decode_abort_and_restore();
     test_sleeping_weights();
@@ -1671,6 +1716,8 @@ int main(int argc, char** argv) {
     EXTENSA_ASSERT(extensa::tests::test_fp16_scalar_rounding());
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     test_dflash2_bounds_cpu();
+    extensa::tests::test_w5a_adaptive_v();
+    extensa::tests::test_w5c_unified_spec_cpu();
 #endif
 
     if (cpu_only) {
@@ -1695,6 +1742,11 @@ int main(int argc, char** argv) {
     extensa::tests::run_w2_spec_tests();
     extensa::tests::run_w2_lmhead_tests_and_microbench();
     extensa::tests::run_w2_prefill_tests_and_microbench();
+    test_w5_router_top8_plan_parity();
+    test_w5_q6_fusion_parity();
+    test_w5_gdn_qsa_parity();
+    test_w5_spec_fold_parity();
+    test_w5_tail_ple_parity();
     test_stage6_sam_v16_and_vram_idx_pool();
 #ifdef ENABLE_EXPERIMENTAL_VK_IGPU
     test_top3_vk_igpu_nvfp4_parity();

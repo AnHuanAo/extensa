@@ -1,13 +1,17 @@
 #include "extensa/models/qwen4_moe/engine.hpp"
+#include "engine_internal.hpp"
 
 #include "extensa/core/assert.hpp"
 #include "extensa/core/auto_config.hpp"
 #include "extensa/core/win_compat.hpp"
 #include "extensa/models/qwen4_moe/ops.hpp"
+#include "extensa/models/qwen4_moe/w5_fusions.hpp"
 #include "extensa/ops/gemv.hpp"
 #include "extensa/ops/philox.hpp"
 #include "extensa/server/json_grammar.hpp"
 #include "extensa/server/tool_choice.hpp"
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +33,129 @@
 #endif
 
 namespace extensa::models::qwen4_moe {
+
+// Wave 5B: EXTENSA_W5_F1..F6 switches -- parsed EXACTLY ONCE by w5_fusions_init() (called from
+// Qwen4Engine::init); the token loop only reads the cached struct. unset/empty = off, "0" = off.
+namespace {
+bool read_w5_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return false;
+    return std::atoi(v) != 0;
+}
+}  // namespace
+
+const W5FusionSwitches& w5_fusion_switches() {
+    static const W5FusionSwitches switches{
+        read_w5_env("EXTENSA_W5_F1"), read_w5_env("EXTENSA_W5_F2"),
+        read_w5_env("EXTENSA_W5_F3"), read_w5_env("EXTENSA_W5_F4"),
+        read_w5_env("EXTENSA_W5_F5"), read_w5_env("EXTENSA_W5_F6"),
+    };
+    return switches;
+}
+
+void w5_fusions_init() {
+    (void) w5_fusion_switches();
+}
+
+bool unified_spec_graph_enabled() {
+    static const bool enabled = read_w5_env("EXTENSA_UNIFIED_SPEC_GRAPH");
+    return enabled;
+}
+
+void unified_spec_graph_init() {
+    (void) unified_spec_graph_enabled();
+}
+
+// Wave 5C eligibility: one comment per condition. Every condition mirrors a guard the legacy
+// accept path already enforces, so a unified round can never accept differently from legacy.
+bool unified_spec_graph_eligible(const UnifiedSpecGraphInputs& in) {
+    // all_vram large-Blackwell decode: the same guard the flat decode/verify graphs use; hybrid
+    // (8 GB RTX 5060) and small-GPU setups keep the legacy path bit-identically.
+    if (!in.all_vram_large_blackwell) return false;
+    // DFlash2 drafter active: the unified tail reseeds the drafter's commit meta / anchor pos /
+    // stochastic base_pos device slots; without a drafter there is nothing to reseed.
+    if (!in.drafter_active) return false;
+    // No grammar / tool_choice constraint: constrained rounds run the host top-64 selectors.
+    if (in.constrained) return false;
+    // No host repetition penalty: a GPU-applied penalty (gpu_rep_pen_applied) is already folded
+    // into d_logits_ before accept, but a host-side penalty cannot be expressed device-indirectly.
+    if (in.host_rep_pen) return false;
+    // Not EXTENSA_SPEC_RELAXED: the entropy-gated relaxed greedy path has its own accept kernel.
+    if (in.greedy_relaxed) return false;
+    // The GPU accept verify slots (result + draft ids) must be allocated (drafter builds only).
+    if (!in.gpu_accept_ready) return false;
+    // A stochastic draft's proposal distributions must be on-device (GPU selector ran); a CPU
+    // fallback draft keeps the legacy host rejection sampler.
+    if (!in.stoch_dists_ready) return false;
+    // FP16 GDN state only: the spec-fold GDN commit variants are the f16 / f16_inline pair.
+    if (!in.gdn_fp16_state) return false;
+    // The QSA launcher captures rope_delta by value. Only zero is replay-safe across requests.
+    if (in.dynamic_rope) return false;
+    // Greedy + ReAnchor conflict: the legacy greedy ReAnchor recorder reads the host argmax D2H,
+    // which the unified path does not perform; those rounds stay legacy.
+    if (in.greedy_reanchor_conflict) return false;
+    // eff_k <= 64: the GPU top-k target rows fit the V x eff_k scratch the fold kernels read.
+    if (in.eff_k == 0u || in.eff_k > 64u) return false;
+    // V <= 16: VerifyAcceptParams.verify_ids holds exactly kMaxVerifyWindow (16) rows.
+    if (in.V == 0u || in.V > 16u) return false;
+    return true;
+}
+
+// Wave 5C: pure-host fill of one host-pinned VerifyAcceptParams. Field-for-field the scalars the
+// legacy greedy host loop and verify_accept_stochastic_batch_ex receive, so the spec-fold kernels
+// reproduce the legacy accept math bit-exactly (same Philox counters, same clamps).
+void unified_spec_fill_params(kernels::VerifyAcceptParams& p,
+                              uint64_t seed,
+                              int32_t base_pos,
+                              uint32_t V,
+                              uint32_t V_A,
+                              uint32_t V_B,
+                              uint32_t eff_k,
+                              uint32_t max_accept,
+                              uint32_t branch_split,
+                              bool has_stoch_draft,
+                              bool use_block_verify,
+                              float temperature,
+                              float top_p,
+                              float spec_relaxed_tau,
+                              float spec_relaxed_entropy,
+                              int32_t eos_id,
+                              int32_t eot_id,
+                              int32_t stop_tool_close_id,
+                              const int32_t* verify_ids,
+                              const TreeSpecDesc& tree) {
+    p = kernels::VerifyAcceptParams{};
+    p.seed = seed;
+    p.base_pos = base_pos;
+    p.V = V;
+    p.V_A = V_A;
+    p.V_B = V_B;
+    p.eff_k = eff_k;
+    p.max_accept = max_accept;
+    p.branch_split = branch_split;
+    p.has_stoch_draft = has_stoch_draft ? 1u : 0u;
+    p.use_block_verify = use_block_verify ? 1u : 0u;
+    p.greedy_relaxed = 0u;  // eligibility excludes the relaxed path
+    p.branch_b_dist_src = 0u;  // Branch-B q lookup uses the c-1 slot offset (legacy default)
+    p.temperature = temperature;
+    p.top_p = top_p;
+    p.spec_relaxed_tau = spec_relaxed_tau;
+    p.spec_relaxed_entropy = spec_relaxed_entropy;
+    p.eos_id = eos_id;
+    p.eot_id = eot_id;
+    p.stop_tool_close_id = stop_tool_close_id;
+    p.flags = 1u;  // also publish DFlashCommitMeta + anchor_pos + stoch base_pos (device slots)
+    for (uint32_t i = 0; i < 16; ++i) p.verify_ids[i] = verify_ids[i];
+    p.tree = tree;
+}
+
+// Host-side mirror of kernels::detail::qsa_rope_theta_scale_arg (ops_common.cuh): the QSA RoPE
+// theta scale spec_fold_qsa_compact_and_append_all_layers_dev must receive (NOT raw rope_theta).
+float unified_spec_qsa_theta_scale(double rope_theta, uint32_t n_rot) {
+    if (n_rot == 64u && std::fabs(rope_theta - 1e7) < 1e-3) return -1.0f;
+    return static_cast<float>(std::pow(rope_theta, -2.0 / static_cast<double>(n_rot)));
+}
+
 
 void compute_ple_row_ids(int32_t tok,
                          int32_t prev1,
@@ -149,6 +277,30 @@ void Qwen4Engine::release() {
         std::string ignore_err;
         (void) cuda_stream_sync(moe_aux_stream_, ignore_err);
     }
+    // Wave 5C unified spec graph teardown: destroy cached tail graphs + free the switch-only slots.
+    if (unified_spec_graph_enabled() && (w5c_unified_rounds_ != 0u || w5c_graph_captures_ != 0u)) {
+        std::fprintf(stderr, "[extensa] unified spec graph: rounds=%llu captures=%llu\n",
+                     static_cast<unsigned long long>(w5c_unified_rounds_),
+                     static_cast<unsigned long long>(w5c_graph_captures_));
+    }
+    w5c_unified_rounds_ = 0;
+    for (auto& slot : w5c_graph_slots_) {
+        if (slot.exec) { cuda_graph_exec_destroy(slot.exec); slot.exec = nullptr; }
+        slot.capture_failed = false;
+    }
+    w5c_graph_captures_ = 0;
+    w5c_unified_ready_ = false;
+    d_w5c_params_ = nullptr;
+    d_w5c_qsa_descs_ = nullptr;
+    if (w5c_emb_mapped_) {
+        (void) cudaHostUnregister(w5c_emb_mapped_);
+        w5c_emb_mapped_ = nullptr;
+    }
+    if (h_w5c_params_ && drafter_ != nullptr) {
+        drafter_->disarm_unified_reseed();
+        drafter_->set_unified_embed_table(nullptr);
+    }
+    if (h_w5c_params_) { cuda_free_pinned_small(h_w5c_params_); h_w5c_params_ = nullptr; }
     commit_pending_ = false;
     decode_graphs_.release();
     vision_.release();
@@ -294,6 +446,9 @@ void Qwen4Engine::release() {
     d_hc_inject_ = nullptr;
     d_mixed_ = nullptr;
     d_block_out_ = nullptr;
+    d_w5_f1_r_ = nullptr;
+    d_w5_f1_inj_ = nullptr;
+    d_w5_router_done_ = nullptr;
     d_ple_raw_fp8_ = nullptr;
     d_ple_emb_ = nullptr;
     d_ple_key_raw_ = nullptr;
@@ -361,6 +516,8 @@ void Qwen4Engine::release() {
     d_b_hc_lo_ = nullptr;
     d_b_hc_gate_ = nullptr;
     d_b_hc_inject_ = nullptr;
+    d_b_w5_f1_r_ = nullptr;
+    d_b_w5_f1_inj_ = nullptr;
     d_b_mixed_ = nullptr;
     d_b_block_out_ = nullptr;
     d_b_tmp8192_ = nullptr;
@@ -404,6 +561,26 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     drafter_ = (drafter && drafter->is_loaded()) ? drafter : nullptr;
     max_ctx_ = max_ctx;
     q4_kv_ = q4_kv || (w_ != nullptr && w_->q4_kv);
+    // Wave 5B: read EXTENSA_W5_F1..F6 once here (before any W5 scratch allocation); never in the loop.
+    w5_fusions_init();
+    // Wave 5C: read EXTENSA_UNIFIED_SPEC_GRAPH once here (same discipline); never in the loop.
+    unified_spec_graph_init();
+
+    // Prime the shared draft settings before either cost model runs.
+    adaptive_v_mode_ = SpecCostModel::adaptive_v_mode();
+    draft_scale_ = draft_shaping_scale();
+    draft_top_p_ = draft_shaping_top_p();
+    trim_override_ = all_vram_trim_override();
+    (void) ReAnchorState::enabled();
+    sam_skip_on_ = SamSkipController::env_enabled();
+    sam_min_match_ = SamSkipController::env_min_match();
+    sam_min_explicit_ = SamSkipController::env_min_match_explicit();
+    if (!spec_relaxed_override_) spec_relaxed_ = spec_relaxed_from_env();
+    // Even an empty override disables automatic vocabulary expansion.
+    draft_vocab_explicit_ = std::getenv("EXTENSA_DRAFT_VOCAB") != nullptr;
+    if (const char* e = std::getenv("EXTENSA_DETERMINISTIC_PREFILL"); e && e[0] != '\0') {
+        deterministic_prefill_ = std::atoi(e) != 0;
+    }
 
     if (!cuda_stream_create(stream_, err)) return false;
     if (!cuda_stream_create(copy_stream_, err)) return false;
@@ -411,6 +588,11 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     // Prime the per-device large-Blackwell grid hint unconditionally (the drafter and screened lm_head paths also
     // prime it, but no-drafter + unscreened runs would otherwise keep the small HC grid on RTX 5090-class GPUs).
     ops::cache_decode_grid_hint();
+    suffix_cache_.cache_env_setting();
+    (void) device_join_spin_us();
+    (void) ops::moe_stream8_enabled();
+    (void) ops::pdl_early_trigger_enabled();
+    (void) ops::lmhead_topk_pipe_enabled();
     if (!cuda_event_create(ev_router_, err)) return false;
     if (!cuda_event_create(ev_a_, err)) return false;
     if (!cuda_event_create(ev_b_, err)) return false;
@@ -561,7 +743,34 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
         verify_misc_bytes) : logits_bytes;
     // Stage 4 R2+R3+R5 + Reclaim V2: Exact scratch sizing (~4.68 MiB non-verify scratch used -> 4.875 MiB cap with >=240 KiB margin).
     const uint64_t base_scratch_bytes = vram_reclaim_ ? (4992ull << 10) : (6656ull << 10);
-    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes;
+    // Wave 5B Gate-1 B1: budget the W5 scratch buffers that section 3 allocates from runtime_vram_
+    // ONLY when their switch is on (F1 ping-pong R/inject pair at kHcStreamDim/kHcCount, F2 router
+    // retirement counter). Each goes through runtime_vram_.alloc(..., 256) / alloc_f32, so budget
+    // every buffer with align_up(..., 256). All switches off -> 0 B delta (byte-identical budget).
+    // F3..F6 reuse existing decode scratch buffers and need no dedicated allocation (see
+    // w5_fusions.hpp); the F6 screened lm_head chain fits the already-sized d_logits_ screen scratch.
+    const auto& w5sw = w5_fusion_switches();
+    const bool budget_f1 = w5sw.f1 && ops::large_blackwell_decode();
+    const bool budget_f2 = w5sw.f2 && ops::large_blackwell_decode();
+    // The expert cache is sized after the runtime arena. Budget from the same
+    // estimate as the flat path, then require actual capacity before allocating.
+    const bool budget_w5c = unified_spec_graph_enabled() && drafter_ && will_all_vram &&
+                            gdn_state_fp16_ && !w_->sc6_outlier_count && ops::large_blackwell_decode();
+    const uint64_t w5_scratch_bytes =
+        (budget_f1
+             ? (align_up(static_cast<uint64_t>(S::kHcStreamDim) * sizeof(float), 256) +
+                align_up(static_cast<uint64_t>(S::kHcCount) * sizeof(float), 256) +
+                align_up(8ull * S::kHcStreamDim * sizeof(float), 256) +
+                align_up(8ull * S::kHcCount * sizeof(float), 256))
+             : 0ull) +
+        (budget_f2 ? align_up(static_cast<uint64_t>(4), 256) : 0ull) +
+        // Wave 5C: persistent VerifyAcceptParams slot + per-QSA-layer commit descriptors, allocated
+        // ONLY when EXTENSA_UNIFIED_SPEC_GRAPH is on (zero VRAM delta when off).
+        (budget_w5c
+             ? (align_up(static_cast<uint64_t>(sizeof(kernels::VerifyAcceptParams)), 256) +
+                align_up(static_cast<uint64_t>(S::kNumQsaLayers) * sizeof(kernels::QsaLayerCommitDesc), 256))
+             : 0ull);
+    const uint64_t scratch_bytes = base_scratch_bytes + idx_scores_bytes + verify_extra_bytes + w5_scratch_bytes;
     const uint64_t total_runtime = total_state_bytes + scratch_bytes;
 
     if (!runtime_vram_.init(total_runtime, err)) return false;
@@ -812,6 +1021,56 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     d_b_hc_lo_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcLowRank);
     d_b_hc_gate_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcStreamDim);
     d_b_hc_inject_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHcCount);
+    // Wave 5B W5 scratch: allocated ONLY when the matching switch is on (zero VRAM delta when all off).
+    {
+        if (budget_f1) {
+            d_w5_f1_r_ = alloc_f32(S::kHcStreamDim);
+            d_w5_f1_inj_ = alloc_f32(S::kHcCount);
+            d_b_w5_f1_r_ = alloc_f32(8ull * S::kHcStreamDim);
+            d_b_w5_f1_inj_ = alloc_f32(8ull * S::kHcCount);
+        }
+        if (budget_f2) {
+            // Fused BF16 router retirement counter: the last CTA self-resets it to 0 (graph-replay
+            // safe), so it only needs to start at 0. Zero it once at alloc.
+            d_w5_router_done_ = static_cast<uint32_t*>(runtime_vram_.alloc(4, 256));
+            const uint32_t zero = 0;
+            if (!cuda_copy_h2d_async(d_w5_router_done_, &zero, sizeof(uint32_t), stream_, err)) return false;
+            if (!cuda_stream_sync(stream_, err)) return false;
+        }
+        if (budget_w5c && active_expert_slots_ >= S::kTotalExperts) {
+            // Wave 5C unified spec graph: persistent device params slot (ONE H2D per round) +
+            // per-QSA-layer commit descriptors for spec_fold_qsa_compact_and_append_all_layers_dev.
+            d_w5c_params_ = static_cast<kernels::VerifyAcceptParams*>(
+                runtime_vram_.alloc(sizeof(kernels::VerifyAcceptParams), 256));
+            d_w5c_qsa_descs_ = static_cast<kernels::QsaLayerCommitDesc*>(runtime_vram_.alloc(
+                static_cast<uint64_t>(S::kNumQsaLayers) * sizeof(kernels::QsaLayerCommitDesc), 256));
+            if (d_w5c_params_ == nullptr || d_w5c_qsa_descs_ == nullptr) {
+                err = "runtime_vram_ arena exhausted during init (used=" + std::to_string(runtime_vram_.used()) +
+                      ", cap=" + std::to_string(runtime_vram_.capacity()) + ")";
+                return false;
+            }
+            {
+                EXTENSA_ASSERT(d_verify_qsa_idx_k_ != nullptr);
+                std::array<kernels::QsaLayerCommitDesc, S::kNumQsaLayers> descs{};
+                // Fill once: KV page views, indexer K RMSNorm gammas, idx tails and saved verify
+                // indexer-K rows are stable for the session (same mapping the legacy per-layer loop uses).
+                uint32_t qsa_i = 0u;
+                for (uint32_t l = 0u; l < S::kNumLayers && qsa_i < S::kNumQsaLayers; ++l) {
+                    if (!w_->layers[l].is_qsa) continue;
+                    kernels::QsaLayerCommitDesc desc{};
+                    desc.kv = kv_view(qsa_i);
+                    desc.idx_k_ln = w_->layers[l].idx_k_ln;
+                    desc.idx_tail = reinterpret_cast<uint8_t*>(d_idx_tail_[qsa_i]);
+                    desc.saved_idx_k =
+                        d_verify_qsa_idx_k_ + static_cast<size_t>(qsa_i) * kMaxVerifyWindow * S::kIdxHeadDim;
+                    descs[qsa_i] = desc;
+                    ++qsa_i;
+                }
+                EXTENSA_ASSERT(qsa_i == S::kNumQsaLayers);
+                if (!cuda_copy_h2d(d_w5c_qsa_descs_, descs.data(), sizeof(descs), err)) return false;
+            }
+        }
+    }
     d_b_mixed_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     d_b_block_out_ = alloc_f32(static_cast<uint64_t>(kMaxPrefillBatch) * S::kHiddenSize);
     // Keep >= 1 MiB for gemv_q6_lmhead_argmax_batch (970 KB) and topk_batch_f32 (256 KB)!
@@ -861,6 +1120,29 @@ bool Qwen4Engine::init(Qwen4Weights* weights,
     h_g_pair_w_ = reinterpret_cast<float*>(hb + 54272);                                 // +5120 (1024 B)
     h_verify_res_ = reinterpret_cast<kernels::VerifyAcceptResult*>(hb + 61184);          // 256 B
     h_verify_argmax_ids_ = reinterpret_cast<int32_t*>(hb + 61440);                      // 64 B
+    if (d_w5c_params_) {
+        void* w5c_hp = nullptr;
+        if (!cuda_alloc_pinned_small(w5c_hp, sizeof(kernels::VerifyAcceptParams), err)) return false;
+        h_w5c_params_ = static_cast<kernels::VerifyAcceptParams*>(w5c_hp);
+        // The immutable BF16 weights outlive the engine. Map them in place instead of
+        // duplicating 970 MiB. Keep the legacy row upload if registration is unavailable.
+        auto& table = w_->host_embed_tokens;
+        if (table.size() == static_cast<size_t>(S::kVocabSize) * S::kHiddenSize) {
+            void* device = nullptr;
+            if (cudaHostRegister(table.data(), table.size() * sizeof(uint16_t), cudaHostRegisterMapped) == cudaSuccess) {
+                if (cudaHostGetDevicePointer(&device, table.data(), 0) == cudaSuccess) {
+                    w5c_emb_mapped_ = table.data();
+                } else {
+                    (void) cudaHostUnregister(table.data());
+                    device = nullptr;
+                }
+            }
+            if (!device) (void) cudaGetLastError();
+            drafter_->set_unified_embed_table(static_cast<const uint16_t*>(device));
+        }
+        w5c_reanchor_ = ReAnchorState::enabled();
+        w5c_unified_ready_ = true;
+    }
     h_verify_draft_ids_ = reinterpret_cast<int32_t*>(hb + 61568);                       // 64 B
     h_b_ple_fp8_ = hb + 65536;                                                          // 32 KB (16 * 2048)
     h_b_emb_ = reinterpret_cast<uint16_t*>(hb + 131072);                                // 128 KB

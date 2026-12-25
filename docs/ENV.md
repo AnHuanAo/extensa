@@ -28,8 +28,7 @@ Conventions:
 | `EXTENSA_MAX_VRAM_SLOTS` | auto | Caps the number of VRAM expert-cache slots (`>= 0`). | `src/models/qwen4_moe/weights.cpp` |
 | `EXTENSA_PIN_HEADROOM_MIB` | about 2.5 GiB | Host RAM left unpinned when pinning the expert arena, 256–16384 MiB. | `src/core/memory.cu` |
 | `EXTENSA_PIN_SLAB_MIB` | 512 | Size of each pinned slab, 2–4096 MiB. | `src/core/memory.cu` |
-| `EXTENSA_PIN_MAX_MIB` | unlimited | Upper bound on pinned host memory (`>= 0` MiB). | `src/core/memory.cu` |
-| `EXTENSA_PIN_CEILING_MIB` | unlimited | Second upper bound on pinned host memory; the lower of this and `EXTENSA_PIN_MAX_MIB` wins. | `src/core/memory.cu` |
+| `EXTENSA_PIN_MAX_MIB` | unlimited | Upper bound on pinned host memory (`>= 0` MiB). Replaces the removed duplicate pin-ceiling knob (`..._PIN_CEILING_MIB`): if you set it, set this one to the smaller of the two old values (including `0`). | `src/core/memory.cu` |
 | `EXTENSA_DISABLE_THP_PIN` | off | Boolean. Skips the 2 MiB-aligned transparent-hugepage pinned arena and its host registration. | `src/core/memory.cu` |
 | `EXTENSA_CPU_THP` | on | Boolean. Advises transparent hugepages on the CPU MoE expert arena. | `src/core/memory.cu` |
 | `EXTENSA_PLE_CACHE_MB` | 8, 64 or 256 MiB | In-RAM PLE row cache (1–256 MiB). `--ple-cache-mb` takes precedence. The default is 8 MiB below 24 GiB total RAM and 64 MiB otherwise. With at least 48 GiB total and 32 GiB available RAM, non-mmap experts and buffered reads, the default rises to 256 MiB. `--direct-ple` disables that increase. | `src/models/qwen4_moe/engine_init.cpp` |
@@ -43,12 +42,14 @@ Conventions:
 | `EXTENSA_PREFILL_FP8_TC` | on for `sm_89`+ | `=0` disables FP8 tensor-core prefill GEMMs. Cannot enable them below `sm_89`. | `src/ops/gemm.cu` |
 | `EXTENSA_PREFILL_FP8_FAST_ACCUM` | on | Boolean. Uses cuBLASLt FP8 fast accumulation in prefill. | `src/ops/gemm.cu` |
 | `EXTENSA_PREFILL_FP4_TC` | on for `sm_100`+ | `=0` disables FP4 tensor-core grouped MoE prefill kernels. Needs a CUDA toolkit with FP4 support. | `src/ops/gemv_moe_nvfp4_prefill.cu` |
+| `EXTENSA_DETERMINISTIC_PREFILL` | off (`dump-logits`: on) | Boolean, read at engine init. On all-VRAM GPUs, batched prefill sums routed-expert outputs exactly in fixed point, so repeat runs give identical bits instead of float-atomic order noise. Costs 16 KiB/token of prefill scratch and about 13% prefill speed on the RTX 5090. `dump-logits` enables it unless set to `0`. | `src/models/qwen4_moe/engine_init.cpp`, `src/main.cpp` |
 | `EXTENSA_PREFILL_MOE_OPT` | on for Blackwell | Boolean. Blackwell grouped NVFP4 MoE prefill path; setting it on also enables it on `sm_100`. | `src/ops/gemm_blackwell.cu` |
 | `EXTENSA_GDN_WY_V4` | on for Blackwell | Boolean. Gated DeltaNet chunkwise WY prefill v4 kernel; off falls back to v3. | `include/extensa/models/qwen4_moe/gdn_prefill_v4.cuh` |
 | `EXTENSA_QSA_QMMA_SF` | on for Blackwell | Boolean. `QMMA.SF` scaled tensor-core path for QSA attention. | `src/models/qwen4_moe/ops_qsa_common.cuh` |
 | `EXTENSA_PLE_FUSED` | on | `=0` disables the fused PLE prefill path. | `src/models/qwen4_moe/engine_prefill.cpp` |
 | `EXTENSA_DECODE_GRAPH` | auto | On `sm_75` and newer, graphs default on when all 10,240 experts reside in VRAM and no CPU-only SC6 outliers remain. They default off on hybrid setups (including 8 GB laptops) and `sm_61`. Set `0` for eager execution or `1` to request graphs where supported. | `src/models/qwen4_moe/decode_graph.cpp` |
 | `EXTENSA_PDL` | on (only effective on `sm_90`+) | Boolean. Programmatic dependent launch between kernels. | `src/core/memory.cu` |
+| `EXTENSA_PDL_EARLY_TRIGGER` | on | Boolean, read once (unset or empty = on). Moves the trigger earlier for HC up (P1), MoE combine (P2), router planning (P3), GR residual RMSNorm (P4) and stream8 gate/up (P6). Setting `0` keeps the late trigger at these sites. P2/P4 preloads remain. PLE and tail triggers have fixed positions, including the cluster trigger before the inject tail. | `src/ops/gemv_q6.cu`, `src/ops/gemv_moe_nvfp4_decode.cu`, `src/models/qwen4_moe/dflash2_ops.cu`, `src/models/qwen4_moe/ops_hc_ple.cu` |
 | `EXTENSA_MOE_STREAM8` | on for `sm_89`+ | Boolean. Streams decode MoE experts in groups of eight. | `src/ops/gemv_moe_nvfp4_decode.cu` |
 | `EXTENSA_LMHEAD_TOPK_PIPE` | on | Boolean. Pipelined `lm_head` top-k. | `src/ops/gemv_q6_lmhead.cu` |
 | `EXTENSA_CPU_THREADS` | physical-core count from topology discovery | Worker threads for CPU-side MoE experts. `qwen4_moe`: at least 1, clamped to the hardware thread count. Setting it also turns off the hybrid thread-count auto-probe. | `src/models/qwen4_moe/engine_init.cpp` |
@@ -71,6 +72,10 @@ The graph threshold is separate from host memory release. Releasing the host exp
 | `EXTENSA_SAM_SKIP_MIN_MATCH` | 5 | Match length that triggers a draft skip, clamped to 3–64. Setting it marks the threshold as explicit, so the per-request adaptive threshold is not applied. | `src/models/qwen4_moe/dflash2.cpp` |
 | `EXTENSA_DRAFT_VOCAB` | 40960, or the full vocabulary for multilingual prompts | Fixed drafter vocabulary limit, 0–248320 (0 = full). Setting it turns off online vocabulary widening. | `src/models/qwen4_moe/engine_prefill_cache.cpp`, `src/models/qwen4_moe/engine_decode_spec.cpp` |
 | `EXTENSA_SUFFIX_CACHE` | on | Boolean. Suffix-cache drafting. | `include/extensa/models/qwen4_moe/suffix_cache.hpp` |
+| `EXTENSA_ALL_VRAM_ADAPTIVE_V` | `0` | All-VRAM adaptive verify width. `0` (default) = legacy `SpecCostModel`; `1` = online 2-parameter GPU-MoE unique-expert slope with a `{3, 5, 8}` bucketed ladder; `2` = causal `compute_causal_trim_window` snapped to `{3, 5, 8}`. Only the exact strings `1` and `2` are accepted; anything else (including malformed or overflowing values) falls back to `0`. Only activates when every routed expert is VRAM-resident on large Blackwell (`all_vram`); 8 GB hybrid / RTX 5060 keep bit-identical legacy output. | `src/models/qwen4_moe/dflash2.cpp` |
+| `EXTENSA_ALL_VRAM_TRIM_TAU` | `0.30` sampled / `0.22` greedy | Causal-trim survival threshold used when `EXTENSA_ALL_VRAM_ADAPTIVE_V=2`; values `<= 0` or non-finite fall back to the per-mode default. | `src/models/qwen4_moe/spec_tree.cpp` |
+| `EXTENSA_DRAFT_TEMP_SCALE` | `0.60` | DFlash2 stochastic draft shaping temperature multiplier, clamped to `[0.2, 1.5]`. Applied only on all-VRAM large Blackwell; 8 GB hybrid / RTX 5060 keep the historical `0.60` constant even when set. | `src/models/qwen4_moe/spec_tree.cpp` |
+| `EXTENSA_DRAFT_TOP_P` | `0.90` | DFlash2 stochastic draft top-p cap, clamped to `(0, 1]`; values `<= 0` fall back to the default. Applied only on all-VRAM large Blackwell; 8 GB hybrid / RTX 5060 keep the historical `0.90` cap even when set. | `src/models/qwen4_moe/spec_tree.cpp` |
 
 ## Cache and I/O
 
@@ -115,3 +120,25 @@ The NPU keys only take effect in builds configured with `--enable-npu-vision`. T
 | `EXTENSA_LOAD_PROFILE` | off | Boolean. Prints model-load timing. | `src/models/qwen4_moe/weights.cpp` |
 | `EXTENSA_MOE_SUBPROFILE` | off | Any value except empty or one starting with `0` prints a per-stage MoE prefill timing breakdown. | `src/models/qwen4_moe/engine_prefill.cpp` |
 | `EXTENSA_QSA_SUBPROFILE` | off | Exactly `1` prints a per-stage QSA prefill timing breakdown. | `src/models/qwen4_moe/engine_prefill.cpp` |
+
+## Wave 5 fusion switches
+
+F1–F6 independently enable the fusions below, subject to device, layout and shape checks.
+Engine init reads them once. Unset, empty or `atoi == 0` disables a switch. All default off,
+so no F1/F2 scratch is reserved by default.
+
+Compared with `77dec51`, eligible non-bitplane B=1 Q6 GEMVs on large Blackwell use a new
+PDL v2 warp kernel. Some unfused `lm_head` and HC/PLE launches now use PDL, which can
+change graph dependencies. With PDL enabled, v2 defaults on at CC >= 120, including HC
+and stream8 on 8 GB `sm_120`. These changes are independent of F1–F6 and
+`EXTENSA_PDL_EARLY_TRIGGER`.
+
+| Key | Default | Effect | Source |
+|---|---|---|---|
+| `EXTENSA_W5_F1` | off | Fused q6 `hc_down` residual + per-stream RMSNorm prologue (`hc_read_fused_q6_fp8_batch_with_residual`, ResMode 1/2) replacing `gr_post_residual_rmsnorm` + the fused HC read at the single-token MLP HC read and the batched chunk MLP HC read (chunked at 8). Uses the init-time ping-pong R/inject scratch (R_in must not alias R_out; partial R overlap unsupported). P1 trigger timing is independent. | `src/models/qwen4_moe/engine_decode.cpp`, `src/models/qwen4_moe/engine_init.cpp` |
+| `EXTENSA_W5_F2` | off | Fused BF16 router GEMV + top-8 + device route plan (`moe_router_bf16_top8_plan_batch`) for the BF16 `router_gate` path, batch <= 8 only; the Q6 router, the hybrid mapped-publish path and wider batches keep the legacy `gemv_bf16_batch`/`gemv_bf16` + `moe_router_top8_and_plan_batch` pair (which keeps the P3 early-trigger lever). Uses the init-time self-resetting retirement counter. Writes the standard separate ids/weights layout (`pack_weights_after_ids == false` semantics). | `src/models/qwen4_moe/engine_decode.cpp`, `src/models/qwen4_moe/engine_init.cpp` |
+| `EXTENSA_W5_F3` | off | Fused GDN-out RMSNorm*sigmoid(z) + `gdn_out` Q6 GEMV (`gemv_q6_gdn_out_norm_gate_b1`) in the single-token FP16-state decode path: the recurrent window emits the raw output and one fused launch replaces the norm+gate epilogue + GEMV. B == 1 only; requires attn != z and 16 B alignment (else legacy). | `src/models/qwen4_moe/engine_decode.cpp` |
+| `EXTENSA_W5_F4` | off | Inline GDN conv1d + SiLU + L2-norm inside the recurrent window (`gdn_conv_silu_recurrent_window_f16`, incl. its `gdn_conv_hist_qk_update_kernel` follow-up) in the batched chunk GDN path, non-branching only. Branching verify/spec keeps the unfused `gdn_conv_silu_preprocess_window` + `gdn_recurrent_window_f16` pair (fused HasBranch is REG ~172). | `src/models/qwen4_moe/engine_decode.cpp` |
+| `EXTENSA_W5_F5` | off | Heterogeneous QSA `qsa_prep_qkv_rope` + `qsa_indexer_append_k` fusion (`qsa_prep_qkv_rope_and_indexer_append_i8_window`, one launch) in both the eager chunk path and the verify/spec path; supports linear + tree and INT8/INT4 KV identically to the unfused pair. Batch < 16 only: at batch >= 16 the fused launcher skips the legacy `launch_indexer_append_k_prefill` route, so the engine guard falls back to the unfused pair. | `src/models/qwen4_moe/engine_decode.cpp` |
+| `EXTENSA_W5_F6` | off | Tail group: (a) fused PLE key/val projections with in-kernel FP8 dequant (`gemv_q6_ple_key_val_fused`, B == 1); (b) PLE-2 `ple_norm_gate_conv_res_rmsnorm` (norm+gate+conv+residual+rmsnorm in one launch) for plain decode with `write_hist` and no branch tree only -- verify/spec keeps the 3-kernel path; (c) graphed embed + Layer-0 RMSNorm (`replicate_embed_and_rmsnorm_l0`, single + batched) -- the layer-0 attn RMSNorm is emitted by the fusion and NOT recomputed; (d) the W5A fused screened `lm_head` chain inside `gemv_q6_lmhead_screened_argmax_batch` (pass1 B == 1 fused when `w.cols <= 2048`, `seed_merge_eval`, `rescore_finalize`). `EXTENSA_W5_F6=0` keeps the unfused screened stages (`prep_x`, `pass1`, `seed_merge`, `eval`, `compact`, `rescore`, `finalize`). | `src/models/qwen4_moe/engine_decode.cpp`, `src/ops/gemv_q6_lmhead.cu` |
+| `EXTENSA_UNIFIED_SPEC_GRAPH` | off | Capture speculative acceptance and GDN, PLE and QSA commits in one graph on large Blackwell GPUs with all experts resident, DFlash2, FP16 GDN and zero RoPE delta. Requires `1 <= eff_k <= 64` and `1 <= V <= 16`. Constraints, host repetition penalties, relaxed greedy verification, greedy ReAnchor and CPU stochastic proposals use legacy verification. The tail uses one pinned params H2D before replay and one result D2H plus stream sync after replay. Up to eight keys cover greedy/stochastic, GDN f16/f16_inline and tree/linear. DFlash2 consumes device metadata on the next draft or commits immediately above eight rows. The engine attempts to pin and map the existing ~970 MiB host embedding table for device anchor lookup and keeps row uploads if mapping fails. Stochastic drafts still upload sampling and tree settings. Off leaves the legacy launches and VRAM budget unchanged. | `src/models/qwen4_moe/engine_decode_spec.cpp`, `src/models/qwen4_moe/engine_init.cpp`, `src/models/qwen4_moe/dflash2.cpp` |

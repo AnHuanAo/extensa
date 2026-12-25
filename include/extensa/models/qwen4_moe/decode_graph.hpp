@@ -134,6 +134,7 @@ public:
     // Destroy all cached cudaGraphExec_t handles while keeping DecodeGraphParams allocated.
     void invalidate_graphs();
 
+    bool enabled(bool all_vram) const;
     bool is_initialized() const { return d_params_ != nullptr && h_params_ != nullptr; }
     bool uses_conditional_nodes() const { return use_conditionals_; }
     DecodeGraphParams* device_params() const { return d_params_; }
@@ -192,6 +193,7 @@ public:
     uint64_t total_evictions() const { return total_evictions_; }
 
 private:
+    int env_mode_{-1};
     struct LayerSlot {
         void* unified_exec{nullptr};  // Used for GDN layers AND CUDA 12.8+ conditional QSA layers
         void* sparse_exec{nullptr};   // Used for QSA sparse fallback when CUDA < 12.8
@@ -210,11 +212,9 @@ private:
     };
 
     static void destroy_bucket(GraphBucket& b);
-    static bool bucket_is_empty(const GraphBucket& b);
+    bool eager_only(const DecodeGraphKey& key) const;
+    bool recover_capture(GraphBucket* bucket, void* stream, std::string& err);
     GraphBucket* find_or_create_bucket(const DecodeGraphKey& key, void* stream, std::string& err);
-    // After a failed capture: drop `bucket` if it holds no executable graph, so a failing shape never pins an
-    // LRU slot (and later rounds never evict healthy buckets to make room for it).
-    void discard_bucket_if_empty(GraphBucket* bucket);
 
     bool capture_layer_conditional(const LayerPreMoeCallbacks& cbs,
                                    void* stream,
@@ -240,6 +240,7 @@ private:
     uint64_t total_replays_{0};
     uint64_t total_evictions_{0};
     std::vector<GraphBucket> buckets_;
+    std::vector<DecodeGraphKey> failed_keys_;  // Survives LRU eviction and graph invalidation.
 };
 
 }  // namespace extensa::models::qwen4_moe

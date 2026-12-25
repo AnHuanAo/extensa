@@ -726,10 +726,6 @@ bool PinnedArena::init(uint64_t capacity_bytes,
             const long v = std::atol(env_mp);
             if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
         }
-        if (const char* env_cl = std::getenv("EXTENSA_PIN_CEILING_MIB")) {
-            const long v = std::atol(env_cl);
-            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
-        }
     }
 
     const uint64_t mem_avail = pin_mem_available(eff_max_pin);
@@ -965,10 +961,6 @@ bool PinnedArena::finalize_thp_pin(bool gpu_mapped,
         }
         if (const char* env_mp = std::getenv("EXTENSA_PIN_MAX_MIB")) {
             const long v = std::atol(env_mp);
-            if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
-        }
-        if (const char* env_cl = std::getenv("EXTENSA_PIN_CEILING_MIB")) {
-            const long v = std::atol(env_cl);
             if (v >= 0l) eff_max_pin = std::min(eff_max_pin, static_cast<uint64_t>(v) << 20);
         }
     }
@@ -1418,6 +1410,24 @@ bool cuda_stream_wait_event(void* stream, void* event, std::string& err) {
 bool cuda_stream_begin_capture(void* stream, std::string& err) {
     return check_cuda(cudaStreamBeginCapture(static_cast<cudaStream_t>(stream), cudaStreamCaptureModeRelaxed),
                       "cudaStreamBeginCapture", err);
+}
+
+bool cuda_stream_recover_capture(void* stream, std::string& err) {
+    // Consume the failed capture's last-error slot before an eager kernel checks it.
+    const cudaError_t pending = cudaGetLastError();
+    if (is_fatal_cuda_error(pending)) return check_cuda(pending, "cudaGetLastError", err);
+    if (!cuda_is_healthy()) {
+        err = cuda_fatal_error_message();
+        return false;
+    }
+    cudaStreamCaptureStatus status{};
+    if (!check_cuda(cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &status),
+                    "cudaStreamIsCapturing", err)) return false;
+    if (status != cudaStreamCaptureStatusNone) {
+        err = "Cannot run eager tail while stream capture is active or invalidated";
+        return false;
+    }
+    return cuda_stream_sync(stream, err);
 }
 
 bool cuda_stream_end_capture_instantiate(void* stream, void*& out_graph_exec, std::string& err) {

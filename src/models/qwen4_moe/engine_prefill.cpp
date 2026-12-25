@@ -122,6 +122,7 @@ struct PrefillVramLayout {
     uint64_t off_mixed{0u};
     uint64_t off_mixed_16{0u};  // Aliased between d_m_mixed_bf16 (dense/router/shared) and d_m_mixed_f16 (MoE)
     uint64_t off_block_out{0u};
+    uint64_t off_moe_acc{0u};  // fixed-point routed-MoE accumulator [batch x hidden x 2] floats if moe_fixed_acc
     uint64_t off_shared_out{0u};
     uint64_t off_shared_gate{0u};
     uint64_t off_hc_inject{0u};
@@ -162,6 +163,13 @@ struct PrefillVramLayout {
     uint32_t n_borrow_slots{0u};
 };
 
+// Deterministic all-VRAM GPU prefill accumulates routed experts in fixed point so repeat runs give identical bits.
+// It costs 16 KiB/token and ~13% prefill speed (atomic traffic doubles), so it is opt-in. Hybrid setups never use
+// it: their CPU expert share is paced by timing and is not repeatable anyway.
+bool prefill_moe_fixed_acc(bool pf_f32, bool host_released, bool deterministic) {
+    return deterministic && host_released && !pf_f32;
+}
+
 PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
                                               uint32_t n_stage_bufs,
                                               uint32_t cur_pos,
@@ -169,7 +177,8 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
                                               uint32_t drafter_window,
                                               uint32_t drafter_num_taps,
                                               bool pf_f32 = false,
-                                              uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes) {
+                                              uint64_t expert_slot_bytes = Qwen4A3BShape::kExpertSlotBytes,
+                                              bool moe_fixed_acc = false) {
     using S = Qwen4A3BShape;
     PrefillVramLayout L{};
     L.T = std::min<uint32_t>(batch, PrefillMegaBatchPlan::kDenseTile);
@@ -193,6 +202,7 @@ PrefillVramLayout compute_prefill_vram_layout(uint32_t batch,
     L.off_mixed_16 = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(uint16_t));
     L.off_block_out = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(float));
     L.off_shared_out = bump(static_cast<uint64_t>(batch) * S::kHiddenSize * sizeof(float));
+    L.off_moe_acc = moe_fixed_acc ? bump(static_cast<uint64_t>(batch) * S::kHiddenSize * 2u * sizeof(float)) : 0ull;
     L.off_shared_gate = bump(static_cast<uint64_t>(batch) * sizeof(float));
     L.off_hc_inject = bump(static_cast<uint64_t>(batch) * S::kHcCount * sizeof(float));
     L.off_router_ids = bump(static_cast<uint64_t>(L.total_pairs_cap) * sizeof(int32_t));
@@ -287,7 +297,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
                                                     uint32_t max_batch_cap,
                                                     bool pf_f32,
                                                     uint64_t expert_slot_bytes,
-                                                    bool host_released) {
+                                                    bool host_released,
+                                                    bool deterministic_prefill) {
     PrefillMegaBatchPlan plan{};
     const uint32_t cap = std::min<uint32_t>(max_batch_cap, PrefillMegaBatchPlan::kHardMaxBatch);
     const uint32_t req = std::min<uint32_t>(requested_batch, cap);
@@ -321,7 +332,8 @@ PrefillMegaBatchPlan compute_prefill_megabatch_plan(uint32_t requested_batch,
             const uint32_t nsb = candidates[ci];
             if (ci > 0u && nsb == candidates[ci - 1u]) continue;
             const PrefillVramLayout lay = compute_prefill_vram_layout(
-                b, nsb, cur_pos, indexer_budget, drafter_window, drafter_num_taps, pf_f32, expert_slot_bytes);
+                b, nsb, cur_pos, indexer_budget, drafter_window, drafter_num_taps, pf_f32, expert_slot_bytes,
+                prefill_moe_fixed_acc(pf_f32, host_released, deterministic_prefill));
             if (lay.n_borrow_slots <= borrow_limit) {
                 out_lay = lay;
                 return true;
@@ -656,7 +668,8 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     auto plan_for = [&](uint32_t slots, bool hybrid) -> PrefillMegaBatchPlan {
         return compute_prefill_megabatch_plan(batch, prefill_plan_slots(slots, host_released),
                                               static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT,
-                                              hybrid, kMaxMegaBatch, pf_f32, el.slot_bytes, host_released);
+                                              hybrid, kMaxMegaBatch, pf_f32, el.slot_bytes, host_released,
+                                              deterministic_prefill_);
     };
     auto plan_fits = [&](const PrefillMegaBatchPlan& p, uint32_t slots) -> bool {
         return p.mega_batch >= batch && p.n_borrow_slots + 64u <= slots &&
@@ -776,6 +789,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
         return true;
     }
 
+    stats_.prefill_gpu_tokens += batch;
     // Phase 14C: the leaf batch is confirmed to run on the GPU path: launch the async PLE fetch now so it overlaps
     // the pinned/embed setup and layer 0. Uses local copies of prev_tok1_/prev_tok2_ so member state is untouched
     // until the batch commits.
@@ -828,7 +842,8 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     }
 
     const PrefillVramLayout L = compute_prefill_vram_layout(
-        batch, plan.n_stage_bufs, static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT, pf_f32, el.slot_bytes);
+        batch, plan.n_stage_bufs, static_cast<uint32_t>(pos_), w_->config.indexer_budget, drafter_win, NT, pf_f32, el.slot_bytes,
+        prefill_moe_fixed_acc(pf_f32, host_released, deterministic_prefill_));
     const uint32_t T = L.T;
     const uint32_t n_stage_bufs = L.n_stage_bufs;
     const uint32_t keep_taps = L.keep_taps;
@@ -908,6 +923,7 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
     auto* d_m_mixed_f16 = d_m_mixed_bf16;  // Disjoint lifetime: BF16 for dense/router/shared, FP16 for MoE!
     auto* d_m_block_out = reinterpret_cast<float*>(borrow_base + L.off_block_out);
     auto* d_m_shared_out = reinterpret_cast<float*>(borrow_base + L.off_shared_out);
+    auto* d_m_moe_acc = L.off_moe_acc ? reinterpret_cast<float*>(borrow_base + L.off_moe_acc) : nullptr;
     auto* d_m_shared_gate = reinterpret_cast<float*>(borrow_base + L.off_shared_gate);
     auto* d_m_hc_inject = reinterpret_cast<float*>(borrow_base + L.off_hc_inject);
     auto* d_m_router_ids = reinterpret_cast<int32_t*>(borrow_base + L.off_router_ids);
@@ -3292,6 +3308,10 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             }
         }
 
+        // GPU routed experts accumulate exactly into d_m_moe_acc (repeatable bits); one pass adds it after the waves.
+        if (d_m_moe_acc && !cuda_memset_zero_async(d_m_moe_acc, static_cast<uint64_t>(batch) * S::kHiddenSize * 2u * sizeof(float),
+                                                   stream_, err))
+            return fail();
         bool out_zeroed = false;
         bool x_f16_ready = false;
         bool x_fp4_ready = false;
@@ -3338,7 +3358,8 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                         /*x_opt_scratch_dev=*/d_x_fp4_scratch,
                         /*x_opt_ready=*/x_fp4_ready,
                         /*inter_opt_scratch_dev=*/d_inter_fp4_scratch,
-                        /*wave_total_pairs=*/w.np)) {
+                        /*wave_total_pairs=*/w.np,
+                        /*fixed_acc_dev=*/d_m_moe_acc)) {
                     return false;
                 }
                 out_zeroed = true;
@@ -3363,7 +3384,9 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
                                                   /*x_fp4_ready=*/x_fp4_ready,
                                                   /*inter_fp4_scratch_dev=*/d_inter_fp4_scratch,
                                                   /*wave_total_pairs=*/w.np,
-                                                  /*wave_has_small_cnt=*/has_small)) {
+                                                  /*wave_has_small_cnt=*/has_small,
+                                                  /*force_fp4_tc=*/false,
+                                                  /*fixed_acc_dev=*/d_m_moe_acc)) {
                 return false;
             }
             out_zeroed = true;
@@ -3506,6 +3529,9 @@ bool Qwen4Engine::forward_prefill_gpu_impl(const int32_t* token_ids,
             d2h_mixed_in_flight = false;
         }
 
+        if (d_m_moe_acc && out_zeroed &&
+            !ops::moe_fixed_acc_add_f32(d_m_moe_acc, d_m_block_out, static_cast<size_t>(batch) * S::kHiddenSize, stream_, err))
+            return fail();
         // 7. Combine GPU routed + FP16 CPU routed (if any, tiled through idle 32 MiB d_w_bf16_primary!) + gated shared expert + MLP HC Write!
         const uint32_t gpu_mask = out_zeroed ? 0xFFFFFFFFu : 0u;
         if (n_cpu_exps > 0u) {
