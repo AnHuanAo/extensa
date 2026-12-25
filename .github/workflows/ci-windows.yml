@@ -49,7 +49,7 @@ jobs:
       - name: Configure Ninja build (MSVC + NVCC, ${{ matrix.name }})
         shell: cmd
         run: |
-          python configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=${{ matrix.cuda_arch }} --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}" ${{ matrix.extra_flags }}
+          python configure.py --models=qwen4_moe --cuda-arch=${{ matrix.cuda_arch }} --pcre2-dir "%VCPKG_INSTALLATION_ROOT%\installed\${{ matrix.triplet }}" ${{ matrix.extra_flags }}
 
       - name: Build extensa.exe and extensa-test.exe
         shell: cmd

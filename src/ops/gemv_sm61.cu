@@ -121,7 +121,7 @@ __global__ void quantize_mixed_q8_per32_sm61_kernel(const float* __restrict__ x,
     if (t == 0u) x_sc[static_cast<size_t>(b) * (cols >> 5) + g] = nz ? (am / 127.0f) : 1.0f;
 }
 
-// sm_61 dp4a batched NVFP4 GEMV (4 warps = 4 rows/CTA) for DFlash2 / Inkling2 draft linears.
+// sm_61 dp4a batched NVFP4 GEMV (4 warps = 4 rows/CTA) for DFlash2 draft linears.
 template <int B>
 __global__ void __launch_bounds__(128)
 gemv_nvfp4_sm61_batch_dp4a_kernel(const uint8_t* __restrict__ w_data,

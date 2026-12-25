@@ -43,7 +43,6 @@ TEST_CXX = [
     "tests/test_core_server.cpp",
     "tests/test_qwen4_kernels.cpp",
     "tests/test_qwen4_phases.cpp",
-    "tests/test_inkling2.cpp",
 ]
 
 TEST_CU_BY_MODEL = {
@@ -80,17 +79,6 @@ MODEL_SOURCES = {
             "src/models/qwen4_moe/dflash2_ops.cu",
         ],
         "define": "EXTENSA_MODEL_QWEN4_MOE=1",
-    },
-    "inkling2_mini": {
-        "cxx": [
-            "src/models/inkling2_mini/config.cpp",
-            "src/models/inkling2_mini/weights.cpp",
-            "src/models/inkling2_mini/engine.cpp",
-        ],
-        "cu": [
-            "src/models/inkling2_mini/ops.cu",
-        ],
-        "define": "EXTENSA_MODEL_INKLING2_MINI=1",
     },
 }
 

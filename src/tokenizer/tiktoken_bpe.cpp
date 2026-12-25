@@ -28,15 +28,6 @@ constexpr const char* kQwen4PatStr =
     "|\\s+(?!\\S)"
     "|\\s+";
 
-constexpr const char* kO200kPatStr =
-    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-    "|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-    "|\\p{N}{1,3}"
-    "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*"
-    "|\\s*[\\r\\n]+"
-    "|\\s+(?!\\S)"
-    "|\\s+";
-
 bool base64_decode(std::string_view in, std::string& out) {
     static constexpr int8_t kDec[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
@@ -80,33 +71,6 @@ std::string trim_ws(std::string_view s) {
     size_t b = s.size();
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) --b;
     return std::string(s.substr(a, b - a));
-}
-
-std::string json_quote(std::string_view s) {
-    std::string out;
-    out.reserve(s.size() + 2);
-    out.push_back('"');
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                    out += buf;
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
-    }
-    out.push_back('"');
-    return out;
 }
 
 // Strict RFC 3629 UTF-8 prefix scanner (O(N), memory-bandwidth speed on ASCII).
@@ -233,19 +197,6 @@ std::string qwen4_template_effort(std::string_view effort) {
     return v < 0.5 ? "low" : (v < 0.95 ? "high" : "xhigh");
 }
 
-std::string inkling_template_effort(std::string_view effort) {
-    const std::string k = normalize_reasoning_effort(effort);
-    if (k == "off") return "0";
-    if (k == "minimal") return "0.1";
-    if (k == "low") return "0.2";
-    if (k == "medium") return "0.7";
-    if (k.empty() || k == "high") return "0.9";
-    if (k == "xhigh") return "0.99";
-    const double v = std::strtod(k.c_str(), nullptr);  // canonical numeric in (0, 1]
-    if (v > 0.99) return "0.99";
-    return k;
-}
-
 TiktokenTokenizer::~TiktokenTokenizer() {
     if (pcre2_code_ != nullptr) {
         pcre2_code_free(static_cast<pcre2_code*>(pcre2_code_));
@@ -265,21 +216,14 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
     special_to_id_.clear();
     specials_sorted_.clear();
 
-    // 1. Auto-detect tiktoken.model (Qwen4) vs tiktoken/tokenizer.model (Inkling-2-Mini)
-    std::string tiktoken_path = model_dir + "/tiktoken.model";
-    if (std::filesystem::exists(tiktoken_path)) {
-        chat_format_ = ChatFormat::Qwen4;
-        eos_token_id_ = 248046;
-        eot_token_id_ = 248044;
-    } else if (std::filesystem::exists(model_dir + "/tiktoken/tokenizer.model")) {
-        tiktoken_path = model_dir + "/tiktoken/tokenizer.model";
-        chat_format_ = ChatFormat::Inkling2;
-        eos_token_id_ = 200006;
-        eot_token_id_ = 199999;
-    } else {
-        err = "no tiktoken model found in " + model_dir + " (expected tiktoken.model or tiktoken/tokenizer.model)";
+    // 1. Load the Qwen4 tiktoken.model vocabulary.
+    const std::string tiktoken_path = model_dir + "/tiktoken.model";
+    if (!std::filesystem::exists(tiktoken_path)) {
+        err = "no tiktoken model found in " + model_dir + " (expected tiktoken.model)";
         return false;
     }
+    eos_token_id_ = 248046;
+    eot_token_id_ = 248044;
 
     std::ifstream tf(tiktoken_path);
     if (!tf) {
@@ -287,14 +231,10 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
         return false;
     }
 
-    const uint32_t initial_vocab = (chat_format_ == ChatFormat::Qwen4) ? 248320u : 200058u;
+    const uint32_t initial_vocab = 248320u;
     id_to_bytes_.resize(initial_vocab);
     bytes_to_id_.reserve(262144);
     uint32_t max_base_id = 0;
-
-    // For Inkling-2-Mini, IDs >= 199998 in tiktoken/tokenizer.model are special tokens (loaded from
-    // tokenizer_config.json added_tokens_decoder), so only base mergeable ranks < 199998 go into bytes_to_id_.
-    const int32_t max_ordinary_rank = (chat_format_ == ChatFormat::Inkling2) ? 199997 : std::numeric_limits<int32_t>::max();
 
     std::string line;
     while (std::getline(tf, line)) {
@@ -312,10 +252,8 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
             id_to_bytes_.resize(static_cast<size_t>(rank) + 1);
         }
         id_to_bytes_[rank] = raw;
-        if (rank <= max_ordinary_rank) {
-            bytes_to_id_.emplace(std::move(raw), rank);
-            if (static_cast<uint32_t>(rank) > max_base_id) max_base_id = static_cast<uint32_t>(rank);
-        }
+        bytes_to_id_.emplace(std::move(raw), rank);
+        if (static_cast<uint32_t>(rank) > max_base_id) max_base_id = static_cast<uint32_t>(rank);
     }
 
     // 2. Load special tokens from tokenizer_config.json
@@ -340,26 +278,21 @@ bool TiktokenTokenizer::load(const std::string& model_dir, std::string& err) {
         }
     }
     // Fill reserved slots for Qwen4
-    if (chat_format_ == ChatFormat::Qwen4) {
-        for (uint32_t id = max_base_id + 1; id < id_to_bytes_.size(); ++id) {
-            if (id_to_bytes_[id].empty()) {
-                const std::string name = "<|reserved_token_" + std::to_string(id) + "|>";
-                id_to_bytes_[id] = name;
-                special_to_id_.emplace(name, static_cast<int32_t>(id));
-                specials_sorted_.emplace_back(name, static_cast<int32_t>(id));
-            }
+    for (uint32_t id = max_base_id + 1; id < id_to_bytes_.size(); ++id) {
+        if (id_to_bytes_[id].empty()) {
+            const std::string name = "<|reserved_token_" + std::to_string(id) + "|>";
+            id_to_bytes_[id] = name;
+            special_to_id_.emplace(name, static_cast<int32_t>(id));
+            specials_sorted_.emplace_back(name, static_cast<int32_t>(id));
         }
-        if (const int32_t eos = special_id("<|im_end|>"); eos >= 0) eos_token_id_ = eos;
-        if (const int32_t eot = special_id("<|endoftext|>"); eot >= 0) eot_token_id_ = eot;
-    } else {
-        if (const int32_t eos = special_id("<|content_model_end_sampling|>"); eos >= 0) eos_token_id_ = eos;
-        if (const int32_t eot = special_id("<|endoftext|>"); eot >= 0) eot_token_id_ = eot;
     }
+    if (const int32_t eos = special_id("<|im_end|>"); eos >= 0) eos_token_id_ = eos;
+    if (const int32_t eot = special_id("<|endoftext|>"); eot >= 0) eot_token_id_ = eot;
     std::sort(specials_sorted_.begin(), specials_sorted_.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
 
     // 3. Compile PCRE2-JIT pre-tokenizer regex
-    const char* pat = (chat_format_ == ChatFormat::Inkling2) ? kO200kPatStr : kQwen4PatStr;
+    const char* pat = kQwen4PatStr;
     int errcode = 0;
     PCRE2_SIZE erroff = 0;
     pcre2_code* re = pcre2_compile(
@@ -645,9 +578,6 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat(const std::vector<ChatMessag
                                                     std::vector<uint32_t>* out_priority_boundaries) const {
     if (out_turn_boundaries) out_turn_boundaries->clear();
     if (out_priority_boundaries) out_priority_boundaries->clear();
-    if (chat_format_ == ChatFormat::Inkling2) {
-        return encode_chat_inkling2(messages, opts, out_turn_boundaries, out_priority_boundaries);
-    }
     return encode_chat_qwen4(messages, opts, out_turn_boundaries, out_priority_boundaries);
 }
 
@@ -688,7 +618,6 @@ void TiktokenTokenizer::append_qwen4_assistant_tail(const ChatMessage& m,
 std::vector<int32_t> TiktokenTokenizer::encode_qwen4_stripped_assistant_suffix(
     const ChatMessage& assistant_msg) const {
     std::vector<int32_t> ids;
-    if (chat_format_ != ChatFormat::Qwen4) return ids;
     append_qwen4_assistant_tail(assistant_msg, /*include_reasoning=*/false, ids);
     return ids;
 }
@@ -861,148 +790,6 @@ std::vector<int32_t> TiktokenTokenizer::encode_chat_qwen4(const std::vector<Chat
         if (qwen_effort == "off") {
             push_ctrl(think_c, "</think>");
         }
-    }
-    return ids;
-}
-
-std::vector<int32_t> TiktokenTokenizer::encode_chat_inkling2(const std::vector<ChatMessage>& messages,
-                                                             const ChatOptions& opts,
-                                                             std::vector<uint32_t>* out_turn_boundaries,
-                                                             std::vector<uint32_t>* out_priority_boundaries) const {
-    std::vector<int32_t> ids;
-    const int32_t msg_sys = special_id("<|message_system|>");
-    const int32_t msg_usr = special_id("<|message_user|>");
-    const int32_t msg_mdl = special_id("<|message_model|>");
-    const int32_t msg_tool = special_id("<|message_tool|>");
-    const int32_t cnt_txt = special_id("<|content_text|>");
-    const int32_t cnt_thk = special_id("<|content_thinking|>");
-    const int32_t cnt_xml = special_id("<|content_xml|>");
-    const int32_t cnt_tool_json = special_id("<|content_invoke_tool_json|>");
-    const int32_t end_msg = special_id("<|end_message|>");
-    const int32_t end_samp = special_id("<|content_model_end_sampling|>");
-
-    auto push_ord = [&](std::string_view s) { encode_ordinary(s, ids); };
-    auto push_tok = [&](int32_t id) {
-        if (id >= 0) ids.push_back(id);
-    };
-    auto record_boundary = [&](bool priority) {
-        const uint32_t pos = static_cast<uint32_t>(ids.size());
-        if (pos == 0u) return;
-        if (out_turn_boundaries && (out_turn_boundaries->empty() || out_turn_boundaries->back() != pos)) {
-            out_turn_boundaries->push_back(pos);
-        }
-        if (priority && out_priority_boundaries &&
-            (out_priority_boundaries->empty() || out_priority_boundaries->back() != pos)) {
-            out_priority_boundaries->push_back(pos);
-        }
-    };
-    auto push_text_or_parts = [&](const ChatMessage& m) {
-        if (m.parts.empty()) {
-            push_ord(m.content);
-            return;
-        }
-        for (const auto& p : m.parts) {
-            if (p.kind == ContentPart::Kind::Text) push_ord(p.text);
-        }
-    };
-
-    auto emit_effort = [&]() {
-        push_tok(msg_sys);
-        push_tok(cnt_txt);
-        push_ord("Thinking effort level: " + inkling_template_effort(opts.reasoning_effort));
-        push_tok(end_msg);
-    };
-
-    // Tool declarations (matches chat_template.jinja)
-    if (!opts.tools.empty()) {
-        push_tok(msg_sys);
-        push_ord("tool_declare");
-        push_tok(cnt_xml);
-        std::string specs = "[";
-        for (size_t i = 0; i < opts.tools.size(); ++i) {
-            if (i > 0) specs.push_back(',');
-            specs += opts.tools[i];
-        }
-        specs.push_back(']');
-        push_ord(specs);
-        push_tok(end_msg);
-        record_boundary(/*priority=*/false);
-    }
-
-    // Build tool_call_id -> function name map for tool response headers
-    std::unordered_map<std::string, std::string> tool_id_to_name;
-    for (const auto& m : messages) {
-        if (m.role == "assistant") {
-            for (const auto& tc : m.tool_calls) {
-                if (tc.has_id && !tc.id.empty() && !tc.name.empty()) {
-                    tool_id_to_name[tc.id] = sanitize_tool_ident(tc.name);
-                }
-            }
-        }
-    }
-
-    bool effort_emitted = false;
-    for (const auto& m : messages) {
-        const std::string role = (m.role == "developer") ? "system" : m.role;
-        if (!effort_emitted && role != "system") {
-            emit_effort();
-            effort_emitted = true;
-        }
-        if (role == "system") {
-            push_tok(msg_sys);
-            push_tok(cnt_txt);
-            push_text_or_parts(m);
-            push_tok(end_msg);
-            record_boundary(m.cache_breakpoint);
-        } else if (role == "user") {
-            push_tok(msg_usr);
-            push_tok(cnt_txt);
-            push_text_or_parts(m);
-            push_tok(end_msg);
-            record_boundary(m.cache_breakpoint);
-        } else if (role == "assistant") {
-            if (!m.reasoning_content.empty()) {
-                push_tok(msg_mdl);
-                push_tok(cnt_thk);
-                push_ord(m.reasoning_content);
-                push_tok(end_msg);
-            }
-            if (!m.content.empty() || (m.tool_calls.empty() && m.reasoning_content.empty())) {
-                push_tok(msg_mdl);
-                push_tok(cnt_txt);
-                push_ord(m.content);
-                push_tok(end_msg);
-            }
-            for (const auto& tc : m.tool_calls) {
-                const std::string safe_name = sanitize_tool_ident(tc.name);
-                push_tok(msg_mdl);
-                push_ord(safe_name);
-                push_tok(cnt_tool_json);
-                std::string payload = "{\"name\":" + json_quote(safe_name) + ",\"args\":{";
-                for (size_t j = 0; j < tc.args.size(); ++j) {
-                    if (j > 0) payload.push_back(',');
-                    payload += json_quote(sanitize_tool_ident(tc.args[j].first)) + ":" + json_quote(tc.args[j].second);
-                }
-                payload += "}}";
-                push_ord(payload);
-                push_tok(end_msg);
-            }
-            push_tok(end_samp);
-            record_boundary(m.cache_breakpoint);
-        } else if (role == "tool") {
-            push_tok(msg_tool);
-            if (m.has_tool_call_id) {
-                auto it = tool_id_to_name.find(m.tool_call_id);
-                if (it != tool_id_to_name.end()) push_ord(it->second);
-            }
-            push_tok(cnt_txt);
-            push_text_or_parts(m);
-            push_tok(end_msg);
-            record_boundary(m.cache_breakpoint);
-        }
-    }
-    if (!effort_emitted) {
-        emit_effort();
     }
     return ids;
 }

@@ -598,7 +598,7 @@ void compute_prefix_hints_from_boundaries(const std::vector<tokenizer::ChatMessa
         ++leading_sys;
     }
 
-    // In Qwen4/Inkling2, turn_boundaries has an optional entry at index 0 for the tools block
+    // In Qwen4, turn_boundaries has an optional entry at index 0 for the tools block
     // followed by one boundary per message in order.
     const size_t tools_offset = tools_enabled ? 1u : 0u;
     if ((leading_sys > 0 || tools_enabled) && leading_sys < msgs.size()) {
@@ -1302,12 +1302,9 @@ void run_generation(socket_t fd,
 
     const int32_t eos_id = tok.eos_token_id();
     const int32_t eot_id = tok.eot_token_id();
-    const bool is_inkling = (tok.chat_format() == tokenizer::ChatFormat::Inkling2);
-    const int32_t think_start_id = is_inkling ? tok.special_id("<|content_thinking|>") : tok.special_id("<think>");
-    const int32_t think_end_id = is_inkling ? tok.special_id("<|end_message|>") : tok.special_id("</think>");
-    const int32_t ink_msg_model_id = is_inkling ? tok.special_id("<|message_model|>") : -1;
-    const int32_t ink_content_text_id = is_inkling ? tok.special_id("<|content_text|>") : -1;
-    bool in_think = (!is_inkling && params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
+    const int32_t think_start_id = tok.special_id("<think>");
+    const int32_t think_end_id = tok.special_id("</think>");
+    bool in_think = (params.chat_opts.reasoning_effort != "off" && think_start_id >= 0);
     bool saw_think_end = false;
     uint32_t think_span_tokens = 0;
 
@@ -1320,15 +1317,14 @@ void run_generation(socket_t fd,
     }
 
     const int32_t tool_call_open_id =
-        params.tools_enabled ? (is_inkling ? tok.special_id("<|content_invoke_tool_json|>") : tok.special_id("<tool_call>")) : -1;
+        params.tools_enabled ? tok.special_id("<tool_call>") : -1;
     const int32_t tool_call_close_id =
-        params.tools_enabled ? (is_inkling ? tok.special_id("<|end_message|>") : tok.special_id("</tool_call>")) : -1;
+        params.tools_enabled ? tok.special_id("</tool_call>") : -1;
     StreamingToolCallParser tool_parser(params.tools_enabled ? &params.tool_schemas : nullptr);
     StopSequenceFilter stop_filter(std::move(params.stop_sequences));
     std::vector<ToolStreamEvent> tool_events;
     bool in_tool = false;
     bool saw_any_tool_open = false;
-    bool ink_in_model_header = false;
     bool stopped_by_disable_parallel = false;
     std::string utf8_pending;
     std::vector<int32_t> generated;
@@ -1372,66 +1368,7 @@ void run_generation(socket_t fd,
         if (params.tool_choice_runner) {
             (void) params.tool_choice_runner->accept_token(next_tok);
         }
-        if (is_inkling) {
-            if (next_tok == ink_msg_model_id) {
-                ink_in_model_header = true;
-                return true;
-            }
-            if (next_tok == ink_content_text_id) {
-                ink_in_model_header = false;
-                if (in_think && !utf8_pending.empty()) {
-                    if (!emit_delta_text(/*is_reasoning=*/true, utf8_pending)) return false;
-                    utf8_pending.clear();
-                }
-                in_think = false;
-                return true;
-            }
-            if (think_start_id >= 0 && next_tok == think_start_id) {
-                ink_in_model_header = false;
-                in_think = true;
-                return true;
-            }
-            if (tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
-                ink_in_model_header = false;
-                utf8_pending.clear();  // discard preceding model-header tool name
-                std::string held;
-                stop_filter.flush(held);
-                if (!held.empty() && !emit_delta_text(/*is_reasoning=*/false, held)) return false;
-                in_think = false;
-                in_tool = true;
-                saw_any_tool_open = true;
-                tool_parser.on_tool_open(tool_events, /*json_mode=*/true);
-                return dispatch_tool_events();
-            }
-            if (think_end_id >= 0 && next_tok == think_end_id) {
-                ink_in_model_header = false;
-                if (in_tool) {
-                    if (!utf8_pending.empty()) {
-                        tool_parser.on_text(utf8_pending, tool_events);
-                        utf8_pending.clear();
-                    }
-                    tool_parser.on_tool_close(tool_events);
-                    in_tool = false;
-                    if (!dispatch_tool_events()) return false;
-                    if (params.tool_choice_runner && params.tool_choice_runner->should_stop_after_tool()) {
-                        stopped_by_disable_parallel = true;
-                        res.stop_reason = StopReasonKind::ToolCalls;
-                        return false;
-                    }
-                    return true;
-                }
-                if (!utf8_pending.empty()) {
-                    if (!emit_delta_text(in_think, utf8_pending)) return false;
-                    utf8_pending.clear();
-                }
-                in_think = false;
-                return true;
-            }
-            if (ink_in_model_header) {
-                return true;  // swallow tool-name header between <|message_model|> and <|content_invoke_tool_json|>
-            }
-        }
-        if (!in_tool && !is_inkling && think_end_id >= 0 && next_tok == think_end_id) {
+        if (!in_tool && think_end_id >= 0 && next_tok == think_end_id) {
             if (in_think && !saw_think_end) {
                 saw_think_end = true;
                 think_span_tokens = static_cast<uint32_t>(generated.size() - 1u);
@@ -1443,11 +1380,11 @@ void run_generation(socket_t fd,
             in_think = false;
             return true;
         }
-        if (!in_tool && !is_inkling && think_start_id >= 0 && next_tok == think_start_id) {
+        if (!in_tool && think_start_id >= 0 && next_tok == think_start_id) {
             in_think = true;
             return true;
         }
-        if (!is_inkling && !in_think && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
+        if (!in_think && tool_call_open_id >= 0 && next_tok == tool_call_open_id) {
             if (!in_tool) {
                 if (!utf8_pending.empty()) {
                     std::string safe_out;
@@ -1467,10 +1404,10 @@ void run_generation(socket_t fd,
                 in_tool = true;
                 saw_any_tool_open = true;
             }
-            tool_parser.on_tool_open(tool_events, /*json_mode=*/false);
+            tool_parser.on_tool_open(tool_events);
             return dispatch_tool_events();
         }
-        if (!is_inkling && in_tool && tool_call_close_id >= 0 && next_tok == tool_call_close_id) {
+        if (in_tool && tool_call_close_id >= 0 && next_tok == tool_call_close_id) {
             if (!utf8_pending.empty()) {
                 tool_parser.on_text(utf8_pending, tool_events);
                 utf8_pending.clear();
@@ -1653,7 +1590,7 @@ void run_generation(socket_t fd,
          res.stop_reason == StopReasonKind::MaxTokens || res.stop_reason == StopReasonKind::StopSequence);
     const bool anthropic_tool_loop = params.is_anthropic_messages && !res.tool_calls.empty();
     if (idle_think_compact_enabled() && engine.supports_idle_compact() &&
-        !is_inkling && params.images.empty() && params.chat_opts.add_generation_prompt &&
+        params.images.empty() && params.chat_opts.add_generation_prompt &&
         tokenizer::qwen4_template_effort(params.chat_opts.reasoning_effort) != "off" &&
         clean_finish && saw_think_end && !in_think && think_span_tokens > 0u &&
         !anthropic_tool_loop &&

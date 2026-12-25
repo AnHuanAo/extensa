@@ -12,7 +12,7 @@ ninja
 ./build/extensa-test --cpu-only
 ```
 
-Add `--asan --ubsan` to `configure.py` for a sanitizer build, and `--models=qwen4_moe,inkling2_mini` to compile both models. Test temp paths are isolated per process, so `--cpu-only` runs can share a machine.
+Add `--asan --ubsan` to `configure.py` for a sanitizer build. Test temp paths are isolated per process, so `--cpu-only` runs can share a machine.
 
 Dev tool self-tests (`eval_kld.py` needs NumPy):
 
@@ -52,7 +52,6 @@ A PR without these receipts can still be reviewed, but it will not be merged unt
 Changes must build and behave on all of these:
 
 - CUDA architectures `sm_61` (Pascal, INT8 fallbacks), `sm_75`, `sm_86`, `sm_89`, `sm_120a` (Blackwell), and `sm_121a`. Guard newer instructions by compute capability and keep the older path working.
-- Both models: `qwen4_moe` (primary) and `inkling2_mini` (portability target).
 - Linux with GCC, including an `--asan --ubsan` build, on CUDA 12.8 and 13.1.
 - Windows with MSVC.
 

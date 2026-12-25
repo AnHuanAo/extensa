@@ -86,7 +86,7 @@ jobs:
 
       - name: Configure Ninja build (${{ matrix.name }})
         run: |
-          python3 configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=${{ matrix.cuda_arch }} --portable --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
+          python3 configure.py --models=qwen4_moe --cuda-arch=${{ matrix.cuda_arch }} --portable --cxx=${{ matrix.cxx }} ${{ matrix.extra_flags }}
 
       - name: Build extensa and extensa-test
         run: |

@@ -49,7 +49,7 @@ jobs:
 
       - name: Build and smoke test without a GPU
         run: |
-          python3 configure.py --models=qwen4_moe,inkling2_mini --cuda-arch=${{ matrix.arch }} --portable --cxx=g++
+          python3 configure.py --models=qwen4_moe --cuda-arch=${{ matrix.arch }} --portable --cxx=g++
           ninja
           ./build/extensa --help
           ./build/extensa-test --cpu-only

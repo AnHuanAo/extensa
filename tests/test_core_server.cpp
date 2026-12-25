@@ -3881,7 +3881,7 @@ void test_p1_cpu_topology_physical_cores() {
         run_parity_case(2048u, 512u, 8u, {1u, 2u, 3u, 4u, 7u}, 0.0f, 0.0f, 0u);
         run_parity_case(2048u, 512u, 8u, {1u, 2u, 1u}, 0.0f, 0.0f, 1u);
         run_parity_case(2048u, 512u, 1u, {1u, 1u, 1u, 1u}, 0.0f, 0.0f, 4u);
-        // Non-multiple-of-8 tail groups (num_groups_in=24, num_groups_down=10) + Inkling softcap!
+        // Non-multiple-of-8 tail groups (num_groups_in=24, num_groups_down=10) with softcap!
         run_parity_case(384u, 160u, 4u, {1u, 2u, 3u}, 7.0f, 7.0f, 0u);
     }
 
@@ -5557,19 +5557,12 @@ void test_idle_think_compaction(const extensa::tokenizer::TiktokenTokenizer& syn
         }
     }
 
-    // 2. Compile-time binding check: Qwen4Engine supports idle compact; Inkling2Engine leaves it null.
+    // 2. Compile-time binding check: Qwen4Engine supports idle compact.
 #ifdef EXTENSA_MODEL_QWEN4_MOE
     {
         extensa::models::qwen4_moe::Qwen4Engine q4;
         const ServeEngine se = bind_serve_engine(&q4);
         EXTENSA_ASSERT(se.supports_idle_compact());
-    }
-#endif
-#ifdef EXTENSA_MODEL_INKLING2_MINI
-    {
-        extensa::models::inkling2_mini::Inkling2Engine ink;
-        const ServeEngine se = bind_serve_engine(&ink);
-        EXTENSA_ASSERT(!se.supports_idle_compact());
     }
 #endif
 
@@ -6135,26 +6128,7 @@ void test_track_a_security_and_protocols() {
         EXTENSA_ASSERT(raw_top_level_array(dup_body, "tools", raw_arr));
         EXTENSA_ASSERT(raw_arr.size() == 1u && raw_arr[0] == R"({"name":"second"})");
 
-        // 4b. Inkling-2-Mini JSON tool call parser & streaming json_mode
-        ParsedToolCall parsed_ik;
-        EXTENSA_ASSERT(parse_inkling2_tool_call_json(R"({"name":"read_file","arguments":{"path":"/tmp/a","n":3}})", parsed_ik));
-        EXTENSA_ASSERT(parsed_ik.name == "read_file");
-        const auto parsed_ik_args = extensa::json::parse(parsed_ik.arguments_json);
-        EXTENSA_ASSERT(parsed_ik_args.ok && parsed_ik_args.value.get("path")->as_string() == "/tmp/a");
-
-        StreamingToolCallParser sp(nullptr);
-        std::vector<ToolStreamEvent> evs;
-        sp.on_tool_open(evs, /*json_mode=*/true);
-        sp.on_text(R"({"name":"search",)", evs);
-        sp.on_text(R"("arguments":{"q":"extensa"}})", evs);
-        sp.on_tool_close(evs);
-        sp.finish(evs);
-        EXTENSA_ASSERT(sp.emitted_any_tool() && sp.all_valid() && sp.completed_calls().size() == 1);
-        EXTENSA_ASSERT(sp.completed_calls()[0].name == "search");
-        const auto sp_args = extensa::json::parse(sp.completed_calls()[0].arguments_json);
-        EXTENSA_ASSERT(sp_args.ok && sp_args.value.get("q")->as_string() == "extensa");
-
-        // 4c. Malformed tool_use input_json sanitized to {} in format_anthropic_response
+        // 4b. Malformed tool_use input_json sanitized to {} in format_anthropic_response
         AnthropicResponseData payload;
         payload.id = "msg_bad_json";
         payload.model = "test-model";
@@ -6170,7 +6144,7 @@ void test_track_a_security_and_protocols() {
         EXTENSA_ASSERT(c_arr[1].get("input")->is_object() && c_arr[1].get("input")->as_object().empty());
         EXTENSA_ASSERT(c_arr[2].get("input")->is_object() && c_arr[2].get("input")->as_object().empty());
 
-        // 4d. Anthropic multimodal tool_result + cache_control breakpoint + sampling 400 validation
+        // 4c. Anthropic multimodal tool_result + cache_control breakpoint + sampling 400 validation
         const std::string tiny_png_b64 = "iVBORw0KGgo=";
         const std::string anthropic_mm_body =
             R"({"model":"m","max_tokens":64,"messages":[)"
