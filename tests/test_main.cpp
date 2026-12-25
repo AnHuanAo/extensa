@@ -1514,7 +1514,7 @@ static void test_cli_flag_parsing(const char* argv0) {
     expect(srv + "--sse-keepalive-ms", 2, "missing value for --sse-keepalive-ms", "unknown flag");
     expect(gen + "--sse-keepalive-ms 100", 2, "--sse-keepalive-ms is only valid for serve", nullptr);
     // --version / --help: version string and the warm-profile location line.
-    expect("--version", 0, "extensa 0.8.2", nullptr);
+    expect("--version", 0, "extensa 0.9.0", nullptr);
     expect("--help", 0, "extensa/warm-cache/<model>-<hash>.bin", nullptr);
     expect("--help", 0, "[--sse-keepalive-ms N]", nullptr);
     expect("--help", 0, "[--config-path PATH]", nullptr);

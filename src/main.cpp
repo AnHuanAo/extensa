@@ -105,7 +105,7 @@ std::string compiled_models_list() {
     return s.empty() ? "(none)" : s;
 }
 
-constexpr const char* kExtensaVersion = "0.8.2";
+constexpr const char* kExtensaVersion = "0.9.0";
 
 void print_doctor() {
     std::printf("Extensa %s (git %s)\n", kExtensaVersion, EXTENSA_REVISION);
