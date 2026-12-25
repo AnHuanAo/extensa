@@ -128,6 +128,9 @@ def main():
                         help="Skip R gold rows before applying the stride (default 0)")
     parser.add_argument("--format", choices=["auto", "f32", "text"], default="auto")
     parser.add_argument("--per-row-out", type=Path, help="Also write each row's KL, one per line")
+    parser.add_argument("--limit", type=float, default=LIMIT, metavar="F",
+                        help=f"Mean-KLD pass limit for the exit code (default {LIMIT}, the decode gate; "
+                             "docs/STABILITY.md sets the prefill limits)")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if args.self_test:
@@ -135,10 +138,13 @@ def main():
         return 0
     if not args.gold or not args.candidate or args.vocab <= 0:
         parser.error("provide both files and a positive vocabulary size")
+    if not (math.isfinite(args.limit) and args.limit > 0):
+        parser.error("--limit must be a positive number")
     if args.gold_stride < 1 or args.gold_offset < 0:
         parser.error("--gold-stride must be positive and --gold-offset nonnegative")
     try:
         result, kls = evaluate(args.gold, args.candidate, args.vocab, args.format, args.gold_stride, args.gold_offset)
+        result["limit"] = args.limit
         if args.gold_stride != 1:
             result["gold_stride"] = args.gold_stride
         if args.gold_offset != 0:
@@ -148,7 +154,7 @@ def main():
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, allow_nan=False))
-    return int(result["kld"] > LIMIT)
+    return int(result["kld"] > args.limit)
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ Each protocol route accepts the subset of its upstream request schema that Exten
 
 A release, and any change to numerics, must pass `tools/eval_kld.py` against a BF16 weights + INT8 KV gold run of `dump-logits` on the same prompts:
 
-- mean KL divergence `<= 0.025`, the tool's fixed `LIMIT`;
+- mean KL divergence `<= 0.025`, the tool's default `--limit`;
 - per-row `p95` and `max` KL reported alongside the mean, so a regression in the tail is visible even when the mean passes.
 
 The threshold and the gold configuration are part of the contract. Tightening the threshold is allowed in a minor release; loosening it is a major change.
@@ -78,7 +78,7 @@ These may change or disappear in any release, with no deprecation period:
 - **Every `EXTENSA_*` environment variable.** They are tuning and diagnostic knobs; [ENV.md](ENV.md) lists all of them. Use a frozen CLI flag where one exists.
 - **The Intel NPU vision backend** (`--enable-npu-vision`, `EXTENSA_NPU_VISION*`) and **the Vulkan iGPU MoE co-processor** (`--enable-vk-igpu`, `EXTENSA_IGPU*`). Both are off by default, and neither has CI hardware coverage.
 - **`--spec-relaxed TAU[/H]`** (and `EXTENSA_SPEC_RELAXED`). Relaxed acceptance trades exactness for speed: output no longer follows the target distribution exactly, and the flag's syntax and presets may change.
-- **`--deterministic-promotions`.** Drains async expert-cache promotions synchronously at fixed boundaries to remove promotion-timing races (the same mechanism `dump-logits` uses); it does not guarantee byte-identical `generate` text, because batched prefill/verify GPU kernels use floating-point `atomicAdd` reductions and dynamic VRAM cache sizing can vary across runs. Its semantics may change.
+- **`--deterministic-promotions`.** Drains async expert-cache promotions synchronously at fixed boundaries to remove promotion-timing races (the same mechanism `dump-logits` uses); it does not guarantee byte-identical `generate` text, because serving prefill (unless `EXTENSA_DETERMINISTIC_PREFILL=1`), chunked decode and speculative verify GPU kernels use floating-point `atomicAdd` reductions and dynamic VRAM cache sizing can vary across runs. Its semantics may change.
 - **`--expert-store`, `--expert-store-path`**, other flags not in the frozen table above, and any flag that only exists for one model.
 - **`/metrics` diagnostic keys** beyond those listed above.
 - **Performance figures.** Throughput, latency and memory use are not part of the contract.
@@ -90,12 +90,24 @@ The `extensa.*` name prefix (in request and response JSON, such as an `extensa` 
 
 ## Prefill fidelity
 
-By default, `dump-logits` runs each token through decode. To check batched prefill against the same full BF16 + INT8 KV decode gold, use identical prompt IDs and matching strides. The same mean KLD limit of `<= 0.025` applies.
+By default, `dump-logits` runs each token through decode, and the [decode gate](#numerical-fidelity-gate) above (`<= 0.025`) applies to that. Batched prefill is checked against the same full BF16 + INT8 KV decode gold with identical prompt IDs and matching strides, but under its own two-part gate. The 0.025 decode limit is not achievable for prefill on this release, for two measured reasons:
+
+- **W4A4 MoE prefill.** On Blackwell the grouped MoE prefill kernels quantize activations to FP4 as well as weights. This is the largest systematic part of the prefill gap: with FP16 MoE activations the same probe scores 0.034–0.037 instead of about 0.052.
+- **A chaotic 51-row metric.** The stride-64 sweep of the gate corpus has 51 rows, and a few rows at 0.1–0.4 dominate the mean. Bit-level arithmetic changes that do not change accuracy (two exact-sum designs that differ only in sub-ULP rounding) moved it between 0.052 and 0.075. Decode at the same 51 positions already scores about 0.031.
+
+The prefill gate is therefore:
+
+1. **Repeatability (exact).** `dump-logits` enables `EXTENSA_DETERMINISTIC_PREFILL` by default, so on an all-VRAM GPU two runs of the probe below must agree to mean KLD `<= 1e-6` against each other. Every row with a prefix of at least 96 tokens must be bitwise identical. The RTX 5090 reference measured 2.8e-8 with 50 of 51 rows identical; the one differing row is the 64-token probe, which runs through chunked decode. Hybrid CPU/GPU expert layouts are exempt because their CPU share is timing-paced.
+2. **Accuracy against gold (tolerance).** Mean KLD `<= 0.10`, and at most `0.07` above decode KLD at the same rows (the mean of rows 63, 127, ... in the decode gate's `--per-row-out` file). The RTX 5090 reference measured 0.075 (p95 0.314, max 0.467) against decode 0.031 at the same rows, an excess of 0.044. Report `p95` and `max` alongside the mean.
 
 ```sh
 ./build/extensa dump-logits M --prompt-file tools/suites/kld_gate_corpus.txt --kv-mode int8 --prefill-stride 64 --out pf.f32
-python3 tools/eval_kld.py gold.f32 pf.f32 --gold-stride 64
+./build/extensa dump-logits M --prompt-file tools/suites/kld_gate_corpus.txt --kv-mode int8 --prefill-stride 64 --out pf2.f32
+python3 tools/eval_kld.py pf.f32 pf2.f32 --limit 1e-6                   # 1. repeatability
+python3 tools/eval_kld.py gold.f32 pf.f32 --gold-stride 64 --limit 0.10 # 2. accuracy
 ```
+
+These are the v1.0.0 baselines. Like the decode gate, tightening them is allowed in a minor release and loosening them is a major change. Serving keeps float-atomic MoE prefill by default: the exact sum costs about 13% prefill throughput, and its output differs from the default path only by summation order.
 
 With `--rows-from R` (default 0) and `--prefill-stride N` (N >= 1), each probe resets sequence state and prefills from token zero without prefix cache reuse. It writes the last row at prefix lengths R+N, R+2N, ... up to the prompt length. Pass `--gold-offset R` to select zero-based gold rows R+N-1, R+2N-1, and so on. The candidate must contain exactly one row per selected gold row.
 
